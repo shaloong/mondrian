@@ -60,6 +60,22 @@ pub(crate) const SPLIT_SHADER: &str = concat!(
 );
 
 impl StorageRemap {
+    pub(crate) fn film_grain() -> Self {
+        Self {
+            label: "mondrian.film-grain",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("film_grain.wgsl")
+            ),
+            // The number of fields depends on the validated monochrome switch.
+            payload: Payload::Variable { minimum: 128 + 2 * 8 },
+            format_error: "film_grain_texture_format",
+            budget_error: "film_grain_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn simple_wire_removal() -> Self {
         Self {
             label: "mondrian.simple-wire-removal",

@@ -513,6 +513,10 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             0.75
         };
     }
+    if let EffectGpuSpatialPass::FilmGrain { grade, .. } = pass {
+        // One texel fetch, tone shaping and four integer hashes per sample.
+        return 1. + 0.5 * f64::from(grade.lattice_samples());
+    }
     if let EffectGpuSpatialPass::LensFlare { grade } = pass {
         return 1.5 + 0.3 * f64::from(grade.lens().ghost_count());
     }
@@ -800,6 +804,9 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             6. + 0.27 * f64::from(*length)
         };
     }
+    if let EffectGpuSpatialPass::FilmGrain { grade, .. } = pass {
+        return 4. + 2. * f64::from(grade.lattice_samples());
+    }
     if let EffectGpuSpatialPass::LensFlare { grade } = pass {
         return 4. + 0.5 * f64::from(grade.lens().ghost_count());
     }
@@ -1020,6 +1027,31 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn film_grain_cost_tracks_fields_and_temporal_interpolation() {
+        use mondrian_effects::{FilmGrainGrade, FilmGrainParameters};
+        for (monochrome, time, samples) in [
+            (true, 2.0, 1),
+            (true, 2.5, 2),
+            (false, 2.0, 3),
+            (false, 2.5, 6),
+        ] {
+            let grade = FilmGrainGrade::new(
+                FilmGrainParameters {
+                    monochrome,
+                    animation_smoothly: 1.,
+                    ..Default::default()
+                },
+                time,
+            )
+            .unwrap();
+            assert_eq!(grade.lattice_samples(), samples);
+            let pass = EffectGpuSpatialPass::FilmGrain { grade: grade.into(), origin: [0, 0] };
+            assert_eq!(gpu_ns_per_px(&pass), 1. + 0.5 * f64::from(samples));
+            assert_eq!(cpu_ns_per_px(&pass), 4. + 2. * f64::from(samples));
+        }
+    }
 
     fn spatial_stage(
         pass: EffectGpuSpatialPass,

@@ -392,6 +392,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     EffectGpuSpatialPass::LensFlare { .. } => {
                         storage_payload(mondrian_effects::LensFlareGrade::GPU_BYTES)?
                     }
+                    EffectGpuSpatialPass::FilmGrain { grade, .. } => {
+                        storage_payload(grade.gpu_upload_bytes(output.width(), output.height()))?
+                    }
                     EffectGpuSpatialPass::SimpleWireRemoval { grade } => {
                         storage_payload(grade.gpu_upload_bytes(output.width(), output.height()))?
                     }
@@ -930,8 +933,14 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                 });
                 spatial_passes = spatial_passes.saturating_add(draw_passes);
                 largest_pass_count = largest_pass_count.max(passes);
+                let mut resolved = pass.clone();
+                if let EffectGpuSpatialPass::FilmGrain { origin, .. } = &mut resolved {
+                    // Keep the lattice fixed when an earlier stage expands
+                    // the allocation beyond the original image.
+                    *origin = output_bounds.origin();
+                }
                 stages.push(GpuSpatialStagePlan::Spatial {
-                    pass: pass.clone(),
+                    pass: resolved,
                     input_extent,
                     output_extent: output,
                     scratch_textures: passes,

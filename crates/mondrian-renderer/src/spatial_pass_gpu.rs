@@ -108,6 +108,7 @@ pub(crate) struct EffectSpatialGpu {
     radial_blur: crate::storage_remap::StorageRemap,
     lens_distortion: crate::storage_remap::StorageRemap,
     lens_flare: crate::storage_remap::StorageRemap,
+    film_grain: crate::storage_remap::StorageRemap,
     simple_wire_removal: crate::storage_remap::StorageRemap,
     magnify: crate::storage_remap::StorageRemap,
     split: crate::storage_remap::StorageRemap,
@@ -160,6 +161,7 @@ impl EffectSpatialGpu {
             radial_blur: crate::storage_remap::StorageRemap::radial_blur(),
             lens_distortion: crate::storage_remap::StorageRemap::lens_distortion(),
             lens_flare: crate::storage_remap::StorageRemap::lens_flare(),
+            film_grain: crate::storage_remap::StorageRemap::film_grain(),
             simple_wire_removal: crate::storage_remap::StorageRemap::simple_wire_removal(),
             magnify: crate::storage_remap::StorageRemap::magnify(),
             split: crate::storage_remap::StorageRemap::split(),
@@ -1979,6 +1981,7 @@ impl EffectSpatialGpu {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
             }
             EffectGpuSpatialPass::LensFlare { .. } => Ok(0),
+            EffectGpuSpatialPass::FilmGrain { .. } => Ok(0),
             EffectGpuSpatialPass::SimpleWireRemoval { .. } => Ok(0),
             EffectGpuSpatialPass::Bulge { .. } | EffectGpuSpatialPass::Spherize { .. } => Ok(0),
             EffectGpuSpatialPass::Twirl { .. } => Ok(0),
@@ -2866,6 +2869,12 @@ impl EffectSpatialGpu {
                     destination,
                     &words,
                 )?;
+                return Ok(destination.clone());
+            }
+            EffectGpuSpatialPass::FilmGrain { grade, origin } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let words = grade.gpu_words(source.width(), source.height(), *origin);
+                self.film_grain.record(device, encoder, source, destination, &words)?;
                 return Ok(destination.clone());
             }
             EffectGpuSpatialPass::LensFlare { grade } => {

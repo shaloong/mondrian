@@ -6278,6 +6278,7 @@ mod tests {
     mod emboss;
     mod equalize;
     mod eyedropper_fill;
+    mod film_grain;
     mod find_edges;
     mod flip;
     mod gamut_limiter;

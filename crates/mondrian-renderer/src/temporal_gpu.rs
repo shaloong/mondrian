@@ -1435,6 +1435,7 @@ mod tests {
 
     const PARITY_TOLERANCE: f32 = 1.0e-4;
     mod deflicker;
+    mod film_grain;
     mod simple_wire_removal;
 
     fn echo_over_set_matte(spatial_prefix: bool) -> PreparedEffectProgram {
