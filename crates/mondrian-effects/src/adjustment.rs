@@ -1722,8 +1722,8 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::Emboss { grade } => grade.plan().scratch_bytes(width, height),
         EffectRenderOp::ColorEmboss { grade } => grade.plan().scratch_bytes(width, height),
         EffectRenderOp::EyedropperFill { grade } => grade.scratch_bytes(width, height),
-        EffectRenderOp::LumaKeyMatte { prepared } if prepared.thin_pixels() != 0.0 => {
-            (width as usize).saturating_mul(height as usize)
+        EffectRenderOp::LumaKeyMatte { prepared } => {
+            prepared.scratch_bytes((width as usize).saturating_mul(height as usize))
         }
         // KEY-14 charges its complete scalar-plane budget as one RGBA-f32
         // scratch frame in `render_op_f32_scratch_frame_upper_bound`; no

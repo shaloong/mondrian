@@ -9,6 +9,8 @@ pub enum GpuMatteSelection {
     ChromaKey(crate::PreparedChromaKey),
     /// Coverage-aware chromaticity selection with a retained shadow floor.
     ChromaKeyWorkbook(crate::PreparedChromaKeyWorkbook),
+    /// Luminance eligibility and signed edge thinning.
+    LumaKey(crate::LumaKeyMattePrepared),
 }
 
 impl GpuMatteSelection {
@@ -24,6 +26,7 @@ impl GpuMatteSelection {
         match op {
             EffectRenderOp::ChromaKey { keyer } => Some(Self::ChromaKey(*keyer)),
             EffectRenderOp::ChromaKeyWorkbook { keyer } => Some(Self::ChromaKeyWorkbook(*keyer)),
+            EffectRenderOp::LumaKeyMatte { prepared } => Some(Self::LumaKey(*prepared)),
             _ => None,
         }
     }
@@ -32,6 +35,7 @@ impl GpuMatteSelection {
     pub fn required_input_halo_pixels(&self) -> u32 {
         match self {
             Self::ChromaKey(_) | Self::ChromaKeyWorkbook(_) => 0,
+            Self::LumaKey(prepared) => prepared.required_input_halo_pixels(),
         }
     }
 
@@ -46,6 +50,7 @@ impl GpuMatteSelection {
             Self::ChromaKey(_) | Self::ChromaKeyWorkbook(_) => {
                 std::mem::size_of::<[[f32; 4]; 3]>() as u64
             }
+            Self::LumaKey(_) => 32,
         }
     }
 }

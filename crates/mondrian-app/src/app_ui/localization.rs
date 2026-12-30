@@ -181,11 +181,23 @@ fn key12_luma_key_localization_covers_workbook_labels_options_and_groups() {
     let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
     let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
     let labels = [
-        ("key-type", "键控类型", "Key Type"),
-        ("threshold-levels", "阈值", "Threshold"),
-        ("tolerance-levels", "容差", "Tolerance"),
-        ("edge-thin", "薄化边缘", "Edge Thin"),
-        ("edge-feather", "羽化边缘", "Edge Feather"),
+        ("key-type", "移除范围", "Remove"),
+        (
+            "threshold-levels",
+            "亮度阈值（0–255）",
+            "Luma Threshold (0–255)",
+        ),
+        (
+            "tolerance-levels",
+            "亮度容差（0–255）",
+            "Luma Tolerance (0–255)",
+        ),
+        (
+            "edge-thin",
+            "收缩边缘（负值扩张）",
+            "Shrink Edges (Negative Expands)",
+        ),
+        ("edge-feather", "羽化边缘", "Feather Edges"),
     ];
     let mut expected_ids = std::collections::BTreeSet::new();
     for (key, zh_value, en_value) in labels {
@@ -199,12 +211,15 @@ fn key12_luma_key_localization_covers_workbook_labels_options_and_groups() {
         assert!(expected_ids.insert(id));
     }
     for (key, zh_value, en_value) in [
-        ("brighter", "更亮", "Brighter"),
-        ("darker", "更暗", "Darker"),
-        ("similar", "相近", "Similar"),
-        ("dissimilar", "不相似", "Dissimilar"),
+        ("brighter", "高于阈值", "Above Threshold"),
+        ("darker", "低于阈值", "Below Threshold"),
+        ("similar", "容差范围内", "Within Tolerance"),
+        ("dissimilar", "容差范围外", "Outside Tolerance"),
     ] {
         let id = format!("parameter-builtin-luma-key-key-type-{key}");
+        let address = format!("builtin.luma_key.key_type.{key}");
+        assert_eq!(zh.parameter_text(&address, "missing"), zh_value);
+        assert_eq!(en.parameter_text(&address, "missing"), en_value);
         assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");
         assert_eq!(en.text(&id), en_value, "en-US {id}");
         assert!(

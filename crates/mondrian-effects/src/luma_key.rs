@@ -101,8 +101,8 @@
 //!   the rectangle. One-by-one tiles, strips, and non-aligned tile grids
 //!   therefore reproduce the full-frame bits.
 //!
-//! For `S != 0` the only scratch besides the output is one packed `u8`
-//! predicate byte per band sample (`0`/`1`). With `S == 0` there is no scratch.
+//! For `S != 0` the only scratch besides the output is a bit per sample of
+//! the clipped band, rounded up to whole bytes. `S == 0` needs no scratch.
 //! Every size computation is checked and every scratch/output vector is
 //! reserved with `try_reserve_exact`; failures surface as typed
 //! [`LumaKeyMatteError`] variants instead of panicking or aborting. The caller's
@@ -346,6 +346,35 @@ impl LumaKeyMattePrepared {
         }
     }
 
+    /// Device controls for the same predicate and signed-distance operation.
+    /// None writes the selection; Some applies it to the source with the given inversion.
+    #[must_use]
+    pub fn gpu_controls(&self, apply_inverted: Option<bool>) -> [[u32; 4]; 2] {
+        [
+            [
+                u32::from(self.key_type.semantic_discriminant()),
+                self.required_input_halo_pixels(),
+                u32::from(apply_inverted.is_some()),
+                u32::from(apply_inverted.unwrap_or(false)),
+            ],
+            [
+                self.threshold_level,
+                self.tolerance_level,
+                self.thin_pixels,
+                0.,
+            ]
+            .map(f32::to_bits),
+        ]
+    }
+
+    pub(crate) fn scratch_bytes(&self, pixels: usize) -> usize {
+        if self.thin_pixels == 0. {
+            0
+        } else {
+            pixels.div_ceil(u8::BITS as usize)
+        }
+    }
+
     /// Required real source halo on every side, in output pixels.
     ///
     /// `0` when `thin_pixels == 0`, otherwise `floor(abs(thin_pixels)) + 1`,
@@ -513,84 +542,97 @@ fn fnv1a_write(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-/// Matte coverage of one predicate-field sample for a non-zero thin radius.
-///
-/// `predicate_bits` is the compact field of a grid whose top-left sample sits
-/// at frame coordinate `(grid_origin_x, grid_origin_y)`; it is either the
-/// whole frame or the clipped halo band of a requested rectangle. Neighbours
-/// outside the grid are absent (out of the frame or outside the proven halo),
-/// never treated as an opposite sample.
-#[allow(clippy::too_many_arguments)]
-fn thin_coverage(
-    predicate_bits: &[u8],
-    grid_width: usize,
-    grid_height: usize,
-    grid_origin_x: usize,
-    grid_origin_y: usize,
-    frame_x: usize,
-    frame_y: usize,
-    thin: f32,
+/// Bits identify the class we search for: removed pixels during erosion,
+/// retained pixels during dilation. Full-frame and clipped ROI evaluation
+/// share the same plane and distance rule, in local coordinates.
+struct ThinPlane {
+    targets: Vec<u8>,
+    width: usize,
+    height: usize,
     halo: usize,
-) -> f32 {
-    let local_x = frame_x - grid_origin_x;
-    let local_y = frame_y - grid_origin_y;
-    let retained = predicate_bits[local_y * grid_width + local_x] != 0;
-    // For a positive radius a keyed sample is always transparent, and for a
-    // negative radius a retained sample is always opaque. Both are the exact
-    // saturated branch results, so their distance search can be skipped.
-    if !retained && thin >= 0.0 {
-        return 0.0;
-    }
-    if retained && thin <= 0.0 {
-        return 1.0;
+    thin: f32,
+}
+
+impl ThinPlane {
+    fn new<E>(
+        width: usize,
+        height: usize,
+        prepared: &LumaKeyMattePrepared,
+    ) -> Result<Self, LumaKeyMatteError<E>> {
+        let pixels = width.checked_mul(height).ok_or(LumaKeyMatteError::ExtentOverflow)?;
+        let bytes = prepared.scratch_bytes(pixels);
+        let mut targets = Vec::new();
+        targets
+            .try_reserve_exact(bytes)
+            .map_err(|_| LumaKeyMatteError::AllocationUnavailable { required_bytes: bytes })?;
+        targets.resize(bytes, 0);
+        Ok(Self {
+            targets,
+            width,
+            height,
+            halo: thin_halo(prepared.thin_pixels),
+            thin: prepared.thin_pixels,
+        })
     }
 
-    let reach = halo as isize;
-    let mut best_squared: u32 = u32::MAX;
-    'search: for dy in -reach..=reach {
-        let neighbour_y = local_y as isize + dy;
-        if neighbour_y < 0 || neighbour_y >= grid_height as isize {
-            continue;
-        }
-        let row = neighbour_y as usize * grid_width;
-        for dx in -reach..=reach {
-            if dx == 0 && dy == 0 {
-                continue;
-            }
-            let neighbour_x = local_x as isize + dx;
-            if neighbour_x < 0 || neighbour_x >= grid_width as isize {
-                continue;
-            }
-            if (predicate_bits[row + neighbour_x as usize] != 0) == retained {
-                continue;
-            }
-            let squared = (dx * dx + dy * dy) as u32;
-            if squared < best_squared {
-                best_squared = squared;
-                // No positive squared integer distance is smaller than one.
-                if squared == 1 {
-                    break 'search;
-                }
-            }
-        }
+    #[inline]
+    fn put(&mut self, index: usize, keep: u8) {
+        let target = keep ^ u8::from(self.thin > 0.);
+        self.targets[index / 8] |= target << (index % 8);
     }
 
-    let coverage = if best_squared == u32::MAX {
-        // No opposite sample in the frame: +inf for retained, -inf for keyed.
-        if retained {
-            1.0
-        } else {
-            0.0
+    /// At most 13 bits beginning at any bit offset fit in three bytes.
+    /// Clip explicitly so an adjacent row cannot leak across a frame edge.
+    #[inline]
+    fn row(&self, start: usize, mask: u32) -> u32 {
+        let data = &self.targets[start / 8..];
+        let word = u32::from_le_bytes([
+            data[0],
+            data.get(1).copied().unwrap_or(0),
+            data.get(2).copied().unwrap_or(0),
+            0,
+        ]);
+        (word >> (start % 8)) & mask
+    }
+
+    #[inline]
+    fn coverage(&self, x: usize, y: usize) -> f32 {
+        let index = y * self.width + x;
+        if self.targets[index / 8] & (1 << (index % 8)) != 0 {
+            return if self.thin < 0. { 1. } else { 0. };
         }
-    } else {
-        let distance = (best_squared as f32).sqrt();
-        if retained {
-            (distance - thin).clamp(0.0, 1.0)
-        } else {
-            (1.0 - distance - thin).clamp(0.0, 1.0)
+        let left = x.saturating_sub(self.halo);
+        let right = (x + self.halo).min(self.width - 1);
+        let mask = (1u32 << (right - left + 1)) - 1;
+        let column = (x - left) as u32;
+        // Six pixels already saturate both signs at the maximum thin radius.
+        let mut best = 36u32;
+        for row in y.saturating_sub(self.halo)..=(y + self.halo).min(self.height - 1) {
+            let dy = row.abs_diff(y) as u32;
+            if dy * dy >= best {
+                continue;
+            }
+            let bits = self.row(row * self.width + left, mask);
+            if bits == 0 {
+                continue;
+            }
+            // Find the nearest set bit on either side of the column.
+            let before = bits & ((1 << column) - 1);
+            let left_distance = (before << (31 - column)).leading_zeros();
+            let dx = (bits >> column).trailing_zeros().min(left_distance);
+            best = best.min(dy * dy + dx * dx);
+            if best == 1 {
+                break;
+            }
         }
-    };
-    canonical_zero(coverage)
+        let distance = (best as f32).sqrt();
+        let value = if self.thin > 0. {
+            distance - self.thin
+        } else {
+            1. - distance - self.thin
+        };
+        canonical_zero(value.clamp(0., 1.))
+    }
 }
 
 /// Apply the luma-key matte in place, replacing every pixel with
@@ -662,33 +704,39 @@ pub fn apply_luma_key_matte_rgba_f32_controlled<E>(
         return Ok(());
     }
 
-    // Materialize P for the complete input before overwriting any sample. One
-    // byte per pixel is the only scratch.
-    let mut predicate_bits = Vec::new();
-    predicate_bits
-        .try_reserve_exact(pixel_count)
-        .map_err(|_| LumaKeyMatteError::AllocationUnavailable { required_bytes: pixel_count })?;
-    for chunk in frame.chunks(CHECKPOINT_PIXELS) {
+    let mut plane = ThinPlane::new(width, height, prepared)?;
+    for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
         checkpoint().map_err(LumaKeyMatteError::Checkpoint)?;
-        for pixel in chunk {
-            predicate_bits.push(predicate(*pixel, prepared));
+        for (offset, pixel) in chunk.iter().enumerate() {
+            plane.put(
+                chunk_index * CHECKPOINT_PIXELS + offset,
+                predicate(*pixel, prepared),
+            );
         }
     }
     checkpoint().map_err(LumaKeyMatteError::Checkpoint)?;
 
-    let halo = thin_halo(thin);
-    for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
-        checkpoint().map_err(LumaKeyMatteError::Checkpoint)?;
-        let chunk_start = chunk_index * CHECKPOINT_PIXELS;
-        for (offset, pixel) in chunk.iter_mut().enumerate() {
-            let index = chunk_start + offset;
-            let x = index % width;
-            let y = index / width;
-            let coverage = thin_coverage(&predicate_bits, width, height, 0, 0, x, y, thin, halo);
-            *pixel = [0.0, 0.0, 0.0, coverage];
-        }
-    }
+    // The packed plane is read-only once the predicate is complete. Keep the
+    // pre-write cancellation point, then poll for each completed full stride
+    // and after any partial tail. This also covers exact stride multiples.
     checkpoint().map_err(LumaKeyMatteError::Checkpoint)?;
+    crate::parallel::render_strides_controlled(
+        frame,
+        CHECKPOINT_PIXELS,
+        crate::parallel::worker_count(pixel_count / CHECKPOINT_PIXELS),
+        |start, chunk| {
+            for (offset, pixel) in chunk.iter_mut().enumerate() {
+                let index = start + offset;
+                *pixel = [0., 0., 0., plane.coverage(index % width, index / width)];
+            }
+            Ok::<(), std::convert::Infallible>(())
+        },
+        |never| match never {},
+        || checkpoint().map_err(LumaKeyMatteError::Checkpoint),
+    )?;
+    if !pixel_count.is_multiple_of(CHECKPOINT_PIXELS) {
+        checkpoint().map_err(LumaKeyMatteError::Checkpoint)?;
+    }
     Ok(())
 }
 
@@ -804,13 +852,7 @@ pub fn luma_key_mask_roi<E>(
     let band_y1 = roi_y.saturating_add(roi_height).saturating_add(halo).min(height);
     let band_width = band_x1 - band_x0;
     let band_height = band_y1 - band_y0;
-    let Some(band_pixels) = band_width.checked_mul(band_height) else {
-        return Err(LumaKeyMatteError::ExtentOverflow);
-    };
-    let mut predicate_bits = Vec::new();
-    predicate_bits
-        .try_reserve_exact(band_pixels)
-        .map_err(|_| LumaKeyMatteError::AllocationUnavailable { required_bytes: band_pixels })?;
+    let mut plane = ThinPlane::new(band_width, band_height, prepared)?;
     let mut written = 0usize;
     for row in band_y0..band_y1 {
         let row_start = row * width;
@@ -818,7 +860,7 @@ pub fn luma_key_mask_roi<E>(
             if written.is_multiple_of(CHECKPOINT_PIXELS) {
                 checkpoint().map_err(LumaKeyMatteError::Checkpoint)?;
             }
-            predicate_bits.push(predicate(source[row_start + column], prepared));
+            plane.put(written, predicate(source[row_start + column], prepared));
             written += 1;
         }
     }
@@ -832,17 +874,7 @@ pub fn luma_key_mask_roi<E>(
                 checkpoint().map_err(LumaKeyMatteError::Checkpoint)?;
             }
             let frame_x = roi_x + local_column;
-            let coverage = thin_coverage(
-                &predicate_bits,
-                band_width,
-                band_height,
-                band_x0,
-                band_y0,
-                frame_x,
-                frame_y,
-                thin,
-                halo,
-            );
+            let coverage = plane.coverage(frame_x - band_x0, frame_y - band_y0);
             mask.push(coverage);
             written += 1;
         }
@@ -3366,6 +3398,27 @@ mod tests {
     }
 
     // ── Checkpoint cadence and error propagation ───────────────────────────
+
+    #[test]
+    fn packed_rows_cross_bytes_and_strides_without_expanding_the_budget() {
+        let prepared = pair_matte(4.5);
+        for pixels in [1, 7, 8, 9, 4095, 4096, 4097, 128 * 1024] {
+            assert_eq!(prepared.scratch_bytes(pixels), pixels.div_ceil(8));
+            let mut frame = vec![white(); pixels];
+            frame[pixels / 2] = black();
+            let mut count = 0;
+            apply_luma_key_matte_rgba_f32_controlled(&mut frame, pixels, 1, &prepared, &mut || {
+                count += 1;
+                Ok::<(), Infallible>(())
+            })
+            .unwrap();
+            assert_eq!(count, 3 + 2 * pixels.div_ceil(CHECKPOINT_PIXELS));
+            for (i, p) in frame.iter().enumerate() {
+                let distance = i.abs_diff(pixels / 2) as f32;
+                assert_eq!(p[3], (distance - 4.5).clamp(0., 1.));
+            }
+        }
+    }
 
     #[test]
     fn checkpoint_is_polled_and_errors_propagate_unchanged() {

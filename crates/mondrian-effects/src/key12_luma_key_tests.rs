@@ -297,7 +297,7 @@ fn workbook_schema_has_five_ordered_properties_defaults_ranges_steps_units_and_m
 }
 
 #[test]
-fn default_workbook_keeps_every_pixel_and_emits_a_cpu_only_matte_graph() {
+fn default_workbook_keeps_every_pixel_and_emits_a_device_admitted_matte_graph() {
     let effect = workbook(&[]);
     assert_eq!(effect.properties.iter().count(), 5);
     assert_eq!(
@@ -325,9 +325,21 @@ fn default_workbook_keeps_every_pixel_and_emits_a_cpu_only_matte_graph() {
                 EffectProcessingBackend::Gpu,
                 EffectWorkingPrecision::Float32,
             )
-            .is_err(),
-        "the workbook LumaKeyMatte producer is CPU Float32 only"
+            .is_ok(),
+        "the complete typed matte and Add branch must admit device execution"
     );
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).expect("inline key");
+    assert!(matches!(
+        pipeline.stages(),
+        [crate::EffectGpuStage::Spatial {
+            pass: crate::EffectGpuSpatialPass::KeyMatte {
+                producer: crate::GpuMatteSelection::LumaKey(_),
+                feather: None,
+                invert: false,
+            },
+            ..
+        }]
+    ));
 
     let input = [
         [0.0, 0.0, 0.0, 0.5],
@@ -578,6 +590,71 @@ fn workbook_dialect_rejects_incomplete_mixed_unknown_and_out_of_range_bags() {
     }
     let feather = workbook(&[("edge_feather", PropertyValue::Float(100.0))]);
     assert!(!built_graph(&feather).nodes.is_empty());
+}
+
+#[test]
+fn luma_key_branch_requires_the_same_source_and_add_operation() {
+    for (same_source, mask_op) in [
+        (true, crate::MaskOp::Add),
+        (false, crate::MaskOp::Add),
+        (true, crate::MaskOp::Difference),
+    ] {
+        let mut builder = crate::EffectGraphBuilderState::new();
+        let original = builder.current_output();
+        let source = builder.append_unary(EffectRenderOp::Invert {
+            channels: crate::InvertChannels::Rgb,
+            blend_with_original: 0.25,
+        });
+        let prepared = LumaKeyMattePrepared::new(LumaKeyType::Darker, 127., 0., -4.625).unwrap();
+        builder.append_unary_in_domain(
+            EffectRenderOp::LumaKeyMatte { prepared },
+            crate::EffectColorDomainContract {
+                input: crate::EffectColorDomain::SceneLinearRgb,
+                output: crate::EffectColorDomain::AlphaMask,
+            },
+        );
+        let matte = builder.append_matte_feather(100.).unwrap();
+        let mask = builder.add_mask(
+            if same_source { source } else { original },
+            matte,
+            false,
+            mask_op,
+        );
+        builder.set_current_output(mask);
+        let graph = crate::compile_reference_render_graph(builder.finish()).unwrap();
+        let result = crate::lower_effect_graph_to_gpu_pipeline(&graph);
+        if !same_source || mask_op != crate::MaskOp::Add {
+            assert!(matches!(
+                result,
+                Err(crate::EffectGpuPlanBlocker::UnsupportedTopology {
+                    kind: "key_matte_branch",
+                    ..
+                })
+            ));
+            continue;
+        }
+        let pipeline = result.unwrap();
+        let [crate::EffectGpuStage::PointOps { .. }, crate::EffectGpuStage::Spatial { pass, node_id }] =
+            pipeline.stages()
+        else {
+            panic!("one closed selection, feather and mask branch")
+        };
+        assert_eq!(*node_id, mask);
+        let crate::EffectGpuSpatialPass::KeyMatte { feather: Some(kernel), .. } = pass else {
+            panic!("expected feathered selection")
+        };
+        let halo = prepared.required_input_halo_pixels() + 3 * kernel.box_radius().ceil() as u32;
+        assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (halo, halo));
+        let op = EffectRenderOp::LumaKeyMatte { prepared };
+        assert_eq!(
+            crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160),
+            4096 * 2160 / 8
+        );
+        assert_eq!(
+            crate::adjustment::render_op_tile_scratch_bytes(&op, 3, 3),
+            2
+        );
+    }
 }
 
 #[test]
