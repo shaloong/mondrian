@@ -3576,6 +3576,27 @@ impl EffectGraphBuilderState {
     }
 }
 
+/// A real float processor without a device implementation. Tests for negative
+/// admission and transfer edges must survive new built-in GPU kernels.
+#[cfg(test)]
+pub(crate) fn cpu_only_test_processor() -> EffectRenderOp {
+    EffectRenderOp::Custom {
+        key: "test.cpu.horizontal_flip".to_owned(),
+        params: serde_json::json!({}),
+        cache_key: None,
+        cache_policy: crate::EffectCachePolicy::Deterministic,
+        processor: Some(crate::CustomEffectProcessorBinding::new_f32(Arc::new(
+            |frame, _, _| {
+                let width = frame.width() as usize;
+                for row in frame.chunks_exact_mut(width) {
+                    row.reverse();
+                }
+                Ok(())
+            },
+        ))),
+    }
+}
+
 pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementationRequirements {
     let cpu_float = EffectImplementationRequirements {
         execution_modes: EffectExecutionModes::CPU_U8.union(EffectExecutionModes::CPU_F32),
@@ -4308,15 +4329,12 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             ..cpu_float
         },
         EffectRenderOp::ChromaticAberration { .. } => EffectImplementationRequirements {
+            execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        // Prism Blur v2 keeps the legacy Chromatic Aberration definition
-        // contract's full-frame ROI and adds no U8 reference path: CPU Float32
-        // only, deterministic, stateless and current-frame. No GPU admission,
-        // point kind, spatial pass or tighter halo is claimed or wired.
         EffectRenderOp::PrismBlur { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },

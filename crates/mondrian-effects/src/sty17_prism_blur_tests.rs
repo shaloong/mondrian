@@ -5,8 +5,7 @@
 //! one canonical normalized `position` centre (X/Y sliders and the aggregate
 //! `位置` workbook row share it), five optical scalars, a fixed 12 px Gaussian
 //! sigma at full blur strength, clamped bilinear dispersion and a frame-centred
-//! straight-RGB vignette. It is not a Resolve/Adobe pixel-parity claim and the
-//! fresh node is CPU Float32 only.
+//! straight-RGB vignette. Both dialects use full-frame float processing.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -591,8 +590,10 @@ fn legacy_amount_only_bag_is_frozen_across_schema_serialization_op_hash_route_an
     let requirements = crate::graph::render_op_requirements(&op);
     assert_eq!(
         requirements.execution_modes,
-        EffectExecutionModes::CPU_U8.union(EffectExecutionModes::CPU_F32),
-        "legacy Chromatic Aberration keeps its CPU U8/F32 requirements"
+        EffectExecutionModes::CPU_U8
+            .union(EffectExecutionModes::CPU_F32)
+            .union(EffectExecutionModes::GPU_F32),
+        "legacy Chromatic Aberration keeps both CPU modes and gains Float32 GPU"
     );
     assert_eq!(
         requirements.roi_from_effect_input,
@@ -606,7 +607,10 @@ fn legacy_amount_only_bag_is_frozen_across_schema_serialization_op_hash_route_an
         requirements.determinism,
         crate::EffectDeterminism::Deterministic
     );
-    assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
+    assert_eq!(
+        crate::gpu_pipeline::spatial_pass_for(&op),
+        Some(crate::EffectGpuSpatialPass::ChromaticAberration { amount: 0.25 })
+    );
 
     // Legacy CPU Float pixels are exactly the frozen reference op.
     let pixels = test_frame(13, 11);
@@ -615,7 +619,7 @@ fn legacy_amount_only_bag_is_frozen_across_schema_serialization_op_hash_route_an
     assert_close(&actual, &reference, 1.0e-6, "legacy float pixels");
 
     // The raw RGBA8 op arm still runs the untouched old kernel; the compiled
-    // legacy clip retains its CPU Float32-only definition contract at HEAD.
+    // legacy clip retains its Float32 definition contract.
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&legacy), &[], tt(0), WS)
         .expect("legacy RGBA8 compile");
     let mut u8_input = Vec::with_capacity(5 * 5 * 4);
@@ -630,21 +634,16 @@ fn legacy_amount_only_bag_is_frozen_across_schema_serialization_op_hash_route_an
     );
     assert!(
         apply_compiled_effect_graph(&u8_input, 5, 5, &compiled, 0).is_err(),
-        "legacy compiled Chromatic Aberration is CPU Float32 only at HEAD"
+        "legacy compiled Chromatic Aberration requires Float32"
     );
 
-    // The old op is not GPU-lowerable at HEAD and stays that way; the new v2 op
-    // neither changes that nor adds a GPU path of its own.
-    assert!(compiled
-        .execution_envelope()
-        .admit_single_frame_backend(
-            EffectProcessingBackend::Gpu,
-            EffectWorkingPrecision::Float32
-        )
-        .is_err());
+    assert_spatial_route(
+        &compiled,
+        crate::EffectGpuSpatialPass::ChromaticAberration { amount: 0.25 },
+    );
     assert!(lower_effect_graph_to_gpu_plan(&compiled).is_err());
     let legacy_lower = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
-        .expect_err("legacy Chromatic Aberration is not a GPU point op at HEAD");
+        .expect_err("legacy Chromatic Aberration is a spatial operation");
     assert!(matches!(
         legacy_lower,
         crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "chromatic_aberration", .. }
@@ -1437,8 +1436,30 @@ fn identity_emits_no_op_and_mechanism_neutrality_is_exact() {
     );
 }
 
+fn assert_spatial_route(
+    compiled: &crate::CompiledEffectGraph,
+    expected: crate::EffectGpuSpatialPass,
+) {
+    compiled
+        .execution_envelope()
+        .admit_single_frame_backend(
+            EffectProcessingBackend::Gpu,
+            EffectWorkingPrecision::Float32,
+        )
+        .expect("float GPU admission");
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
+        panic!("one spatial stage expected");
+    };
+    assert_eq!(*pass, expected);
+    assert_eq!(
+        (pass.horizontal_halo(), pass.vertical_halo()),
+        (u32::MAX, u32::MAX)
+    );
+}
+
 #[test]
-fn prism_blur_tags_cost_scratch_requirements_routes_and_gpu_refusal() {
+fn prism_blur_tags_cost_scratch_requirements_routes_and_gpu_admission() {
     let default_grade = PrismBlurGrade::default();
     let op = EffectRenderOp::PrismBlur { grade: default_grade };
     assert_eq!(
@@ -1497,10 +1518,12 @@ fn prism_blur_tags_cost_scratch_requirements_routes_and_gpu_refusal() {
         assert_ne!(shape_tag(&op), consumed);
     }
 
-    // Definition requirements: CPU Float32 only, full-frame, deterministic,
-    // stateless, current-frame. No GPU admission, point lane or spatial pass.
+    // Both float backends use the same complete input frame.
     let requirements = crate::graph::render_op_requirements(&op);
-    assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirements.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirements.roi_from_effect_input,
         EffectRoiPropagation::FullFrame
@@ -1513,7 +1536,10 @@ fn prism_blur_tags_cost_scratch_requirements_routes_and_gpu_refusal() {
         requirements.determinism,
         crate::EffectDeterminism::Deterministic
     );
-    assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
+    assert_eq!(
+        crate::gpu_pipeline::spatial_pass_for(&op),
+        Some(crate::EffectGpuSpatialPass::PrismBlur { grade: default_grade })
+    );
 
     // Operation names for diagnostics and temporal/heterogeneous registries.
     assert_eq!(crate::execution::effect_render_op_name(&op), "prism_blur");
@@ -1524,8 +1550,7 @@ fn prism_blur_tags_cost_scratch_requirements_routes_and_gpu_refusal() {
         "chromatic_aberration"
     );
 
-    // GPU lowering reaches a typed unsupported blocker: there is no new fused
-    // point kind and no spatial pass for this CPU-only op.
+    // Spatial kernels cannot run in the fused point interpreter.
     let lowered = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
         .expect_err("Prism Blur must not lower to a GPU point op");
     assert!(matches!(
@@ -1537,23 +1562,11 @@ fn prism_blur_tags_cost_scratch_requirements_routes_and_gpu_refusal() {
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&effect), &[], tt(0), WS)
         .expect("compile default Prism Blur");
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
-    match compiled
-        .execution_envelope()
-        .admit_single_frame_backend(
-            EffectProcessingBackend::Gpu,
-            EffectWorkingPrecision::Float32,
-        )
-        .expect_err("fresh Prism Blur is CPU-only")
-    {
-        crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted { backend, .. } => {
-            assert_eq!(backend, EffectProcessingBackend::Gpu);
-        }
-        other => panic!("unexpected GPU admission error: {other:?}"),
-    }
-    assert!(
-        lower_effect_graph_to_gpu_plan(&compiled).is_err(),
-        "CPU-only Prism Blur cannot lower to a whole-graph GPU point plan"
+    assert_spatial_route(
+        &compiled,
+        crate::EffectGpuSpatialPass::PrismBlur { grade: default_grade },
     );
+    assert!(lower_effect_graph_to_gpu_plan(&compiled).is_err());
 
     // The RGBA8 path refuses explicitly with the op name and requires_float32,
     // leaving the encoded buffer untouched; the compiled U8 route also fails.

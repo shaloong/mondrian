@@ -8493,7 +8493,7 @@ fn inspector_shows_prism_blur_rows_hides_inert_amount_and_keeps_legacy_amount_on
     // centre (no separate X/Y rows).
     let models = AppUiPanelModels::from_app_state(&state);
     let fresh = &models.inspector.effects[0];
-    assert_eq!(fresh.label, "色差");
+    assert_eq!(fresh.label, "色差与棱镜模糊");
     assert_eq!(
         fresh
             .properties

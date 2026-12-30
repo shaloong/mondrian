@@ -22,12 +22,11 @@
 //!
 //! Legacy amount-only bags keep [`crate::adjustment`]'s old
 //! `ChromaticAberration { amount }` op (hash 4, shape 5) and pixels untouched;
-//! the new [`crate::EffectRenderOp::PrismBlur`] op takes hash/shape tag 195 and
-//! is CPU Float32 only. Fresh nodes never auto-upgrade or map `amount` onto the
-//! v2 controls.
+//! the new [`crate::EffectRenderOp::PrismBlur`] op takes hash/shape tag 195.
+//! Both support Float32 CPU and GPU execution. Fresh nodes never map
+//! `amount` onto the v2 controls.
 //!
-//! Everything below is a **Mondrian clean-room product contract**, not a claim
-//! of Resolve/Adobe pixel parity. The radial falloff `r` normalised by the
+//! The radial falloff `r` normalised by the
 //! half-diagonal, the reversed red/blue sample signs, the fixed 12 px Gaussian
 //! sigma at full blur strength, the clamped bilinear sampler, the frame-centred
 //! split-gain vignette, the alpha/HDR policy and every range are self-chosen
@@ -287,6 +286,16 @@ impl PrismBlurGrade {
     #[must_use]
     pub const fn vignette_sharpness(self) -> f32 {
         self.vignette_sharpness
+    }
+
+    /// Radius of each Gaussian pass in raster pixels.
+    pub fn gaussian_radius(self) -> usize {
+        gaussian_radius(PRISM_BLUR_GAUSSIAN_SIGMA_PIXELS * f64::from(self.blur_strength))
+    }
+
+    /// Normalized taps in increasing offset order, common to both backends.
+    pub fn gaussian_weights(self) -> Vec<f32> {
+        gaussian_kernel(self.blur_strength).0
     }
 
     /// Whether radial dispersion is active (both distance and strength > 0).
@@ -563,6 +572,10 @@ fn dispersion_geometry(
     }
 }
 
+fn gaussian_radius(sigma: f64) -> usize {
+    (3.0 * sigma).ceil() as usize
+}
+
 /// Normalized separable Gaussian weights and tap radius for a positive blur
 /// strength. `sigma = 12 * b` is fixed in frame pixels; `radius = ceil(3*sigma)`
 /// and `radius <= 36` for `b <= 1`. Weights are derived in f64 and stored as
@@ -572,7 +585,7 @@ fn gaussian_kernel(blur_strength: f32) -> (Vec<f32>, usize) {
     if sigma <= 0.0 || !sigma.is_finite() {
         return (vec![1.0], 0);
     }
-    let radius = (3.0 * sigma).ceil() as usize;
+    let radius = gaussian_radius(sigma);
     let mut raw = Vec::with_capacity(radius * 2 + 1);
     let mut sum = 0.0_f64;
     for tap in -(radius as isize)..=(radius as isize) {
@@ -685,6 +698,32 @@ fn finish_premultiplied(
         straight[2] * mask,
         straight[3],
     ]
+}
+
+// Process one tap across a contiguous run, keeping the original summation
+// order per pixel. The same loop handles both axes without strided reads.
+#[inline]
+fn accumulate(sample: [f32; 4], output: &mut [f32; 4], weight: f32) {
+    for channel in 0..4 {
+        output[channel] += weight * sample[channel];
+    }
+}
+
+fn accumulate_row(input: &[[f32; 4]], output: &mut [[f32; 4]], weight: f32, offset: isize) {
+    let width = input.len();
+    let left = offset.saturating_neg().max(0) as usize;
+    let right = offset.max(0) as usize;
+    let (head, body) = output.split_at_mut(left.min(width));
+    let (body, tail) = body.split_at_mut(body.len().saturating_sub(right));
+    for dst in head {
+        accumulate(input[0], dst, weight);
+    }
+    for (dst, &src) in body.iter_mut().zip(&input[right.min(width)..]) {
+        accumulate(src, dst, weight);
+    }
+    for dst in tail {
+        accumulate(input[width - 1], dst, weight);
+    }
 }
 
 /// Applies the Prism Blur v2 CPU Float32 pipeline to one whole straight-alpha
@@ -809,43 +848,20 @@ pub(crate) fn apply_prism_blur_f32_controlled<E>(
     if blur {
         let (weights, radius) = gaussian_kernel(grade.blur_strength());
         let mut b = vec![[0.0_f32; 4]; pixel_count];
-        for row in 0..height {
+        let source = if dispersion { &*working } else { &a };
+        for (src, dst) in source.chunks_exact(width).zip(b.chunks_exact_mut(width)) {
             checkpoint()?;
-            let row_start = row * width;
-            for column in 0..width {
-                let mut accumulated = [0.0_f32; 4];
-                for (tap, &weight) in weights.iter().enumerate() {
-                    let offset = tap as isize - radius as isize;
-                    let source_column = clamp_tap(column as isize + offset, width);
-                    let source_index = row_start + source_column;
-                    let sample = if dispersion {
-                        working[source_index]
-                    } else {
-                        a[source_index]
-                    };
-                    accumulated[0] += weight * sample[0];
-                    accumulated[1] += weight * sample[1];
-                    accumulated[2] += weight * sample[2];
-                    accumulated[3] += weight * sample[3];
-                }
-                b[row_start + column] = accumulated;
+            for (tap, &weight) in weights.iter().enumerate() {
+                accumulate_row(src, dst, weight, tap as isize - radius as isize);
             }
         }
-        for row in 0..height {
+        for (row, dst) in a.chunks_exact_mut(width).enumerate() {
             checkpoint()?;
-            let row_start = row * width;
-            for column in 0..width {
-                let mut accumulated = [0.0_f32; 4];
-                for (tap, &weight) in weights.iter().enumerate() {
-                    let offset = tap as isize - radius as isize;
-                    let source_row = clamp_tap(row as isize + offset, height);
-                    let sample = b[source_row * width + column];
-                    accumulated[0] += weight * sample[0];
-                    accumulated[1] += weight * sample[1];
-                    accumulated[2] += weight * sample[2];
-                    accumulated[3] += weight * sample[3];
-                }
-                a[row_start + column] = accumulated;
+            dst.fill([0.0; 4]);
+            for (tap, &weight) in weights.iter().enumerate() {
+                let source_row = clamp_tap(row as isize + tap as isize - radius as isize, height);
+                let start = source_row * width;
+                accumulate_row(&b[start..start + width], dst, weight, 0);
             }
         }
     }

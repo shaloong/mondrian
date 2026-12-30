@@ -57,6 +57,16 @@ pub enum EffectGpuSpatialPass {
         /// Absolute per-channel difference dead zone.
         threshold: f32,
     },
+    /// Radial dispersion followed by separable Gaussian blur and vignette.
+    PrismBlur {
+        /// Validated optical controls.
+        grade: crate::PrismBlurGrade,
+    },
+    /// Horizontal legacy channel shift, with coverage from each sampled pair.
+    ChromaticAberration {
+        /// Maximum shift in units of five pixels.
+        amount: f32,
+    },
     /// Three separable variance-matched windows per active axis.
     GaussianBlur {
         /// Validated controls for both default and directional graphs.
@@ -709,6 +719,8 @@ impl EffectGpuSpatialPass {
             Self::KeyMatte { .. } => "key_matte",
             Self::Sharpen { .. } => "sharpen",
             Self::UnsharpMask { .. } => "unsharp_mask",
+            Self::PrismBlur { .. } => "prism_blur",
+            Self::ChromaticAberration { .. } => "chromatic_aberration",
             Self::GaussianBlur { .. } => "gaussian_blur",
             Self::BoxBlur { .. } => "box_blur",
             Self::DirectionalBlur { .. } => "directional_blur",
@@ -843,6 +855,7 @@ impl EffectGpuSpatialPass {
             Self::UnsharpMask { radius, .. } => {
                 crate::adjustment::gaussian_blur_input_halo(radius).unwrap_or(u32::MAX)
             }
+            Self::ChromaticAberration { .. } | Self::PrismBlur { .. } => u32::MAX,
             Self::GaussianBlur { grade } => grade.axis_halo().0,
             Self::BoxBlur { radius, iterations, direction, .. } => {
                 crate::box_blur::box_blur_axis_halo(radius, iterations, direction)
@@ -1007,6 +1020,7 @@ impl EffectGpuSpatialPass {
                 self.horizontal_halo()
             }
             Self::SimpleWireRemoval { grade } => grade.axis_halo()[1],
+            Self::ChromaticAberration { .. } | Self::PrismBlur { .. } => u32::MAX,
             Self::GaussianBlur { grade } => grade.axis_halo().1,
             Self::BoxBlur { radius, iterations, direction, .. } => {
                 crate::box_blur::box_blur_axis_halo(radius, iterations, direction)
@@ -1822,6 +1836,12 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
                 threshold: threshold.max(0.0),
             })
         }
+        EffectRenderOp::PrismBlur { grade } => {
+            Some(EffectGpuSpatialPass::PrismBlur { grade: *grade })
+        }
+        EffectRenderOp::ChromaticAberration { amount } => {
+            Some(EffectGpuSpatialPass::ChromaticAberration { amount: *amount })
+        }
         EffectRenderOp::GaussianBlur { radius } => Some(EffectGpuSpatialPass::GaussianBlur {
             grade: crate::GaussianBlurGrade::new(
                 *radius,
@@ -2545,7 +2565,7 @@ mod tests {
     #[test]
     fn kernels_without_gpu_math_still_fail_closed() {
         let mut builder = EffectGraphBuilderState::new();
-        builder.append_unary(EffectRenderOp::ChromaticAberration { amount: 0.5 });
+        builder.append_unary(crate::graph::cpu_only_test_processor());
         let error =
             lower_effect_graph_to_gpu_pipeline(&compile(builder)).expect_err("CPU-only kernel");
         assert!(matches!(

@@ -7256,10 +7256,9 @@ mod tests {
         let mut builder = EffectGraphBuilderState::new();
         let source = builder.source();
         // Exercise an actual CPU-only producer in the general cost planner.
-        let blur =
-            builder.add_unary_from(source, EffectRenderOp::ChromaticAberration { amount: 0.5 });
+        let producer = builder.add_unary_from(source, crate::graph::cpu_only_test_processor());
         let correction = builder.add_unary_from(
-            blur,
+            producer,
             EffectRenderOp::ColorAdjust {
                 exposure: 0.25,
                 contrast: 1.1,
@@ -7267,7 +7266,7 @@ mod tests {
                 working_color_space: WorkingColorSpace::LinearRec2020,
             },
         );
-        let grain = builder.add_unary_from(blur, EffectRenderOp::Grain { amount: 0.2 });
+        let grain = builder.add_unary_from(producer, EffectRenderOp::Grain { amount: 0.2 });
         let output = builder.add_blend(correction, grain, BlendMode::Normal, 0.5);
         builder.set_current_output(output);
         let compiled = compile_reference_render_graph(builder.finish()).expect("fanout graph");
@@ -7288,7 +7287,7 @@ mod tests {
             ),
         )
         .expect("fanout plan");
-        let blur_uploads = plan
+        let producer_uploads = plan
             .steps()
             .iter()
             .filter(|step| {
@@ -7299,20 +7298,20 @@ mod tests {
                         from,
                         to,
                         ..
-                    } if *value == blur
+                    } if *value == producer
                         && from.lane() == CPU_LANE
                         && to.lane() == GPU_LANE
                 )
             })
             .count();
-        assert_eq!(blur_uploads, 1, "both GPU branches share one upload");
+        assert_eq!(producer_uploads, 1, "both GPU branches share one upload");
 
         let upload_output = plan
             .steps()
             .iter()
             .find_map(|step| match step {
                 EffectGraphExecutionStep::Transfer { value, output, to, .. }
-                    if *value == blur && to.lane() == GPU_LANE =>
+                    if *value == producer && to.lane() == GPU_LANE =>
                 {
                     Some(*output)
                 }

@@ -991,7 +991,7 @@ pub enum EffectRenderOp {
         amount: f32,
     },
     /// Prism Blur v2 additive dialect for `builtin.chromatic_aberration`
-    /// (STY-17): a validated clean-room grade, CPU Float32 full-frame only.
+    /// (STY-17) uses full-frame Float32 processing on either backend.
     ///
     /// The legacy `ChromaticAberration { amount }` op above keeps its hash tag
     /// 4, shape tag 5, old kernel and old pixels. This op takes hash/shape tag
@@ -7144,6 +7144,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::ChromaticAberration => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },

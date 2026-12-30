@@ -4881,8 +4881,8 @@ fn apply_chromatic_aberration_f32_controlled<E>(
     amount: f32,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<[f32; 4]>, E> {
-    let mut output = input.to_vec();
     checkpoint()?;
+    let mut output = input.to_vec();
     let width = region.width as usize;
     let height = region.height as usize;
     let center_x = region.frame_width.saturating_sub(1) as f32 * 0.5;
@@ -4900,68 +4900,31 @@ fn apply_chromatic_aberration_f32_controlled<E>(
             let dy = region.y as f32 + y as f32 - center_y;
             let distance = ((dx * dx + dy * dy).sqrt() / center_x.max(center_y).max(1.0)).min(1.0);
             let shift = maximum_shift * distance;
-            output[index][0] = sample_premultiplied_channel_f32(
-                input,
-                width,
-                height,
-                x as f32 + shift,
-                y as f32,
-                0,
-            );
-            output[index][1] =
-                sample_premultiplied_channel_f32(input, width, height, x as f32, y as f32, 1);
-            output[index][2] = sample_premultiplied_channel_f32(
-                input,
-                width,
-                height,
-                x as f32 - shift,
-                y as f32,
-                2,
-            );
+            let row = &input[y * width..(y + 1) * width];
+            output[index][0] = sample_associated_row_channel(row, x as f32 + shift, 0);
+            let alpha = input[index][3].clamp(0.0, 1.0);
+            output[index][1] = (input[index][1] * alpha) / alpha;
+            output[index][2] = sample_associated_row_channel(row, x as f32 - shift, 2);
         }
     }
     checkpoint()?;
     Ok(output)
 }
 
-fn sample_premultiplied_channel_f32(
-    input: &[[f32; 4]],
-    width: usize,
-    height: usize,
-    x: f32,
-    y: f32,
-    channel: usize,
-) -> f32 {
-    let x = x.clamp(0.0, width.saturating_sub(1) as f32);
-    let y = y.clamp(0.0, height.saturating_sub(1) as f32);
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(width.saturating_sub(1));
-    let y1 = (y0 + 1).min(height.saturating_sub(1));
-    let fraction_x = x - x0 as f32;
-    let fraction_y = y - y0 as f32;
-    let sample = |sample_x: usize, sample_y: usize| {
-        let pixel = input[sample_y * width + sample_x];
-        let alpha = pixel[3].clamp(0.0, 1.0);
-        (pixel[channel] * alpha, alpha)
-    };
-    let (top_left, alpha_top_left) = sample(x0, y0);
-    let (top_right, alpha_top_right) = sample(x1, y0);
-    let (bottom_left, alpha_bottom_left) = sample(x0, y1);
-    let (bottom_right, alpha_bottom_right) = sample(x1, y1);
-    let interpolate = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let premultiplied = interpolate(
-        interpolate(top_left, top_right, fraction_x),
-        interpolate(bottom_left, bottom_right, fraction_x),
-        fraction_y,
-    );
-    let alpha = interpolate(
-        interpolate(alpha_top_left, alpha_top_right, fraction_x),
-        interpolate(alpha_bottom_left, alpha_bottom_right, fraction_x),
-        fraction_y,
-    );
+// Legacy aberration has no vertical displacement. Keep its two-tap arithmetic
+// and the sampled pair's own coverage, independent of the central pixel.
+fn sample_associated_row_channel(row: &[[f32; 4]], x: f32, channel: usize) -> f32 {
+    let x = x.clamp(0.0, (row.len() - 1) as f32);
+    let left = x as usize;
+    let right = (left + 1).min(row.len() - 1);
+    let fraction = x - left as f32;
+    let alpha_left = row[left][3].clamp(0.0, 1.0);
+    let alpha_right = row[right][3].clamp(0.0, 1.0);
+    let a = row[left][channel] * alpha_left;
+    let b = row[right][channel] * alpha_right;
+    let alpha = alpha_left + (alpha_right - alpha_left) * fraction;
     if has_positive_coverage(alpha) {
-        premultiplied / alpha
+        (a + (b - a) * fraction) / alpha
     } else {
         0.0
     }

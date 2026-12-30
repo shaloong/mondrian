@@ -4012,10 +4012,10 @@ fn emitted_graph_rejects_optimistic_mode_determinism_and_roi_contracts() {
         "plugin.contract.backend",
         EffectExecutionContract {
             execution_modes: crate::EffectExecutionModes::GPU_F32,
-            roi_propagation: crate::EffectRoiPropagation::FullFrame,
+            roi_propagation: crate::EffectRoiPropagation::UnknownRequiresFullFrame,
             ..test_extension_execution_contract()
         },
-        EffectRenderOp::ChromaticAberration { amount: 0.5 },
+        crate::graph::cpu_only_test_processor(),
     );
     assert!(matches!(
         backend,

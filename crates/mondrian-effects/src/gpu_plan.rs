@@ -1235,9 +1235,6 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Vignette { .. } => "vignette",
         EffectRenderOp::VignetteControlled { .. } => "vignette_controlled",
         EffectRenderOp::ChromaticAberration { .. } => "chromatic_aberration",
-        // Prism Blur v2 is CPU-only: no GPU point lowering (there is no
-        // `EffectGpuPointOp::PrismBlur` variant and no spatial pass). Lowering
-        // reaches the typed `UnsupportedOperation` blocker below.
         EffectRenderOp::PrismBlur { .. } => "prism_blur",
         EffectRenderOp::Grain { .. } => "grain",
         // FLM-01 Stage A Film Grain v2 is CPU-only: there is no
@@ -1592,10 +1589,9 @@ mod tests {
     #[test]
     fn rejects_cpu_only_spatial_operation_at_contract_admission() {
         let mut builder = EffectGraphBuilderState::new();
-        builder.append_unary(EffectRenderOp::ChromaticAberration { amount: 0.5 });
+        builder.append_unary(crate::graph::cpu_only_test_processor());
         let compiled = compile_reference_render_graph(builder.finish()).expect("valid graph");
-        let admitted =
-            crate::EffectExecutionModes::CPU_U8.union(crate::EffectExecutionModes::CPU_F32);
+        let admitted = crate::EffectExecutionModes::CPU_F32;
         assert!(matches!(
             lower_effect_graph_to_gpu_plan(&compiled),
             Err(EffectGpuPlanBlocker::ExecutionContract(
