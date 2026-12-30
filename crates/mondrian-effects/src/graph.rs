@@ -4479,19 +4479,23 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        // Clean-room Simple Wire Removal is CPU Float32 only: no spatial GPU
-        // pass, point lowering or device temporal step exists. Spatial styles
-        // are current-frame; a Frame Offset node (including `Some(0)`) declares
-        // the exact finite extent of its `frame_shift`.
-        EffectRenderOp::SimpleWireRemoval { frame_shift, .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
-            temporal_input: frame_shift.map_or(
-                EffectTemporalInputExtent::CURRENT_FRAME,
-                temporal_input_extent_for_sample_offset,
-            ),
-            roi_from_effect_input: EffectRoiPropagation::FullFrame,
-            ..cpu_float
-        },
+        // Spatial lowering accepts only current-frame styles. Frame Offset
+        // consumes a frozen stage input in the temporal device schedule.
+        EffectRenderOp::SimpleWireRemoval { grade, frame_shift } => {
+            EffectImplementationRequirements {
+                execution_modes: if grade.validate_frame_shift(*frame_shift).is_ok() {
+                    EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+                } else {
+                    EffectExecutionModes::CPU_F32
+                },
+                temporal_input: frame_shift.map_or(
+                    EffectTemporalInputExtent::CURRENT_FRAME,
+                    temporal_input_extent_for_sample_offset,
+                ),
+                roi_from_effect_input: EffectRoiPropagation::FullFrame,
+                ..cpu_float
+            }
+        }
         EffectRenderOp::TemporalFrameResample { first, following, .. } => {
             EffectImplementationRequirements {
                 execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),

@@ -2079,8 +2079,8 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::VrSphereToPlane { .. } => 1,
         EffectRenderOp::VrProject2D { .. } => 1,
         EffectRenderOp::WireRemoval { .. } => 1,
-        // Displace and Displace Horizontal stage one premultiplied source
-        // snapshot; Fade and Frame Offset need no full-frame scratch.
+        // Displaced output strips are capped at the input raster. Fade and
+        // Frame Offset update in place.
         EffectRenderOp::SimpleWireRemoval { grade, .. } => grade.style().sampling_scratch_frames(),
         EffectRenderOp::RoughenEdges { .. } => 1,
         EffectRenderOp::EyedropperFill { .. } => 0,

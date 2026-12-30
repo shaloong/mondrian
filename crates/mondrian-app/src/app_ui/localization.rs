@@ -575,17 +575,17 @@ fn res07_simple_wire_removal_localization_covers_controls_and_options() {
         ("point-b-x", "终点 B X", "Point B X"),
         ("point-b-y", "终点 B Y", "Point B Y"),
         ("removal-style", "移除样式", "Removal Style"),
-        ("thickness", "厚度", "Thickness"),
-        ("slope", "斜率", "Slope"),
+        ("thickness", "修补宽度（像素）", "Band Width (px)"),
+        ("slope", "边缘柔和度", "Edge Softness"),
         (
             "mirror-blend",
-            "镜像混合（仅置换类）",
-            "Mirror Blend (Displace only)",
+            "镜像混合（仅置换模式）",
+            "Mirror Blend (displacement modes)",
         ),
         (
             "frame-offset",
-            "帧偏移（仅帧偏移样式）",
-            "Frame Offset (Frame Offset style only)",
+            "采样偏移（帧，仅帧偏移模式）",
+            "Sample Offset (frames, Frame Offset only)",
         ),
     ] {
         let id = format!("parameter-mondrian-effect-builtin-simple-wire-removal-{key}-label");
@@ -597,10 +597,10 @@ fn res07_simple_wire_removal_localization_covers_controls_and_options() {
         );
     }
     for (key, zh_value, en_value) in [
-        ("fade", "渐隐", "Fade"),
+        ("fade", "渐隐至透明", "Fade to Transparent"),
         ("frame-offset", "帧偏移", "Frame Offset"),
-        ("displace", "置换", "Displace"),
-        ("displace-horizontal", "水平置换", "Displace Horizontal"),
+        ("displace", "沿法线置换", "Displace Across Wire"),
+        ("displace-horizontal", "水平置换", "Displace Horizontally"),
     ] {
         let id = format!("parameter-mondrian-effect-simple-wire-removal-removal-style-{key}");
         assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");

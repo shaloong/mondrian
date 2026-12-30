@@ -397,6 +397,11 @@ impl TemporalProgramBuilder<'_> {
                         };
                         Some(TemporalReads::Reference(reference))
                     }
+                    crate::EffectRenderOp::SimpleWireRemoval { grade, frame_shift: None }
+                        if grade.style().is_spatial() =>
+                    {
+                        None
+                    }
                     crate::EffectRenderOp::SimpleWireRemoval { grade, frame_shift } => {
                         let Some(shift) = frame_shift else {
                             return Err(EffectTemporalExecutionError::InvalidTemporalOperation {

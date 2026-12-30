@@ -1,4 +1,4 @@
-//! Clean-room CPU Float32 Simple Wire Removal (`builtin.simple_wire_removal`).
+//! Clean-room Float32 Simple Wire Removal (`builtin.simple_wire_removal`).
 //!
 //! This is the RES-07 v2 operator. It is intentionally a fresh builtin beside the
 //! preserved legacy [`crate::wire_removal`] dialect: the legacy
@@ -21,9 +21,8 @@
 //!
 //! A degenerate line (`L <= 1e-6`) or `Thickness <= 0` leaves the whole frame
 //! untouched. Band membership is the closed slab `|s| <= T / 2`; it is an
-//! infinite slab, not a capped segment. Everything outside the band is never
-//! read for sampling and never written, so it stays bit-for-bit identical
-//! (including alpha 0 and semi-transparent pixels).
+//! infinite slab, not a capped segment. Pixels outside the band stay bit-for-bit
+//! identical (including alpha 0 and semi-transparent pixels).
 //!
 //! For `r = |s| / (T / 2) ∈ [0, 1]` the edge weight is
 //!
@@ -44,7 +43,7 @@
 //!   `out_premul = premul(p) * (1 - w)`, then unpremultiplies. `w = 1` is
 //!   transparent black; straight RGB is preserved when output alpha is positive.
 //! * **Displace** samples two edge-clamped bilinear taps at
-//!   `p ± n * D`, `D = T + 1`, from a premultiplied snapshot of the source:
+//!   `p ± n * D`, `D = T + 1`, associating each tap before interpolation:
 //!   `base = 0.5 * (c+ + c-)`, `mirror = (s >= 0) ? c- : c+`,
 //!   `replace = base + (mirror - base) * MirrorBlend`,
 //!   `out_premul = premul(p) + (replace - premul(p)) * w`. `MirrorBlend = 0` is
@@ -88,21 +87,19 @@
 //! never to decoder trim handles: there is no wrap and no black fill. A missing
 //! frame context or an out-of-range output time fails closed in the builder.
 //!
-//! # CPU-only
+//! # Execution
 //!
-//! Both spatial styles and Frame Offset are implemented for CPU Float32 only.
-//! No WGSL shader, GPU pass or GPU admission is added here. The spatial kernels
-//! deterministically partition the rows through `for_each_row_band`; Displace
-//! and Displace Horizontal stage one premultiplied source snapshot so rewritten
-//! band pixels can never be read by a later sample, while Fade and Frame Offset
-//! need no snapshot frame. Frame Offset runs only in the scalar temporal
-//! executor and requires the complete raster.
+//! CPU displacement stages just the affected strip before committing. The GPU
+//! samples a read-only frame and reconstructs the strip from scanline ramps.
+//! Frame Offset always requires the temporal executor's exact stage input.
 
 use mondrian_core::automation::PropertyValue;
 use mondrian_core::{FramePosition, FrameRounding, Rational, TimelineTime, TimelineTimeError};
 
 use crate::parallel::for_each_row_band;
-use crate::resample::sample_bilinear_clamped;
+use crate::resample::sample_associated_taps;
+mod scan;
+use scan::Scan;
 
 /// Largest band thickness the author surface can express, in pixels.
 pub const SIMPLE_WIRE_REMOVAL_MAX_THICKNESS: f32 = 100.0;
@@ -247,11 +244,8 @@ impl SimpleWireRemovalStyle {
         matches!(self, Self::Displace | Self::DisplaceHorizontal)
     }
 
-    /// Number of full-frame scratch planes owned by the kernel.
-    ///
-    /// Displace and Displace Horizontal stage one premultiplied source snapshot
-    /// so a sampled tap can never observe a rewritten band pixel. Fade writes
-    /// the band in place and Frame Offset reads the neighbour directly.
+    /// Worst-case whole frames. The displaced output strip is capped at
+    /// the source extent. Fade and Frame Offset update their input in place.
     #[must_use]
     pub const fn sampling_scratch_frames(self) -> usize {
         match self {
@@ -441,15 +435,15 @@ impl SimpleWireRemovalGrade {
         Some((tangent, normal))
     }
 
+    fn signed_distance(&self, column: usize, row: usize, normal: [f64; 2]) -> f64 {
+        (column as f64 - f64::from(self.point_a[0])) * normal[0]
+            + (row as f64 - f64::from(self.point_a[1])) * normal[1]
+    }
+
     /// Signed band coordinate and edge weight of one pixel, or `None` outside
     /// the closed slab (and for an identity grade).
     fn band_geometry(&self, column: usize, row: usize, normal: [f64; 2]) -> Option<(f64, f32)> {
-        let pixel = [f64::from(column as f32), f64::from(row as f32)];
-        let offset = [
-            pixel[0] - f64::from(self.point_a[0]),
-            pixel[1] - f64::from(self.point_a[1]),
-        ];
-        let signed = offset[0] * normal[0] + offset[1] * normal[1];
+        let signed = self.signed_distance(column, row, normal);
         let thickness = f64::from(self.thickness);
         let half = thickness * 0.5;
         if half <= 0.0 || signed.is_nan() || signed.abs() > half {
@@ -798,76 +792,61 @@ fn fade_pixel(pixel: [f32; 4], weight: f32) -> Option<[f32; 4]> {
         premul[3] * remaining,
     ]))
 }
+/// Positive weights retain small coverage adjacent to transparent texels.
+fn between(a: [f32; 4], b: [f32; 4], w: f32) -> [f32; 4] {
+    std::array::from_fn(|i| a[i] * (1. - w) + b[i] * w)
+}
 
-/// Run one Displace/Horizontal pass over a stub-free pixel position using an
-/// explicit current straight pixel (tests and the in-place kernel share it).
-#[allow(clippy::too_many_arguments)]
-fn displace_pixel_at(
-    grade: &SimpleWireRemovalGrade,
-    source: &[[f32; 4]],
+struct Displacement<'a> {
+    source: &'a [[f32; 4]],
     width: usize,
     height: usize,
-    column: usize,
-    row: usize,
-    signed: f64,
-    weight: f32,
-    normal: [f64; 2],
-    horizontal: bool,
-    current_pixel: [f32; 4],
-) -> Option<[f32; 4]> {
-    if weight <= 0.0 {
-        return None;
+    offset: [f64; 2],
+    blend: f32,
+}
+
+impl Displacement<'_> {
+    fn sample<const STRAIGHT: bool>(&self, [x, y]: [usize; 2], sign: f64) -> [f32; 4] {
+        let axis = |i: usize, delta: f64, n: usize| {
+            let origin = delta.floor();
+            let j = i as i64 + origin as i64;
+            if j < 0 {
+                ([0, 0], 0.)
+            } else if j as usize >= n - 1 {
+                ([n - 1, n - 1], 0.)
+            } else {
+                ([j as usize, j as usize + 1], (delta - origin) as f32)
+            }
+        };
+        let (columns, fx) = axis(x, self.offset[0] * sign, self.width);
+        let (rows, fy) = axis(y, self.offset[1] * sign, self.height);
+        sample_associated_taps::<STRAIGHT>(self.source, self.width, columns, rows, [fx, fy])
     }
-    let displacement = f64::from(grade.thickness) + 1.0;
-    let (positive_position, negative_position) = if horizontal {
-        (
-            [column as f64 + displacement, row as f64],
-            [column as f64 - displacement, row as f64],
-        )
-    } else {
-        (
-            [
-                column as f64 + normal[0] * displacement,
-                row as f64 + normal[1] * displacement,
-            ],
-            [
-                column as f64 - normal[0] * displacement,
-                row as f64 - normal[1] * displacement,
-            ],
-        )
-    };
-    let positive = sample_bilinear_clamped(
-        source,
-        width,
-        height,
-        positive_position[0],
-        positive_position[1],
-    );
-    let negative = sample_bilinear_clamped(
-        source,
-        width,
-        height,
-        negative_position[0],
-        negative_position[1],
-    );
-    let mirror = if signed >= 0.0 { negative } else { positive };
-    let blend = grade.mirror_blend;
-    let mut replace = [0.0_f32; 4];
-    for channel in 0..4 {
-        let base = 0.5 * (positive[channel] + negative[channel]);
-        replace[channel] = base + (mirror[channel] - base) * blend;
+    fn pixel<const STRAIGHT: bool>(
+        &self,
+        xy: [usize; 2],
+        signed: f64,
+        weight: f32,
+        current: [f32; 4],
+    ) -> [f32; 4] {
+        let positive = self.sample::<STRAIGHT>(xy, 1.);
+        let negative = self.sample::<STRAIGHT>(xy, -1.);
+        let opposite = if signed >= 0. { negative } else { positive };
+        let replacement = between(between(positive, negative, 0.5), opposite, self.blend);
+        straight_sample(between(premultiplied(current), replacement, weight))
     }
-    let current = premultiplied(current_pixel);
-    let out = if weight >= 1.0 {
-        replace
-    } else {
-        let mut out = [0.0_f32; 4];
-        for channel in 0..4 {
-            out[channel] = current[channel] + (replace[channel] - current[channel]) * weight;
+}
+
+/// Only visit covered pixels. The other frame, if present, is immutable.
+fn paint_strip(scan: Scan, width: usize, mut paint: impl FnMut(usize, f32)) {
+    for line in 0..scan.lines {
+        for x in scan.range(line) {
+            if let Some((_, weight)) = scan.weight(line, x) {
+                let [column, row] = scan.xy(line, x);
+                paint(row * width + column, weight);
+            }
         }
-        out
-    };
-    Some(straight_sample(out))
+    }
 }
 
 /// Apply a spatial grade (Fade / Displace / Displace Horizontal) to a whole
@@ -875,10 +854,9 @@ fn displace_pixel_at(
 ///
 /// Returns `Ok(true)` when a non-identity spatial grade was applied, `Ok(false)`
 /// for an identity grade or a Frame Offset grade (which needs the temporal
-/// neighbour frame and is dispatched by the temporal executor only). The two
-/// checkpoints (entry plus, for the sampling styles, once after the
-/// premultiplied snapshot) both run before the first write, so any checkpoint
-/// error leaves the frame bit-identical. Cancellation raised while the row-band
+/// neighbour frame and is dispatched by the temporal executor only). Entry
+/// and displacement checkpoints precede the first write, so a cancellation
+/// leaves the entire frame bit-identical. Cancellation raised while the commit
 /// pass is running is observed by the caller's next checkpoint; the pass itself
 /// is a single atomic commit from the caller's perspective.
 pub fn apply_simple_wire_removal_f32_controlled<E>(
@@ -893,64 +871,52 @@ pub fn apply_simple_wire_removal_f32_controlled<E>(
         return Ok(false);
     }
     checkpoint().map_err(SimpleWireRemovalControlledError::Checkpoint)?;
-    if grade.is_identity() || !grade.style().is_spatial() {
+    let Some(scan) = Scan::new(grade, width, height) else {
         return Ok(false);
-    }
-    let (_, normal) = grade.unit_frame().expect("checked non-degenerate line");
+    };
     match grade.style() {
-        SimpleWireRemovalStyle::Fade => {
-            let apply = |first_row: usize, band: &mut [[f32; 4]]| {
-                for (offset, row_pixels) in band.chunks_mut(width).enumerate() {
-                    let row = first_row + offset;
-                    for (column, destination) in row_pixels.iter_mut().enumerate() {
-                        let Some((_, weight)) = grade.band_geometry(column, row, normal) else {
-                            continue;
-                        };
-                        if let Some(replacement) = fade_pixel(*destination, weight) {
-                            *destination = replacement;
-                        }
-                    }
-                }
-            };
-            for_each_row_band(pixels, width, 0..height, apply);
-            Ok(true)
-        }
+        SimpleWireRemovalStyle::FrameOffset => return Ok(false),
+        SimpleWireRemovalStyle::Fade => paint_strip(scan, width, |i, w| {
+            if let Some(pixel) = fade_pixel(pixels[i], w) {
+                pixels[i] = pixel;
+            }
+        }),
         SimpleWireRemovalStyle::Displace | SimpleWireRemovalStyle::DisplaceHorizontal => {
-            let horizontal = grade.style() == SimpleWireRemovalStyle::DisplaceHorizontal;
-            let source: Vec<[f32; 4]> = pixels.iter().copied().map(premultiplied).collect();
-            checkpoint().map_err(SimpleWireRemovalControlledError::Checkpoint)?;
-            let source_view: &[[f32; 4]] = &source;
-            let apply = |first_row: usize, band: &mut [[f32; 4]]| {
-                for (offset, row_pixels) in band.chunks_mut(width).enumerate() {
-                    let row = first_row + offset;
-                    for (column, destination) in row_pixels.iter_mut().enumerate() {
-                        let Some((signed, weight)) = grade.band_geometry(column, row, normal)
-                        else {
-                            continue;
+            let displacement = Displacement {
+                source: pixels,
+                width,
+                height,
+                offset: scan.displacement(),
+                blend: grade.mirror_blend,
+            };
+            let stride = scan.stride();
+            // Capture all replacements before the first write, including when
+            // horizontal taps sample a pixel inside the same strip.
+            let mut staged = vec![[0.; 4]; stride * scan.lines];
+            for_each_row_band(&mut staged, stride, 0..scan.lines, |first, band| {
+                for (line, out) in (first..).zip(band.chunks_exact_mut(stride)) {
+                    for (x, pixel) in scan.range(line).zip(out) {
+                        let [column, row] = scan.xy(line, x);
+                        let current = pixels[row * width + column];
+                        *pixel = match scan.weight(line, x) {
+                            Some((s, w)) => {
+                                displacement.pixel::<true>([column, row], s, w, current)
+                            }
+                            None => current,
                         };
-                        if let Some(replacement) = displace_pixel_at(
-                            &grade,
-                            source_view,
-                            width,
-                            height,
-                            column,
-                            row,
-                            signed,
-                            weight,
-                            normal,
-                            horizontal,
-                            *destination,
-                        ) {
-                            *destination = replacement;
-                        }
                     }
                 }
-            };
-            for_each_row_band(pixels, width, 0..height, apply);
-            Ok(true)
+            });
+            checkpoint().map_err(SimpleWireRemovalControlledError::Checkpoint)?;
+            for (line, out) in staged.chunks_exact(stride).enumerate() {
+                for (x, pixel) in scan.range(line).zip(out) {
+                    let [column, row] = scan.xy(line, x);
+                    pixels[row * width + column] = *pixel;
+                }
+            }
         }
-        SimpleWireRemovalStyle::FrameOffset => Ok(false),
     }
+    Ok(true)
 }
 
 /// Apply a grade to a whole straight-alpha frame without checkpointing.
@@ -996,36 +962,23 @@ pub fn apply_simple_wire_removal_frame_offset_f32_controlled<E>(
         return Ok(false);
     }
     checkpoint().map_err(SimpleWireRemovalControlledError::Checkpoint)?;
-    if grade.style() != SimpleWireRemovalStyle::FrameOffset || grade.is_identity() {
+    if grade.style() != SimpleWireRemovalStyle::FrameOffset {
         return Ok(false);
     }
-    let (_, normal) = grade.unit_frame().expect("checked non-degenerate line");
-    for row in 0..height {
-        let row_start = row * width;
-        for column in 0..width {
-            let Some((_, weight)) = grade.band_geometry(column, row, normal) else {
-                continue;
-            };
-            if weight <= 0.0 {
-                continue;
-            }
-            let index = row_start + column;
-            let target = neighbor[index];
-            current[index] = if weight >= 1.0 {
-                // Bit-for-bit copy of the straight neighbour pixel.
-                target
-            } else {
-                let current_premul = premultiplied(current[index]);
-                let target_premul = premultiplied(target);
-                let mut mixed = [0.0_f32; 4];
-                for channel in 0..4 {
-                    mixed[channel] = current_premul[channel]
-                        + (target_premul[channel] - current_premul[channel]) * weight;
-                }
-                straight_sample(mixed)
-            };
-        }
-    }
+    let Some(scan) = Scan::new(*grade, width, height) else {
+        return Ok(false);
+    };
+    paint_strip(scan, width, |i, w| {
+        current[i] = if w >= 1. {
+            neighbor[i]
+        } else {
+            straight_sample(between(
+                premultiplied(current[i]),
+                premultiplied(neighbor[i]),
+                w,
+            ))
+        };
+    });
     Ok(true)
 }
 
@@ -2256,19 +2209,21 @@ mod tests {
                 let Some((signed, weight)) = g.band_geometry(column, row, normal) else {
                     continue;
                 };
-                if let Some(replacement) = displace_pixel_at(
-                    &g,
-                    &source,
-                    width,
-                    height,
-                    column,
-                    row,
-                    signed,
-                    weight,
-                    normal,
-                    false,
-                    serial[row * width + column],
-                ) {
+                if weight > 0. {
+                    let distance = f64::from(g.thickness) + 1.;
+                    let reference = Displacement {
+                        source: &source,
+                        width,
+                        height,
+                        offset: normal.map(|n| n * distance),
+                        blend: g.mirror_blend,
+                    };
+                    let replacement = reference.pixel::<false>(
+                        [column, row],
+                        signed,
+                        weight,
+                        serial[row * width + column],
+                    );
                     serial[row * width + column] = replacement;
                 }
             }

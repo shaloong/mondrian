@@ -643,6 +643,31 @@ impl PreparedEffectTemporalExecution {
                                     sample: gpu_value(program, sample)?,
                                     mix: *mix,
                                 }
+                            } else if let crate::EffectRenderOp::SimpleWireRemoval {
+                                grade,
+                                frame_shift: Some(shift),
+                            } = op
+                            {
+                                let Some(super::program::TemporalReads::FrameOffsetSample(sample)) =
+                                    program.temporal_reads(*address)
+                                else {
+                                    return Err(EffectTemporalGpuPlanBlocker::MissingSampleEdge {
+                                        node_id,
+                                    });
+                                };
+                                if shift.is_zero() {
+                                    TemporalGpuStepOperation::TemporalHold { input }
+                                } else {
+                                    // Use the stage-entering value in the sampled context. Its
+                                    // upstream effects may differ from those at the output time.
+                                    TemporalGpuStepOperation::Auxiliary {
+                                        input,
+                                        auxiliary: gpu_value(program, sample)?,
+                                        pass: crate::EffectGpuSpatialPass::SimpleWireRemoval {
+                                            grade: *grade,
+                                        },
+                                    }
+                                }
                             } else if let crate::EffectRenderOp::TemporalGrain { grade } = op {
                                 let Some(super::program::TemporalReads::Neighbors(samples)) =
                                     program.temporal_reads(*address)

@@ -160,6 +160,11 @@ pub enum EffectGpuSpatialPass {
         /// Authored wire removal line and controls.
         grade: crate::WireRemovalGrade,
     },
+    /// Oriented repair band. Frame Offset accepts only a frozen stage value.
+    SimpleWireRemoval {
+        /// Band, sampling, and coverage controls.
+        grade: crate::SimpleWireRemovalGrade,
+    },
     /// Fractal growth of the opaque silhouette.
     RoughenEdges {
         /// Authored roughen edges parameters.
@@ -657,6 +662,7 @@ impl EffectGpuSpatialPass {
     /// Auxiliary pass and its optional host slot, or no second texture.
     pub const fn auxiliary_slot(&self) -> Option<Option<u32>> {
         match *self {
+            Self::SimpleWireRemoval { grade } if grade.style().uses_frame_offset() => Some(None),
             Self::FillMatte { external_slot, .. }
             | Self::ChannelCombinerLayer { external_slot, .. }
             | Self::SetMatte { sampling: Some(_), external_slot, .. }
@@ -717,6 +723,7 @@ impl EffectGpuSpatialPass {
             Self::VrSphereToPlane { .. } => "vr_sphere_to_plane",
             Self::VrProject2D { .. } => "vr_project_2d",
             Self::WireRemoval { .. } => "wire_removal",
+            Self::SimpleWireRemoval { .. } => "simple_wire_removal",
             Self::RoughenEdges { .. } => "roughen_edges",
             Self::Convolution { .. } => "convolution",
             Self::CropZoom { .. } => "crop_zoom",
@@ -825,6 +832,7 @@ impl EffectGpuSpatialPass {
                             * crate::box_blur::MatteFeatherKernel::ITERATIONS
                     })
             }
+            Self::SimpleWireRemoval { grade } => grade.axis_halo()[0],
             Self::Sharpen { .. } => crate::sharpen::SHARPEN_HALO,
             Self::UnsharpMask { radius, .. } => {
                 crate::adjustment::gaussian_blur_input_halo(radius).unwrap_or(u32::MAX)
@@ -992,6 +1000,7 @@ impl EffectGpuSpatialPass {
             Self::KeyMatte { .. } | Self::Sharpen { .. } | Self::UnsharpMask { .. } => {
                 self.horizontal_halo()
             }
+            Self::SimpleWireRemoval { grade } => grade.axis_halo()[1],
             Self::GaussianBlur { grade } => grade.axis_halo().1,
             Self::BoxBlur { radius, iterations, direction, .. } => {
                 crate::box_blur::box_blur_axis_halo(radius, iterations, direction)
@@ -1871,6 +1880,11 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }
         EffectRenderOp::WireRemoval { grade } => {
             Some(EffectGpuSpatialPass::WireRemoval { grade: *grade })
+        }
+        EffectRenderOp::SimpleWireRemoval { grade, frame_shift: None }
+            if grade.style().is_spatial() =>
+        {
+            Some(EffectGpuSpatialPass::SimpleWireRemoval { grade: *grade })
         }
         EffectRenderOp::RoughenEdges { grade } => {
             Some(EffectGpuSpatialPass::RoughenEdges { grade: *grade })

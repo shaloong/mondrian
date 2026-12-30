@@ -135,7 +135,10 @@ pub(super) fn temporal_scalar_required_bytes(
                                 | crate::EffectRenderOp::TemporalFrameResample { .. }
                                 | crate::EffectRenderOp::TemporalGrain { .. }
                                 | crate::EffectRenderOp::Deflicker { .. }
-                                | crate::EffectRenderOp::SimpleWireRemoval { .. }
+                                | crate::EffectRenderOp::SimpleWireRemoval {
+                                    frame_shift: Some(_),
+                                    ..
+                                }
                                 | crate::EffectRenderOp::AutoCorrectTemporal { .. }
                                 | crate::EffectRenderOp::ShadowHighlightTemporal { .. }
                         ) {

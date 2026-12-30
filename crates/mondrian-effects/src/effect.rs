@@ -8032,12 +8032,9 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::SimpleWireRemoval => EffectExecutionContract {
-            // CPU Float32 only: no GPU pass or admission exists for v2. The
-            // static floor is unbounded because the per-instance extent depends
-            // on the authored style; prepared.rs narrows spatial instances to
-            // CURRENT_FRAME and temporal Frame Offset instances to a finite
-            // symmetric envelope.
-            execution_modes: EffectExecutionModes::CPU_F32,
+            // Preparation narrows this floor to the current frame or an
+            // owner-bounded envelope for the Frame Offset style.
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             temporal_input: EffectTemporalInputExtent::UNBOUNDED,
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

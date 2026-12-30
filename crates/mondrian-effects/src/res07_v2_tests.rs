@@ -1,5 +1,5 @@
 //! RES-07 v2 integration: clean-room Simple Wire Removal authoring, hashing,
-//! CPU Float32 spatial kernels and exact finite Frame Offset temporal reads.
+//! CPU/GPU Float32 spatial kernels and exact finite Frame Offset temporal reads.
 //!
 //! The legacy `WireRemoval` schema/kernel/hash/GPU pass is pinned as frozen:
 //! nothing here renumbers or edits it.
@@ -741,7 +741,9 @@ fn res07_v2_legacy_wire_removal_schema_kernel_hash_and_gpu_admission_stay_frozen
         192
     );
     assert_ne!(op_hash(&new_op), op_hash(&legacy_op));
-    assert!(crate::gpu_pipeline::spatial_pass_for(&new_op).is_none());
+    assert!(
+        matches!(crate::gpu_pipeline::spatial_pass_for(&new_op),Some(crate::EffectGpuSpatialPass::SimpleWireRemoval{grade}) if grade==new_grade)
+    );
 }
 
 fn property_of(effect_type: EffectType, name: &str) -> mondrian_core::ParameterId {
@@ -753,7 +755,7 @@ fn property_of(effect_type: EffectType, name: &str) -> mondrian_core::ParameterI
 // ---------------------------------------------------------------------------
 
 #[test]
-fn res07_v2_default_displace_is_cpu_only_shape_192_hash_192_and_cost_6() {
+fn res07_v2_default_displace_admits_float32_shape_192_hash_192_and_cost_6() {
     let effect = EffectNode::with_defaults(EffectType::SimpleWireRemoval);
     let program = PreparedEffectProgram::prepare(std::slice::from_ref(&effect), &[], WS)
         .expect("spatial defaults need no frame context");
@@ -782,11 +784,11 @@ fn res07_v2_default_displace_is_cpu_only_shape_192_hash_192_and_cost_6() {
     );
     assert_eq!(
         graph.node_execution_modes(node_id),
-        Some(EffectExecutionModes::CPU_F32)
+        Some(EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32))
     );
     assert_eq!(
         graph.execution_envelope().aggregate().execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     assert_eq!(
         graph.execution_envelope().aggregate().roi_propagation,
@@ -803,10 +805,16 @@ fn res07_v2_default_displace_is_cpu_only_shape_192_hash_192_and_cost_6() {
     assert!(debug.contains("SimpleWireRemoval"), "{debug}");
     assert!(debug.contains("grade"), "{debug}");
     assert!(debug.contains("frame_shift"), "{debug}");
-    assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
+    let pass = crate::gpu_pipeline::spatial_pass_for(&op).unwrap();
+    assert_eq!(pass.name(), "simple_wire_removal");
+    assert_eq!(pass.auxiliary_slot(), None);
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (3, 0));
     assert!(crate::compiled_effect_graph_supports_rgba_f32(&graph));
     let requirements = crate::graph::render_op_requirements(&op);
-    assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirements.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirements.temporal_input,
         EffectTemporalInputExtent::CURRENT_FRAME
@@ -864,7 +872,7 @@ fn res07_v2_default_displace_is_cpu_only_shape_192_hash_192_and_cost_6() {
 }
 
 #[test]
-fn res07_v2_spatial_styles_execute_cpu_only_and_match_direct_kernels() {
+fn res07_v2_spatial_styles_admit_gpu_and_match_direct_kernels() {
     let original = labelled_frame(0.4);
     for style in ["fade", "displace", "displace_horizontal"] {
         let effect = band_effect(style);
@@ -878,7 +886,7 @@ fn res07_v2_spatial_styles_execute_cpu_only_and_match_direct_kernels() {
         assert_eq!(grade.style().as_key(), style);
         assert_eq!(
             graph.node_execution_modes(node_id),
-            Some(EffectExecutionModes::CPU_F32)
+            Some(EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32))
         );
         assert!(!graph.requires_primary_temporal_execution());
         assert_eq!(
@@ -886,10 +894,10 @@ fn res07_v2_spatial_styles_execute_cpu_only_and_match_direct_kernels() {
             EffectTemporalInputExtent::CURRENT_FRAME
         );
         let op = EffectRenderOp::SimpleWireRemoval { grade, frame_shift };
-        assert!(
-            crate::gpu_pipeline::spatial_pass_for(&op).is_none(),
-            "{style}"
-        );
+        let pass = crate::gpu_pipeline::spatial_pass_for(&op).expect("spatial lowering");
+        assert!(matches!(pass,crate::EffectGpuSpatialPass::SimpleWireRemoval{grade:g} if g==grade));
+        assert_eq!(pass.auxiliary_slot(), None);
+        assert!(crate::lower_effect_graph_to_gpu_pipeline(&graph).is_ok());
         assert_eq!(hash_tag(&op), 192, "{style}");
 
         let expected = direct_spatial(&original, grade);
@@ -990,6 +998,7 @@ fn res07_v2_scratch_accounting_and_single_frame_temporal_refusal() {
         grade: temporal_grade,
         frame_shift: Some(TimelineTime::ZERO),
     };
+    assert!(crate::gpu_pipeline::spatial_pass_for(&temporal_op).is_none());
     assert_eq!(
         crate::adjustment::render_op_f32_scratch_frames(&temporal_op),
         0
@@ -1065,7 +1074,7 @@ fn res07_v2_frame_offset_static_contracts_envelope_and_zero_identity() {
         .expect("simple wire removal stage");
     assert_eq!(
         stage.contract().execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     assert_eq!(
         stage.contract().roi_propagation,
@@ -1074,7 +1083,7 @@ fn res07_v2_frame_offset_static_contracts_envelope_and_zero_identity() {
     assert_eq!(stage.contract().temporal_input, finite_extent(duration));
     assert_eq!(
         graph.node_execution_modes(node_id),
-        Some(EffectExecutionModes::CPU_F32)
+        Some(EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32))
     );
     assert_eq!(
         crate::graph::render_op_requirements(&EffectRenderOp::SimpleWireRemoval {
@@ -1762,6 +1771,11 @@ fn res07_v2_animated_frame_offset_zero_shift_executes_as_identity_temporal_node(
         ExecutionCancellationToken::new(),
     );
     let execution = prepare_temporal(&program, &request).expect("animated zero execution");
+    let plan = execution.plan_gpu_execution().unwrap();
+    assert_eq!(plan.leaves().len(), 1);
+    assert!(
+        matches!(plan.steps().last().unwrap().operation(),crate::TemporalGpuStepOperation::TemporalHold{input:crate::TemporalGpuValue::Source(time)} if *time==now)
+    );
     let nodes = wire_nodes(execution.graph());
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].2, Some(TimelineTime::ZERO));
@@ -1856,7 +1870,7 @@ fn res07_v2_frame_offset_uses_upstream_effect_at_target_time_and_demand_only_fai
 }
 
 #[test]
-fn res07_v2_frame_offset_gpu_plan_is_refused_budget_is_two_frames_and_partial_roi_works() {
+fn res07_v2_frame_offset_gpu_preserves_exact_sample_budget_is_two_frames_and_partial_roi_works() {
     let program = prepare_program(&[frame_offset_effect(2.0)], TimelineTime::ZERO, tt(6, 25));
     let now = tt(1, 25);
     let target = tt(3, 25);
@@ -1866,26 +1880,25 @@ fn res07_v2_frame_offset_gpu_plan_is_refused_budget_is_two_frames_and_partial_ro
         extent().full_frame_roi(),
         ExecutionCancellationToken::new(),
     );
-    let execution = prepare_temporal(&program, &request).expect("gpu refusal execution");
+    let execution = prepare_temporal(&program, &request).expect("GPU schedule execution");
     let (node_id, grade, shift) = wire_nodes(execution.graph())[0];
     assert_eq!(shift, Some(tt(2, 25)));
 
-    // GPU temporal planning must return the typed NodeNotAdmitted blocker before
-    // any pixel work; there is no partial device schedule for this CPU op.
-    let error = execution
-        .plan_gpu_execution()
-        .expect_err("CPU-only Simple Wire Removal must not receive a temporal device schedule");
-    match error {
-        EffectTemporalGpuPlanBlocker::NodeNotAdmitted { node_id: refused, reason } => {
-            assert_eq!(refused, node_id);
-            assert!(reason.contains("GPU"), "{reason}");
-        }
-        other => panic!("expected NodeNotAdmitted, got {other:?}"),
-    }
+    let plan = execution.plan_gpu_execution().expect("device schedule");
+    assert_eq!(plan.leaves().len(), 2);
+    assert_eq!(plan.steps().len(), 1);
+    let step = &plan.steps()[0];
+    assert!(matches!(step.value(),crate::TemporalGpuValue::Graph{node_id:id,..} if id==node_id));
+    let crate::TemporalGpuStepOperation::Auxiliary { input, auxiliary, pass } = step.operation()
+    else {
+        panic!("missing stage sample")
+    };
+    assert_eq!(*input, crate::TemporalGpuValue::Source(now));
+    assert_eq!(*auxiliary, crate::TemporalGpuValue::Source(target));
+    assert_eq!(pass.auxiliary_slot(), Some(None));
+    assert!(matches!(*pass,crate::EffectGpuSpatialPass::SimpleWireRemoval{grade:g} if g==grade));
 
-    // Scalar CPU fallback remains authoritative and exact. The working-set peak
-    // is current + target sample = two complete frames; no extra output plane is
-    // assembled by this in-place kernel.
+    // In-place scalar peak is current + target = two complete frames.
     let required = 2 * FRAME_BYTES;
     let (output, requests) =
         run_temporal(&execution, all_frames(), required).expect("exact two-frame budget succeeds");
@@ -1911,6 +1924,10 @@ fn res07_v2_frame_offset_gpu_plan_is_refused_budget_is_two_frames_and_partial_ro
     let partial_request = temporal_request(now, 14, roi, ExecutionCancellationToken::new());
     let partial = prepare_temporal(&program, &partial_request).expect("partial execution");
     assert_eq!(partial.request().output_roi(), roi);
+    assert!(matches!(
+        partial.plan_gpu_execution(),
+        Err(EffectTemporalGpuPlanBlocker::PartialRoi)
+    ));
     let partial_grade = wire_nodes(partial.graph())[0].1;
     let (partial_output, partial_requests) =
         run_temporal(&partial, all_frames(), 64 * 1024).expect("partial output execution");
@@ -1927,6 +1944,54 @@ fn res07_v2_frame_offset_gpu_plan_is_refused_budget_is_two_frames_and_partial_ro
         }
     }
     assert_eq!(partial_output.tile().pixels(), expected_roi.as_slice());
+}
+
+#[test]
+fn res07_v2_temporal_prefix_keeps_spatial_repairs_at_both_exact_instants() {
+    let program = prepare_program(
+        &[band_effect("displace"), frame_offset_effect(-2.)],
+        TimelineTime::ZERO,
+        tt(6, 25),
+    );
+    let now = tt(3, 25);
+    let target = tt(1, 25);
+    let request = temporal_request(
+        now,
+        18,
+        extent().full_frame_roi(),
+        ExecutionCancellationToken::new(),
+    );
+    let execution = prepare_temporal(&program, &request).unwrap();
+    let schedule = execution.plan_gpu_execution().unwrap();
+    assert_eq!(schedule.steps().len(), 3);
+    let prefix = |time| {
+        schedule
+            .steps()
+            .iter()
+            .find_map(|step| match step.operation() {
+                crate::TemporalGpuStepOperation::Spatial {
+                    input: crate::TemporalGpuValue::Source(t),
+                    ..
+                } if *t == time => Some(step.value()),
+                _ => None,
+            })
+            .expect("frozen spatial prefix")
+    };
+    let crate::TemporalGpuStepOperation::Auxiliary { input, auxiliary, .. } =
+        schedule.steps().last().unwrap().operation()
+    else {
+        panic!("missing offset step")
+    };
+    assert_eq!(*input, prefix(now));
+    assert_eq!(*auxiliary, prefix(target));
+    let (output, requests) = run_temporal(&execution, all_frames(), 64 * 1024).unwrap();
+    assert_eq!(sorted_request_times(&requests), [target, now]);
+    let nodes = wire_nodes(execution.graph());
+    let repaired = |tag| direct_spatial(&labelled_frame(tag), nodes[0].1);
+    assert_eq!(
+        output.tile().pixels(),
+        direct_frame_offset(&repaired(3.), &repaired(1.), &nodes[1].1).as_slice()
+    );
 }
 
 #[test]

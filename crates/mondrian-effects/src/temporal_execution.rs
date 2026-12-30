@@ -3486,7 +3486,10 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                 };
                                 self.temporal_deflicker(input, reference, grade, control)?
                             }
-                            crate::EffectRenderOp::SimpleWireRemoval { grade, frame_shift } => {
+                            crate::EffectRenderOp::SimpleWireRemoval {
+                                grade,
+                                frame_shift: Some(shift),
+                            } => {
                                 let input =
                                     self.temporal_program.address_for_input(context, input)?;
                                 let Some(program::TemporalReads::FrameOffsetSample(sample)) =
@@ -3495,13 +3498,6 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                     return Err(
                                         EffectTemporalExecutionError::InvalidGraphLiveness {
                                             reason: "simple wire removal value has no planned frame offset read",
-                                        },
-                                    );
-                                };
-                                let Some(shift) = frame_shift else {
-                                    return Err(
-                                        EffectTemporalExecutionError::InvalidGraphLiveness {
-                                            reason: "simple wire removal temporal node has no frame shift",
                                         },
                                     );
                                 };
