@@ -1,14 +1,34 @@
-//! Deterministic, bounded CPU tracking for authored Mask geometry.
+//! Deterministic, bounded CPU tracking for masks and independent feature points.
 //!
-//! This module owns image analysis only. It receives explicit CPU luminance
-//! rasters and emits normalized-coordinate transforms plus quality evidence;
+//! This module owns image analysis only. It receives explicit CPU rasters
+//! and emits normalized coordinates, transforms and quality evidence;
 //! media decoding, job scheduling, caching, and author transactions belong to
 //! the application adapter.
+
+mod points;
+pub mod trajectories;
+
+pub use points::{
+    select_tracking_points, track_points, PointLoss, PointMatch, PointMatchMode,
+    PointTrackingFrame, PointTrackingSettings,
+};
 
 use glam::Vec2;
 use mondrian_core::mask_data::{BezierPoint, MaskShape, MaskTrackingModel, MaskTrackingSettings};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Exact media evidence used to validate persisted image analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisSource {
+    /// Clip source Asset.
+    pub asset: mondrian_core::AssetId,
+    /// Complete revision of the opened source media.
+    pub media: mondrian_core::MediaFileFingerprint,
+    /// Explicit video stream used for analysis.
+    pub video_stream: u32,
+}
 
 const MIN_OBJECT_MATCHES: usize = 4;
 const MIN_PLANAR_MATCHES: usize = 8;
@@ -355,6 +375,9 @@ pub enum TrackingError {
     /// Raster contains non-finite samples.
     #[error("tracking frame contains non-finite samples")]
     NonFiniteFrame,
+    /// Associated color or the alpha domain cannot represent straight coverage.
+    #[error("tracking frame alpha conversion failed: {0}")]
+    InvalidFrameAlpha(String),
     /// Frames in one pair do not share an analysis raster.
     #[error("tracking frame extents do not match")]
     FrameExtentMismatch,

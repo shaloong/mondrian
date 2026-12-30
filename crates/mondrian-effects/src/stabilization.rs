@@ -1,10 +1,7 @@
 //! Camera translation analysis and exact-time stabilization paths.
 
 use glam::Vec2;
-use mondrian_core::{
-    mask_data::MaskTrackingSettings, AssetId, MediaFileFingerprint, SourceSampleTarget,
-    TimelineTime,
-};
+use mondrian_core::{mask_data::MaskTrackingSettings, SourceSampleTarget, TimelineTime};
 use serde::{Deserialize, Serialize};
 
 use crate::tracking::{
@@ -191,17 +188,8 @@ impl TryFrom<StabilizationAnalysisWire> for StabilizationAnalysis {
     }
 }
 
-/// Media evidence against which a saved stabilization analysis is checked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StabilizationSource {
-    /// Clip source Asset.
-    pub asset: AssetId,
-    /// Complete revision of the opened source media.
-    pub media: MediaFileFingerprint,
-    /// Explicit video stream used for analysis.
-    pub video_stream: u32,
-}
+/// Original media evidence shared by motion analysis jobs.
+pub use crate::tracking::AnalysisSource as StabilizationSource;
 
 const ANALYSIS_REVISION: u32 = 1;
 const EFFECT_RECORD_KEY: &str = "stabilization_analysis";
@@ -698,6 +686,7 @@ fn elapsed_seconds(later: TimelineTime, earlier: TimelineTime) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mondrian_core::{AssetId, MediaFileFingerprint};
 
     #[test]
     fn authored_stabilizer_reopens_and_builds_a_trimmed_clip_graph_with_source_evidence() {
