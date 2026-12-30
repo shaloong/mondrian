@@ -16,6 +16,7 @@ mod liquify;
 mod object_removal;
 mod paint;
 mod radio_waves;
+pub(crate) use radio_waves::legacy_radio_waves_properties;
 mod scribble;
 mod set_channels;
 mod stabilizer;
@@ -6094,7 +6095,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::RadioWaves, "lifespan" | "fade_in" | "fade_out") => {
             ParameterUnit::TimelineTime
         }
-        (EffectType::RadioWaves, "opacity") => ParameterUnit::Normalized,
+        (EffectType::RadioWaves, "opacity" | "reflection") => ParameterUnit::Normalized,
         (EffectType::Scribble, "opacity" | "curvature" | "curvature_variation") => {
             ParameterUnit::Normalized
         }

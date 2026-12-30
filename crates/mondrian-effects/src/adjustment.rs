@@ -1780,14 +1780,15 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => {
             crate::GlassHeightPlan::scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
-        EffectRenderOp::ParticleSystem { particles, blend } => particles
-            .len()
-            .saturating_mul(std::mem::size_of::<crate::particle_system::RasterParticle>())
-            .saturating_add(if blend.uses_tiled_cpu() && !particles.is_empty() {
-                2 * crate::particle_system::PARTICLE_BRUSH_INDEX_BYTES as usize
-            } else {
-                0
-            }),
+        EffectRenderOp::ParticleSystem { particles, blend } => {
+            crate::particle_system::projected_record_capacity(particles)
+                .saturating_mul(std::mem::size_of::<crate::particle_system::RasterParticle>())
+                .saturating_add(if blend.uses_tiled_cpu() && !particles.is_empty() {
+                    2 * crate::particle_system::PARTICLE_BRUSH_INDEX_BYTES as usize
+                } else {
+                    0
+                })
+        }
         EffectRenderOp::MaskPathStroke { geometry } => {
             use crate::mask_path_stroke::{
                 MASK_PATH_STROKE_MAX_PREPARE_SCRATCH_BYTES, MASK_PATH_STROKE_MAX_RETAINED_BYTES,
