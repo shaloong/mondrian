@@ -1,20 +1,16 @@
-//! Full-frame CPU Float32 Paint Bucket (`builtin.paint_bucket`, GEN-12).
+//! Full-frame Float32 Paint Bucket (`builtin.paint_bucket`, GEN-12).
 //!
-//! This is a clean-room implementation of the ten-row Paint Bucket workbook
-//! contract. It is a whole-frame CPU effect only: a flood fill is connectivity-
-//! dependent, so the GPU admission path refuses it rather than pretending a
-//! per-pixel point pass can implement a region grow.
+//! CPU grows a four-connected component from the seed. The device constructs
+//! the equivalent partition by joining adjacent tiles. Global alpha selection
+//! bypasses connectivity on both backends.
 //!
 //! # Project-editorial choices
 //!
 //! The workbook gives names, ranges, defaults and numeric codes. It is *not*
 //! a recovered option menu:
 //!
-//! * The first five fill-selector meanings (Color & Alpha, Straight Color,
-//!   Transparency, Opacity, Alpha Channel) follow the public description of
-//!   the control. Code 6 is **this project's own Luminance selector** (RGB luma
-//!   only, alpha ignored). Its bilingual labels are marked "Project Extension"
-//!   so the UI never presents it as an Adobe label.
+//! * Selectors 1–5 inspect RGBA, RGB, transparency, opacity and the global
+//!   alpha class. Code 6 inspects luminance and ignores source alpha.
 //! * The workbook has 23 numeric blend codes with default 2. Code 1 is Fill
 //!   Only and code 2 is Normal; the remaining codes are this project's
 //!   documented editorial catalogue drawn from the existing standard blend
@@ -105,10 +101,14 @@ pub const PAINT_BUCKET_FILL_SELECTOR_OPTIONS: [PaintBucketOption; 6] = [
     PaintBucketOption {
         code: 1, zh: "颜色和 Alpha", en: "Color & Alpha"
     },
-    PaintBucketOption { code: 2, zh: "直接颜色", en: "Straight Color" },
+    PaintBucketOption { code: 2, zh: "仅 RGB", en: "RGB Only" },
     PaintBucketOption { code: 3, zh: "透明度", en: "Transparency" },
     PaintBucketOption { code: 4, zh: "不透明度", en: "Opacity" },
-    PaintBucketOption { code: 5, zh: "Alpha 通道", en: "Alpha Channel" },
+    PaintBucketOption {
+        code: 5,
+        zh: "全图 Alpha 类别",
+        en: "Global Alpha Class",
+    },
     PaintBucketOption {
         code: 6,
         zh: "亮度（项目扩展）",
@@ -122,7 +122,7 @@ pub const PAINT_BUCKET_STROKE_OPTIONS: [PaintBucketOption; 5] = [
     PaintBucketOption { code: 2, zh: "羽化", en: "Feather" },
     PaintBucketOption { code: 3, zh: "扩展", en: "Spread" },
     PaintBucketOption { code: 4, zh: "收缩", en: "Choke" },
-    PaintBucketOption { code: 5, zh: "描边", en: "Stroke" },
+    PaintBucketOption { code: 5, zh: "内描边", en: "Inner Stroke" },
 ];
 
 /// Blend codes 1..=23: the project's documented editorial catalogue.
@@ -375,6 +375,66 @@ impl PaintBucketGrade {
     #[must_use]
     pub const fn blend_mode(self) -> u8 {
         self.blend_mode
+    }
+
+    /// A valid seed needs no connectivity search for the global alpha
+    /// class or when every 8-bit candidate necessarily matches.
+    #[must_use]
+    pub fn has_global_selection(self) -> bool {
+        self.fill_selector == 5 || self.tolerance.round() == PAINT_BUCKET_MAX_TOLERANCE
+    }
+
+    /// Linear seed shared with the device planner. Out-of-frame points
+    /// contribute only to the threshold preview.
+    #[must_use]
+    pub fn seed_index(self, width: u32, height: u32) -> Option<u32> {
+        let len = width.checked_mul(height)?;
+        seed_index(width as usize, height as usize, self.fill_point)
+            .and_then(|i| u32::try_from(i).ok())
+            .filter(|i| *i < len)
+    }
+
+    /// Radius of the selected shaping kernel on each axis.
+    #[must_use]
+    pub fn stroke_radius(self) -> u32 {
+        match self.stroke {
+            1 => 1,
+            2 => self.context.ceil() as u32,
+            _ => self.context as u32,
+        }
+    }
+
+    /// Frame constants followed by the scalar kernel's exact Gaussian taps.
+    /// The caller maps the project blend mode to the compositor's device id.
+    #[must_use]
+    pub fn gpu_controls(self, seed: Option<u32>, blend_id: u32) -> [[u32; 4]; 25] {
+        let n = Normalized::from_grade(&self);
+        let mut words = [[0; 4]; 25];
+        words[0] = [
+            seed.unwrap_or(u32::MAX),
+            n.fill_selector.into(),
+            n.tolerance as u32,
+            n.stroke.into(),
+        ];
+        words[1] = [
+            self.stroke_radius(),
+            u32::from(n.invert),
+            n.blend_mode.into(),
+            blend_id,
+        ];
+        words[2] = [
+            n.view_threshold.to_bits(),
+            n.opacity.to_bits(),
+            u32::from(self.has_global_selection()),
+            0,
+        ];
+        words[3] = n.color.map(f32::to_bits);
+        if n.stroke == 2 && n.context > 0. {
+            for (i, weight) in gaussian_weights(n.context).iter().enumerate() {
+                words[4 + i / 4][i % 4] = weight.to_bits();
+            }
+        }
+        words
     }
 
     /// Hashes the full authored grade identity.
@@ -660,6 +720,12 @@ fn build_region<E>(
 ) -> Result<BitRegion, PaintBucketControlledError<E>> {
     let mut region = BitRegion::new(pixels.len());
     let tolerance = normalized.tolerance;
+    // All channel codes lie in [0,255]. At full tolerance the seed and
+    // every pixel pass every selector, even at an alpha-class boundary.
+    if tolerance == 255 {
+        invert_region(&mut region, checkpoint)?;
+        return Ok(region);
+    }
     let selector = normalized.fill_selector;
     let seed_pixel = pixels[seed];
     let seed_codes = quantized_channels(seed_pixel);
@@ -718,22 +784,24 @@ fn build_region<E>(
         }
     };
 
-    let mut queue: Vec<u32> = Vec::new();
+    // A breadth-first frontier need not retain every previously filled
+    // pixel. Mark on enqueue so each index can enter the deque only once.
+    let mut queue = std::collections::VecDeque::with_capacity(pixels.len().min(64));
     region.set(seed);
-    queue.push(seed as u32);
+    queue.push_back(seed as u32);
     let mut head = 0_usize;
-    while head < queue.len() {
+    while let Some(index) = queue.pop_front() {
         if head.is_multiple_of(FLOOD_CHECKPOINT_STRIDE) {
             checkpoint().map_err(PaintBucketControlledError::Checkpoint)?;
         }
-        let index = queue[head] as usize;
+        let index = index as usize;
         head += 1;
         let x = index % width;
         let y = index / width;
         let mut visit = |neighbor: usize| {
             if !region.get(neighbor) && matches(pixels[neighbor]) {
                 region.set(neighbor);
-                queue.push(neighbor as u32);
+                queue.push_back(neighbor as u32);
             }
         };
         if x > 0 {
@@ -771,86 +839,31 @@ fn invert_region<E>(
     Ok(())
 }
 
-/// Chebyshev box dilation (Spread) with separable sliding-window counts.
-fn dilate_region<E>(
+/// Separable square dilation, erosion and inward stroke with zero padding.
+fn morphology<E>(
     region: &BitRegion,
     width: usize,
     height: usize,
     reach: usize,
-    checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Vec<f32>, PaintBucketControlledError<E>> {
-    let total = width * height;
-    let mut horizontal = vec![0_u8; total];
-    for y in 0..height {
-        checkpoint().map_err(PaintBucketControlledError::Checkpoint)?;
-        let row = y * width;
-        let mut count = 0_usize;
-        let initial_end = reach.min(width - 1);
-        for column in 0..=initial_end {
-            if region.get(row + column) {
-                count += 1;
-            }
-        }
-        for x in 0..width {
-            horizontal[row + x] = u8::from(count > 0);
-            if x >= reach && region.get(row + x - reach) {
-                count -= 1;
-            }
-            let added = x + reach + 1;
-            if added < width && region.get(row + added) {
-                count += 1;
-            }
-        }
-    }
-    let mut mask = vec![0.0_f32; total];
-    let mut counts = vec![0_usize; width];
-    let initial_end = reach.min(height - 1);
-    for y in 0..=initial_end {
-        let row = y * width;
-        for (x, count) in counts.iter_mut().enumerate() {
-            *count += usize::from(horizontal[row + x]);
-        }
-    }
-    for y in 0..height {
-        checkpoint().map_err(PaintBucketControlledError::Checkpoint)?;
-        let row = y * width;
-        for (x, count) in counts.iter().enumerate() {
-            mask[row + x] = f32::from(u8::from(*count > 0));
-        }
-        if y >= reach {
-            let removed_row = y - reach;
-            for (x, count) in counts.iter_mut().enumerate() {
-                *count -= usize::from(horizontal[removed_row * width + x]);
-            }
-        }
-        let added_row = y + reach + 1;
-        if added_row < height {
-            for (x, count) in counts.iter_mut().enumerate() {
-                *count += usize::from(horizontal[added_row * width + x]);
-            }
-        }
-    }
-    Ok(mask)
-}
-
-/// Chebyshev box erosion (Choke), treating outside-frame samples as not in R.
-fn erode_region<E>(
-    region: &BitRegion,
-    width: usize,
-    height: usize,
-    reach: usize,
+    stroke: u8,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<f32>, PaintBucketControlledError<E>> {
     let total = width * height;
     // A full window is 2*reach+1 samples. Outside-frame samples are zeros, so
     // a window is fully inside the region only when its clipped count equals
     // this full-window count.
-    let window = 2 * reach + 1;
+    // Horizontal and vertical populations never exceed 81, including
+    // the incoming tap, since the outgoing tap is subtracted first.
+    let minimum = if stroke == 3 {
+        1
+    } else {
+        (2 * reach + 1) as u8
+    };
     let mut horizontal = vec![0_u8; total];
     for y in 0..height {
         checkpoint().map_err(PaintBucketControlledError::Checkpoint)?;
         let row = y * width;
-        let mut count = 0_usize;
+        let mut count = 0_u8;
         let initial_end = reach.min(width - 1);
         for column in 0..=initial_end {
             if region.get(row + column) {
@@ -858,7 +871,7 @@ fn erode_region<E>(
             }
         }
         for x in 0..width {
-            horizontal[row + x] = u8::from(count == window);
+            horizontal[row + x] = u8::from(count >= minimum);
             if x >= reach && region.get(row + x - reach) {
                 count -= 1;
             }
@@ -869,34 +882,61 @@ fn erode_region<E>(
         }
     }
     let mut mask = vec![0.0_f32; total];
-    let mut counts = vec![0_usize; width];
+    let mut counts = vec![0_u8; width];
     let initial_end = reach.min(height - 1);
     for y in 0..=initial_end {
         let row = y * width;
         for (x, count) in counts.iter_mut().enumerate() {
-            *count += usize::from(horizontal[row + x]);
+            *count += horizontal[row + x];
         }
     }
     for y in 0..height {
         checkpoint().map_err(PaintBucketControlledError::Checkpoint)?;
         let row = y * width;
         for (x, count) in counts.iter().enumerate() {
-            mask[row + x] = f32::from(u8::from(*count == window));
+            let covered = *count >= minimum;
+            mask[row + x] = f32::from(if stroke == 5 {
+                !covered && region.get(row + x)
+            } else {
+                covered
+            });
         }
         if y >= reach {
             let removed_row = y - reach;
             for (x, count) in counts.iter_mut().enumerate() {
-                *count -= usize::from(horizontal[removed_row * width + x]);
+                *count -= horizontal[removed_row * width + x];
             }
         }
         let added_row = y + reach + 1;
         if added_row < height {
             for (x, count) in counts.iter_mut().enumerate() {
-                *count += usize::from(horizontal[added_row * width + x]);
+                *count += horizontal[added_row * width + x];
             }
         }
     }
     Ok(mask)
+}
+
+/// Keep exact scalar summation order on both backends. The validated radius
+/// caps the axis at 81 taps, independent of frame size.
+fn gaussian_weights(context: f32) -> [f32; 2 * PAINT_BUCKET_MAX_CONTEXT as usize + 1] {
+    let reach = context.ceil() as usize;
+    let sigma = context * 0.5;
+    let mut weights = [0.; 2 * PAINT_BUCKET_MAX_CONTEXT as usize + 1];
+    let axis = &mut weights[..2 * reach + 1];
+    for (i, w) in axis.iter_mut().enumerate() {
+        let d = i.abs_diff(reach) as f32;
+        *w = if i == reach {
+            1.
+        } else {
+            (-(d * d) / (2. * sigma * sigma)).exp()
+        };
+    }
+    let total = axis.iter().sum::<f32>();
+    for w in axis {
+        *w /= total;
+    }
+    weights
 }
 
 /// Applies the selected stroke shaping to the binary region.
@@ -948,24 +988,17 @@ fn build_mask<E>(
             // Separable normalized Gaussian with sigma = r/2 and taps
             // -ceil(r)..=ceil(r). r == 0 is the identity region.
             if context == 0.0 {
-                return Ok((0..total)
-                    .map(|index| f32::from(u8::from(region.get(index))))
-                    .collect());
+                let mut mask = vec![0.; total];
+                for (i, chunk) in mask.chunks_mut(CHECKPOINT_STRIDE).enumerate() {
+                    checkpoint().map_err(PaintBucketControlledError::Checkpoint)?;
+                    for (j, value) in chunk.iter_mut().enumerate() {
+                        *value = f32::from(region.get(i * CHECKPOINT_STRIDE + j));
+                    }
+                }
+                return Ok(mask);
             }
             let taps = context.ceil() as i32;
-            let sigma = context * 0.5;
-            let weights: Vec<f32> = (-taps..=taps)
-                .map(|offset| {
-                    if offset == 0 {
-                        1.0
-                    } else {
-                        let offset = offset as f32;
-                        (-(offset * offset) / (2.0 * sigma * sigma)).exp()
-                    }
-                })
-                .collect();
-            let weight_sum: f32 = weights.iter().sum();
-            let normalized: Vec<f32> = weights.iter().map(|weight| weight / weight_sum).collect();
+            let normalized = gaussian_weights(context);
             let mut horizontal = vec![0.0_f32; total];
             for y in 0..height {
                 checkpoint().map_err(PaintBucketControlledError::Checkpoint)?;
@@ -1005,32 +1038,14 @@ fn build_mask<E>(
             }
             Ok(mask)
         }
-        3 => {
-            let reach = context.floor().max(0.0) as usize;
-            dilate_region(region, width, height, reach, checkpoint)
-        }
-        4 => {
-            let reach = context.floor().max(0.0) as usize;
-            erode_region(region, width, height, reach, checkpoint)
-        }
-        _ => {
-            // Inward border: p in R with at least one square-neighbour (outside
-            // the frame counts as outside R). This is R minus its full erosion.
-            let reach = context.floor().max(0.0) as usize;
-            let eroded = erode_region(region, width, height, reach, checkpoint)?;
-            let mut mask = vec![0.0_f32; total];
-            for row in 0..height {
-                checkpoint().map_err(PaintBucketControlledError::Checkpoint)?;
-                let base = row * width;
-                for x in 0..width {
-                    let index = base + x;
-                    if region.get(index) && eroded[index] == 0.0 {
-                        mask[index] = 1.0;
-                    }
-                }
-            }
-            Ok(mask)
-        }
+        _ => morphology(
+            region,
+            width,
+            height,
+            context.floor() as usize,
+            stroke,
+            checkpoint,
+        ),
     }
 }
 
@@ -1933,10 +1948,10 @@ mod tests {
             &PAINT_BUCKET_FILL_SELECTOR_OPTIONS,
             &[
                 (1, "颜色和 Alpha", "Color & Alpha"),
-                (2, "直接颜色", "Straight Color"),
+                (2, "仅 RGB", "RGB Only"),
                 (3, "透明度", "Transparency"),
                 (4, "不透明度", "Opacity"),
-                (5, "Alpha 通道", "Alpha Channel"),
+                (5, "全图 Alpha 类别", "Global Alpha Class"),
                 (6, "亮度（项目扩展）", "Luminance (Project Extension)"),
             ],
         );
@@ -1947,7 +1962,7 @@ mod tests {
                 (2, "羽化", "Feather"),
                 (3, "扩展", "Spread"),
                 (4, "收缩", "Choke"),
-                (5, "描边", "Stroke"),
+                (5, "内描边", "Inner Stroke"),
             ],
         );
         check(
@@ -2248,9 +2263,9 @@ mod tests {
             "填充点",
             "填充选择器",
             "容差",
-            "查看阈值",
+            "蒙版预览强度",
             "描边",
-            "上下文",
+            "边缘半径",
             "反转填充",
             "颜色",
             "不透明度",
@@ -2288,7 +2303,7 @@ mod tests {
             ),
             (
                 "view_threshold",
-                "查看阈值",
+                "蒙版预览强度",
                 0.0,
                 0.0,
                 1.0,
@@ -2297,7 +2312,7 @@ mod tests {
             ),
             (
                 "context",
-                "上下文",
+                "边缘半径",
                 3.0,
                 0.0,
                 40.0,
@@ -2433,6 +2448,37 @@ mod tests {
         let generated =
             tree.iter().find(|node| node.name == "生成器").expect("生成器 category root");
         assert!(generated.effects.contains(&effect_type));
+    }
+
+    #[test]
+    fn full_tolerance_shortcut_is_applied_after_rounding_and_before_inversion() {
+        let probes = [[0., 0., 0., 0.], [1., 1., 1., 1.], [0., 0., 0., 0.]];
+        for selector in 1..=6 {
+            for invert in [false, true] {
+                let mut pixels = probes;
+                let grade = make(
+                    POINT,
+                    selector,
+                    254.5,
+                    1.,
+                    2,
+                    0.,
+                    f32::from(invert),
+                    RED,
+                    100.,
+                    2,
+                );
+                assert!(grade.has_global_selection());
+                paint(&mut pixels, 3, 1, &grade);
+                let mask = f32::from(!invert);
+                assert_eq!(pixels, [[mask, mask, mask, 1.]; 3]);
+            }
+        }
+        let mut pixels = probes;
+        let grade = make(POINT, 1, 254.5_f32.next_down(), 1., 2, 0., 0., RED, 100., 2);
+        assert!(!grade.has_global_selection());
+        paint(&mut pixels, 3, 1, &grade);
+        assert_eq!(pixels, [[1.; 4], BLACK, BLACK]);
     }
 
     #[test]
@@ -3525,30 +3571,20 @@ mod tests {
     }
 
     #[test]
-    fn i04_gpu_admission_rejects_paint_bucket_with_mode_not_admitted_and_no_aux_slot() {
+    fn i04_paint_bucket_requires_one_whole_frame_gpu_stage_and_no_auxiliary_input() {
         use crate::{
-            lower_effect_graph_node_to_gpu_point_plan, lower_effect_graph_to_gpu_plan,
-            EffectExecutionAdmissionError, EffectExecutionModes, EffectGpuPlanBlocker,
-            EffectGraphNodeKind, EffectProcessingBackend, EffectRenderOp, EffectType,
-            EffectWorkingPrecision,
+            EffectGpuPlanBlocker, EffectGpuSpatialPass, EffectGpuStage, EffectGraphNodeKind,
+            EffectProcessingBackend, EffectRenderOp, EffectType, EffectWorkingPrecision,
         };
-
-        let effect_type = EffectType::PaintBucket;
-        let effect = crate::instantiate_effect_node(effect_type).expect("instantiate");
+        let effect = crate::instantiate_effect_node(EffectType::PaintBucket).unwrap();
         let compiled = paint_bucket_compile(&effect);
-        let error = lower_effect_graph_to_gpu_plan(&compiled)
-            .expect_err("CPU-only Paint Bucket must not get a whole-graph GPU plan");
-        assert!(matches!(
-            error,
-            EffectGpuPlanBlocker::ExecutionContract(
-                EffectExecutionAdmissionError::ExecutionModeNotAdmitted {
-                    backend: EffectProcessingBackend::Gpu,
-                    precision: EffectWorkingPrecision::Float32,
-                    admitted,
-                    ..
-                }
-            ) if admitted == EffectExecutionModes::CPU_F32
-        ));
+        compiled
+            .execution_envelope()
+            .admit_single_frame_backend(
+                EffectProcessingBackend::Gpu,
+                EffectWorkingPrecision::Float32,
+            )
+            .expect("full-frame GPU admission");
 
         let node_id = compiled
             .graph()
@@ -3561,26 +3597,36 @@ mod tests {
                 _ => None,
             })
             .expect("paint bucket node id");
-        let node_error = lower_effect_graph_node_to_gpu_point_plan(&compiled, node_id)
-            .expect_err("CPU-only node must not be assigned a GPU kernel");
-        assert!(matches!(
-            node_error,
-            EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { node_id: rejected, admitted }
-                if rejected == node_id && admitted == EffectExecutionModes::CPU_F32
-        ));
-        let tail_error = crate::lower_effect_graph_nodes_to_gpu_plan(&compiled, &[node_id])
-            .expect_err("CPU-only tail must not be assigned a GPU kernel");
-        assert!(matches!(
-            tail_error,
-            EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { node_id: rejected, admitted }
-                if rejected == node_id && admitted == EffectExecutionModes::CPU_F32
-        ));
+        for err in [
+            crate::lower_effect_graph_to_gpu_plan(&compiled).expect_err("no fused plan"),
+            crate::lower_effect_graph_node_to_gpu_point_plan(&compiled, node_id)
+                .expect_err("no fused op"),
+            crate::lower_effect_graph_nodes_to_gpu_plan(&compiled, &[node_id])
+                .expect_err("no fused tail"),
+        ] {
+            assert!(
+                matches!(err,EffectGpuPlanBlocker::UnsupportedOperation{node_id: rejected,op:"paint_bucket"} if rejected==node_id)
+            );
+        }
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+        let [EffectGpuStage::Spatial { node_id: actual, pass }] = pipeline.stages() else {
+            panic!("one spatial stage required")
+        };
+        assert_eq!(*actual, node_id);
+        assert_eq!(pass.name(), "paint_bucket");
+        assert!(
+            matches!(pass,EffectGpuSpatialPass::PaintBucket{grade} if *grade==PaintBucketGrade::default())
+        );
+        assert_eq!(
+            (pass.horizontal_halo(), pass.vertical_halo()),
+            (u32::MAX, u32::MAX)
+        );
         assert!(compiled.auxiliary_inputs().is_empty());
         assert!(!compiled.has_auxiliary_effects());
     }
 
     #[test]
-    fn i05_hash_shape_tags_modes_and_spatial_route_never_admit_a_gpu_or_spatial_variant() {
+    fn i05_hash_shape_tags_modes_and_spatial_route_are_stable() {
         use crate::{
             EffectExecutionModes, EffectProcessingBackend, EffectType, EffectWorkingPrecision,
         };
@@ -3773,15 +3819,24 @@ mod tests {
                 179,
                 "all Paint Bucket parameter combinations share the shape tag"
             );
-            assert!(crate::spatial_pass_for(&changed_op).is_none());
+            assert_eq!(
+                crate::spatial_pass_for(&changed_op),
+                Some(crate::EffectGpuSpatialPass::PaintBucket { grade: changed })
+            );
         }
 
-        assert!(crate::spatial_pass_for(&base_op).is_none());
+        assert_eq!(
+            crate::spatial_pass_for(&base_op),
+            Some(crate::EffectGpuSpatialPass::PaintBucket { grade: base })
+        );
         let modes = crate::effect_definition(&EffectType::PaintBucket)
             .expect("definition")
             .execution_contract()
             .execution_modes;
-        assert_eq!(modes, EffectExecutionModes::CPU_F32);
+        assert_eq!(
+            modes,
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+        );
         for backend in [
             EffectProcessingBackend::Cpu,
             EffectProcessingBackend::Gpu,
@@ -3792,16 +3847,18 @@ mod tests {
                 EffectWorkingPrecision::Float16,
                 EffectWorkingPrecision::Float32,
             ] {
-                let expected_modes = backend == EffectProcessingBackend::Cpu
-                    && precision == EffectWorkingPrecision::Float32;
+                let expected_modes = matches!(
+                    backend,
+                    EffectProcessingBackend::Cpu | EffectProcessingBackend::Gpu
+                ) && precision == EffectWorkingPrecision::Float32;
                 assert_eq!(
                     modes.contains(backend, precision),
                     expected_modes,
-                    "only CPU Float32 may be admitted; rejected ({backend:?}, {precision:?})"
+                    "unexpected admission for ({backend:?}, {precision:?})"
                 );
             }
         }
-        assert!(!modes.contains(
+        assert!(modes.contains(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32
         ));
@@ -3956,7 +4013,7 @@ mod tests {
     }
 
     #[test]
-    fn i08_definition_and_compiled_graph_are_cpu_float32_full_frame_current_frame_zero_scratch() {
+    fn i08_definition_and_compiled_graph_require_full_frame_float32_and_account_for_scratch() {
         use crate::EffectType;
         use crate::{
             EffectDeterminism, EffectExecutionModes, EffectGraphNodeKind, EffectGraphTopology,
@@ -3967,7 +4024,10 @@ mod tests {
         let effect_type = EffectType::PaintBucket;
         let definition = crate::effect_definition(&effect_type).expect("paint bucket definition");
         let contract = definition.execution_contract();
-        assert_eq!(contract.execution_modes, EffectExecutionModes::CPU_F32);
+        assert_eq!(
+            contract.execution_modes,
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+        );
         assert_eq!(contract.determinism, EffectDeterminism::Deterministic);
         assert_eq!(contract.state_model, EffectStateModel::Stateless);
         assert_eq!(
@@ -3977,7 +4037,7 @@ mod tests {
         assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
         assert_eq!(contract.resource_lifetime, EffectResourceLifetime::Frame);
         assert_eq!(contract.topology, EffectGraphTopology::LinearChain);
-        assert!(!contract.execution_modes.contains(
+        assert!(contract.execution_modes.contains(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32
         ));
@@ -3993,7 +4053,7 @@ mod tests {
         assert_eq!(envelope.stages().len(), 1);
         assert_eq!(
             envelope.aggregate().execution_modes,
-            EffectExecutionModes::CPU_F32
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
         );
         assert_eq!(
             envelope.aggregate().temporal_input,
@@ -4013,7 +4073,7 @@ mod tests {
             if !matches!(node.kind, EffectGraphNodeKind::Source) {
                 assert_eq!(
                     compiled.node_execution_modes(node.id),
-                    Some(EffectExecutionModes::CPU_F32)
+                    Some(EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32))
                 );
                 assert!(matches!(node.kind, EffectGraphNodeKind::UnaryEffect { .. }));
             }
@@ -4022,7 +4082,14 @@ mod tests {
         assert!(!compiled.has_auxiliary_effects());
         let op =
             crate::EffectRenderOp::PaintBucket { grade: compiled_paint_bucket_grade(&compiled) };
-        assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
-        assert!(crate::spatial_pass_for(&op).is_none());
+        assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+        assert_eq!(
+            crate::adjustment::render_op_f32_scratch_frame_upper_bound(&op),
+            1
+        );
+        assert!(matches!(
+            crate::spatial_pass_for(&op),
+            Some(crate::EffectGpuSpatialPass::PaintBucket { .. })
+        ));
     }
 }

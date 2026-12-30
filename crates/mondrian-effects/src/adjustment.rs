@@ -1935,7 +1935,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // The temporal window keeps only ≤5 integer histograms (~30 KiB) as
         // scalar data; no full-frame plane or tile scratch.
         EffectRenderOp::AutoCorrectTemporal { .. } => 0,
-        EffectRenderOp::PaintBucket { .. } => 0,
+        // A bitset plus either the live u32 flood frontier or two f32
+        // mask planes. Both peaks fit inside one RGBA-f32 frame.
+        EffectRenderOp::PaintBucket { .. } => 1,
         EffectRenderOp::PixelPolly { .. } => 0,
         // Ball Action owns only its heap cell-mean table; no full-frame plane.
         EffectRenderOp::BallAction { .. } => 0,

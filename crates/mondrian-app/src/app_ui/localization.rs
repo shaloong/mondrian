@@ -2566,8 +2566,8 @@ mod tests {
             ),
             (
                 "parameter-mondrian-effect-builtin-paint-bucket-view-threshold-label",
-                "查看阈值",
-                "View Threshold",
+                "蒙版预览强度",
+                "Mask Preview Amount",
             ),
             (
                 "parameter-mondrian-effect-builtin-paint-bucket-stroke-label",
@@ -2576,8 +2576,8 @@ mod tests {
             ),
             (
                 "parameter-mondrian-effect-builtin-paint-bucket-context-label",
-                "上下文",
-                "Context",
+                "边缘半径",
+                "Edge Radius",
             ),
             (
                 "parameter-mondrian-effect-builtin-paint-bucket-invert-fill-label",

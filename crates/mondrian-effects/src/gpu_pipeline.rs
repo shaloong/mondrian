@@ -670,6 +670,8 @@ pub enum EffectGpuSpatialPass {
         grade: Arc<crate::film_damage::FilmDamage>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Global selection, connected region, mask shaping and straight-alpha fill.
+    PaintBucket { grade: crate::PaintBucketGrade },
     /// Whole-frame histogram, cumulative distribution and tone mapping.
     Equalize { grade: crate::EqualizeGrade },
     /// Global levels with optional neutral midtones. Nonzero smoothing
@@ -811,6 +813,7 @@ impl EffectGpuSpatialPass {
             Self::Abstraction { .. } => "abstraction",
             Self::Cartoon { .. } => "cartoon",
             Self::Mosaic { .. } => "mosaic",
+            Self::PaintBucket { .. } => "paint_bucket",
             Self::Equalize { .. } => "equalize",
             Self::AutoCorrect { .. } => "auto_correct",
             Self::MotionTile { .. } => "motion_tile",
@@ -980,7 +983,8 @@ impl EffectGpuSpatialPass {
             // The shade pre-blur and the ink edge pass need one more pixel.
             Self::Cartoon { grade } => grade.input_halo().0,
             // Every block is anchored to the full input's top-left corner.
-            Self::Equalize { .. }
+            Self::PaintBucket { .. }
+            | Self::Equalize { .. }
             | Self::AutoCorrect { .. }
             | Self::Mosaic { .. }
             | Self::MotionTile { .. }
@@ -1140,7 +1144,8 @@ impl EffectGpuSpatialPass {
             // Same reach as the horizontal halo.
             Self::Cartoon { grade } => grade.input_halo().1,
             // Same unbounded reach as the horizontal halo.
-            Self::Equalize { .. }
+            Self::PaintBucket { .. }
+            | Self::Equalize { .. }
             | Self::AutoCorrect { .. }
             | Self::Mosaic { .. }
             | Self::MotionTile { .. }
@@ -2110,6 +2115,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::Mosaic { grade } => Some(EffectGpuSpatialPass::Mosaic { grade: *grade }),
         EffectRenderOp::AutoCorrect { grade } if grade.execution_admission().is_ok() => {
             Some(EffectGpuSpatialPass::AutoCorrect { grade: *grade })
+        }
+        EffectRenderOp::PaintBucket { grade } => {
+            Some(EffectGpuSpatialPass::PaintBucket { grade: *grade })
         }
         EffectRenderOp::Equalize { grade } => {
             Some(EffectGpuSpatialPass::Equalize { grade: *grade })
