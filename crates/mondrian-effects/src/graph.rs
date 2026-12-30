@@ -830,6 +830,7 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
         EffectRenderOp::Qualifier { qualifier } => qualifier.retained_bytes_estimate(),
         EffectRenderOp::QualifierKeyer { keyer } => keyer.retained_bytes_estimate(),
         EffectRenderOp::HdrGrading { grade } => grade.retained_bytes_estimate(),
+        EffectRenderOp::PointTrails { grade } => grade.retained_bytes(),
         EffectRenderOp::Glass { lighting: Some(lighting), .. } => lighting.retained_bytes(),
         EffectRenderOp::ParticleSystem { particles, .. } => std::mem::size_of::<EffectRenderOp>()
             .saturating_add(std::mem::size_of_val(particles.as_ref())),
@@ -1247,24 +1248,34 @@ impl CompiledEffectGraph {
         &self.graph
     }
 
+    fn reachable_unary_operations(&self) -> impl Iterator<Item = &EffectRenderOp> {
+        self.schedule
+            .ordered_nodes
+            .iter()
+            .filter_map(|id| match &self.graph.node(*id)?.kind {
+                EffectGraphNodeKind::UnaryEffect { op, .. }
+                | EffectGraphNodeKind::DomainEffect { op, .. } => Some(op),
+                _ => None,
+            })
+    }
+
     /// Original media admitted for each reachable authored stabilization warp.
     pub fn stabilization_sources(
         &self,
     ) -> impl Iterator<Item = crate::stabilization::StabilizationSource> + '_ {
-        self.schedule
-            .ordered_nodes
-            .iter()
-            .filter_map(|id| match self.graph.node(*id)?.kind {
-                EffectGraphNodeKind::UnaryEffect {
-                    op: EffectRenderOp::StabilizationWarp { warp },
-                    ..
-                }
-                | EffectGraphNodeKind::DomainEffect {
-                    op: EffectRenderOp::StabilizationWarp { warp },
-                    ..
-                } => warp.source(),
-                _ => None,
-            })
+        self.reachable_unary_operations().filter_map(|op| match op {
+            EffectRenderOp::StabilizationWarp { warp } => warp.source(),
+            _ => None,
+        })
+    }
+
+    /// Original media used by measured point tracks and stabilization warps.
+    pub fn analysis_sources(&self) -> impl Iterator<Item = crate::tracking::AnalysisSource> + '_ {
+        self.reachable_unary_operations().filter_map(|op| match op {
+            EffectRenderOp::PointTrails { grade } => grade.source(),
+            EffectRenderOp::StabilizationWarp { warp } => warp.source(),
+            _ => None,
+        })
     }
 
     /// Whether a reachable operation consumes Sequence lighting.
@@ -3975,11 +3986,13 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        EffectRenderOp::StabilizationWarp { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-            roi_from_effect_input: EffectRoiPropagation::FullFrame,
-            ..cpu_float
-        },
+        EffectRenderOp::PointTrails { .. } | EffectRenderOp::StabilizationWarp { .. } => {
+            EffectImplementationRequirements {
+                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+                roi_from_effect_input: EffectRoiPropagation::FullFrame,
+                ..cpu_float
+            }
+        }
         EffectRenderOp::CornerPin { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,

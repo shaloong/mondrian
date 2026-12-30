@@ -2465,3 +2465,121 @@ fn aligned_mask_and_matte_kernels_match_narrow_inputs_on_signed_rasters() {
         }
     }
 }
+
+fn point_trails_op() -> EffectRenderOp {
+    use crate::tracking::{
+        trajectories::{PointSample, PointSeeds, PointTracks, TrackRequest},
+        PointMatch, PointTrackingSettings,
+    };
+    let time = TimelineTime::new(0, 1).unwrap();
+    let sample = PointSample {
+        time,
+        observations: Box::new([PointMatch::Tracked {
+            position: [8.5 / 32., 12.5 / 32.],
+            confidence: 1.,
+            round_trip_error_px: 0.,
+        }]),
+    };
+    let request = TrackRequest {
+        reference: 0,
+        seeds: PointSeeds::Automatic(1),
+        matching: PointTrackingSettings::default(),
+    };
+    let tracks: PointTracks = serde_json::from_value(serde_json::json!({
+        "request": request, "raster": [32, 32], "samples": [sample],
+    }))
+    .unwrap();
+    EffectRenderOp::PointTrails {
+        grade: Arc::new(PointTrailsGrade::new(&tracks, time, 0).unwrap().unwrap()),
+    }
+}
+
+#[test]
+fn point_trails_charge_tile_scratch_once_on_the_grown_raster() {
+    let extent = EffectFrameExtent::new(32, 32);
+    let graph = linear(vec![
+        EffectRenderOp::GrowBounds { grade: GrowBoundsGrade::new(2.).unwrap() },
+        point_trails_op(),
+    ]);
+    let budget = estimate_compiled_float_raster_working_bytes(&graph, extent, &[]).unwrap();
+    // One input raster, one grown raster, one marker and 3x3 tile words.
+    assert_eq!(budget, (32 * 32 + 36 * 36) * 16 + 48 + 9 * 4);
+    let data = vec![[0.; 4]; 32 * 32];
+    let input = EffectFloatFrameView::new(
+        extent,
+        format(ColorFrameAlpha::StraightCoverage),
+        ImageSampling::UNIT_SQUARE,
+        &data,
+    );
+    let run = |bytes| {
+        session(bytes).apply_compiled_rgba_f32(
+            input,
+            &graph,
+            0,
+            &mut EffectProcessorControl::uncancelled(),
+        )
+    };
+    assert!(
+        matches!(run(budget-1),Err(EffectFloatExecutionError::AuxiliaryInput(
+        EffectExecutionError::AuxiliaryWorkingSetBudgetExceeded {required_bytes,..}
+    )) if required_bytes==budget)
+    );
+    let result = run(budget).unwrap();
+    assert_eq!(result.extent(), EffectFrameExtent::new(36, 36));
+    assert_eq!(result.pixels()[14 * 36 + 10], [0., 0.85, 1., 1.]);
+}
+
+#[test]
+fn point_trails_complete_image_respects_signed_placement_and_live_scratch() {
+    let nominal = EffectFrameExtent::new(32, 32);
+    let extent = EffectFrameExtent::new(20, 20);
+    let graph = linear(vec![point_trails_op()]);
+    let input = image(
+        [-3, 4],
+        extent,
+        vec![[0.; 4]; 400],
+        ColorFrameAlpha::StraightCoverage,
+    );
+    // The caller retains the complete image while a private copy is drawn.
+    let bytes = 2 * input.retained_bytes() + 48 + 4 * 4;
+    let run = |limit| {
+        execute(
+            &mut session(limit),
+            Some(&input),
+            &graph,
+            nominal,
+            &mut EffectProcessorControl::uncancelled(),
+        )
+    };
+    assert!(
+        matches!(run(bytes-1),Err(EffectFloatExecutionError::WorkingSetBudgetExceeded{required_bytes,budget_bytes})
+        if required_bytes==budget_bytes+1)
+    );
+    let result = run(bytes).unwrap();
+    assert_eq!(result.layout().raster(), Some((extent, [-3, 4])));
+    assert_eq!(
+        result.image().unwrap().0.pixels()[8 * 20 + 11],
+        [0., 0.85, 1., 1.]
+    );
+    assert_eq!(input.image().unwrap().0.pixels()[8 * 20 + 11], [0.; 4]);
+}
+
+#[test]
+fn point_trails_recover_the_full_origin_after_two_odd_resizes() {
+    let extent = EffectFrameExtent::new(32, 32);
+    let enlarge = || EffectRenderOp::DetailPreservingUpscale {
+        grade: DetailPreservingUpscaleGrade::new(103., 0., 0., UpscaleAlpha::Bilinear).unwrap(),
+    };
+    let graph = linear(vec![enlarge(), enlarge(), point_trails_op()]);
+    let data = vec![[0.; 4]; 32 * 32];
+    let input = EffectFloatFrameView::new(
+        extent,
+        format(ColorFrameAlpha::StraightCoverage),
+        ImageSampling::UNIT_SQUARE,
+        &data,
+    );
+    let result = apply_compiled_effect_graph_rgba_f32(input, &graph, 0).unwrap();
+    assert_eq!(result.extent(), EffectFrameExtent::new(34, 34));
+    assert_eq!(result.pixels()[13 * 34 + 9], [0., 0.85, 1., 1.]);
+    assert_ne!(result.pixels()[14 * 34 + 10], [0., 0.85, 1., 1.]);
+}

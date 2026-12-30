@@ -219,6 +219,14 @@ impl EffectRasterBounds {
         Self { extent, origin_half_pixels: [0, 0] }
     }
 
+    /// Retain the explicit signed placement of a complete, unscaled image.
+    pub(crate) fn placed(extent: EffectFrameExtent, origin: [i32; 2]) -> Self {
+        Self {
+            extent,
+            origin_half_pixels: origin.map(|v| 2 * i64::from(v)),
+        }
+    }
+
     /// Recover the current origin after any combination of centered grid changes.
     pub fn centered_on(primary: EffectFrameExtent, extent: EffectFrameExtent) -> Option<Self> {
         Self::from_extent(primary).with_extent_and_shift(

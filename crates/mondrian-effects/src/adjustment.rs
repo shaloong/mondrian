@@ -637,6 +637,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::Reshape { .. }
         | EffectRenderOp::MaskPathStroke { .. }
         | EffectRenderOp::ParticleSystem { .. }
+        | EffectRenderOp::PointTrails { .. }
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
@@ -1778,6 +1779,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::AdvancedLightning { grade } if grade.has_emission() => {
             crate::advanced_lightning::LIGHTNING_CPU_GEOMETRY_BYTES
         }
+        EffectRenderOp::PointTrails { grade } => grade
+            .scratch_bytes(crate::EffectFrameExtent::new(width, height))
+            .unwrap_or(usize::MAX),
         EffectRenderOp::Paint { grade } => grade.scratch_bytes(width, height),
         EffectRenderOp::Liquify { grade } => grade.scratch_bytes(width, height),
         EffectRenderOp::DeadPixelFixer { grade } => grade.scratch_bytes(width, height),
@@ -2172,6 +2176,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::LightSweep { .. }
         | EffectRenderOp::MaskPathStroke { .. }
         | EffectRenderOp::ParticleSystem { .. }
+        | EffectRenderOp::PointTrails { .. }
         | EffectRenderOp::Shape { .. }
         | EffectRenderOp::SolidComposite { .. }
         | EffectRenderOp::Beam { .. }
@@ -2214,6 +2219,7 @@ pub(crate) struct EffectRasterRegion {
     width: u32,
     height: u32,
     complete_image: bool,
+    centered_growth: bool,
 }
 
 impl EffectRasterRegion {
@@ -2226,6 +2232,7 @@ impl EffectRasterRegion {
             width,
             height,
             complete_image: true,
+            centered_growth: false,
         }
     }
 
@@ -2245,6 +2252,7 @@ impl EffectRasterRegion {
             width,
             height,
             complete_image: false,
+            centered_growth: false,
         }
     }
 
@@ -2263,7 +2271,13 @@ impl EffectRasterRegion {
             width,
             height,
             complete_image: true,
+            centered_growth: false,
         }
+    }
+
+    pub(crate) fn with_centered_growth(mut self) -> Self {
+        self.centered_growth = true;
+        self
     }
 
     /// A complete allocation can be larger than the authoring grid or have a
@@ -2345,6 +2359,7 @@ impl EffectRasterRegion {
 pub(crate) enum ControlledRenderOpF32Error<E> {
     MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
     ParticleSystem(crate::particle_system::ParticleError),
+    PointTrails(crate::point_trails::PointTrailsError),
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     AutoCorrect(crate::AutoCorrectError),
     ShadowHighlight(crate::ShadowHighlightError),
@@ -2363,39 +2378,39 @@ impl<E> From<crate::EffectFloatFrameError> for ControlledRenderOpF32Error<E> {
     }
 }
 
-impl<E> ControlledRenderOpF32Error<E> {
-    pub(crate) fn into_execution_error(
-        self,
-        mask_path_stroke: impl FnOnce(crate::mask_path_stroke::MaskPathStrokeError) -> E,
-        particle_system: impl FnOnce(crate::particle_system::ParticleError) -> E,
-        ocio: impl FnOnce(crate::OcioColorSpaceTransformError) -> E,
-        auto_correct: impl FnOnce(crate::AutoCorrectError) -> E,
-        shadow_highlight: impl FnOnce(crate::ShadowHighlightError) -> E,
-        paint_bucket: impl FnOnce(crate::PaintBucketError) -> E,
-        pixel_polly: impl FnOnce(crate::PixelPollyError) -> E,
-        ball_action: impl FnOnce(crate::BallActionError) -> E,
-        plasma: impl FnOnce(crate::PlasmaError) -> E,
-        vegas: impl FnOnce(crate::VegasError) -> E,
-    ) -> E
-    where
-        E: From<crate::EffectFloatFrameError>,
-    {
-        match self {
-            Self::MaskPathStroke(error) => mask_path_stroke(error),
-            Self::ParticleSystem(error) => particle_system(error),
-            Self::OcioColorSpaceTransform(error) => ocio(error),
-            Self::AutoCorrect(error) => auto_correct(error),
-            Self::ShadowHighlight(error) => shadow_highlight(error),
-            Self::PaintBucket(error) => paint_bucket(error),
-            Self::PixelPolly(error) => pixel_polly(error),
-            Self::BallAction(error) => ball_action(error),
-            Self::Plasma(error) => plasma(error),
-            Self::Vegas(error) => vegas(error),
-            Self::Frame(error) => error.into(),
-            Self::Checkpoint(error) => error,
-        }
+impl<E> From<crate::point_trails::PointTrailsError> for ControlledRenderOpF32Error<E> {
+    fn from(error: crate::point_trails::PointTrailsError) -> Self {
+        Self::PointTrails(error)
     }
 }
+
+/// Each executor retains its public error variants. Dispatch the shared
+/// kernel error once, forwarding the caller's checkpoint without wrapping it.
+macro_rules! impl_render_op_error {
+    ($outer:ty) => {
+        impl From<$crate::adjustment::ControlledRenderOpF32Error<$outer>> for $outer {
+            fn from(error: $crate::adjustment::ControlledRenderOpF32Error<Self>) -> Self {
+                use $crate::adjustment::ControlledRenderOpF32Error as Kernel;
+                match error {
+                    Kernel::MaskPathStroke(e) => Self::MaskPathStroke(e),
+                    Kernel::ParticleSystem(e) => Self::ParticleSystem(e),
+                    Kernel::PointTrails(e) => Self::PointTrails(e),
+                    Kernel::OcioColorSpaceTransform(e) => Self::OcioColorSpaceTransform(e),
+                    Kernel::AutoCorrect(e) => Self::AutoCorrect(e),
+                    Kernel::ShadowHighlight(e) => Self::ShadowHighlight(e),
+                    Kernel::PaintBucket(e) => Self::PaintBucket(e),
+                    Kernel::PixelPolly(e) => Self::PixelPolly(e),
+                    Kernel::BallAction(e) => Self::BallAction(e),
+                    Kernel::Plasma(e) => Self::Plasma(e),
+                    Kernel::Vegas(e) => Self::Vegas(e),
+                    Kernel::Frame(e) => e.into(),
+                    Kernel::Checkpoint(e) => e,
+                }
+            }
+        }
+    };
+}
+pub(crate) use impl_render_op_error;
 
 pub(crate) fn apply_render_op_f32_controlled<E>(
     working: &mut Vec<[f32; 4]>,
@@ -2450,6 +2465,29 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 return Ok(false);
             }
             crate::ocio_color_space_transform::apply_controlled(route, working, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::PointTrails { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            let actual = crate::EffectFrameExtent::new(region.width, region.height);
+            let stage = if region.centered_growth {
+                // Adding individual integer floors loses a half-texel for
+                // every odd resize. Center once on the original layer.
+                crate::EffectRasterBounds::centered_on(extent, actual)
+                    .ok_or(crate::point_trails::PointTrailsError::Geometry)?
+            } else {
+                // Complete images have an i32 origin. A full-grid tile always starts at zero.
+                crate::EffectRasterBounds::placed(actual, [region.x as i32, region.y as i32])
+            };
+            crate::point_trails::apply_point_trails_controlled(
+                working,
+                actual,
+                sampling,
+                &grade.with_stage(extent, stage),
+                &mut || checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint),
+            )?;
             Ok(true)
         }
         EffectRenderOp::MaskPathStroke { geometry } => {
@@ -4314,6 +4352,7 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::MaskPathStroke { .. }
         | EffectRenderOp::Vegas { .. }
         | EffectRenderOp::ParticleSystem { .. }
+        | EffectRenderOp::PointTrails { .. }
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Paint { .. }

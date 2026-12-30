@@ -53,12 +53,41 @@ pub fn select_tracking_points(
     frame: &PointTrackingFrame,
     count: usize,
     mode: PointMatchMode,
+    canceled: impl FnMut() -> bool,
+) -> Result<Vec<[f32; 2]>, TrackingError> {
+    select_for_motion(
+        frame,
+        count,
+        PointTrackingSettings { mode, ..Default::default() },
+        canceled,
+    )
+}
+
+// A corner touching the patch boundary loses half its possible displacements
+// on that axis. Rank by the fraction of legal search positions, without
+// discarding genuine edge-only texture or changing a supplied position.
+fn search_support(p: IVec2, size: IVec2, radius: i32) -> f32 {
+    let lower = (p - IVec2::splat(PATCH)).min(IVec2::splat(radius));
+    let upper = (size - p - IVec2::splat(PATCH + 1)).min(IVec2::splat(radius));
+    let available = lower + upper + IVec2::ONE;
+    let possible = (size - IVec2::splat(2 * PATCH)).min(IVec2::splat(2 * radius + 1));
+    (available.x * available.y) as f32 / (possible.x * possible.y) as f32
+}
+
+pub(in crate::tracking) fn select_for_motion(
+    frame: &PointTrackingFrame,
+    count: usize,
+    settings: PointTrackingSettings,
     mut canceled: impl FnMut() -> bool,
 ) -> Result<Vec<[f32; 2]>, TrackingError> {
     check(&mut canceled)?;
     validate_count(count)?;
+    settings.validate()?;
     let size = frame.size();
-    let channels = Channels::new(frame, mode);
+    let channels = Channels::new(frame, settings.mode);
+    let score_at = |p| {
+        response(frame, channels, p) * search_support(p, size, i32::from(settings.search_radius))
+    };
     // Retain one maximum per survey cell rather than allocating a frame of
     // response values. Preserve full-resolution spacing on smaller inputs.
     let cell = ((size.max_element() + 31) / 32).max(4);
@@ -72,7 +101,7 @@ pub fn select_tracking_points(
         let mut x = PATCH;
         while x < size.x - PATCH {
             let p = IVec2::new(x, y);
-            let score = response(frame, channels, p);
+            let score = score_at(p);
             let slot = &mut cells[((y / cell) * stride + x / cell) as usize];
             if score > slot.response {
                 *slot = Corner { p, response: score }
@@ -105,7 +134,7 @@ pub fn select_tracking_points(
                 if !frame.contains_patch(q) {
                     continue;
                 }
-                let score = response(frame, channels, q);
+                let score = score_at(q);
                 if score > best.response {
                     best = Corner { p: q, response: score }
                 }

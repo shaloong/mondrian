@@ -374,6 +374,8 @@ pub enum EffectType {
     Caustics,
     /// Project a two-sided card grid driven by two independent gradient maps.
     CardDance,
+    /// Measure point trajectories on source media and display their recent motion.
+    PointTracker,
 }
 
 mod catalog;

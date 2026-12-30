@@ -250,14 +250,6 @@ impl PreparedEffectStack {
                 &definition,
                 frame_context.map(|context| context.project_geometry()),
             )?;
-            // A newly added Stabilizer leaves the original Clip visible while
-            // its Inspector is waiting for analysis. Export uses strict prep.
-            if auxiliary_preview
-                && effect.effect_type == crate::EffectType::Stabilizer
-                && !crate::stabilization::StabilizationRecord::has_saved_analysis(effect)
-            {
-                continue;
-            }
             let definition = specialize_builtin_definition(effect, definition, frame_context);
             let contract = definition.execution_contract();
             contract.validate().map_err(|error| {
@@ -271,12 +263,25 @@ impl PreparedEffectStack {
                     effect_id: effect.id,
                 });
             }
+            // In preview a clip remains visible while its analysis is pending.
+            // Keep malformed evidence and all strict preparation failures observable.
+            let evaluator =
+                match definition.prepare_evaluator(effect, working_color_space, resources) {
+                    Err(EffectGraphBuildError::ResourceUnavailable { .. })
+                        if auxiliary_preview
+                            && matches!(
+                                effect.effect_type,
+                                crate::EffectType::Stabilizer | crate::EffectType::PointTracker
+                            ) =>
+                    {
+                        continue
+                    }
+                    other => other?,
+                };
             execution_contract = execution_contract.compose(contract).map_err(|error| {
                 EffectGraphBuildError::InvalidExecutionContract { reason: error.to_string() }
             })?;
             stage_contracts.push(contract);
-
-            let evaluator = definition.prepare_evaluator(effect, working_color_space, resources)?;
             if !evaluator.dependencies().is_empty()
                 && contract.resource_lifetime < EffectResourceLifetime::PreparedProgram
             {

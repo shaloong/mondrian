@@ -224,6 +224,36 @@ fn point_tracking_reverse_search_rejects_a_better_match_at_a_different_origin() 
 }
 
 #[test]
+fn automatic_point_keeps_search_support_on_translated_texture() {
+    let size = [160, 96];
+    let make = |shift: i32| {
+        frame(size, |x, y| {
+            let h = ((x - shift) as u32).wrapping_mul(0x9e37_79b9)
+                ^ (y as u32).wrapping_mul(0x85eb_ca6b);
+            let h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+            let v = (f32::from(h as u8) / 255.).powi(2);
+            [v, v, v, 1.]
+        })
+    };
+    let reference = make(6);
+    let settings = PointTrackingSettings { search_radius: 10, ..Default::default() };
+    let seed = select_for_motion(&reference, 1, settings, || false).unwrap();
+    for shift in [0, 9] {
+        let result = track_points(&reference, &make(shift), &seed, settings, || false).unwrap();
+        let PointMatch::Tracked { position, .. } = result[0] else {
+            panic!("lost {seed:?} at {shift}: {result:?}")
+        };
+        assert!(((position[0] - seed[0][0]) * 160. - (shift - 6) as f32).abs() < 0.25);
+    }
+    let edge = frame(size, |x, y| {
+        let v = if x < 9 { texture(x, y) } else { 0. };
+        [v, v, v, 1.]
+    });
+    let fallback = select_for_motion(&edge, 1, settings, || false).unwrap();
+    assert!(fallback[0][0] * 160. < 12.);
+}
+
+#[test]
 fn point_tracking_selector_initializes_ten_independent_repeatable_positions() {
     let a = frame([160, 100], |x, y| [texture(x, y), texture(y, x), -1., 1.]);
     let seeds = select_tracking_points(&a, 10, PointMatchMode::FullPixel, || false).unwrap();

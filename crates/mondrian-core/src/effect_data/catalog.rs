@@ -253,6 +253,7 @@ builtin_catalog! {
     DepthBlur => ("depth_blur", "深度模糊", ["模糊与锐化"]),
     Caustics => ("caustics", "焦散", ["粒子与模拟"]),
     CardDance => ("card_dance", "卡片动画", ["粒子与模拟"]),
+    PointTracker => ("point_tracker", "点跟踪", ["修复"]),
 }
 
 impl EffectType {

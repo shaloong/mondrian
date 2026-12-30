@@ -578,6 +578,13 @@ pub enum EffectGpuSpatialPass {
         /// Enabled native paths in author order, prior to flattening.
         masks: Arc<[crate::MaskShape]>,
     },
+    /// Draw the measured points and their continuous histories.
+    PointTrails {
+        /// Source-normalized marker segments, frozen at this instant.
+        grade: Arc<crate::PointTrailsGrade>,
+        /// Actual raster sampling supplied by the host.
+        sampling: Option<mondrian_core::ImageSampling>,
+    },
     /// Draw the sampled native Clip mask paths with a pixel-local analytic brush.
     MaskPathStroke {
         /// Immutable, ordered author-time paths and paint controls.
@@ -884,6 +891,7 @@ impl EffectGpuSpatialPass {
             Self::GrowBounds { .. } => "grow_bounds",
             Self::PixelPolly { .. } => "pixel_polly",
             Self::ParticleSystem { .. } => "particle_system",
+            Self::PointTrails { .. } => "point_trails",
             Self::MaskPathStroke { .. } => "mask_path_stroke",
             Self::VegasPath { .. } => "vegas_path",
             Self::Smear { .. } => "smear",
@@ -1087,7 +1095,10 @@ impl EffectGpuSpatialPass {
             // the sample tap of the estimate.
             Self::InnerOuterKey { grade } => grade.halo(),
             Self::PixelPolly { .. } => u32::MAX,
-            Self::MaskPathStroke { .. } | Self::ParticleSystem { .. } | Self::VegasPath { .. } => 0,
+            Self::PointTrails { .. }
+            | Self::MaskPathStroke { .. }
+            | Self::ParticleSystem { .. }
+            | Self::VegasPath { .. } => 0,
             Self::GrowBounds { grade } => grade.output_outset()[0],
             Self::Smear { .. } | Self::Reshape { .. } | Self::DetailPreservingUpscale { .. } => {
                 u32::MAX
@@ -1242,7 +1253,10 @@ impl EffectGpuSpatialPass {
             Self::OcioColorSpaceTransform { .. } => 0,
             Self::InnerOuterKey { grade } => grade.halo(),
             Self::PixelPolly { .. } => u32::MAX,
-            Self::MaskPathStroke { .. } | Self::ParticleSystem { .. } | Self::VegasPath { .. } => 0,
+            Self::PointTrails { .. }
+            | Self::MaskPathStroke { .. }
+            | Self::ParticleSystem { .. }
+            | Self::VegasPath { .. } => 0,
             Self::GrowBounds { grade } => grade.output_outset()[1],
             Self::Smear { .. } | Self::Reshape { .. } | Self::DetailPreservingUpscale { .. } => {
                 u32::MAX
@@ -1507,6 +1521,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::VideoCollage { .. }
                         | EffectGpuSpatialPass::Caustics { .. }
                         | EffectGpuSpatialPass::CardDance { .. }
+                        | EffectGpuSpatialPass::PointTrails { .. }
                         | EffectGpuSpatialPass::MaskPathStroke { .. }
                         | EffectGpuSpatialPass::ParticleSystem { .. },
                     ..
@@ -1538,6 +1553,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::VideoCollage { sampling: value, .. }
                     | EffectGpuSpatialPass::Caustics { sampling: value, .. }
                     | EffectGpuSpatialPass::CardDance { sampling: value, .. }
+                    | EffectGpuSpatialPass::PointTrails { sampling: value, .. }
                     | EffectGpuSpatialPass::MaskPathStroke { sampling: value, .. }
                     | EffectGpuSpatialPass::ParticleSystem { sampling: value, .. },
                 ..
@@ -2105,6 +2121,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             if grade.stroke() == crate::VegasStrokeSource::MaskPaths =>
         {
             Some(EffectGpuSpatialPass::VegasPath { grade: Arc::new(*grade), masks: masks.clone() })
+        }
+        EffectRenderOp::PointTrails { grade } => {
+            Some(EffectGpuSpatialPass::PointTrails { grade: Arc::clone(grade), sampling: None })
         }
         EffectRenderOp::MaskPathStroke { geometry } => Some(EffectGpuSpatialPass::MaskPathStroke {
             geometry: Arc::clone(geometry),

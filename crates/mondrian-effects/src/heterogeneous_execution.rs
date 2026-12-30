@@ -2860,6 +2860,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// Particle layout preparation or application failed.
     #[error(transparent)]
     ParticleSystem(crate::particle_system::ParticleError),
+    /// The point overlay did not fit the raster or its execution budget.
+    #[error(transparent)]
+    PointTrails(crate::point_trails::PointTrailsError),
     /// A frozen named OCIO processor failed.
     #[error(transparent)]
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
@@ -2991,6 +2994,8 @@ pub enum PreparedHeterogeneousEffectWorkError {
     #[error("heterogeneous CPU input size overflowed")]
     InputSizeOverflow,
 }
+
+crate::adjustment::impl_render_op_error!(PreparedHeterogeneousEffectWorkError);
 
 impl PreparedHeterogeneousEffectWorkError {
     pub fn exclusive_instance_wait(&self) -> Option<mondrian_core::EffectProcessorOwnerId> {
@@ -4388,21 +4393,7 @@ fn execute_cpu_dag_prefix(
                         &op,
                         frame_seed,
                         &mut || heterogeneous_processor_checkpoint(control, generation),
-                    )
-                    .map_err(|error| {
-                        error.into_execution_error(
-                            PreparedHeterogeneousEffectWorkError::MaskPathStroke,
-                            PreparedHeterogeneousEffectWorkError::ParticleSystem,
-                            PreparedHeterogeneousEffectWorkError::OcioColorSpaceTransform,
-                            PreparedHeterogeneousEffectWorkError::AutoCorrect,
-                            PreparedHeterogeneousEffectWorkError::ShadowHighlight,
-                            PreparedHeterogeneousEffectWorkError::PaintBucket,
-                            PreparedHeterogeneousEffectWorkError::PixelPolly,
-                            PreparedHeterogeneousEffectWorkError::BallAction,
-                            PreparedHeterogeneousEffectWorkError::Plasma,
-                            PreparedHeterogeneousEffectWorkError::Vegas,
-                        )
-                    })?
+                    )?
                 };
                 if !supported {
                     return Err(
@@ -6408,6 +6399,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::CircleEllipseV2 { .. }
             | crate::EffectRenderOp::MaskPathStroke { .. }
             | crate::EffectRenderOp::ParticleSystem { .. }
+            | crate::EffectRenderOp::PointTrails { .. }
             | crate::EffectRenderOp::Stroke { .. }
             | crate::EffectRenderOp::Fill { .. }
             | crate::EffectRenderOp::ColorBalance { .. }

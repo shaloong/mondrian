@@ -141,6 +141,20 @@ impl Transform2D {
         })
     }
 
+    /// Whether a position, scale or rotation lane is already reserved for animation.
+    ///
+    /// Disabled curves retain their authored keys and must not be overwritten.
+    /// Anchor and opacity are independent. A missing intrinsic lane fails closed.
+    pub fn has_placement_animation(&self) -> bool {
+        [Self::POSITION_PATH, Self::SCALE_PATH, Self::ROTATION_PATH]
+            .into_iter()
+            .any(|path| {
+                self.properties
+                    .property(path)
+                    .is_none_or(|property| property.is_enabled() || property.is_animated())
+            })
+    }
+
     /// 求值为 3x3 仿射变换矩阵
     ///
     /// T(position) · R(rotation) · S(scale) · T(-anchor)
@@ -2402,6 +2416,36 @@ mod tests {
     }
 
     // ── Anchor matrix tests ───────────────────────────────────────
+
+    #[test]
+    fn placement_animation_preserves_disabled_keys_and_ignores_anchor_and_opacity() {
+        for (path, occupies) in [
+            (Transform2D::POSITION_PATH, true),
+            (Transform2D::SCALE_PATH, true),
+            (Transform2D::ROTATION_PATH, true),
+            (Transform2D::ANCHOR_POINT_PATH, false),
+            (Transform2D::OPACITY_PATH, false),
+        ] {
+            let mut transform = Transform2D::identity();
+            transform.set_position(Vec2::new(20., 50.));
+            assert!(!transform.has_placement_animation());
+            let value = transform.properties.property(path).unwrap().static_value().clone();
+            transform
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: path.into(),
+                    keyframe: Keyframe::linear(tt(3), value),
+                })
+                .unwrap();
+            assert_eq!(transform.has_placement_animation(), occupies, "{path}");
+            transform
+                .apply_property_mutation(PropertyMutation::DisableAnimation {
+                    path: path.into(),
+                    time: tt(3),
+                })
+                .unwrap();
+            assert_eq!(transform.has_placement_animation(), occupies, "{path}");
+        }
+    }
 
     #[test]
     fn anchor_zero_is_backward_compatible() {

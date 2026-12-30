@@ -209,6 +209,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::DetailPreservingUpscale => &restoration::DETAIL_PRESERVING_UPSCALE,
         EffectType::ChromaticAberrationRemoval => &restoration::CHROMATIC_ABERRATION_REMOVAL,
         EffectType::Stabilizer => &restoration::STABILIZER,
+        EffectType::PointTracker => &restoration::POINT_TRACKER,
         EffectType::Deinterlace => &restoration::DEINTERLACE,
         EffectType::ObjectRemoval => &restoration::OBJECT_REMOVAL,
         EffectType::DeadPixelFixer => &restoration::DEAD_PIXEL_FIXER,

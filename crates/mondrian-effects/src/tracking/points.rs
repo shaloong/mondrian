@@ -6,6 +6,7 @@ mod search;
 mod tests;
 
 use super::TrackingError;
+pub(super) use detect::select_for_motion;
 pub use detect::select_tracking_points;
 use glam::{IVec2, Vec2, Vec4};
 use mondrian_core::{ColorFrameAlpha, WorkingColorSpace, WorkingRgbaF32Frame};

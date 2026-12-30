@@ -330,6 +330,8 @@ pub enum EffectFloatExecutionError {
     MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
     /// Particle layout preparation or application failed.
     ParticleSystem(crate::particle_system::ParticleError),
+    /// The point overlay did not fit the raster or its execution budget.
+    PointTrails(crate::point_trails::PointTrailsError),
     /// A frozen named OCIO processor failed.
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     /// Auto Correct admission or Float32 frame execution failed.
@@ -378,6 +380,8 @@ pub enum EffectFloatExecutionError {
         source: crate::MaskRasterError,
     },
 }
+
+crate::adjustment::impl_render_op_error!(EffectFloatExecutionError);
 
 impl From<crate::EffectFloatFrameError> for EffectFloatExecutionError {
     fn from(error: crate::EffectFloatFrameError) -> Self {
@@ -1370,11 +1374,6 @@ fn scalar_processor_reservations(
                 pooled = pooled.saturating_add(1);
             }
         }
-        let node_extent = raster_reservations
-            .as_ref()
-            .map_or(crate::EffectFrameExtent::new(width, height), |values| {
-                values[step].1
-            });
         let (scratch_frames, processor_bytes, key) = match &node.kind {
             EffectGraphNodeKind::Source => {
                 if pooled > 0 {
@@ -1422,11 +1421,7 @@ fn scalar_processor_reservations(
                 };
                 (
                     crate::adjustment::render_op_f32_scratch_frames(op),
-                    bytes.saturating_add(crate::adjustment::render_op_tile_scratch_bytes(
-                        op,
-                        node_extent.width(),
-                        node_extent.height(),
-                    )),
+                    bytes,
                     key,
                 )
             }
@@ -1458,7 +1453,19 @@ fn scalar_processor_reservations(
             .saturating_add(scratch_frames)
             .saturating_mul(frame_bytes)
             .saturating_add(mask_bytes);
-        let occupied = raster_reservations.as_ref().map_or(occupied, |values| values[step].0);
+        let occupied = if let Some(values) = &raster_reservations {
+            // float_working_set::reservations includes tile scratch on the
+            // actual stage raster, including growth and auxiliary inputs.
+            values[step].0
+        } else if let EffectGraphNodeKind::UnaryEffect { op, .. }
+        | EffectGraphNodeKind::DomainEffect { op, .. } = &node.kind
+        {
+            occupied.saturating_add(crate::adjustment::render_op_tile_scratch_bytes(
+                op, width, height,
+            ))
+        } else {
+            occupied
+        };
         let required =
             occupied.saturating_add(processor_bytes).saturating_add(feedback_route_bytes);
         if raster_reservations.is_some() && required > budget {
@@ -2369,21 +2376,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                 op,
                                 frame_seed,
                                 &mut || scalar_checkpoint(control),
-                            )
-                            .map_err(|error| {
-                                error.into_execution_error(
-                                    EffectFloatExecutionError::MaskPathStroke,
-                                    EffectFloatExecutionError::ParticleSystem,
-                                    EffectFloatExecutionError::OcioColorSpaceTransform,
-                                    EffectFloatExecutionError::AutoCorrect,
-                                    EffectFloatExecutionError::ShadowHighlight,
-                                    EffectFloatExecutionError::PaintBucket,
-                                    EffectFloatExecutionError::PixelPolly,
-                                    EffectFloatExecutionError::BallAction,
-                                    EffectFloatExecutionError::Plasma,
-                                    EffectFloatExecutionError::Vegas,
-                                )
-                            })? {
+                            )? {
                                 return Err(unsupported_float_graph_node(
                                     node.id,
                                     "builtin_source_kernel_unavailable",
@@ -2549,9 +2542,22 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                 crate::EffectAlphaConsumer::StraightCoverageOperation,
                             )?;
                             let layout = source.layout();
-                            let scratch = layout.pixel_bytes().saturating_mul(
-                                crate::adjustment::render_op_f32_scratch_frames(op),
-                            );
+                            // Complete-image execution can run without a cold reservation.
+                            // Admit the actual allocation and tile workspace simultaneously.
+                            let scratch = layout.raster().map_or(0, |(grid, _)| {
+                                layout
+                                    .pixel_bytes()
+                                    .saturating_mul(
+                                        crate::adjustment::render_op_f32_scratch_frames(op),
+                                    )
+                                    .saturating_add(
+                                        crate::adjustment::render_op_tile_scratch_bytes(
+                                            op,
+                                            grid.width(),
+                                            grid.height(),
+                                        ),
+                                    )
+                            });
                             buffers.admit(
                                 source.retained_bytes().saturating_add(scratch),
                                 scope,
@@ -2602,6 +2608,13 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                             frame.width(),
                                             frame.height(),
                                         );
+                                    let region = if matches!(op, EffectRenderOp::PointTrails { .. })
+                                        && compiled.has_raster_growth()
+                                    {
+                                        region.with_centered_growth()
+                                    } else {
+                                        region
+                                    };
                                     if !crate::adjustment::apply_render_op_f32_region_controlled(
                                         frame.allocation_mut(),
                                         region,
@@ -2609,21 +2622,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                         op,
                                         frame_seed,
                                         &mut || scalar_checkpoint(control),
-                                    )
-                                    .map_err(|error| {
-                                        error.into_execution_error(
-                                            EffectFloatExecutionError::MaskPathStroke,
-                                            EffectFloatExecutionError::ParticleSystem,
-                                            EffectFloatExecutionError::OcioColorSpaceTransform,
-                                            EffectFloatExecutionError::AutoCorrect,
-                                            EffectFloatExecutionError::ShadowHighlight,
-                                            EffectFloatExecutionError::PaintBucket,
-                                            EffectFloatExecutionError::PixelPolly,
-                                            EffectFloatExecutionError::BallAction,
-                                            EffectFloatExecutionError::Plasma,
-                                            EffectFloatExecutionError::Vegas,
-                                        )
-                                    })? {
+                                    )? {
                                         return Err(EffectFloatExecutionError::UnsupportedNode {
                                             node_id: node.id,
                                             reason:
@@ -4732,6 +4731,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::CropControlled { .. } => "crop_controlled",
         EffectRenderOp::SelectiveColor { .. } => "selective_color",
         EffectRenderOp::ParticleSystem { .. } => "particle_system",
+        EffectRenderOp::PointTrails { .. } => "point_trails",
         EffectRenderOp::MaskPathStroke { .. } => "mask_path_stroke",
         EffectRenderOp::Stroke { .. } => "stroke",
         EffectRenderOp::TemporalFrameBlend { .. } => "temporal_frame_blend",

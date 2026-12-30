@@ -1429,6 +1429,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::Timewarp,
         EffectType::ParticleSystem,
         EffectType::Stabilizer,
+        EffectType::PointTracker,
         EffectType::Deinterlace,
         EffectType::Watercolor,
         EffectType::Scanlines,

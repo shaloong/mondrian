@@ -1,8 +1,11 @@
 //! Ordered observations and reference-relative motion for independent points.
 //! Normalized image positions are converted to physical pixels only for fitting.
 
+mod storage;
+pub use storage::{effect_tracks, PointTrackAnalysis, MAX_TRACK_RASTER_DIMENSION};
+
 use super::{
-    select_tracking_points, track_points, PointMatch, PointTrackingFrame, PointTrackingSettings,
+    points::select_for_motion, track_points, PointMatch, PointTrackingFrame, PointTrackingSettings,
     TrackingError,
 };
 use mondrian_core::TimelineTime;
@@ -188,10 +191,10 @@ impl PointTracks {
         let origin = decode(index)?;
         let raster = [origin.width(), origin.height()];
         let seeds = match &request.seeds {
-            PointSeeds::Automatic(count) => select_tracking_points(
+            PointSeeds::Automatic(count) => select_for_motion(
                 &origin,
                 usize::from(*count),
-                request.matching.mode,
+                request.matching,
                 &mut canceled,
             )?,
             PointSeeds::Positions(p) => p.to_vec(),

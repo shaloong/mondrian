@@ -20,6 +20,7 @@ mod paint;
 mod radio_waves;
 pub(crate) use caustics::legacy_caustics_properties;
 pub(crate) use radio_waves::legacy_radio_waves_properties;
+mod point_tracker;
 mod scribble;
 mod set_channels;
 mod stabilizer;
@@ -1867,6 +1868,10 @@ pub enum EffectRenderOp {
     CardDance {
         grade: Arc<crate::CardDanceGrade>,
     },
+    /// Draw measured source-space trajectories at the current author time.
+    PointTrails {
+        grade: Arc<crate::PointTrailsGrade>,
+    },
     /// Assemble a grid of independently sampled pictures.
     VideoCollage {
         grade: crate::VideoCollageGrade,
@@ -2558,6 +2563,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 .finish(),
             Self::Caustics { grade } => {
                 formatter.debug_struct("Caustics").field("grade", grade).finish()
+            }
+            Self::PointTrails { grade } => {
+                formatter.debug_struct("PointTrails").field("grade", grade).finish()
             }
             Self::CardDance { grade } => {
                 formatter.debug_struct("CardDance").field("grade", grade).finish()
@@ -3334,6 +3342,7 @@ impl EffectRenderOp {
             EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
             EffectRenderOp::Caustics { grade } => grade.estimated_cost(),
             EffectRenderOp::CardDance { grade } => grade.estimated_cost(),
+            EffectRenderOp::PointTrails { grade } => grade.estimated_cost(),
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.
@@ -5288,7 +5297,10 @@ fn define_builtin_property(
         // animate; Bool and Enum rows do not" contract.
         descriptor = descriptor.with_animatable(false);
     }
-    if *effect_type == EffectType::Stabilizer {
+    if matches!(
+        effect_type,
+        EffectType::Stabilizer | EffectType::PointTracker
+    ) {
         descriptor = descriptor.with_animatable(false);
     }
     if *effect_type == EffectType::RadioWaves && parameter == "frequency" {
@@ -6158,6 +6170,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         ) => ParameterUnit::Unitless,
         (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
         (EffectType::ParticleSystem, "emitter_position") => ParameterUnit::Normalized,
+        (EffectType::PointTracker, "reference_frame" | "smoothing") => ParameterUnit::Frames,
+        (EffectType::PointTracker, "search_radius") => ParameterUnit::Pixels,
         (EffectType::Stabilizer, "smoothness" | "max_zoom" | "additional_zoom") => {
             ParameterUnit::Percent
         }
@@ -7559,7 +7573,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
                 ..cpu_linear
             }
         }
-        EffectType::Stabilizer => EffectExecutionContract {
+        EffectType::Stabilizer | EffectType::PointTracker => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

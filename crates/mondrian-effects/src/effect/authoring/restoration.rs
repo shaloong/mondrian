@@ -437,6 +437,11 @@ pub(super) static CHROMATIC_ABERRATION_REMOVAL: Builtin = Builtin {
     }),
 };
 
+pub(super) static POINT_TRACKER: Builtin = Builtin {
+    define: |properties, _| point_tracker::define_properties(properties),
+    factory: Factory::Prepared(|_| Arc::new(|effect, _, _| point_tracker::prepare(effect))),
+};
+
 pub(super) static STABILIZER: Builtin = Builtin {
     define: |properties, _| stabilizer::define_properties(properties),
     factory: Factory::Prepared(|_| Arc::new(|effect, _, _| stabilizer::prepare(effect))),

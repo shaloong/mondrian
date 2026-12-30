@@ -75,7 +75,7 @@ mod scene_lighting;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 195;
+const EXPECTED_BUILTIN_COUNT: usize = 196;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,
@@ -382,6 +382,7 @@ pub mod page_turn;
 pub(crate) mod parallel;
 pub mod particle_system;
 pub mod photo_filter;
+pub mod point_trails;
 pub mod polar_coordinates;
 pub mod posterize;
 pub mod posterize_time;
@@ -407,6 +408,9 @@ pub mod three_way_color;
 #[cfg(test)]
 mod throughput;
 pub mod tracking;
+pub use point_trails::{
+    point_trails_frame_f32, PointTrailsError, PointTrailsGrade, PointTrailsPacket,
+};
 pub mod turbulent_displace;
 pub mod unsharp_mask;
 
