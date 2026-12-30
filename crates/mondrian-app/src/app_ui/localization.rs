@@ -2901,33 +2901,33 @@ mod tests {
             ),
             (
                 "parameter-mondrian-effect-builtin-ball-action-coloring-label",
-                "着色",
-                "Coloring",
+                "纹理采样",
+                "Texture Sampling",
             ),
             (
                 "parameter-mondrian-effect-builtin-ball-action-shading-label",
-                "明暗",
-                "Shading",
+                "凹凸强度",
+                "Relief",
             ),
             (
                 "parameter-mondrian-effect-builtin-ball-action-scatter-label",
-                "散布",
-                "Scatter",
+                "散布半径",
+                "Scatter Radius",
             ),
             (
                 "parameter-mondrian-effect-builtin-ball-action-scatter-motion-label",
-                "散布方向",
-                "Scatter Motion",
+                "散布角度",
+                "Scatter Angle",
             ),
             (
                 "parameter-mondrian-effect-builtin-ball-action-displace-label",
-                "置换",
-                "Displace",
+                "径向位移",
+                "Radial Displacement",
             ),
             (
                 "parameter-mondrian-effect-builtin-ball-action-displace-property-label",
-                "置换属性",
-                "Displace Property",
+                "位移依据",
+                "Displacement Source",
             ),
             (
                 "parameter-mondrian-effect-builtin-ball-action-twist-angle-label",
@@ -2936,8 +2936,8 @@ mod tests {
             ),
             (
                 "parameter-mondrian-effect-builtin-ball-action-twist-property-label",
-                "扭转属性",
-                "Twist Property",
+                "扭转依据",
+                "Twist Source",
             ),
             (
                 "parameter-mondrian-effect-builtin-ball-action-rotation-axis-label",
@@ -2946,8 +2946,8 @@ mod tests {
             ),
             (
                 "parameter-mondrian-effect-builtin-ball-action-rotation-label",
-                "旋转",
-                "Rotation",
+                "旋转角度",
+                "Rotation Angle",
             ),
         ] {
             assert_eq!(zh.text(key), zh_value, "zh-CN {key}");

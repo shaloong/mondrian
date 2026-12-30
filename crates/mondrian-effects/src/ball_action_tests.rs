@@ -1888,6 +1888,111 @@ fn an_error_never_leaves_nonfinite_or_negative_zero_pixels() {
     }
 }
 
+#[test]
+fn displaced_nearest_rim_retains_exact_radial_boundaries_only_when_collinear() {
+    let sample = |radial, from_anchor, from_disk| {
+        radial_rim_texels(radial, from_anchor, from_disk, 6.25, [5., 5.])
+    };
+    assert_eq!(sample([4., 3.], [-4., -3.], [-2.4, -1.8]), Some([0.5, 1.0]));
+    assert_eq!(sample([12., -9.], [0., 0.], [2.4, -1.8]), Some([4.5, 1.0]));
+    assert_eq!(sample([0., 0.], [0., 0.], [3., 0.]), None);
+    assert_eq!(sample([0., 1.], [0., 1.], [0., 1.]), None);
+    assert_eq!(sample([4., 3.], [1., 2.], [2.4, 1.8]), None);
+    // The products both round to 1.0, but their residuals differ.
+    assert_eq!(
+        sample(
+            [1.0 + f64::EPSILON, 1.0],
+            [1.0, 1.0 - f64::EPSILON * 0.5],
+            [3., 3.]
+        ),
+        None
+    );
+}
+
+#[test]
+fn saturation_displacement_at_the_nominal_anchor_selects_the_upper_texel_on_a_tie() {
+    let pixels: Vec<_> = (0u32..31 * 23)
+        .map(|i| {
+            let bits = i.wrapping_mul(0xdef0_1535);
+            let channel = |shift: u32| (((bits >> shift) & 255) as f32 - 11.) / 170.;
+            [
+                channel(0),
+                channel(8),
+                channel(16),
+                if i % 4 == 0 { 0. } else { 1. },
+            ]
+        })
+        .collect();
+    let grade = BallActionGrade::new(5., 100., 1, -87., 0., -83., 5., 7, 0., 6, 7, 0.).unwrap();
+    let mut output = pixels.clone();
+    ball_action_frame_f32(&pixels, &mut output, 31, 23, &grade).unwrap();
+    // At (27.5,2.5) the radial direction is (12,-9)/15. Clamping
+    // to the disk puts the vertical lookup exactly at (1-3/5)*5/2 = 1.
+    assert_eq!(pixels[29][3], 1.);
+    assert_eq!(pixels[31 + 29][3], 0.);
+    assert_eq!(output[2 * 31 + 27], [0.; 4]);
+}
+
+#[test]
+fn periodic_texture_lattice_is_bounded_by_geometry_and_preserves_tail_lengths() {
+    for (pitch, period) in [(5.0, 1), (5.5, 2), (4.25, 4), (7.4, 5)] {
+        let grade = BallActionGrade {
+            grid_spacing: pitch,
+            rotation: 90.,
+            ..Default::default()
+        };
+        let (start, side, phases, orientations) = grade.gpu_texture_lattice();
+        assert_eq!(orientations, 1);
+        assert_eq!(phases, period);
+        let table = grade.gpu_texture_coordinates([17, 19]).unwrap();
+        assert_eq!(table.len(), (side * side) as usize);
+        let extent = side / period;
+        for i in 0..(17. / pitch).ceil() as usize {
+            let (x0, x1) = cell_range(i, pitch, 17);
+            if x1 == x0 {
+                continue;
+            }
+            let tx = (i as u32 % period) * extent + (-start).max(0) as u32;
+            let term = table[tx as usize][0];
+            let k = if i + 1 == (17. / pitch).ceil() as usize {
+                2
+            } else {
+                0
+            };
+            let world = hemisphere(
+                x0 as f64 + 0.5 - (i as f64 + 0.5) * pitch,
+                f64::from(start) + 0.5 - pitch * 0.5,
+                pitch * 0.5,
+            );
+            let [u, _] = local_uv(world, grade.orientation());
+            close(
+                f64::from(term[k]) + f64::from(term[k + 1]),
+                u * (x1 - x0) as f64,
+                1e-11,
+                "texture coordinate",
+            );
+        }
+    }
+    let twist = BallActionGrade { twist_angle: 180., ..Default::default() };
+    assert_eq!(twist.gpu_texture_lattice(), (0, 5, 1, 8));
+    assert_eq!(
+        twist.gpu_texture_coordinates([37, 29]).unwrap().len(),
+        8 * 25
+    );
+    for grade in [
+        BallActionGrade { scatter: 1., ..Default::default() },
+        BallActionGrade { displace: 2., ..Default::default() },
+        BallActionGrade { grid_spacing: 7.123456, ..Default::default() },
+        BallActionGrade {
+            grid_spacing: 48.125,
+            ball_size: 2000.,
+            ..Default::default()
+        },
+    ] {
+        assert!(grade.gpu_texture_coordinates([4096, 2160]).unwrap().is_empty());
+    }
+}
+
 use crate::EffectNodeExt;
 use crate::{EffectRenderOp, EffectType};
 use mondrian_core::automation::{ParameterUnit, PropertyMutation, PropertyValue};
@@ -2392,13 +2497,13 @@ fn graph_builder_accepts_inclusive_bounds_canonical_negative_zero_and_rejects_in
 }
 
 #[test]
-fn requirements_admit_only_full_frame_cpu_f32_with_zero_full_frame_scratch() {
+fn requirements_charge_the_accumulator_and_only_source_driven_means() {
     let graph = default_ball_action_graph();
     let op = ball_action_op(&graph);
     let requirements = crate::graph::render_op_requirements(op);
     assert_eq!(
         requirements.execution_modes,
-        crate::EffectExecutionModes::CPU_F32
+        crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32)
     );
     assert_eq!(
         requirements.roi_from_effect_input,
@@ -2416,10 +2521,17 @@ fn requirements_admit_only_full_frame_cpu_f32_with_zero_full_frame_scratch() {
         requirements.resource_lifetime,
         crate::EffectResourceLifetime::Frame
     );
-    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(op), 0);
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(op), 1);
     assert_eq!(
         crate::adjustment::render_op_f32_scratch_frame_upper_bound(op),
-        0
+        2
+    );
+    let displaced = EffectRenderOp::BallAction {
+        grade: BallActionGrade { displace: 8.0, ..Default::default() },
+    };
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frames(&displaced),
+        2
     );
     assert_eq!(
         crate::adjustment::render_op_tile_scratch_bytes(op, 64, 64),
@@ -2475,7 +2587,7 @@ fn cpu_f32_adapter_renders_full_frames_and_rejects_partial_roi_without_touching_
 }
 
 #[test]
-fn gpu_plan_rejects_ball_action_as_cpu_only_and_shape_tag_is_the_new_unique_tag() {
+fn gpu_route_requires_a_single_full_grid_spatial_stage_and_retains_the_shape_tag() {
     let graph = default_ball_action_graph();
     let op = ball_action_op(&graph).clone();
     assert_eq!(
@@ -2483,12 +2595,28 @@ fn gpu_plan_rejects_ball_action_as_cpu_only_and_shape_tag_is_the_new_unique_tag(
         181
     );
     let compiled = crate::compile_reference_render_graph(graph).expect("compile Ball Action graph");
-    let plan = crate::lower_effect_graph_to_gpu_plan(&compiled);
-    assert!(
-        matches!(
-            plan,
-            Err(crate::gpu_plan::EffectGpuPlanBlocker::ExecutionContract(_))
-        ),
-        "CPU-only Ball Action must be blocked by the GPU execution contract"
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial { node_id, pass }] = pipeline.stages() else {
+        panic!("expected one spatial stage")
+    };
+    assert_eq!(pass.name(), "ball_action");
+    assert_eq!(
+        *pass,
+        crate::EffectGpuSpatialPass::BallAction { grade: BallActionGrade::default() }
     );
+    assert_eq!(
+        (pass.horizontal_halo(), pass.vertical_halo()),
+        (u32::MAX, u32::MAX)
+    );
+    for err in [
+        crate::lower_effect_graph_to_gpu_plan(&compiled).expect_err("no fused plan"),
+        crate::lower_effect_graph_node_to_gpu_point_plan(&compiled, *node_id)
+            .expect_err("no fused point op"),
+        crate::lower_effect_graph_nodes_to_gpu_plan(&compiled, &[*node_id])
+            .expect_err("no fused tail"),
+    ] {
+        assert!(
+            matches!(err, crate::gpu_plan::EffectGpuPlanBlocker::UnsupportedOperation {node_id: rejected, op:"ball_action"} if rejected == *node_id)
+        );
+    }
 }

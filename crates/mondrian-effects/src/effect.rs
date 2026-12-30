@@ -1899,7 +1899,7 @@ pub enum EffectRenderOp {
         /// The nine per-frame controls plus effect-owner time and nominal rate.
         grade: crate::PixelPollyGrade,
     },
-    /// Whole-frame CPU reconstruction of a grid of shaded textured disks.
+    /// Whole-frame reconstruction of a grid of shaded textured disks.
     BallAction {
         /// The twelve authored controls, stored as validated f64 values.
         grade: crate::BallActionGrade,
@@ -7770,7 +7770,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::BallAction => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Every cell mean and every ball's coverage is derived from the whole frame.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

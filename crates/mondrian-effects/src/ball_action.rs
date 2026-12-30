@@ -1,10 +1,4 @@
-//! Full-frame CPU Float32 Ball Action (`builtin.ball_action`, SIM-07).
-//!
-//! This module implements the locked SIM-07 clean-room contract. It is not a
-//! claim of Adobe parity: the workbook supplies the twelve stored control
-//! values, their numeric ranges and defaults, while the option menus, units,
-//! disk geometry, hash fields, relief shading and compositing rules below are
-//! this project's documented choices.
+//! Full-frame Float32 Ball Action (`builtin.ball_action`, SIM-07).
 //!
 //! The effect is stateless and pure. A frame is divided into a grid of cells;
 //! every nonempty cell becomes one lit, textured 2D disk ("ball") anchored at
@@ -12,9 +6,7 @@
 //! source-over compositing in a premultiplied f32 accumulator. Coverage is a
 //! fixed 4x4 stratified geometric antialiasing count. Rotation and twist only
 //! reorient the local texture frame; they never move or rotate the silhouette.
-//!
-//! Only the CPU Float32 full-frame path exists in v1. There is no GPU point
-//! kernel, no spatial pass and no temporal state.
+//! Both backends share the grade, global orientation, lights and noise seeds.
 
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
@@ -717,6 +709,176 @@ impl BallActionGrade {
         self.rotation
     }
 
+    pub(crate) fn needs_mean(self) -> bool {
+        self.ball_size > 0.0
+            && ((self.displace != 0.0 && self.displace_property.code() <= 7)
+                || (self.twist_angle != 0.0
+                    && self.grid_spacing > 1.0
+                    && (4..=12).contains(&self.twist_property.code())))
+    }
+
+    fn lighting() -> ([f64; 3], [f64; 3]) {
+        let light = normalize3([-0.45, 0.65, 0.62]);
+        let half = normalize3([light[0], light[1], light[2] + 1.0]);
+        (light, half)
+    }
+
+    fn orientation(self) -> [[f64; 3]; 3] {
+        rotation_matrix(normalize3(axis_vector(self.rotation_axis)), self.rotation)
+    }
+
+    /// First local pixel, table side, subpixel period and orientation count.
+    /// With a twist driver, cache the eight exact octants which can put
+    /// a lookup precisely on an integer boundary.
+    /// The device computes aperiodic coordinates directly.
+    #[must_use]
+    pub fn gpu_texture_lattice(self) -> (i32, u32, u32, u32) {
+        let pitch = self.grid_spacing;
+        if pitch <= 1.0 || self.ball_size == 0.0 || self.scatter != 0.0 || self.displace != 0.0 {
+            return (0, 0, 0, 0);
+        }
+        // The selected period repeats the exact nominal anchor and cell
+        // width. Cover common fractional pitches without an unbounded cache.
+        let Some(period) = (1..=16).find(|&n| (pitch * f64::from(n)).fract() == 0.0) else {
+            return (0, 0, 0, 0);
+        };
+        let reach = pitch * self.ball_size / 200.0 + 0.375;
+        let origin = 0.5 * (pitch - 1.0);
+        let pad = if period > 1 { 0.5 } else { 0.0 };
+        let first = (origin - reach - pad).ceil() as i32;
+        let last = (origin + reach + pad).floor() as i32;
+        let side = (last - first + 1) as u32 * period;
+        let orientations = if self.twist_angle == 0.0 { 1 } else { 8 };
+        if side * side * orientations > 1024 * 1024 {
+            return (0, 0, 0, 0);
+        }
+        (first, side, period, orientations)
+    }
+
+    /// Prepare one periodic UV pattern, including the shortened last cell.
+    /// Multiplication by the actual cell extent is done in the same f64
+    /// arithmetic as the scalar path. In particular, rotating to an exact
+    /// texel boundary must not send a nearest lookup to the opposite side.
+    ///
+    /// # Errors
+    ///
+    /// Returns an allocation error if the bounded lattice cannot be reserved.
+    pub fn gpu_texture_coordinates(
+        self,
+        size: [u32; 2],
+    ) -> Result<Vec<[[f32; 4]; 2]>, BallActionError> {
+        let (start, side, period, orientations) = self.gpu_texture_lattice();
+        if side == 0 {
+            return Ok(Vec::new());
+        }
+        let pitch = self.grid_spacing;
+        let radius = pitch * self.ball_size / 200.0;
+        let last = size.map(|v| {
+            let i = (f64::from(v) / pitch).ceil() as usize;
+            let (x0, x1) = cell_range(i.saturating_sub(1), pitch, v as usize);
+            (x1 - x0) as f64
+        });
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact((side * side * orientations) as usize)
+            .map_err(|_| BallActionError::AllocationFailed)?;
+        let rotation = self.orientation();
+        let axis = |i: u32| {
+            let phase = i / (side / period);
+            let index = i % (side / period);
+            let (lo, hi) = cell_range(phase as usize, pitch, u32::MAX as usize);
+            let position = lo as f64 + f64::from(start) + f64::from(index) + 0.5;
+            (
+                position - (f64::from(phase) + 0.5) * pitch,
+                (hi - lo) as f64,
+            )
+        };
+        let terms = |v: f64, width: f64, n: f64| {
+            let full = v * width;
+            let tail = v * n;
+            [
+                full as f32,
+                (full - f64::from(full as f32)) as f32,
+                tail as f32,
+                (tail - f64::from(tail as f32)) as f32,
+            ]
+        };
+        for angle in 0..orientations {
+            let rotation = mat_mul(
+                rotation,
+                rotation_matrix([0., 0., 1.], f64::from(angle) * 45.),
+            );
+            for j in 0..side {
+                let (dy, h) = axis(j);
+                for i in 0..side {
+                    let (dx, w) = axis(i);
+                    let [u, v] = local_uv(hemisphere(dx, dy, radius), rotation);
+                    samples.push([terms(u, w, last[0]), terms(v, h, last[1])]);
+                }
+            }
+        }
+        Ok(samples)
+    }
+
+    /// Geometry and frame-invariant lighting for the full-grid spatial pass.
+    /// Pairs retain the residuals of the authored f64 values on f32 devices.
+    #[must_use]
+    pub fn gpu_controls(self) -> [[f32; 4]; 12] {
+        fn pair(a: f64, b: f64) -> [f32; 4] {
+            [
+                a as f32,
+                (a - f64::from(a as f32)) as f32,
+                b as f32,
+                (b - f64::from(b as f32)) as f32,
+            ]
+        }
+        let pitch = self.grid_spacing.max(1.0);
+        let radius = pitch * self.ball_size / 200.0;
+        let phase = self.scatter_motion.rem_euclid(360.0).to_radians()
+            + if self.scatter < 0.0 {
+                std::f64::consts::PI
+            } else {
+                0.0
+            };
+        let twist = if pitch == 1.0 || radius == 0.0 {
+            0.0
+        } else {
+            self.twist_angle
+        };
+        let (light, half) = Self::lighting();
+        let rotation = self.orientation();
+        [
+            pair(pitch, radius),
+            pair(self.scatter.abs(), phase),
+            pair(self.displace, twist),
+            [
+                self.coloring.code().into(),
+                self.displace_property.code().into(),
+                self.twist_property.code().into(),
+                self.needs_mean() as u8 as f32,
+            ],
+            [
+                BALL_ACTION_SALT_SCATTER_ANGLE,
+                BALL_ACTION_SALT_SCATTER_RADIUS,
+                BALL_ACTION_SALT_JITTER,
+                0,
+            ]
+            .map(f32::from_bits),
+            [
+                light[0] as f32,
+                light[1] as f32,
+                light[2] as f32,
+                (self.shading / 100.0) as f32,
+            ],
+            [half[0] as f32, half[1] as f32, half[2] as f32, 0.0],
+            pair(rotation[0][0], rotation[0][1]),
+            pair(rotation[1][0], rotation[1][1]),
+            pair(rotation[2][0], rotation[2][1]),
+            pair(radius * radius, 0.0),
+            pair(0.2126, 0.7152),
+        ]
+    }
+
     /// Hashes the full authored grade identity.
     ///
     /// All twelve canonical values participate even when another field makes
@@ -1149,6 +1311,60 @@ fn rotation_matrix(axis: [f64; 3], degrees: f64) -> [[f64; 3]; 3] {
     ]
 }
 
+fn hemisphere(dx: f64, dy: f64, radius: f64) -> [f64; 3] {
+    let mut a = dx / radius;
+    let mut b = dy / radius;
+    let rho = a.hypot(b);
+    if rho > 1.0 {
+        a /= rho;
+        b /= rho;
+    }
+    [a, -b, (1.0 - a * a - b * b).max(0.0).sqrt()]
+}
+
+/// A displaced center can lose its last bit when added to a large
+/// anchor. Outside the disk, a point exactly on the displacement line
+/// has a direction independent of that addition. Scale by the cell extent
+/// before dividing so integral texture boundaries retain floor ownership.
+fn radial_rim_texels(
+    radial: [f64; 2],
+    from_anchor: [f64; 2],
+    from_disk: [f64; 2],
+    radius_sq: f64,
+    size: [f64; 2],
+) -> Option<[f64; 2]> {
+    let [dx, dy] = from_disk;
+    if dx * dx + dy * dy < radius_sq {
+        return None;
+    }
+    let [rx, ry] = radial;
+    let [px, py] = from_anchor;
+    let cross = rx * py;
+    // Compare the product residuals as well as the rounded products.
+    if cross != ry * px || rx.mul_add(py, -cross) != ry.mul_add(px, -cross) {
+        return None;
+    }
+    let length = rx.hypot(ry);
+    let projection = rx * dx + ry * dy;
+    if length <= 1e-12 || projection == 0.0 {
+        return None;
+    }
+    let sign = projection.signum();
+    Some([
+        size[0] * (length + sign * rx) / (2.0 * length),
+        size[1] * (length + sign * ry) / (2.0 * length),
+    ])
+}
+
+fn local_uv([a, y_up, z]: [f64; 3], orientation: [[f64; 3]; 3]) -> [f64; 2] {
+    let component =
+        |k: usize| orientation[0][k] * a + orientation[1][k] * y_up + orientation[2][k] * z;
+    [
+        (0.5 + 0.5 * component(0)).clamp(0.0, 1.0),
+        (0.5 - 0.5 * component(1)).clamp(0.0, 1.0),
+    ]
+}
+
 fn mat_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let mut out = [[0.0_f64; 3]; 3];
     for row in 0..3 {
@@ -1191,44 +1407,62 @@ fn render_ball_action<E>(
     // The only effect-owned full-grid scratch: one f32 premultiplied mean per
     // cell, allocated with a checked fallible reservation.
     let mut cell_means: Vec<[f32; 4]> = Vec::new();
-    cell_means
-        .try_reserve_exact(cell_count)
-        .map_err(|_| BallActionError::AllocationFailed)?;
-    cell_means.resize(cell_count, [0.0_f32; 4]);
+    if grade.needs_mean() {
+        cell_means
+            .try_reserve_exact(cell_count)
+            .map_err(|_| BallActionError::AllocationFailed)?;
+        cell_means.resize(cell_count, [0.0_f32; 4]);
 
-    for j in 0..rows {
-        let (y0, y1) = cell_range(j, pitch, height);
-        if y0 >= y1 {
-            continue;
-        }
-        for i in 0..columns {
-            let (x0, x1) = cell_range(i, pitch, width);
-            if x0 >= x1 {
+        for j in 0..rows {
+            checkpoint().map_err(BallActionControlledError::Checkpoint)?;
+            let (y0, y1) = cell_range(j, pitch, height);
+            if y0 >= y1 {
                 continue;
             }
-            let mut sum = [0.0_f64; 4];
-            for y in y0..y1 {
-                let row = y * width;
-                for x in x0..x1 {
-                    let Some(sample) = premultiplied_f64(input[row + x]) else {
-                        return Err(BallActionError::NonFiniteInput.into());
-                    };
-                    for channel in 0..4 {
-                        sum[channel] += sample[channel];
+            for i in 0..columns {
+                if i != 0 && i % 128 == 0 {
+                    checkpoint().map_err(BallActionControlledError::Checkpoint)?;
+                }
+                let (x0, x1) = cell_range(i, pitch, width);
+                if x0 >= x1 {
+                    continue;
+                }
+                let mut sum = [0.0_f64; 4];
+                for y in y0..y1 {
+                    let row = y * width;
+                    for x in x0..x1 {
+                        let Some(sample) = premultiplied_f64(input[row + x]) else {
+                            return Err(BallActionError::NonFiniteInput.into());
+                        };
+                        for channel in 0..4 {
+                            sum[channel] += sample[channel];
+                        }
                     }
                 }
+                let count = ((x1 - x0) * (y1 - y0)) as f64;
+                let mut mean = [0.0_f32; 4];
+                for channel in 0..4 {
+                    mean[channel] = (sum[channel] / count) as f32;
+                }
+                cell_means[j * columns + i] = mean;
             }
-            let count = ((x1 - x0) * (y1 - y0)) as f64;
-            let mut mean = [0.0_f32; 4];
-            for channel in 0..4 {
-                mean[channel] = (sum[channel] / count) as f32;
+        }
+    } else {
+        // No mean table is needed, but an invalid channel in an unsampled
+        // cell (even behind zero coverage) still invalidates the input.
+        for chunk in input.chunks(4096) {
+            checkpoint().map_err(BallActionControlledError::Checkpoint)?;
+            if !chunk.iter().flatten().all(|v| v.is_finite()) {
+                return Err(BallActionError::NonFiniteInput.into());
             }
-            cell_means[j * columns + i] = mean;
         }
     }
 
     // The output buffer is the premultiplied f32 accumulator itself.
     output.fill([0.0_f32; 4]);
+    if grade.ball_size == 0.0 {
+        return Ok(true);
+    }
 
     let width_f = width as f64;
     let height_f = height as f64;
@@ -1236,10 +1470,13 @@ fn render_ball_action<E>(
     let radius_sq = radius * radius;
     let relief = grade.shading / 100.0;
     let relief_abs = relief.abs();
-    let light = normalize3([-0.45, 0.65, 0.62]);
-    let half = normalize3([light[0], light[1], light[2] + 1.0]);
-    let axis = normalize3(axis_vector(grade.rotation_axis));
-    let axis_rotation = rotation_matrix(axis, grade.rotation);
+    let (light, half) = BallActionGrade::lighting();
+    let axis_rotation = grade.orientation();
+    let radial_nearest = grade.displace != 0.0
+        && grade.scatter == 0.0
+        && grade.coloring == BallActionColoring::Crisp
+        && grade.twist_angle == 0.0
+        && grade.rotation.rem_euclid(360.0) == 0.0;
 
     for j in 0..rows {
         checkpoint().map_err(BallActionControlledError::Checkpoint)?;
@@ -1252,14 +1489,11 @@ fn render_ball_action<E>(
             if x0 >= x1 {
                 continue;
             }
-            if radius <= 0.0 {
-                continue;
-            }
             let cw = (x1 - x0) as f64;
             let ch = (y1 - y0) as f64;
             let anchor_x = (i as f64 + 0.5) * pitch;
             let anchor_y = (j as f64 + 0.5) * pitch;
-            let mean = cell_means[j * columns + i];
+            let mean = cell_means.get(j * columns + i).copied().unwrap_or_default();
 
             let mut center_x_ball = anchor_x;
             let mut center_y_ball = anchor_y;
@@ -1303,23 +1537,27 @@ fn render_ball_action<E>(
             }
 
             // Twist driver and combined orientation Q = R_axis(rotation) R_z(twist).
-            let q = twist_driver(
-                grade.twist_property,
-                &cell_means,
-                columns,
-                rows,
-                i,
-                j,
-                mean,
-                anchor_x,
-                anchor_y,
-                pitch,
-                width,
-                height,
-            );
-            let beta = grade.twist_angle * q;
-            let twist = rotation_matrix([0.0, 0.0, 1.0], beta);
-            let orientation = mat_mul(axis_rotation, twist);
+            let orientation = if grade.twist_angle == 0.0 || pitch == 1.0 {
+                axis_rotation
+            } else {
+                let q = twist_driver(
+                    grade.twist_property,
+                    &cell_means,
+                    columns,
+                    rows,
+                    i,
+                    j,
+                    mean,
+                    anchor_x,
+                    anchor_y,
+                    pitch,
+                    width,
+                    height,
+                );
+                let beta = grade.twist_angle * q;
+                let twist = rotation_matrix([0.0, 0.0, 1.0], beta);
+                mat_mul(axis_rotation, twist)
+            };
 
             let (x_start, x_end) = clipped_bounds(center_x_ball, radius, width);
             let (y_start, y_end) = clipped_bounds(center_y_ball, radius, height);
@@ -1350,26 +1588,26 @@ fn render_ball_action<E>(
                     let coverage = f64::from(hits) / 16.0;
 
                     // Clamp the center sample into the unit disk.
-                    let mut a = (x_center - center_x_ball) / radius;
-                    let mut b = (y_center - center_y_ball) / radius;
-                    let rho = a.hypot(b);
-                    if rho > 1.0 {
-                        a /= rho;
-                        b /= rho;
-                    }
-                    let y_up = -b;
-                    let z = (1.0 - a * a - b * b).max(0.0).sqrt();
-
-                    // n_local = Q^T * n_world; map the local hemisphere to the
-                    // owned texture rectangle.
-                    let local_x =
-                        orientation[0][0] * a + orientation[1][0] * y_up + orientation[2][0] * z;
-                    let local_y =
-                        orientation[0][1] * a + orientation[1][1] * y_up + orientation[2][1] * z;
-                    let u = (0.5 + 0.5 * local_x).clamp(0.0, 1.0);
-                    let v = (0.5 - 0.5 * local_y).clamp(0.0, 1.0);
-                    let xs = x0 as f64 + u * cw - 0.5;
-                    let ys = y0 as f64 + v * ch - 0.5;
+                    let world =
+                        hemisphere(x_center - center_x_ball, y_center - center_y_ball, radius);
+                    let [a, y_up, z] = world;
+                    let rim = if radial_nearest {
+                        radial_rim_texels(
+                            [anchor_x - width_f * 0.5, anchor_y - height_f * 0.5],
+                            [x_center - anchor_x, y_center - anchor_y],
+                            [x_center - center_x_ball, y_center - center_y_ball],
+                            radius_sq,
+                            [cw, ch],
+                        )
+                    } else {
+                        None
+                    };
+                    let [tx, ty] = rim.unwrap_or_else(|| {
+                        let [u, v] = local_uv(world, orientation);
+                        [u * cw, v * ch]
+                    });
+                    let xs = x0 as f64 + tx - 0.5;
+                    let ys = y0 as f64 + ty - 0.5;
                     let Some(sampled) =
                         sample_texture(input, width, x0, x1, y0, y1, xs, ys, grade.coloring)
                     else {
@@ -1430,7 +1668,10 @@ fn render_ball_action<E>(
     }
 
     // Finalize once, in place: premultiplied accumulator to straight RGBA.
-    for pixel in output.iter_mut() {
+    for (index, pixel) in output.iter_mut().enumerate() {
+        if index % 4096 == 0 {
+            checkpoint().map_err(BallActionControlledError::Checkpoint)?;
+        }
         let accumulated_alpha = f64::from(pixel[3]);
         if accumulated_alpha.is_nan() {
             return Err(BallActionError::NonFiniteOutput.into());
@@ -1490,8 +1731,7 @@ pub fn ball_action_frame_f32(
 
 /// Cancellable in-place adapter for the full-frame CPU dispatcher.
 ///
-/// The input and output are staged so an error or cancellation never publishes
-/// a partial frame; the same full-frame staging contract as SIM-08.
+/// The input stays borrowed until the private accumulator is finalized.
 pub(crate) fn apply_ball_action_f32_controlled<E>(
     pixels: &mut [[f32; 4]],
     width: usize,
@@ -1506,13 +1746,11 @@ pub(crate) fn apply_ball_action_f32_controlled<E>(
     if pixels.len() != total {
         return Err(BallActionError::InvalidPixelBuffer.into());
     }
-    let mut input: Vec<[f32; 4]> = Vec::new();
-    input.try_reserve_exact(total).map_err(|_| BallActionError::AllocationFailed)?;
-    input.extend_from_slice(pixels);
     let mut output: Vec<[f32; 4]> = Vec::new();
     output.try_reserve_exact(total).map_err(|_| BallActionError::AllocationFailed)?;
     output.resize(total, [0.0_f32; 4]);
-    let changed = render_ball_action(&input, &mut output, width, height, grade, checkpoint)?;
+    let changed = render_ball_action(pixels, &mut output, width, height, grade, checkpoint)?;
+    checkpoint().map_err(BallActionControlledError::Checkpoint)?;
     pixels.copy_from_slice(&output);
     Ok(changed)
 }

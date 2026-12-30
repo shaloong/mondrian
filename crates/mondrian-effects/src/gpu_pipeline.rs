@@ -672,6 +672,8 @@ pub enum EffectGpuSpatialPass {
     },
     /// Global selection, connected region, mask shaping and straight-alpha fill.
     PaintBucket { grade: crate::PaintBucketGrade },
+    /// Ordered textured disks projected from a source grid.
+    BallAction { grade: crate::BallActionGrade },
     /// Whole-frame histogram, cumulative distribution and tone mapping.
     Equalize { grade: crate::EqualizeGrade },
     /// Global levels with optional neutral midtones. Nonzero smoothing
@@ -814,6 +816,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { .. } => "cartoon",
             Self::Mosaic { .. } => "mosaic",
             Self::PaintBucket { .. } => "paint_bucket",
+            Self::BallAction { .. } => "ball_action",
             Self::Equalize { .. } => "equalize",
             Self::AutoCorrect { .. } => "auto_correct",
             Self::MotionTile { .. } => "motion_tile",
@@ -984,6 +987,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { grade } => grade.input_halo().0,
             // Every block is anchored to the full input's top-left corner.
             Self::PaintBucket { .. }
+            | Self::BallAction { .. }
             | Self::Equalize { .. }
             | Self::AutoCorrect { .. }
             | Self::Mosaic { .. }
@@ -1145,6 +1149,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { grade } => grade.input_halo().1,
             // Same unbounded reach as the horizontal halo.
             Self::PaintBucket { .. }
+            | Self::BallAction { .. }
             | Self::Equalize { .. }
             | Self::AutoCorrect { .. }
             | Self::Mosaic { .. }
@@ -2118,6 +2123,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }
         EffectRenderOp::PaintBucket { grade } => {
             Some(EffectGpuSpatialPass::PaintBucket { grade: *grade })
+        }
+        EffectRenderOp::BallAction { grade } => {
+            Some(EffectGpuSpatialPass::BallAction { grade: *grade })
         }
         EffectRenderOp::Equalize { grade } => {
             Some(EffectGpuSpatialPass::Equalize { grade: *grade })

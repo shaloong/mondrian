@@ -1806,6 +1806,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+    if let EffectRenderOp::BallAction { grade } = op {
+        return 1 + usize::from(grade.needs_mean());
+    }
     if let EffectRenderOp::ThreeWayColor { grade } = op {
         return usize::from(!grade.is_identity() && grade.required_input_halo_pixels() > 0);
     }
@@ -1939,8 +1942,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // mask planes. Both peaks fit inside one RGBA-f32 frame.
         EffectRenderOp::PaintBucket { .. } => 1,
         EffectRenderOp::PixelPolly { .. } => 0,
-        // Ball Action owns only its heap cell-mean table; no full-frame plane.
-        EffectRenderOp::BallAction { .. } => 0,
+        // The private accumulator and, for source-driven projection,
+        // at most one mean per source pixel (pitch is at least one).
+        EffectRenderOp::BallAction { .. } => 2,
         // The cancellable generator publishes its private output only on success.
         EffectRenderOp::Plasma { .. } => 1,
         EffectRenderOp::JpegDamage { .. } => 0,

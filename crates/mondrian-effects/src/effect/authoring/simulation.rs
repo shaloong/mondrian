@@ -387,7 +387,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             effect_type,
             "coloring",
             group,
-            "着色",
+            "纹理采样",
             "2",
             crate::BALL_ACTION_COLORING_OPTIONS
                 .iter()
@@ -405,7 +405,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             effect_type,
             "shading",
             group,
-            "明暗",
+            "凹凸强度",
             PropertyValue::Double(crate::BALL_ACTION_DEFAULT_SHADING),
             Some(crate::BALL_ACTION_MIN_SHADING),
             Some(crate::BALL_ACTION_MAX_SHADING),
@@ -416,7 +416,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             effect_type,
             "scatter",
             group,
-            "散布",
+            "散布半径",
             PropertyValue::Double(crate::BALL_ACTION_DEFAULT_SCATTER),
             Some(crate::BALL_ACTION_MIN_SCATTER),
             Some(crate::BALL_ACTION_MAX_SCATTER),
@@ -427,7 +427,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             effect_type,
             "scatter_motion",
             group,
-            "散布方向",
+            "散布角度",
             PropertyValue::Double(crate::BALL_ACTION_DEFAULT_SCATTER_MOTION),
             None,
             None,
@@ -438,7 +438,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             effect_type,
             "displace",
             group,
-            "置换",
+            "径向位移",
             PropertyValue::Double(crate::BALL_ACTION_DEFAULT_DISPLACE),
             Some(crate::BALL_ACTION_MIN_DISPLACE),
             Some(crate::BALL_ACTION_MAX_DISPLACE),
@@ -449,7 +449,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             effect_type,
             "displace_property",
             group,
-            "置换属性",
+            "位移依据",
             "4",
             crate::BALL_ACTION_DISPLACE_PROPERTY_OPTIONS
                 .iter()
@@ -481,7 +481,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             effect_type,
             "twist_property",
             group,
-            "扭转属性",
+            "扭转依据",
             "1",
             crate::BALL_ACTION_TWIST_PROPERTY_OPTIONS
                 .iter()
@@ -517,7 +517,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             effect_type,
             "rotation",
             group,
-            "旋转",
+            "旋转角度",
             PropertyValue::Double(crate::BALL_ACTION_DEFAULT_ROTATION),
             None,
             None,
