@@ -2083,10 +2083,16 @@ fn graph_default_vegas_node_is_admitted_cpu_f32_only() {
         Some(crate::EffectExecutionModes::CPU_F32),
         "the compiled node admits only CPU Float32"
     );
+    assert!(matches!(
+        crate::lower_effect_graph_to_gpu_pipeline(&compiled),
+        Err(crate::EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted {node_id,..}) if node_id==node.id
+    ));
     assert!(
         compiled.auxiliary_inputs().is_empty(),
         "an unbound default needs no auxiliary slots"
     );
+    let op = crate::EffectRenderOp::Vegas { grade: grade(), masks: Vec::new().into() };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 2);
     let is_identity = compiled.graph().is_identity();
     assert!(!is_identity);
     match &node.kind {
@@ -2184,6 +2190,19 @@ fn graph_bound_input_layer_adds_an_auxiliary_vegas_stage_and_mask_mode_ignores_a
         "the bound authored reference keeps its source binding"
     );
 
+    assert_eq!(
+        compiled.node_execution_modes(nodes[0].id),
+        Some(crate::EffectExecutionModes::CPU_F32)
+    );
+    assert!(matches!(
+        crate::lower_effect_graph_to_gpu_pipeline(&compiled),
+        Err(crate::EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted{node_id,..}) if node_id==nodes[0].id
+    ));
+
+    if let crate::EffectGraphNodeKind::AuxiliaryEffect { op, .. } = &nodes[0].kind {
+        assert_eq!(crate::render_op_auxiliary_scratch_frames(op), 1);
+    }
+
     // Mask mode never binds the auxiliary: the same bound reference produces a
     // plain unary node and no auxiliary slot.
     mutate(&mut effect, "stroke", PropertyValue::Enum("2".to_owned()));
@@ -2267,13 +2286,24 @@ fn graph_mask_mode_forwards_enabled_shape_geometry_in_author_order() {
     let nodes = vegas_nodes(&compiled);
     assert_eq!(nodes.len(), 1);
     let crate::EffectGraphNodeKind::UnaryEffect {
-        op: crate::EffectRenderOp::Vegas { masks, .. },
+        op: op @ crate::EffectRenderOp::Vegas { masks, .. },
         ..
     } = &nodes[0].kind
     else {
         panic!("mask mode must emit a unary Vegas node");
     };
     assert_eq!(masks.len(), 2, "both enabled masks are forwarded");
+    let modes = crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32);
+    assert_eq!(compiled.node_execution_modes(nodes[0].id), Some(modes));
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(op), 1);
+    let plan = crate::lower_effect_graph_to_gpu_pipeline(&compiled).expect("native path");
+    assert!(matches!(
+        plan.stages(),
+        [crate::EffectGpuStage::Spatial {
+            pass: crate::EffectGpuSpatialPass::VegasPath { masks: actual, .. },
+            node_id,
+        }] if *node_id == nodes[0].id && actual == masks
+    ));
     assert_eq!(
         masks.as_ref(),
         &[rectangle(0.1, 0.2, 0.3, 0.4), rectangle(0.5, 0.5, 0.2, 0.2)][..],

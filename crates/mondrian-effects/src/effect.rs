@@ -1523,7 +1523,7 @@ pub enum EffectRenderOp {
         /// Ordered immutable geometry and brush controls, independent of clip IDs.
         geometry: Arc<crate::MaskPathStrokeGeometry>,
     },
-    /// GEN-16 Vegas: CPU-only phased dashed contour strokes.
+    /// Phased dashed strokes along image contours or native mask paths.
     Vegas {
         /// Validated authored controls (all 26 fields, including mode-inactive ones).
         grade: crate::VegasGrade,

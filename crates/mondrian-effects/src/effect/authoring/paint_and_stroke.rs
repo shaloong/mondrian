@@ -580,7 +580,7 @@ pub(super) static VEGAS: Builtin = Builtin {
         }
         option_property!(
             "stroke",
-            "描边",
+            "轮廓来源",
             crate::VEGAS_DEFAULT_STROKE,
             crate::VEGAS_STROKE_OPTIONS
         );
@@ -653,7 +653,7 @@ pub(super) static VEGAS: Builtin = Builtin {
             effect_type,
             "selected_contour",
             group,
-            "选定等高线",
+            "选定轮廓",
             PropertyValue::Int(i64::from(crate::VEGAS_DEFAULT_SELECTED_CONTOUR)),
             Some(1.0),
             Some(f64::from(crate::VEGAS_MAX_SELECTED_CONTOUR)),
@@ -661,11 +661,11 @@ pub(super) static VEGAS: Builtin = Builtin {
         );
         option_property!(
             "if_shorter_contour",
-            "设置较短的等高线",
+            "短轮廓处理",
             crate::VEGAS_DEFAULT_IF_SHORTER_CONTOUR,
             crate::VEGAS_SHORTER_OPTIONS
         );
-        float_property!("path", "路径", 0.0, None, None, Some(0.01));
+        float_property!("path", "路径相位", 0.0, None, None, Some(0.01));
         define_builtin_property(
             properties,
             effect_type,
@@ -705,7 +705,7 @@ pub(super) static VEGAS: Builtin = Builtin {
             effect_type,
             "random_seed",
             group,
-            "随机植入",
+            "随机种子",
             PropertyValue::Int(i64::from(crate::VEGAS_DEFAULT_RANDOM_SEED)),
             Some(1.0),
             Some(f64::from(crate::VEGAS_MAX_RANDOM_SEED)),

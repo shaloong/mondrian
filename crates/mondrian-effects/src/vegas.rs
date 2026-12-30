@@ -1,8 +1,8 @@
-//! Full-frame CPU Float32 Vegas contour strokes (`builtin.vegas`, GEN-16).
+//! Full-frame Float32 contour strokes (`builtin.vegas`, GEN-16).
 //!
-//! This module implements the reviewed clean-room GEN-16 v1 contract. Only the
-//! CPU Float32 full-frame path exists: there is no GPU shader, no ROI pass and
-//! no temporal state. The effect is stateless and deterministic.
+//! Image analysis uses the scalar path. Native masks additionally support
+//! device rasterization from the exact same ordered dash geometry.
+//! Both modes are stateless and deterministic.
 //!
 //! Image mode (`stroke = "1"`) gathers a scalar field from the primary frame
 //! (unbound `input_layer`) or from the graph-resolved auxiliary frame, applies
@@ -27,6 +27,9 @@ use crate::auxiliary::{sample_auxiliary_f32, AuxiliaryFloatFrame};
 use crate::mask::MaskShape;
 use crate::mask_path_stroke::{ControlledMaskPathStrokeError, MaskPathStrokeError};
 use crate::AuxiliarySampling;
+
+mod path_layout;
+pub use path_layout::VegasPathLayout;
 
 // ---------------------------------------------------------------------------
 // Authored defaults, ranges and units
@@ -1046,14 +1049,9 @@ fn build_high_field<E>(
     field
         .try_reserve_exact(total)
         .map_err(|_| VegasError::AllocationFailed { resource: "scalar field" })?;
-    for pixel in analysis {
-        field.push(scalar_channel(*pixel, grade.channel()));
-    }
-    // Gather stride: checkpoints every 4096 field pixels, plus per row below.
-    for index in 0..total {
-        if index % VEGAS_SCALAR_CHECKPOINT_STRIDE == 0 {
-            checkpoint().map_err(VegasControlledError::Checkpoint)?;
-        }
+    for chunk in analysis.chunks(VEGAS_SCALAR_CHECKPOINT_STRIDE) {
+        checkpoint().map_err(VegasControlledError::Checkpoint)?;
+        field.extend(chunk.iter().map(|pixel| scalar_channel(*pixel, grade.channel())));
     }
 
     let sigma = grade.preblur();
@@ -1501,7 +1499,7 @@ fn trace_image_contours<E>(
             }
         }
     }
-    // Canonical ordering: lexicographic by rotated vertex sequence, (y,x) pairwise.
+    // The stored vertex tuples determine lexicographic order, after rotation.
     loops.sort();
     let mut contours: Vec<Contour> = Vec::new();
     contours
@@ -1545,6 +1543,33 @@ fn map_flatten_error<E>(error: ControlledMaskPathStrokeError<E>) -> VegasControl
     }
 }
 
+fn flatten_mask_path<E>(
+    shape: &MaskShape,
+    extent: DVec2,
+    ordinal: usize,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Contour, VegasControlledError<E>> {
+    use crate::mask_path_stroke::{flatten_shape, Vertex, Work};
+    checkpoint().map_err(VegasControlledError::Checkpoint)?;
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut work = Work::new(checkpoint);
+    let flat = flatten_shape(shape, extent, &mut vertices, &mut work).map_err(map_flatten_error)?;
+    work.check().map_err(map_flatten_error)?;
+    let _ = flat.start;
+    let mut points: Vec<DVec2> = Vec::new();
+    points
+        .try_reserve_exact(vertices.len())
+        .map_err(|_| VegasError::AllocationFailed { resource: "mask contour points" })?;
+    for vertex in &vertices {
+        points.push(vertex.point);
+    }
+    if flat.closed && points.len() >= 2 && points.first() == points.last() {
+        points.pop();
+    }
+    let contour = make_contour(points, flat.closed, ordinal)?;
+    Ok(contour)
+}
+
 /// Flatten enabled mask shapes in author order using the existing Mask Path
 /// Stroke flattener (shape geometry only, no mask rasterization semantics).
 fn flatten_mask_contours<E>(
@@ -1553,32 +1578,13 @@ fn flatten_mask_contours<E>(
     height: usize,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<Contour>, VegasControlledError<E>> {
-    use crate::mask_path_stroke::{flatten_shape, Vertex, Work};
-
     let extent = DVec2::new(width as f64, height as f64);
     let mut contours: Vec<Contour> = Vec::new();
     contours
         .try_reserve_exact(masks.len())
         .map_err(|_| VegasError::AllocationFailed { resource: "contour list" })?;
     for (ordinal, shape) in masks.iter().enumerate() {
-        checkpoint().map_err(VegasControlledError::Checkpoint)?;
-        let mut vertices: Vec<Vertex> = Vec::new();
-        let mut work = Work::new(checkpoint);
-        let flat =
-            flatten_shape(shape, extent, &mut vertices, &mut work).map_err(map_flatten_error)?;
-        work.check().map_err(map_flatten_error)?;
-        let _ = flat.start;
-        let mut points: Vec<DVec2> = Vec::new();
-        points
-            .try_reserve_exact(vertices.len())
-            .map_err(|_| VegasError::AllocationFailed { resource: "mask contour points" })?;
-        for vertex in &vertices {
-            points.push(vertex.point);
-        }
-        if flat.closed && points.len() >= 2 && points.first() == points.last() {
-            points.pop();
-        }
-        let contour = make_contour(points, flat.closed, ordinal)?;
+        let contour = flatten_mask_path(shape, extent, ordinal, checkpoint)?;
         contours.push(contour);
     }
     Ok(contours)
@@ -1625,7 +1631,6 @@ fn candidate_bounds(min: f64, max: f64, extent: usize) -> Option<(usize, usize)>
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn composite_pixel(destination: &mut [f32; 4], ink: [f64; 3], alpha: f64, blend: VegasBlend) {
     let behind = f64::from(destination[3]);
     let premultiplied_behind = behind * (1.0 - alpha);
@@ -1703,15 +1708,17 @@ fn append_piece<E>(
     Ok(())
 }
 
-/// Schedule and rasterize one selected contour into `output`.
-fn paint_contour<E>(
-    output: &mut [[f32; 4]],
-    width: usize,
-    height: usize,
+/// Materialize dash geometry once for either the scalar rasterizer or
+/// the device layout. The visitor only borrows a single polyline at a time.
+fn visit_dashes<E, F>(
     contour: &Contour,
     grade: &VegasGrade,
-    checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), VegasControlledError<E>> {
+    checkpoint: &mut F,
+    mut visit: impl FnMut(&[Tip], &mut F) -> Result<(), VegasControlledError<E>>,
+) -> Result<(), VegasControlledError<E>>
+where
+    F: FnMut() -> Result<(), E>,
+{
     let total_arc = contour.length;
     if total_arc.is_nan() || total_arc <= 0.0 {
         return Ok(());
@@ -1762,13 +1769,9 @@ fn paint_contour<E>(
     let rotation = grade.rotation().rem_euclid(360.0);
     let radians = rotation.to_radians();
     let (sin_theta, cos_theta) = radians.sin_cos();
-    let support = width_f64 * 0.5 + 0.5;
-    let ink = grade.ink_rgb();
-    let blend = grade.blend_mode();
-    let profile = grade;
     let mut cumulative = 0.0_f64;
-    let mut candidate_tick = 0usize;
     let mut vertices_tick = 0usize;
+    let mut tips: Vec<Tip> = Vec::new();
 
     for (index, &slot_weight) in weights.iter().enumerate() {
         checkpoint().map_err(VegasControlledError::Checkpoint)?;
@@ -1794,7 +1797,7 @@ fn paint_contour<E>(
         let interval_start =
             slot_origin + (slot_weight - dash_length) * 0.5 + jitter + phase * total_arc;
 
-        let mut tips: Vec<Tip> = Vec::new();
+        tips.clear();
         let visible_start: f64;
         let visible_length: f64;
         if contour.closed {
@@ -1915,14 +1918,36 @@ fn paint_contour<E>(
                     );
             }
         }
-        let Some((min_x, max_x, min_y, max_y)) = contour_point_count_bounds(&tips, support) else {
+        visit(&tips, checkpoint)?;
+    }
+    // Once per contour after trace/simplify/schedule/raster.
+    checkpoint().map_err(VegasControlledError::Checkpoint)?;
+    Ok(())
+}
+
+/// Schedule and rasterize one selected contour into `output`.
+fn paint_contour<E>(
+    output: &mut [[f32; 4]],
+    width: usize,
+    height: usize,
+    contour: &Contour,
+    grade: &VegasGrade,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), VegasControlledError<E>> {
+    let width_f64 = grade.width();
+    let support = width_f64 * 0.5 + 0.5;
+    let ink = grade.ink_rgb();
+    let blend = grade.blend_mode();
+    let mut candidate_tick = 0usize;
+    visit_dashes(contour, grade, checkpoint, |tips, checkpoint| {
+        let Some((min_x, max_x, min_y, max_y)) = contour_point_count_bounds(tips, support) else {
             return Err(VegasError::NonFiniteInput.into());
         };
         let Some((low_x, high_x)) = candidate_bounds(min_x, max_x, width) else {
-            continue;
+            return Ok(());
         };
         let Some((low_y, high_y)) = candidate_bounds(min_y, max_y, height) else {
-            continue;
+            return Ok(());
         };
         let radius = width_f64 * 0.5;
         let hardness = grade.hardness();
@@ -1963,7 +1988,7 @@ fn paint_contour<E>(
                 if coverage <= 0.0 {
                     continue;
                 }
-                let opacity = profile.profile_opacity(best_t);
+                let opacity = grade.profile_opacity(best_t);
                 let alpha = (coverage * opacity).clamp(0.0, 1.0);
                 if alpha <= 0.0 {
                     continue;
@@ -1971,10 +1996,8 @@ fn paint_contour<E>(
                 composite_pixel(&mut output[pixel_y * width + pixel_x], ink, alpha, blend);
             }
         }
-    }
-    // Once per contour after trace/simplify/schedule/raster.
-    checkpoint().map_err(VegasControlledError::Checkpoint)?;
-    Ok(())
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2075,11 +2098,7 @@ pub(crate) fn execute_vegas_f32_controlled<E>(
     if pixels.len() != total {
         return Err(VegasError::InvalidPixelBuffer.into());
     }
-    let mut input: Vec<[f32; 4]> = Vec::new();
-    input
-        .try_reserve_exact(total)
-        .map_err(|_| VegasError::AllocationFailed { resource: "input staging" })?;
-    input.extend_from_slice(pixels);
+    // Keep the caller's immutable source until the staged result succeeds.
     let mut output: Vec<[f32; 4]> = Vec::new();
     output
         .try_reserve_exact(total)
@@ -2087,7 +2106,7 @@ pub(crate) fn execute_vegas_f32_controlled<E>(
     output.resize(total, [0.0; 4]);
     let changed = apply_vegas_f32_controlled(
         &mut output,
-        &input,
+        pixels,
         width,
         height,
         auxiliary,

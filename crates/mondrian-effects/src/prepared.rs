@@ -2123,22 +2123,24 @@ fn mask_path_stroke_may_use_all_masks(effect: &EffectNode) -> bool {
     })
 }
 
-fn vegas_may_use_masks(effect: &EffectNode) -> bool {
-    if effect.effect_type != crate::EffectType::Vegas {
-        return false;
+/// A dynamic selector needs mask geometry retained, but does not prove
+/// that all evaluations can bypass image analysis.
+fn vegas_stroke_selection(effect: &EffectNode) -> Option<crate::VegasStrokeSource> {
+    let stroke = effect.effect_type.parameter_id("stroke").ok()?;
+    let (_, property) =
+        effect.properties.iter().find(|(_, p)| p.descriptor.parameter_id() == &stroke)?;
+    if property.is_animated() {
+        return None;
     }
-    let stroke = effect
-        .effect_type
-        .parameter_id("stroke")
-        .expect("builtin Vegas stroke parameter");
-    effect.properties.iter().any(|(_, property)| {
-        property.descriptor.parameter_id() == &stroke
-            && (property.is_enabled() && property.is_animated()
-                || matches!(
-                    property.static_value(),
-                    mondrian_core::automation::PropertyValue::Enum(value) if value == "2"
-                ))
-    })
+    match property.static_value() {
+        PropertyValue::Enum(value) => crate::VegasStrokeSource::from_key(value),
+        _ => None,
+    }
+}
+
+fn vegas_may_use_masks(effect: &EffectNode) -> bool {
+    effect.effect_type == crate::EffectType::Vegas
+        && vegas_stroke_selection(effect) != Some(crate::VegasStrokeSource::ImageContours)
 }
 
 fn fill_may_use_masks(effect: &EffectNode) -> bool {
@@ -2190,6 +2192,14 @@ fn specialize_builtin_definition(
 ) -> Arc<EffectDefinition> {
     let contract = definition.execution_contract();
     let specialized = match effect.effect_type {
+        crate::EffectType::Vegas
+            if vegas_stroke_selection(effect) == Some(crate::VegasStrokeSource::MaskPaths) =>
+        {
+            EffectExecutionContract {
+                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+                ..contract
+            }
+        }
         crate::EffectType::Echo => EffectExecutionContract {
             temporal_input: echo_author_time_extent(effect),
             ..contract

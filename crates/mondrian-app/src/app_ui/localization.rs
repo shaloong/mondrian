@@ -3054,7 +3054,7 @@ mod tests {
         let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
 
         let labels: [(&str, &str, &str); 26] = [
-            ("stroke", "描边", "Stroke"),
+            ("stroke", "轮廓来源", "Contour Source"),
             ("input-layer", "输入图层", "Input Layer"),
             ("invert-input", "反转输入", "Invert Input"),
             (
@@ -3067,19 +3067,15 @@ mod tests {
             ("preblur", "预模糊", "Pre-Blur"),
             ("tolerance", "容差", "Tolerance"),
             ("render", "渲染", "Render"),
-            ("selected-contour", "选定等高线", "Selected Contour"),
-            (
-                "if-shorter-contour",
-                "设置较短的等高线",
-                "If Shorter Contour",
-            ),
-            ("path", "路径", "Path"),
+            ("selected-contour", "选定轮廓", "Selected Contour"),
+            ("if-shorter-contour", "短轮廓处理", "Short Contours"),
+            ("path", "路径相位", "Path Phase"),
             ("segments", "片段", "Segments"),
             ("length", "长度", "Length"),
             ("segment-distribution", "片段分布", "Segment Distribution"),
             ("rotation", "旋转", "Rotation"),
             ("random-phase", "随机相位", "Random Phase"),
-            ("random-seed", "随机植入", "Random Seed"),
+            ("random-seed", "随机种子", "Random Seed"),
             ("blend-mode", "混合模式", "Blend Mode"),
             ("color", "颜色", "Color"),
             ("width", "宽度", "Width"),

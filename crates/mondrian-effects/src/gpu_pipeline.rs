@@ -571,6 +571,13 @@ pub enum EffectGpuSpatialPass {
         /// Proven sampling of the actual input grid.
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Rasterize the authored dashed paths in order on the actual input grid.
+    VegasPath {
+        /// Validated dash and ink settings.
+        grade: Arc<crate::VegasGrade>,
+        /// Enabled native paths in author order, prior to flattening.
+        masks: Arc<[crate::MaskShape]>,
+    },
     /// Draw the sampled native Clip mask paths with a pixel-local analytic brush.
     MaskPathStroke {
         /// Immutable, ordered author-time paths and paint controls.
@@ -858,6 +865,7 @@ impl EffectGpuSpatialPass {
             Self::PixelPolly { .. } => "pixel_polly",
             Self::ParticleSystem { .. } => "particle_system",
             Self::MaskPathStroke { .. } => "mask_path_stroke",
+            Self::VegasPath { .. } => "vegas_path",
             Self::Smear { .. } => "smear",
             Self::Reshape { .. } => "reshape",
             Self::DetailPreservingUpscale { .. } => "detail_preserving_upscale",
@@ -1055,7 +1063,7 @@ impl EffectGpuSpatialPass {
             // the sample tap of the estimate.
             Self::InnerOuterKey { grade } => grade.halo(),
             Self::PixelPolly { .. } => u32::MAX,
-            Self::MaskPathStroke { .. } | Self::ParticleSystem { .. } => 0,
+            Self::MaskPathStroke { .. } | Self::ParticleSystem { .. } | Self::VegasPath { .. } => 0,
             Self::GrowBounds { grade } => grade.output_outset()[0],
             Self::Smear { .. } | Self::Reshape { .. } | Self::DetailPreservingUpscale { .. } => {
                 u32::MAX
@@ -1208,7 +1216,7 @@ impl EffectGpuSpatialPass {
             Self::OcioColorSpaceTransform { .. } => 0,
             Self::InnerOuterKey { grade } => grade.halo(),
             Self::PixelPolly { .. } => u32::MAX,
-            Self::MaskPathStroke { .. } | Self::ParticleSystem { .. } => 0,
+            Self::MaskPathStroke { .. } | Self::ParticleSystem { .. } | Self::VegasPath { .. } => 0,
             Self::GrowBounds { grade } => grade.output_outset()[1],
             Self::Smear { .. } | Self::Reshape { .. } | Self::DetailPreservingUpscale { .. } => {
                 u32::MAX
@@ -1637,19 +1645,30 @@ fn inline_key_matte(
         _ => return Err(unsupported()),
     };
     for &node_id in &nodes[..=mask_index] {
-        let admitted = compiled.node_execution_modes(node_id).unwrap_or(EffectExecutionModes::NONE);
-        if !admitted.contains(
-            EffectProcessingBackend::Gpu,
-            EffectWorkingPrecision::Float32,
-        ) {
-            return Err(EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { node_id, admitted });
-        }
+        require_gpu_f32(compiled, node_id)?;
     }
     Ok(InlineKeyMatte {
         output: nodes[mask_index],
         consumed: mask_index + 1,
         pass: EffectGpuSpatialPass::KeyMatte { producer, feather, invert },
     })
+}
+
+// A kernel can exist even when the compiled owner or its processing domain
+// only admits scalar execution. Honor that specialization for every stage.
+fn require_gpu_f32(
+    compiled: &CompiledEffectGraph,
+    node_id: EffectGraphNodeId,
+) -> Result<(), EffectGpuPlanBlocker> {
+    let admitted = compiled.node_execution_modes(node_id).unwrap_or(EffectExecutionModes::NONE);
+    if admitted.contains(
+        EffectProcessingBackend::Gpu,
+        EffectWorkingPrecision::Float32,
+    ) {
+        Ok(())
+    } else {
+        Err(EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { node_id, admitted })
+    }
 }
 
 /// Lower one compiled graph into ordered GPU stages.
@@ -1700,12 +1719,15 @@ pub fn lower_effect_graph_to_gpu_pipeline(
             return Err(EffectGpuPlanBlocker::DisconnectedChain { node_id });
         };
         let (input, op, domain, spatial_pass) = match &node.kind {
-            EffectGraphNodeKind::UnaryEffect { input, op } => (
-                *input,
-                Some(op),
-                EffectColorDomain::SceneLinearRgb,
-                spatial_pass_for(op),
-            ),
+            EffectGraphNodeKind::UnaryEffect { input, op } => {
+                require_gpu_f32(compiled, node_id)?;
+                (
+                    *input,
+                    Some(op),
+                    EffectColorDomain::SceneLinearRgb,
+                    spatial_pass_for(op),
+                )
+            }
             EffectGraphNodeKind::DomainEffect { input, op, domain_contract } => {
                 if let Some(producer) = crate::GpuMatteSelection::for_graph_op(op, *domain_contract)
                 {
@@ -1719,21 +1741,7 @@ pub fn lower_effect_graph_to_gpu_pipeline(
                         Some(branch.pass),
                     )
                 } else if domain_contract.input == domain_contract.output {
-                    // A raw kernel lookup cannot see the explicit processing
-                    // domain. Check the node specialization before installing a
-                    // spatial stage just as we do for point stages below.
-                    let admitted = compiled
-                        .node_execution_modes(node_id)
-                        .unwrap_or(EffectExecutionModes::NONE);
-                    if !admitted.contains(
-                        EffectProcessingBackend::Gpu,
-                        EffectWorkingPrecision::Float32,
-                    ) {
-                        return Err(EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted {
-                            node_id,
-                            admitted,
-                        });
-                    }
+                    require_gpu_f32(compiled, node_id)?;
                     (
                         *input,
                         Some(op),
@@ -1771,17 +1779,7 @@ pub fn lower_effect_graph_to_gpu_pipeline(
                         kind: "graph_local_auxiliary",
                     });
                 };
-                let admitted =
-                    compiled.node_execution_modes(node_id).unwrap_or(EffectExecutionModes::NONE);
-                if !admitted.contains(
-                    EffectProcessingBackend::Gpu,
-                    EffectWorkingPrecision::Float32,
-                ) {
-                    return Err(EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted {
-                        node_id,
-                        admitted,
-                    });
-                }
+                require_gpu_f32(compiled, node_id)?;
                 let pass = lower_auxiliary_spatial_pass(op, *role, *sampling, Some(*slot), false)
                     .ok_or(EffectGpuPlanBlocker::UnsupportedTopology {
                     node_id,
@@ -1795,17 +1793,7 @@ pub fn lower_effect_graph_to_gpu_pipeline(
                 )
             }
             EffectGraphNodeKind::VideoCollage { input, sources, grade } => {
-                let admitted =
-                    compiled.node_execution_modes(node_id).unwrap_or(EffectExecutionModes::NONE);
-                if !admitted.contains(
-                    EffectProcessingBackend::Gpu,
-                    EffectWorkingPrecision::Float32,
-                ) {
-                    return Err(EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted {
-                        node_id,
-                        admitted,
-                    });
-                }
+                require_gpu_f32(compiled, node_id)?;
                 let slots = sources
                     .iter()
                     .map(|source| {
@@ -1850,17 +1838,6 @@ pub fn lower_effect_graph_to_gpu_pipeline(
                 stages.push(EffectGpuStage::Spatial { pass, node_id });
             }
             None => {
-                let admitted =
-                    compiled.node_execution_modes(node_id).unwrap_or(EffectExecutionModes::NONE);
-                if !admitted.contains(
-                    EffectProcessingBackend::Gpu,
-                    EffectWorkingPrecision::Float32,
-                ) {
-                    return Err(EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted {
-                        node_id,
-                        admitted,
-                    });
-                }
                 let op = op.ok_or(EffectGpuPlanBlocker::UnsupportedTopology {
                     node_id,
                     kind: "missing_operation",
@@ -2089,6 +2066,11 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
                 blend: *blend,
                 sampling: None,
             })
+        }
+        EffectRenderOp::Vegas { grade, masks }
+            if grade.stroke() == crate::VegasStrokeSource::MaskPaths =>
+        {
+            Some(EffectGpuSpatialPass::VegasPath { grade: Arc::new(*grade), masks: masks.clone() })
         }
         EffectRenderOp::MaskPathStroke { geometry } => Some(EffectGpuSpatialPass::MaskPathStroke {
             geometry: Arc::clone(geometry),

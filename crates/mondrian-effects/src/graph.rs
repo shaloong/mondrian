@@ -3870,8 +3870,13 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        EffectRenderOp::Vegas { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+        EffectRenderOp::Vegas { grade, .. } => EffectImplementationRequirements {
+            execution_modes: match grade.stroke() {
+                crate::VegasStrokeSource::MaskPaths => {
+                    EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+                }
+                crate::VegasStrokeSource::ImageContours => EffectExecutionModes::CPU_F32,
+            },
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
@@ -4592,9 +4597,10 @@ fn domain_render_op_requirements(
                 | EffectRenderOp::AutoCorrectTemporal { .. }
                 | EffectRenderOp::ShadowHighlight { .. }
                 | EffectRenderOp::ShadowHighlightTemporal { .. }
+                | EffectRenderOp::Vegas { .. }
         )
     {
-        // The histogram vote and transfer both operate on working RGB.
+        // Histogram statistics and dashed ink both operate on working RGB.
         requirements.execution_modes = EffectExecutionModes::CPU_F32;
     }
     if crate::box_blur::MatteFeatherKernel::for_graph_op(op, domain).is_some()

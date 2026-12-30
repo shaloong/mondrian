@@ -2164,7 +2164,6 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::AcesTransform { .. }
         | EffectRenderOp::LightSweep { .. }
         | EffectRenderOp::MaskPathStroke { .. }
-        | EffectRenderOp::Vegas { .. }
         | EffectRenderOp::ParticleSystem { .. }
         | EffectRenderOp::Shape { .. }
         | EffectRenderOp::SolidComposite { .. }
@@ -2172,6 +2171,13 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::Strobe { .. }
         | EffectRenderOp::Lut3D { .. }
         | EffectRenderOp::ColorProfileConverter { .. } => 0,
+        // The staged result survives until the last cancellation checkpoint.
+        // Image analysis additionally holds a pair of scalar f64 planes.
+        // A bound input has its own sampled auxiliary frame.
+        EffectRenderOp::Vegas { grade, .. } => match grade.stroke() {
+            crate::VegasStrokeSource::MaskPaths => 1,
+            crate::VegasStrokeSource::ImageContours => 2,
+        },
         // The two blur passes each keep one full-frame plane.
         EffectRenderOp::Abstraction { .. } => 2,
         // The shade pre-blur and the ink edge pass each keep one plane.
