@@ -986,6 +986,9 @@ pub(crate) fn lower_point_op(
         EffectRenderOp::WhiteBalance { grade } => {
             Ok(EffectGpuPointOp::WhiteBalance { grade: *grade })
         }
+        EffectRenderOp::WhiteBalanceWorkbook { grade } => {
+            Ok(EffectGpuPointOp::WhiteBalance { grade: grade.correction() })
+        }
         EffectRenderOp::Primaries { grade } => Ok(EffectGpuPointOp::Primaries { grade: *grade }),
         EffectRenderOp::HdrGrading { grade } => {
             Ok(EffectGpuPointOp::HdrGrading { grade: Arc::clone(grade) })

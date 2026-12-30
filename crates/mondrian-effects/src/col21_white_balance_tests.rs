@@ -175,7 +175,7 @@ fn workbook_schema_has_four_controls_defaults_ranges_and_units() {
 }
 
 #[test]
-fn default_workbook_is_identity_and_workbook_grade_is_cpu_only_with_shape_190() {
+fn default_workbook_is_identity_and_workbook_grade_uses_the_fused_matrix_with_shape_190() {
     let effect = workbook(&[]);
     assert!(
         grades(&build(&effect).unwrap()).is_empty(),
@@ -205,7 +205,12 @@ fn default_workbook_is_identity_and_workbook_grade_is_cpu_only_with_shape_190() 
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32
         )
-        .is_err());
+        .is_ok());
+    let plan = crate::lower_effect_graph_to_gpu_plan(&compiled).unwrap();
+    let [crate::EffectGpuPointOp::WhiteBalance { grade }] = plan.operations() else {
+        panic!("expected exactly one white balance transform");
+    };
+    assert_eq!(grade.matrix(), gs[0].matrix());
     let input = [[0.25, 0.5, 0.75, 1.0], [0.1, 0.2, 0.3, 0.5]];
     let out = run(&effect, &input, tt(0));
     for (o, i) in out.iter().zip(input) {
@@ -217,6 +222,33 @@ fn default_workbook_is_identity_and_workbook_grade_is_cpu_only_with_shape_190() 
             );
         }
         assert_eq!(o[3].to_bits(), i[3].to_bits());
+    }
+}
+
+#[test]
+fn white_balance_fingerprint_includes_the_working_rgb_transform() {
+    let compile = |space| {
+        let grade = WhiteBalanceWorkbookGrade::new(3500., 50., 70., [0.8, 1., 0.7], space).unwrap();
+        let mut builder = crate::EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::WhiteBalanceWorkbook { grade });
+        let graph = crate::compile_reference_render_graph(builder.finish()).unwrap();
+        (
+            grade.matrix(),
+            grade.semantic_fingerprint(),
+            graph.semantic_fingerprint(),
+        )
+    };
+    let reference = compile(WorkingColorSpace::LinearRec709);
+    assert_eq!(reference, compile(WorkingColorSpace::LinearRec709));
+    for space in [
+        WorkingColorSpace::LinearRec2020,
+        WorkingColorSpace::LinearP3D65,
+        WorkingColorSpace::AcesCg,
+    ] {
+        let other = compile(space);
+        assert_ne!(reference.0, other.0);
+        assert_ne!(reference.1, other.1);
+        assert_ne!(reference.2, other.2);
     }
 }
 

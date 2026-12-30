@@ -1620,6 +1620,7 @@ parameter-mondrian-effect-builtin-vignette-pin-highlights-label = 固定高光
 parameter-mondrian-effect-builtin-white-balance-temperature-label = 色温
 parameter-mondrian-effect-builtin-white-balance-tint-label = 色调
 parameter-mondrian-effect-builtin-white-balance-strength-label = 强度
+# 吸管取样指定应校正为中性色的参考色，保留吸管操作名称。
 parameter-mondrian-effect-builtin-white-balance-sample-color-label = 吸管取样
 parameter-mondrian-effect-qualifier-mode-three-dimensional = 三维颜色
 parameter-group-asc-cdl = ASC CDL

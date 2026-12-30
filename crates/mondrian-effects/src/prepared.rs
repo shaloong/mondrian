@@ -2474,7 +2474,6 @@ fn evaluate_instance_into_builder(
                     | crate::EffectType::Qualifier
                     | crate::EffectType::LumaKey
                     | crate::EffectType::ChromaKey
-                    | crate::EffectType::WhiteBalance
                     | crate::EffectType::GamutCompression
                     | crate::EffectType::Grain
                     | crate::EffectType::HighlightRecovery

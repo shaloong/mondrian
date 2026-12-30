@@ -1689,6 +1689,7 @@ parameter-mondrian-effect-builtin-vignette-pin-highlights-label = Pin Highlights
 parameter-mondrian-effect-builtin-white-balance-temperature-label = Temperature
 parameter-mondrian-effect-builtin-white-balance-tint-label = Tint
 parameter-mondrian-effect-builtin-white-balance-strength-label = Strength
+# The eyedropper identifies a reference color to neutralize. Keep the tool name in the label.
 parameter-mondrian-effect-builtin-white-balance-sample-color-label = Eyedropper Sample
 parameter-mondrian-effect-qualifier-mode-three-dimensional = 3D color
 parameter-group-asc-cdl = ASC CDL

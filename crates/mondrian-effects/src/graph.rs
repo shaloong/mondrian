@@ -3587,15 +3587,10 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
     match op {
         // These point grades reject normalized U8 in adjustment.rs.
         EffectRenderOp::ExposureGrade { .. }
+        | EffectRenderOp::WhiteBalanceWorkbook { .. }
         | EffectRenderOp::ColorCompressor { .. }
         | EffectRenderOp::GamutMapping { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-            ..cpu_float
-        },
-        // COL-21 workbook White Balance is CPU Float32 only; legacy normalized
-        // WhiteBalance keeps its existing CPU+GPU admission.
-        EffectRenderOp::WhiteBalanceWorkbook { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_float
         },
         EffectRenderOp::ColorAdjust { .. }

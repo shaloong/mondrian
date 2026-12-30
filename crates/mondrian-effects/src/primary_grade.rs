@@ -134,7 +134,7 @@ impl WhiteBalanceGrade {
     }
 }
 
-/// Clean-room six-part workbook White Balance prepared state (COL-21).
+/// Four-control white balance (COL-21).
 ///
 /// `sample_color` is a scene-linear working-RGB reference; a non-neutral
 /// sample is first adapted back to the working native white. Temperature is an
@@ -145,7 +145,7 @@ impl WhiteBalanceGrade {
 /// identity; this is a disclosed Mondrian product contract, not host-exact.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WhiteBalanceWorkbookGrade {
-    matrix: [[f32; 3]; 3],
+    correction: WhiteBalanceGrade,
     temperature: f32,
     tint: f32,
     strength: f32,
@@ -177,7 +177,7 @@ impl WhiteBalanceWorkbookGrade {
             return Err(invalid("sample_color"));
         }
         let normalized = WhiteBalanceWorkbookGrade {
-            matrix: Self::identity().matrix,
+            correction: WhiteBalanceGrade::identity(),
             temperature: canonical_zero(temperature),
             tint: canonical_zero(tint),
             strength: canonical_zero(strength),
@@ -205,7 +205,7 @@ impl WhiteBalanceWorkbookGrade {
         }
         let sample_xy = [sample_xyz[0] / sample_total, sample_xyz[1] / sample_total];
         let sample_matrix = if sample_rgb[0] == sample_rgb[1] && sample_rgb[1] == sample_rgb[2] {
-            Self::identity().matrix.map(|row| row.map(f64::from))
+            WhiteBalanceGrade::identity().matrix.map(|row| row.map(f64::from))
         } else {
             adaptation_matrix(colorimetry, sample_xy, colorimetry.white_xy)?
         };
@@ -232,7 +232,7 @@ impl WhiteBalanceWorkbookGrade {
         .ok_or(PrimaryGradeError::SingularWhiteBalance)?;
         let temperature_matrix =
             if (temperature - 6500.0).abs() <= IDENTITY_EPSILON && tint.abs() <= IDENTITY_EPSILON {
-                Self::identity().matrix.map(|row| row.map(f64::from))
+                WhiteBalanceGrade::identity().matrix.map(|row| row.map(f64::from))
             } else {
                 adaptation_matrix(colorimetry, source_xy, colorimetry.white_xy)?
             };
@@ -247,13 +247,16 @@ impl WhiteBalanceWorkbookGrade {
         if matrix.iter().flatten().any(|value| !value.is_finite()) {
             return Err(PrimaryGradeError::SingularWhiteBalance);
         }
-        Ok(WhiteBalanceWorkbookGrade { matrix, ..normalized })
+        Ok(WhiteBalanceWorkbookGrade {
+            correction: WhiteBalanceGrade { matrix },
+            ..normalized
+        })
     }
 
     /// Construct a grade whose correction matrix is the identity.
     pub const fn identity() -> Self {
         Self {
-            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            correction: WhiteBalanceGrade::identity(),
             temperature: 6500.0,
             tint: 0.0,
             strength: 100.0,
@@ -261,19 +264,24 @@ impl WhiteBalanceWorkbookGrade {
         }
     }
 
+    /// Both dialects execute the same compiled working-RGB transform.
+    pub(crate) const fn correction(self) -> WhiteBalanceGrade {
+        self.correction
+    }
+
     /// Linear RGB correction matrix in working-space coordinates.
     pub const fn matrix(self) -> [[f32; 3]; 3] {
-        self.matrix
+        self.correction.matrix()
     }
 
     /// Transform one working-space RGB sample without applying a display curve.
     pub fn apply(self, rgb: [f32; 3]) -> [f32; 3] {
-        mul3_vec_f32(self.matrix, rgb)
+        self.correction.apply(rgb)
     }
 
     /// Whether the prepared correction can be bypassed.
     pub fn is_identity(self) -> bool {
-        matrix_near(self.matrix, Self::identity().matrix, IDENTITY_EPSILON)
+        self.correction.is_identity()
     }
 
     /// Authored temperature adjustment used to prepare the matrix.
@@ -298,7 +306,7 @@ impl WhiteBalanceWorkbookGrade {
         const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
         const PRIME: u64 = 0x0000_0100_0000_01b3;
         let mut hash = OFFSET;
-        for byte in b"mondrian.white-balance-workbook.v1\0" {
+        for byte in b"mondrian.white-balance-workbook.v2\0" {
             hash = (hash ^ u64::from(*byte)).wrapping_mul(PRIME);
         }
         for value in [
@@ -308,7 +316,10 @@ impl WhiteBalanceWorkbookGrade {
             self.sample[0],
             self.sample[1],
             self.sample[2],
-        ] {
+        ]
+        .into_iter()
+        .chain(self.matrix().into_iter().flatten())
+        {
             for byte in value.to_bits().to_le_bytes() {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
             }
