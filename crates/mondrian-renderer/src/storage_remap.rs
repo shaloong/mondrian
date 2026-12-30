@@ -60,6 +60,25 @@ pub(crate) const SPLIT_SHADER: &str = concat!(
 );
 
 impl StorageRemap {
+    pub(crate) fn pixel_polly() -> Self {
+        Self {
+            label: "mondrian.pixel-polly",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("float_pair.wgsl"),
+                "\n",
+                include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
+                "\n",
+                include_str!("pixel_polly.wgsl")
+            ),
+            payload: Payload::Variable { minimum: 44 * 4 },
+            format_error: "pixel_polly_texture_format",
+            budget_error: "pixel_polly_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn film_grain() -> Self {
         Self {
             label: "mondrian.film-grain",

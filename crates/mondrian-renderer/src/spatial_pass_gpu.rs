@@ -108,6 +108,7 @@ pub(crate) struct EffectSpatialGpu {
     paint: std::sync::OnceLock<crate::paint_gpu::PaintGpu>,
     dead_pixel_fixer: std::sync::OnceLock<crate::dead_pixel_fixer_gpu::DeadPixelFixerGpu>,
     liquify: crate::storage_remap::StorageRemap,
+    pixel_polly: crate::storage_remap::StorageRemap,
     motion_tile: crate::storage_remap::StorageRemap,
     kaleidoscope: crate::storage_remap::StorageRemap,
     scatter: crate::storage_remap::StorageRemap,
@@ -169,6 +170,7 @@ impl EffectSpatialGpu {
             paint: std::sync::OnceLock::new(),
             dead_pixel_fixer: std::sync::OnceLock::new(),
             liquify: crate::storage_remap::StorageRemap::liquify(),
+            pixel_polly: crate::storage_remap::StorageRemap::pixel_polly(),
             motion_tile: crate::storage_remap::StorageRemap::motion_tile(),
             kaleidoscope: crate::storage_remap::StorageRemap::kaleidoscope(),
             scatter: crate::storage_remap::StorageRemap::scatter(),
@@ -2019,6 +2021,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::CropZoom { .. } => Ok(0),
             EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
+            EffectGpuSpatialPass::PixelPolly { .. } => Ok(0),
             EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
             EffectGpuSpatialPass::Liquify { .. } | EffectGpuSpatialPass::MotionTile { .. }
             | EffectGpuSpatialPass::Kaleidoscope { .. } | EffectGpuSpatialPass::Bevel { .. }
@@ -2454,6 +2457,22 @@ impl EffectSpatialGpu {
                 )?;
                 let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 self.record_dead_pixel_fixer(device, encoder, source, output, &packet)?;
+                return Ok(output.clone());
+            }
+            EffectGpuSpatialPass::PixelPolly { grade } => {
+                let limits = device.limits();
+                let extent =
+                    mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
+                let packet = mondrian_effects::pixel_polly::PixelPollyPacket::prepare(
+                    grade,
+                    extent,
+                    limits.max_storage_buffer_binding_size.min(limits.max_buffer_size),
+                )
+                .ok_or(EffectSpatialGpuError::UnsupportedPass(
+                    "pixel_polly_device_budget",
+                ))?;
+                let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                self.record_pixel_polly(device, encoder, source, output, &packet)?;
                 return Ok(output.clone());
             }
             EffectGpuSpatialPass::Liquify { grade, sampling } => {
@@ -3535,6 +3554,17 @@ impl EffectSpatialGpu {
             .get_or_init(|| crate::dead_pixel_fixer_gpu::DeadPixelFixerGpu::new(device))
             .record(device, encoder, source, output, packet)
     }
+    pub(crate) fn record_pixel_polly(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        source: &wgpu::Texture,
+        output: &wgpu::Texture,
+        packet: &mondrian_effects::pixel_polly::PixelPollyPacket,
+    ) -> Result<(), EffectSpatialGpuError> {
+        self.pixel_polly.record(device, encoder, source, output, packet.words())
+    }
+
     pub(crate) fn record_liquify(
         &self,
         device: &wgpu::Device,
@@ -5649,6 +5679,7 @@ mod tests {
     mod luma_key;
     mod mirror;
     mod paint_bucket;
+    mod pixel_polly;
     mod plasma;
     mod polar_coordinates;
     mod qualifier_keyer_device;

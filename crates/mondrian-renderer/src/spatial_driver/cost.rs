@@ -414,6 +414,12 @@ fn estimate_ns(
                     let uploaded = crate::mask_path_stroke_gpu::payload_bytes(layout) as f64;
                     gpu += uploaded / GPU_EFFECTIVE_BANDWIDTH_BYTES_PER_NS;
                 }
+                if let Some(packet) = plan.pixel_polly_packets.get(&stage_index) {
+                    let (candidates, samples) = packet.coverage_work();
+                    gpu += packet.upload_bytes() as f64 / GPU_EFFECTIVE_BANDWIDTH_BYTES_PER_NS;
+                    gpu += candidates as f64 * 0.6 + samples as f64 * 3.;
+                    cpu += samples as f64 * 24.;
+                }
                 if let Some(layout) = plan.particle_systems.get(&stage_index) {
                     if layout.is_empty() {
                         continue;
@@ -836,6 +842,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "paint" => 35.0,
         "dead_pixel_fixer" => 20.0,
         "liquify" => 14.0,
+        "pixel_polly" => 1.0,
         "ocio_color_space_transform" => 4.0,
         "advanced_lightning" => 18.0,
         "film_damage" => 24.0,
@@ -1073,6 +1080,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "paint" => 180.0,
         "dead_pixel_fixer" => 115.0,
         "liquify" => 75.0,
+        "pixel_polly" => 2.0,
         "advanced_lightning" => 130.0,
         "film_damage" => 145.0,
         "light_rays" => match pass {
@@ -1311,6 +1319,7 @@ mod tests {
             paint_packets: Default::default(),
             dead_pixel_packets: Default::default(),
             liquify_packets: Default::default(),
+            pixel_polly_packets: Default::default(),
             spatial_passes,
             point_stages,
             scratch_textures: usize::try_from(largest).unwrap_or(usize::MAX).saturating_add(1),

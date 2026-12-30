@@ -2229,6 +2229,19 @@ impl GpuFrameCompositor {
                                 pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
+                    } else if let Some(packet) = chain.pixel_polly_packets.get(&stage_index) {
+                        self.spatial
+                            .record_pixel_polly(
+                                device,
+                                encoder,
+                                &current_texture,
+                                &output.resource().texture,
+                                packet,
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
                     } else if let Some(packet) = liquify_packet {
                         self.spatial
                             .record_liquify(
@@ -5810,6 +5823,14 @@ fn prepare_spatial_chains(
                     pass: spatial_chain_blocker_pass(&blocker),
                     detail: blocker.to_string(),
                 })?;
+        for packet in chain.pixel_polly_packets.values() {
+            if !crate::storage_remap::StorageRemap::fits(packet.upload_bytes(), limits) {
+                return Err(GpuCompositeError::SpatialChainFailed {
+                    pass: "pixel_polly",
+                    detail: "Device cannot bind the complete pixel explosion geometry".into(),
+                });
+            }
+        }
         for layout in chain.particle_systems.values() {
             layout
                 .check_limits(limits)
@@ -6368,6 +6389,7 @@ mod tests {
     mod motion_tile;
     mod offset;
     mod paint_bucket;
+    mod pixel_polly;
     mod plasma;
     mod point_color;
     mod point_parity;

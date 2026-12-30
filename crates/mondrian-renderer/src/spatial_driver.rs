@@ -121,6 +121,8 @@ pub struct GpuSpatialChainPlan {
         HashMap<usize, std::sync::Arc<mondrian_effects::dead_pixel_fixer::DeadPixelGpuPacket>>,
     pub(crate) liquify_packets:
         HashMap<usize, std::sync::Arc<mondrian_effects::liquify::LiquifyPacket>>,
+    pub(crate) pixel_polly_packets:
+        HashMap<usize, std::sync::Arc<mondrian_effects::pixel_polly::PixelPollyPacket>>,
     /// Final raster dimensions and pixel origin relative to the input layer.
     pub output_bounds: EffectRasterBounds,
 }
@@ -239,6 +241,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     let mut paint_packets = HashMap::new();
     let mut dead_pixel_packets = HashMap::new();
     let mut liquify_packets = HashMap::new();
+    let mut pixel_polly_packets = HashMap::new();
     let mut spatial_passes = 0_u32;
     let mut point_stages = 0_u32;
     let mut largest_pass_count = 0_u32;
@@ -814,6 +817,39 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
                     dead_pixel_packets.insert(stages.len(), std::sync::Arc::new(packet));
                     0
+                } else if let EffectGpuSpatialPass::PixelPolly { grade } = pass {
+                    let raster_bytes = u64::from(output.width())
+                        .saturating_mul(u64::from(output.height()))
+                        .saturating_mul(2 * GPU_SPATIAL_BYTES_PER_PIXEL);
+                    direct_working_bytes = direct_working_bytes.saturating_add(raster_bytes);
+                    if direct_working_bytes > GPU_SPATIAL_SCRATCH_BUDGET_BYTES {
+                        return Err(GpuSpatialChainBlocker::ScratchBudgetExceeded {
+                            required_bytes: direct_working_bytes,
+                            budget_bytes: GPU_SPATIAL_SCRATCH_BUDGET_BYTES,
+                        });
+                    }
+                    let limits = wgpu::Limits::default();
+                    let limit = limits
+                        .max_storage_buffer_binding_size
+                        .min(limits.max_buffer_size)
+                        .min(GPU_SPATIAL_SCRATCH_BUDGET_BYTES - direct_working_bytes);
+                    let packet = mondrian_effects::pixel_polly::PixelPollyPacket::prepare(
+                        grade,
+                        input_extent,
+                        limit,
+                    )
+                    .ok_or_else(|| {
+                        GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "Pixel Polly geometry exceeds its storage or tile work budget"
+                                .into(),
+                        }
+                    })?;
+                    let payload = packet.upload_bytes();
+                    direct_working_bytes = direct_working_bytes.saturating_add(payload);
+                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
+                    pixel_polly_packets.insert(stages.len(), std::sync::Arc::new(packet));
+                    0
                 } else if let EffectGpuSpatialPass::Liquify { grade, sampling } = pass {
                     let sampling =
                         sampling.ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {
@@ -1129,6 +1165,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
         paint_packets,
         dead_pixel_packets,
         liquify_packets,
+        pixel_polly_packets,
         output_bounds,
     })
 }
