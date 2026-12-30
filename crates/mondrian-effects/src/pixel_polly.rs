@@ -1,9 +1,7 @@
-//! Full-frame CPU Float32 Pixel Polly (`builtin.pixel_polly`, SIM-08).
+//! Full-frame pixel explosion (`builtin.pixel_polly`, SIM-08).
 //!
-//! This module implements the locked SIM-08 clean-room contract. It is not a
-//! claim of Adobe parity: the workbook supplies the nine stored control values
-//! and numeric ranges, while the five shape menus, units, trajectory and
-//! compositing rules below are this project's documented choices.
+//! The CPU rasterizer and device geometry builder share the exact same
+//! kinematics, shape boundaries and source clipping.
 //!
 //! The simulation is stateless. Every frame is evaluated independently from
 //! the effect-owner time, the current authored controls and a fixed nominal
@@ -20,11 +18,7 @@
 //!   the seconds/pixel wording because the schema has no `Seconds` unit.
 //! * Direction/Speed Randomness are stored as [0, 1] proportions and use
 //!   `Normalized`. They are not divided by 100 during evaluation.
-//! * Object codes 1..=5 (Rectangle, Square, Triangle, Diamond, Circle) are
-//!   this project's clean-room shape catalogue, not a recovered host menu.
-//!
-//! Only the CPU Float32 full-frame path exists in v1. There is no GPU point
-//! kernel and no per-frame cache.
+//! * Object codes 1..=5 select rectangle, square, triangle, diamond and circle.
 
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
@@ -602,11 +596,11 @@ struct TileKinematics {
     sin_phi: f64,
     // These three are kept for deterministic trajectory introspection in
     // tests; the renderer itself needs only the transform above.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     velocity: [f64; 2],
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     speed_scale: f64,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     angular_velocity_deg_per_second: f64,
 }
 
@@ -653,8 +647,11 @@ fn tile_kinematics(i: u32, j: u32, grade: &PixelPollyGrade, tau: f64) -> Option<
             position: center,
             cos_phi: 1.0,
             sin_phi: 0.0,
+            #[cfg(test)]
             velocity,
+            #[cfg(test)]
             speed_scale,
+            #[cfg(test)]
             angular_velocity_deg_per_second: angular_velocity,
         });
     }
@@ -693,8 +690,11 @@ fn tile_kinematics(i: u32, j: u32, grade: &PixelPollyGrade, tau: f64) -> Option<
         position,
         cos_phi,
         sin_phi,
+        #[cfg(test)]
         velocity,
+        #[cfg(test)]
         speed_scale,
+        #[cfg(test)]
         angular_velocity_deg_per_second: angular_velocity,
     })
 }
@@ -815,6 +815,252 @@ fn finite_straight_f32(value: f32) -> f32 {
     }
 }
 
+/// Frame-independent allocation is unnecessary. A frame keeps one shape
+/// and reconstructs each rigid transform from its stable source ordinal.
+struct Scene<'a> {
+    grade: &'a PixelPollyGrade,
+    geometry: ShapeGeometry,
+    width: usize,
+    height: usize,
+    columns: usize,
+    count: usize,
+    tau: f64,
+}
+
+struct Piece {
+    tile: TileKinematics,
+    // Both rectangles are half open, in the corresponding pixel grid.
+    source: [usize; 4],
+    bounds: [usize; 4],
+}
+
+impl<'a> Scene<'a> {
+    fn new(width: usize, height: usize, grade: &'a PixelPollyGrade) -> Self {
+        let spacing = grade.grid_spacing;
+        let columns = (width as f64 / spacing).ceil() as usize;
+        let rows = (height as f64 / spacing).ceil() as usize;
+        Self {
+            grade,
+            geometry: ShapeGeometry::new(grade.object, spacing),
+            width,
+            height,
+            columns,
+            count: rows * columns,
+            tau: (grade.time_seconds - grade.start_time).max(0.0),
+        }
+    }
+
+    fn stationary(&self) -> bool {
+        self.tau == 0.0
+            || (self.grade.force == 0.0 && self.grade.spinning == 0.0 && self.grade.gravity == 0.0)
+    }
+
+    fn piece(&self, index: usize) -> Option<Piece> {
+        let i = index % self.columns;
+        let j = index / self.columns;
+        let spacing = self.grade.grid_spacing;
+        let (tile_x0, tile_x1) = cell_pixel_range(i, spacing, self.width);
+        let (tile_y0, tile_y1) = cell_pixel_range(j, spacing, self.height);
+        if tile_x0 >= tile_x1 || tile_y0 >= tile_y1 {
+            return None;
+        }
+        // No hashing or trigonometry is required at emission.
+        let tile = if self.stationary() {
+            let center = [(i as f64 + 0.5) * spacing, (j as f64 + 0.5) * spacing];
+            TileKinematics {
+                center,
+                position: center,
+                cos_phi: 1.0,
+                sin_phi: 0.0,
+                #[cfg(test)]
+                velocity: [0.; 2],
+                #[cfg(test)]
+                speed_scale: 1.,
+                #[cfg(test)]
+                angular_velocity_deg_per_second: 0.,
+            }
+        } else {
+            tile_kinematics(i as u32, j as u32, self.grade, self.tau)?
+        };
+        let geometry = &self.geometry;
+        let width_f64 = self.width as f64;
+        let height_f64 = self.height as f64;
+        let corners = [
+            (geometry.bbox_min[0], geometry.bbox_min[1]),
+            (geometry.bbox_max[0], geometry.bbox_min[1]),
+            (geometry.bbox_max[0], geometry.bbox_max[1]),
+            (geometry.bbox_min[0], geometry.bbox_max[1]),
+        ];
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (local_x, local_y) in corners {
+            let transformed_x = tile.position[0] + tile.cos_phi * local_x - tile.sin_phi * local_y;
+            let transformed_y = tile.position[1] + tile.sin_phi * local_x + tile.cos_phi * local_y;
+            if !transformed_x.is_finite() || !transformed_y.is_finite() {
+                return None;
+            }
+            min_x = min_x.min(transformed_x);
+            max_x = max_x.max(transformed_x);
+            min_y = min_y.min(transformed_y);
+            max_y = max_y.max(transformed_y);
+        }
+        let x_start = min_x.floor().clamp(0.0, width_f64) as usize;
+        let x_end = max_x.ceil().clamp(0.0, width_f64) as usize;
+        let y_start = min_y.floor().clamp(0.0, height_f64) as usize;
+        let y_end = max_y.ceil().clamp(0.0, height_f64) as usize;
+        if x_start >= x_end || y_start >= y_end {
+            return None;
+        }
+        Some(Piece {
+            tile,
+            source: [tile_x0, tile_y0, tile_x1, tile_y1],
+            bounds: [x_start, y_start, x_end, y_end],
+        })
+    }
+}
+
+mod packet;
+pub use packet::PixelPollyPacket;
+
+struct Band<'a> {
+    start: usize,
+    accum: &'a mut [[f64; 4]],
+}
+
+impl Band<'_> {
+    fn draw<E>(
+        &mut self,
+        input: &[[f32; 4]],
+        scene: &Scene<'_>,
+        piece: Piece,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), PixelPollyControlledError<E>> {
+        let width = scene.width;
+        let height_f64 = scene.height as f64;
+        let width_f64 = width as f64;
+        let geometry = &scene.geometry;
+        let Piece {
+            tile,
+            source: [tile_x0, tile_y0, tile_x1, tile_y1],
+            bounds: [x_start, y_start, x_end, y_end],
+        } = piece;
+        // The source geometry is the shape intersected with the tile's
+        // source frame. The frame is [0, W) x [0, H) in source pixels, so
+        // in tile-local coordinates it is a half-open rectangle clipped
+        // by this tile's cell extent. Without this, a right/bottom edge
+        // tile would carry the part of its shape that lay outside the
+        // source frame and sample its clamped border texel after motion.
+        let clip_min_x = -tile.center[0];
+        let clip_min_y = -tile.center[1];
+        let clip_max_x = width_f64 - tile.center[0];
+        let clip_max_y = height_f64 - tile.center[1];
+        let y_start = y_start.max(self.start);
+        let y_end = y_end.min(self.start + self.accum.len() / width);
+        for y in y_start..y_end {
+            checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+            let sample_y_base = y as f64;
+            for x in x_start..x_end {
+                let mut sum = [0.0_f64; 4];
+                let sample_x_base = x as f64;
+                for offset_y in SAMPLE_OFFSETS {
+                    let sample_y = sample_y_base + offset_y;
+                    for offset_x in SAMPLE_OFFSETS {
+                        let sample_x = sample_x_base + offset_x;
+                        let dx = sample_x - tile.position[0];
+                        let dy = sample_y - tile.position[1];
+                        let local_x = tile.cos_phi * dx + tile.sin_phi * dy;
+                        let local_y = -tile.sin_phi * dx + tile.cos_phi * dy;
+                        if local_x < clip_min_x
+                            || local_x >= clip_max_x
+                            || local_y < clip_min_y
+                            || local_y >= clip_max_y
+                        {
+                            continue;
+                        }
+                        if !geometry.contains(local_x, local_y) {
+                            continue;
+                        }
+                        let ux = tile.center[0] + local_x;
+                        let uy = tile.center[1] + local_y;
+                        let Some(sample) = sample_tile_bilinear(
+                            input, width, tile_x0, tile_x1, tile_y0, tile_y1, ux, uy,
+                        ) else {
+                            continue;
+                        };
+                        for channel in 0..4 {
+                            sum[channel] += sample[channel];
+                        }
+                    }
+                }
+                // Every sample contributes one sixteenth whether it hit
+                // the shape or not. No colour is divided by coverage.
+                let mut source = [0.0_f64; 4];
+                for channel in 0..4 {
+                    source[channel] = sum[channel] / 16.0;
+                }
+                if source.iter().all(|&value| value == 0.0) {
+                    continue;
+                }
+                if !source.iter().all(|value| value.is_finite()) {
+                    continue;
+                }
+                let source_alpha = source[3].clamp(0.0, 1.0);
+                let destination = &mut self.accum[(y - self.start) * width + x];
+                let inverse_alpha = 1.0 - source_alpha;
+                let next = [
+                    source[0] + inverse_alpha * destination[0],
+                    source[1] + inverse_alpha * destination[1],
+                    source[2] + inverse_alpha * destination[2],
+                    source_alpha + inverse_alpha * destination[3],
+                ];
+                if next.iter().all(|value| value.is_finite()) {
+                    *destination = next;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn publish<E>(
+        &self,
+        input: &[[f32; 4]],
+        output: &mut [[f32; 4]],
+        width: usize,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, PixelPollyControlledError<E>> {
+        let mut changed = false;
+        for (y, row) in self.accum.chunks_exact(width).enumerate() {
+            checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+            for (x, acc) in row.iter().enumerate() {
+                let index = (self.start + y) * width + x;
+                let premultiplied = [
+                    finite_f32(acc[0]),
+                    finite_f32(acc[1]),
+                    finite_f32(acc[2]),
+                    finite_f32(acc[3].clamp(0.0, 1.0)),
+                ];
+                let rounded = crate::coverage::straight_rgba_from_premultiplied(premultiplied);
+                let mut straight = [0.0_f32; 4];
+                for channel in 0..4 {
+                    straight[channel] = finite_straight_f32(rounded[channel]);
+                }
+                straight[3] = straight[3].clamp(0.0, 1.0);
+                output[index] = straight;
+                if !changed {
+                    let original = input[index];
+                    changed = straight[0].to_bits() != original[0].to_bits()
+                        || straight[1].to_bits() != original[1].to_bits()
+                        || straight[2].to_bits() != original[2].to_bits()
+                        || straight[3].to_bits() != original[3].to_bits();
+                }
+            }
+        }
+        Ok(changed)
+    }
+}
+
 fn render_pixel_polly<E>(
     input: &[[f32; 4]],
     output: &mut [[f32; 4]],
@@ -840,173 +1086,60 @@ fn render_pixel_polly<E>(
         return Ok(false);
     }
 
-    for row in 0..height {
-        let start = row * width;
-        output[start..start + width].fill([0.0; 4]);
-        checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
-    }
-    let tau = (grade.time_seconds - grade.start_time).max(0.0);
-    let spacing = grade.grid_spacing;
-    let geometry = ShapeGeometry::new(grade.object, spacing);
-    let columns = (width as f64 / spacing).ceil() as usize;
-    let rows = (height as f64 / spacing).ceil() as usize;
-    let width_f64 = width as f64;
-    let height_f64 = height as f64;
-    let mut accum = vec![[0.0_f64; 4]; total];
-
-    for j in 0..rows {
-        let (tile_y0, tile_y1) = cell_pixel_range(j, spacing, height);
-        if tile_y0 >= tile_y1 {
-            continue;
-        }
-        for i in 0..columns {
-            let (tile_x0, tile_x1) = cell_pixel_range(i, spacing, width);
-            if tile_x0 >= tile_x1 {
-                continue;
-            }
+    let scene = Scene::new(width, height, grade);
+    // A rotated shape's projected height is bounded by the diagonal
+    // of one source cell. Allow two more rows for rounding outwards.
+    // No piece can overlap more than two adjacent bands.
+    let rows = 128.max((std::f64::consts::SQRT_2 * grade.grid_spacing).ceil() as usize + 2);
+    if height < rows * 3 || scene.count > u32::MAX as usize / 2 {
+        let mut band = Band { start: 0, accum: &mut vec![[0.0; 4]; total] };
+        for index in 0..scene.count {
             checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
-            let i_u32 = i as u32;
-            let j_u32 = j as u32;
-            let Some(tile) = tile_kinematics(i_u32, j_u32, grade, tau) else {
-                continue;
-            };
-            let corners = [
-                (geometry.bbox_min[0], geometry.bbox_min[1]),
-                (geometry.bbox_max[0], geometry.bbox_min[1]),
-                (geometry.bbox_max[0], geometry.bbox_max[1]),
-                (geometry.bbox_min[0], geometry.bbox_max[1]),
-            ];
-            // The source geometry is the shape intersected with the tile's
-            // source frame. The frame is [0, W) x [0, H) in source pixels, so
-            // in tile-local coordinates it is a half-open rectangle clipped
-            // by this tile's cell extent. Without this, a right/bottom edge
-            // tile would carry the part of its shape that lay outside the
-            // source frame and sample its clamped border texel after motion.
-            let clip_min_x = -tile.center[0];
-            let clip_min_y = -tile.center[1];
-            let clip_max_x = width_f64 - tile.center[0];
-            let clip_max_y = height_f64 - tile.center[1];
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            let mut finite_bounds = true;
-            for (local_x, local_y) in corners {
-                let transformed_x =
-                    tile.position[0] + tile.cos_phi * local_x - tile.sin_phi * local_y;
-                let transformed_y =
-                    tile.position[1] + tile.sin_phi * local_x + tile.cos_phi * local_y;
-                if !transformed_x.is_finite() || !transformed_y.is_finite() {
-                    finite_bounds = false;
-                    break;
+            if let Some(piece) = scene.piece(index) {
+                band.draw(input, &scene, piece, checkpoint)?;
+            }
+        }
+        return band.publish(input, output, width, checkpoint);
+    }
+
+    // Stable per-band lists avoid both a frame-sized f64 accumulator and
+    // sorting or replaying all source cells per band. Each reference uses
+    // two u32s (<=16 B/pixel). Headers take <=8 B per 128 rows and the
+    // accumulator <=32/3 B/pixel, together below two f32 frame equivalents.
+    const NONE: u32 = u32::MAX;
+    let mut lists = vec![[NONE; 2]; height.div_ceil(rows)];
+    let mut links = Vec::<[u32; 2]>::with_capacity(2 * scene.count);
+    for index in 0..scene.count {
+        checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+        if let Some(piece) = scene.piece(index) {
+            let [_, y0, _, y1] = piece.bounds;
+            for [first, last] in &mut lists[y0 / rows..=(y1 - 1) / rows] {
+                let next = links.len() as u32;
+                if *last == NONE {
+                    *first = next;
+                } else {
+                    links[*last as usize][1] = next;
                 }
-                min_x = min_x.min(transformed_x);
-                max_x = max_x.max(transformed_x);
-                min_y = min_y.min(transformed_y);
-                max_y = max_y.max(transformed_y);
-            }
-            if !finite_bounds {
-                continue;
-            }
-            let x_start = min_x.floor().clamp(0.0, width_f64) as usize;
-            let x_end = max_x.ceil().clamp(0.0, width_f64) as usize;
-            let y_start = min_y.floor().clamp(0.0, height_f64) as usize;
-            let y_end = max_y.ceil().clamp(0.0, height_f64) as usize;
-            if x_start >= x_end || y_start >= y_end {
-                continue;
-            }
-            for y in y_start..y_end {
-                checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
-                let sample_y_base = y as f64;
-                for x in x_start..x_end {
-                    let mut sum = [0.0_f64; 4];
-                    let sample_x_base = x as f64;
-                    for offset_y in SAMPLE_OFFSETS {
-                        let sample_y = sample_y_base + offset_y;
-                        for offset_x in SAMPLE_OFFSETS {
-                            let sample_x = sample_x_base + offset_x;
-                            let dx = sample_x - tile.position[0];
-                            let dy = sample_y - tile.position[1];
-                            let local_x = tile.cos_phi * dx + tile.sin_phi * dy;
-                            let local_y = -tile.sin_phi * dx + tile.cos_phi * dy;
-                            if local_x < clip_min_x
-                                || local_x >= clip_max_x
-                                || local_y < clip_min_y
-                                || local_y >= clip_max_y
-                            {
-                                continue;
-                            }
-                            if !geometry.contains(local_x, local_y) {
-                                continue;
-                            }
-                            let ux = tile.center[0] + local_x;
-                            let uy = tile.center[1] + local_y;
-                            let Some(sample) = sample_tile_bilinear(
-                                input, width, tile_x0, tile_x1, tile_y0, tile_y1, ux, uy,
-                            ) else {
-                                continue;
-                            };
-                            for channel in 0..4 {
-                                sum[channel] += sample[channel];
-                            }
-                        }
-                    }
-                    // Every sample contributes one sixteenth whether it hit
-                    // the shape or not. No colour is divided by coverage.
-                    let mut source = [0.0_f64; 4];
-                    for channel in 0..4 {
-                        source[channel] = sum[channel] / 16.0;
-                    }
-                    if source.iter().all(|&value| value == 0.0) {
-                        continue;
-                    }
-                    if !source.iter().all(|value| value.is_finite()) {
-                        continue;
-                    }
-                    let source_alpha = source[3].clamp(0.0, 1.0);
-                    let destination = &mut accum[y * width + x];
-                    let inverse_alpha = 1.0 - source_alpha;
-                    let next = [
-                        source[0] + inverse_alpha * destination[0],
-                        source[1] + inverse_alpha * destination[1],
-                        source[2] + inverse_alpha * destination[2],
-                        source_alpha + inverse_alpha * destination[3],
-                    ];
-                    if next.iter().all(|value| value.is_finite()) {
-                        *destination = next;
-                    }
-                }
+                links.push([index as u32, NONE]);
+                *last = next;
             }
         }
     }
-
     let mut changed = false;
-    for y in 0..height {
-        checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
-        for x in 0..width {
-            let index = y * width + x;
-            let acc = accum[index];
-            let premultiplied = [
-                finite_f32(acc[0]),
-                finite_f32(acc[1]),
-                finite_f32(acc[2]),
-                finite_f32(acc[3].clamp(0.0, 1.0)),
-            ];
-            let rounded = crate::coverage::straight_rgba_from_premultiplied(premultiplied);
-            let mut straight = [0.0_f32; 4];
-            for channel in 0..4 {
-                straight[channel] = finite_straight_f32(rounded[channel]);
+    let mut accum = vec![[0.0; 4]; width * rows];
+    for (i, [mut cursor, _]) in lists.into_iter().enumerate() {
+        let start = i * rows;
+        let count = width * rows.min(height - start);
+        let mut band = Band { start, accum: &mut accum[..count] };
+        band.accum.fill([0.0; 4]);
+        while cursor != NONE {
+            let [index, next] = links[cursor as usize];
+            if let Some(piece) = scene.piece(index as usize) {
+                band.draw(input, &scene, piece, checkpoint)?;
             }
-            straight[3] = straight[3].clamp(0.0, 1.0);
-            output[index] = straight;
-            if !changed {
-                let original = input[index];
-                changed = straight[0].to_bits() != original[0].to_bits()
-                    || straight[1].to_bits() != original[1].to_bits()
-                    || straight[2].to_bits() != original[2].to_bits()
-                    || straight[3].to_bits() != original[3].to_bits();
-            }
+            cursor = next;
         }
+        changed |= band.publish(input, output, width, checkpoint)?;
     }
     Ok(changed)
 }
@@ -1042,7 +1175,7 @@ pub fn pixel_polly_frame_f32(
 
 /// Cancellable in-place adapter for the full-frame CPU dispatcher.
 ///
-/// Input and output are staged so an error or cancellation never publishes a
+/// Only output is staged, so an error or cancellation never publishes a
 /// partial frame. The checkpoint is called at frame/tile/pixel-row boundaries.
 pub(crate) fn apply_pixel_polly_f32_controlled<E>(
     pixels: &mut [[f32; 4]],
@@ -1055,10 +1188,15 @@ pub(crate) fn apply_pixel_polly_f32_controlled<E>(
     if pixels.len() != total {
         return Err(PixelPollyError::InvalidPixelBuffer.into());
     }
-    let input = pixels.to_vec();
+    checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+    if grade.time_seconds < grade.start_time || total == 0 {
+        return Ok(false);
+    }
     let mut output = vec![[0.0_f32; 4]; total];
-    let changed = render_pixel_polly(&input, &mut output, width, height, grade, checkpoint)?;
-    pixels.copy_from_slice(&output);
+    let changed = render_pixel_polly(pixels, &mut output, width, height, grade, checkpoint)?;
+    if changed {
+        pixels.copy_from_slice(&output);
+    }
     Ok(changed)
 }
 

@@ -557,6 +557,11 @@ pub enum EffectGpuSpatialPass {
         /// The nine authored controls.
         grade: crate::InnerOuterKeyGrade,
     },
+    /// Resolve row-ordered moving source fragments in the actual pixel grid.
+    PixelPolly {
+        /// Validated motion, geometry and evaluation time.
+        grade: crate::PixelPollyGrade,
+    },
     /// Composite the frozen live particle set on the actual source grid.
     ParticleSystem {
         /// Birth-ordered particles in normalized and physical coordinates.
@@ -850,6 +855,7 @@ impl EffectGpuSpatialPass {
             Self::PictureInPicture { .. } => "picture_in_picture",
             Self::InnerOuterKey { .. } => "inner_outer_key",
             Self::GrowBounds { .. } => "grow_bounds",
+            Self::PixelPolly { .. } => "pixel_polly",
             Self::ParticleSystem { .. } => "particle_system",
             Self::MaskPathStroke { .. } => "mask_path_stroke",
             Self::Smear { .. } => "smear",
@@ -1048,6 +1054,7 @@ impl EffectGpuSpatialPass {
             // read a bounded window, so the halo is the sum of their reaches plus
             // the sample tap of the estimate.
             Self::InnerOuterKey { grade } => grade.halo(),
+            Self::PixelPolly { .. } => u32::MAX,
             Self::MaskPathStroke { .. } | Self::ParticleSystem { .. } => 0,
             Self::GrowBounds { grade } => grade.output_outset()[0],
             Self::Smear { .. } | Self::Reshape { .. } | Self::DetailPreservingUpscale { .. } => {
@@ -1200,6 +1207,7 @@ impl EffectGpuSpatialPass {
             Self::PictureInPicture { .. } => u32::MAX,
             Self::OcioColorSpaceTransform { .. } => 0,
             Self::InnerOuterKey { grade } => grade.halo(),
+            Self::PixelPolly { .. } => u32::MAX,
             Self::MaskPathStroke { .. } | Self::ParticleSystem { .. } => 0,
             Self::GrowBounds { grade } => grade.output_outset()[1],
             Self::Smear { .. } | Self::Reshape { .. } | Self::DetailPreservingUpscale { .. } => {
@@ -2071,6 +2079,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }
         EffectRenderOp::SelectiveColor { grade } => {
             Some(EffectGpuSpatialPass::SelectiveColor { grade: *grade })
+        }
+        EffectRenderOp::PixelPolly { grade } => {
+            Some(EffectGpuSpatialPass::PixelPolly { grade: *grade })
         }
         EffectRenderOp::ParticleSystem { particles, blend } => {
             Some(EffectGpuSpatialPass::ParticleSystem {

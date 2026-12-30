@@ -2713,18 +2713,18 @@ mod tests {
             ("parameter-group-pixel-polly", "像素爆散", "Pixel Polly"),
             (
                 "parameter-mondrian-effect-builtin-pixel-polly-force-label",
-                "力度",
-                "Force",
+                "初速度（像素/秒）",
+                "Launch Speed (px/s)",
             ),
             (
                 "parameter-mondrian-effect-builtin-pixel-polly-gravity-label",
-                "重力",
-                "Gravity",
+                "重力加速度（像素/帧²）",
+                "Gravity (px/frame²)",
             ),
             (
                 "parameter-mondrian-effect-builtin-pixel-polly-spinning-label",
-                "旋转速度",
-                "Spinning",
+                "旋转速度（度/秒）",
+                "Spin (°/s)",
             ),
             (
                 "parameter-mondrian-effect-builtin-pixel-polly-force-center-label",

@@ -1857,6 +1857,13 @@ pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
     if let EffectRenderOp::Qualifier { qualifier } = op {
         return usize::from(qualifier.mode() != crate::QualifierMode::ColorMatch);
     }
+    if let EffectRenderOp::PixelPolly { grade } = op {
+        return if grade.time_seconds() < grade.start_time() {
+            0
+        } else {
+            3
+        };
+    }
     if let EffectRenderOp::FilmDamage { grade } = op {
         return 1 + usize::from(grade.has_blur());
     }
@@ -1941,7 +1948,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // A bitset plus either the live u32 flood frontier or two f32
         // mask planes. Both peaks fit inside one RGBA-f32 frame.
         EffectRenderOp::PaintBucket { .. } => 1,
-        EffectRenderOp::PixelPolly { .. } => 0,
+        // Atomic publication uses one staged output, plus at most two
+        // f32 frames for f64 band accumulation and stable source lists.
+        EffectRenderOp::PixelPolly { .. } => 3,
         // The private accumulator and, for source-driven projection,
         // at most one mean per source pixel (pitch is at least one).
         EffectRenderOp::BallAction { .. } => 2,

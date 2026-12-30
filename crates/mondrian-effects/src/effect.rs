@@ -3202,7 +3202,14 @@ impl EffectRenderOp {
             EffectRenderOp::AutoCorrect { .. } => 2,
             EffectRenderOp::AutoCorrectTemporal { plan, .. } => 1 + u32::from(plan.len()),
             EffectRenderOp::PaintBucket { .. } => 2,
-            EffectRenderOp::PixelPolly { .. } => 2,
+            // Each active piece evaluates sixteen subpixel contributions.
+            EffectRenderOp::PixelPolly { grade } => {
+                if grade.time_seconds() < grade.start_time() {
+                    1
+                } else {
+                    16
+                }
+            }
             EffectRenderOp::BallAction { .. } => 2,
             EffectRenderOp::Plasma { .. } => 10,
             EffectRenderOp::Tint { .. } => 1,
@@ -7764,7 +7771,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::PixelPolly => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Tiles can leave and re-enter the frame, so the complete raster is a dependency.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

@@ -134,6 +134,10 @@ pub mod basic_3d;
 pub mod bilateral_blur;
 pub mod paint_bucket;
 pub mod pixel_polly;
+mod tile_index;
+pub use tile_index::OrderedTileIndex;
+#[cfg(test)]
+mod pixel_polly_graph_tests;
 pub mod plasma;
 pub use bilateral_blur::{
     bilateral_blur_frame_f32, BilateralBlurError, BilateralBlurGrade, BilateralBlurGrid,

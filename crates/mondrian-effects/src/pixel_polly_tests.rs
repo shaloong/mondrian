@@ -4,6 +4,82 @@ use std::collections::HashSet;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+#[test]
+fn pixel_polly_bands_preserve_all_fragment_order_and_atomic_publication() {
+    let (width, height) = (39, 521);
+    let grade = grade(|g| {
+        g.grid_spacing = 7.5;
+        g.force_center = [19.5, 256.];
+        g.force = -137.;
+        g.gravity = 0.;
+        g.spinning = -211.;
+        g.time_seconds = 0.5;
+    });
+    let input = patterned(width, height);
+    let mut expected = vec![[0.; 4]; input.len()];
+    let scene = Scene::new(width, height, &grade);
+    let mut single = Band { start: 0, accum: &mut vec![[0.; 4]; input.len()] };
+    for i in 0..scene.count {
+        if let Some(piece) = scene.piece(i) {
+            single.draw(&input, &scene, piece, &mut || Ok::<_, ()>(())).unwrap();
+        }
+    }
+    single.publish(&input, &mut expected, width, &mut || Ok::<_, ()>(())).unwrap();
+    let mut pixels = input.clone();
+    let mut calls = 0;
+    let changed = apply_pixel_polly_f32_controlled(&mut pixels, width, height, &grade, &mut || {
+        calls += 1;
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert!(changed);
+    assert_bits_eq(&pixels, &expected);
+    let mut cancelled = input.clone();
+    let mut remaining = calls - 1;
+    assert!(matches!(
+        apply_pixel_polly_f32_controlled(&mut cancelled, width, height, &grade, &mut || {
+            remaining -= 1;
+            if remaining == 0 {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }),
+        Err(PixelPollyControlledError::Checkpoint(()))
+    ));
+    assert_bits_eq(&cancelled, &input);
+}
+
+#[test]
+fn pixel_polly_packet_admits_exact_bytes_and_rejects_truncation() {
+    use crate::EffectFrameExtent;
+    let extent = EffectFrameExtent::new(4096, 2160);
+    let still = grade(|g| g.grid_spacing = 1.);
+    let packet = PixelPollyPacket::prepare(&still, extent, 176).unwrap();
+    assert_eq!(packet.upload_bytes(), 176);
+    assert_eq!(packet.coverage_work(), (0, 16 * 4096 * 2160));
+    assert!(PixelPollyPacket::prepare(&still, extent, 175).is_none());
+    for spacing in [25., 12.5] {
+        let moving = grade(|g| {
+            g.time_seconds = 0.125;
+            g.grid_spacing = spacing;
+        });
+        let packet = PixelPollyPacket::prepare(&moving, extent, 128 << 20).unwrap();
+        let bytes = packet.upload_bytes();
+        assert!(bytes > 176);
+        assert!(packet.coverage_work().0 > 0);
+        assert_eq!(
+            PixelPollyPacket::prepare(&moving, extent, bytes).unwrap(),
+            packet
+        );
+        assert!(PixelPollyPacket::prepare(&moving, extent, bytes - 1).is_none());
+        assert!(
+            PixelPollyPacket::prepare(&moving, EffectFrameExtent::new(65536, 1), 128 << 20)
+                .is_none()
+        );
+    }
+}
+
 type GradeMutation = (&'static str, Box<dyn Fn(&mut PixelPollyGrade)>);
 
 #[derive(Clone, Copy)]
