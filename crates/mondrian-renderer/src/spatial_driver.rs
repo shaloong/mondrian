@@ -461,6 +461,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         exact_draw_pixels = Some(plan.draw_pixels());
                         Some(plan.scratch_bytes())
                     }
+                    EffectGpuSpatialPass::GamutLimiter { .. } => {
+                        Some(EffectSpatialGpu::GAMUT_LIMITER_BYTES)
+                    }
                     EffectGpuSpatialPass::CropZoom { .. }
                     | EffectGpuSpatialPass::Convolution { .. }
                     | EffectGpuSpatialPass::Emboss { .. }

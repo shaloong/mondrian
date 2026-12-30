@@ -6179,6 +6179,7 @@ mod tests {
     mod eyedropper_fill;
     mod find_edges;
     mod flip;
+    mod gamut_limiter;
     mod hsl;
     mod kaleidoscope;
     mod lens_distortion;
@@ -17541,6 +17542,25 @@ mod tests {
         GpuFrameCompositor,
     ) {
         let compositor = GpuFrameCompositor::new(&context.device).expect("GPU compositor");
+        let result = readback_spatial_test_using_compositor(
+            context,
+            &compositor,
+            layers,
+            width,
+            height,
+            working_color_space,
+        );
+        (result, compositor)
+    }
+
+    fn readback_spatial_test_using_compositor(
+        context: &crate::GpuContext,
+        compositor: &GpuFrameCompositor,
+        layers: &[GpuCompositeSpatialLayer<'_>],
+        width: u32,
+        height: u32,
+        working_color_space: WorkingColorSpace,
+    ) -> (Vec<[f32; 4]>, GpuCompositingDiagnostics) {
         let mut ids = GpuColorFrameIdAllocator::new(1).expect("frame id allocator");
         let mut table = GpuColorFrameResourceTable::new();
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -17560,7 +17580,7 @@ mod tests {
         let diagnostics = record.diagnostics;
         let actual =
             readback_composite_output(context, encoder, &mut table, &record.output, width, height);
-        ((actual, diagnostics), compositor)
+        (actual, diagnostics)
     }
 
     fn readback_composite_output(

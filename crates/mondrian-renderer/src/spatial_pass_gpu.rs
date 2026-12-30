@@ -1903,6 +1903,7 @@ impl EffectSpatialGpu {
             }
             // The dedicated pass writes the whole frame in one full-screen
             // draw, so the scratch pool needs the source and the destination.
+            EffectGpuSpatialPass::GamutLimiter { .. } => Ok(0),
             EffectGpuSpatialPass::SelectiveColor { .. } => Ok(1),
             // One draw resolves the whole band; only the source and the
             // destination are needed.
@@ -2113,6 +2114,19 @@ impl EffectSpatialGpu {
                     scratch,
                     [*gain, *radius, *threshold],
                 );
+            }
+            EffectGpuSpatialPass::GamutLimiter { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let controls: GamutLimiterUniform = grade.gpu_controls();
+                self.record_pass(
+                    device,
+                    encoder,
+                    Kernel::GamutLimiter,
+                    &source.create_view(&Default::default()),
+                    &destination.create_view(&Default::default()),
+                    &controls,
+                );
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Bevel { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -3628,6 +3642,7 @@ impl EffectSpatialGpu {
         );
         Ok(destination.clone())
     }
+    pub(crate) const GAMUT_LIMITER_BYTES: u64 = std::mem::size_of::<GamutLimiterUniform>() as u64;
     pub(crate) const SPATIAL_UNIFORM_BYTES: u64 = std::mem::size_of::<SpatialPassUniform>() as u64;
 
     fn record_uniform_pass<const N: usize>(
@@ -5282,6 +5297,8 @@ impl EffectSpatialGpu {
         );
     }
 }
+
+type GamutLimiterUniform = [[f32; 4]; 13];
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

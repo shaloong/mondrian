@@ -35,6 +35,7 @@ slots!(Shader {
     Composite,
     BlankingFill,
     Fractal,
+    GamutLimiter,
     SelectiveColor,
     Stroke,
     BezierWarp
@@ -43,6 +44,7 @@ slots!(Layout {
     Primary,
     Composite,
     PictureInPicture,
+    GamutLimiter,
     SelectiveColor,
     Stroke,
     BezierWarp
@@ -130,6 +132,7 @@ kernels! {
     Median => (Spatial, Primary, "median", "fs_median"),
     DustScratches => (Spatial, Primary, "dust-scratches", "fs_dust_scratches"),
     FractalNoise => (Fractal, Primary, "fractal-noise", "fs_fractal_noise"),
+    GamutLimiter => (GamutLimiter, GamutLimiter, "gamut-limiter", "fs_gamut_limiter"),
     SelectiveColor => (SelectiveColor, SelectiveColor, "selective-color", "fs_selective_color"),
     Stroke => (Stroke, Stroke, "stroke", "fs_stroke"),
     BezierWarp => (BezierWarp, BezierWarp, "bezier-warp", "fs_bezier_warp"),
@@ -167,6 +170,7 @@ impl Shader {
             Self::Composite => spatial_composite_shader_source().into(),
             Self::BlankingFill => blanking_fill_shader_source().into(),
             Self::Fractal => SPATIAL_FRACTAL_NOISE_SHADER.into(),
+            Self::GamutLimiter => include_str!("gamut_limiter.wgsl").into(),
             Self::SelectiveColor => SPATIAL_SELECTIVE_COLOR_SHADER.into(),
             Self::Stroke => SPATIAL_STROKE_SHADER.into(),
             Self::BezierWarp => SPATIAL_BEZIER_WARP_SHADER.into(),
@@ -220,6 +224,10 @@ impl Layout {
                 create(&[texture(0), texture(1), uniform(2, 0), uniform(3, 0)])
             }
             Self::Primary => create(&[texture(0), uniform(1, 0)]),
+            Self::GamutLimiter => create(&[
+                texture(0),
+                uniform(1, size_of::<super::GamutLimiterUniform>()),
+            ]),
             Self::SelectiveColor => {
                 create(&[texture(0), uniform(1, size_of::<SelectiveColorUniform>())])
             }

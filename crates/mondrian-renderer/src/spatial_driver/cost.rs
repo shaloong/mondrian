@@ -309,6 +309,26 @@ fn decide(gpu_ns: f64, cpu_ns: f64, preference: SpatialChainPreference) -> Spati
     }
 }
 
+/// Estimated GPU and CPU nanoseconds per pixel. HLG requires two extra
+/// transfers to limit encoded RGB, but equal primaries reduce it to a clamp.
+fn gamut_limiter_rates(grade: &mondrian_effects::GamutLimiterGrade) -> (f64, f64) {
+    use mondrian_effects::GamutLimiterResolvedGamma as Transfer;
+    match grade.resolved_current_gamma() {
+        Transfer::Rec2100Hlg
+            if grade.resolved_current_gamut() == grade.resolved_limiting_gamut() =>
+        {
+            (0.5, 1.0)
+        }
+        Transfer::Rec2100Hlg => (8.0, 36.0),
+        Transfer::Cmt02(mondrian_effects::ColorSpaceTransformGamma::Linear) => (0.5, 1.0),
+        Transfer::Cmt02(mondrian_effects::ColorSpaceTransformGamma::Srgb) => (1.0, 6.0),
+        Transfer::Cmt02(_) | Transfer::Gamma25 => (3.0, 6.0),
+        Transfer::St2084 => (6.0, 24.0),
+        // Compensated exponential curves.
+        _ => (3.0, 12.0),
+    }
+}
+
 /// Candidate costs in nanoseconds, using the raster written by each stage.
 fn estimate_ns(
     plan: &GpuSpatialChainPlan,
@@ -421,6 +441,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     }
     if matches!(pass, EffectGpuSpatialPass::EyedropperFill { .. }) {
         return 0.5;
+    }
+    if let EffectGpuSpatialPass::GamutLimiter { grade } = pass {
+        return gamut_limiter_rates(grade).0;
     }
     if let EffectGpuSpatialPass::KeyMatte { producer, feather, .. } = pass {
         let reach = producer.required_input_halo_pixels();
@@ -718,6 +741,9 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     }
     if matches!(pass, EffectGpuSpatialPass::EyedropperFill { .. }) {
         return 3.;
+    }
+    if let EffectGpuSpatialPass::GamutLimiter { grade } = pass {
+        return gamut_limiter_rates(grade).1;
     }
     if let EffectGpuSpatialPass::KeyMatte { producer, feather, .. } = pass {
         let selection = 8. + 5. * f64::from(producer.required_input_halo_pixels());
