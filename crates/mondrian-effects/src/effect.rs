@@ -7762,7 +7762,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::Equalize => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Equalization histograms and applies over the complete raster.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

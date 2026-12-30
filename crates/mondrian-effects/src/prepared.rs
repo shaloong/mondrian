@@ -2026,6 +2026,7 @@ pub(crate) fn validate_effect_schema_in_project(
         };
         if *actual_schema != *expected_schema
             && !crate::effect::accept_legacy_twirl_angle(effect, expected_schema, actual_schema)?
+            && !accepts_legacy_equalize_mode(effect, expected_schema, actual_schema)
         {
             return Err(EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
@@ -2037,6 +2038,28 @@ pub(crate) fn validate_effect_schema_in_project(
         }
     }
     Ok(())
+}
+
+// Only the pooled histogram's presentation changed. Keep the original
+// persisted enum key and require all remaining metadata to match exactly.
+fn accepts_legacy_equalize_mode(
+    effect: &EffectNode,
+    current: &mondrian_core::automation::ParameterSchema,
+    stored: &mondrian_core::automation::ParameterSchema,
+) -> bool {
+    if effect.effect_type != crate::EffectType::Equalize
+        || effect.effect_type.parameter_id("mode").ok().as_ref() != Some(&current.parameter_id)
+    {
+        return false;
+    }
+    let mut expected = current.clone();
+    let pooled = crate::EqualizeMode::POOLED_RGB;
+    let Some(option) = expected.enum_options.iter_mut().find(|o| o.key == pooled.as_key()) else {
+        return false;
+    };
+    option.display_name = pooled.legacy_label().to_owned();
+    option.message_id = format!("mondrian.effect.equalize.mode.{}", pooled.as_key());
+    *stored == expected
 }
 
 /// One schema admission for Clip and Transition author bags. Parameter and

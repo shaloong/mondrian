@@ -744,7 +744,17 @@ impl Localizer {
         if let Some(text) = direct {
             return text;
         }
+        // Existing projects persist the original option message address.
+        // Resolve it to the same neutral caption as a freshly authored mode.
+        let address = if address.strip_prefix("mondrian.effect.equalize.mode.")
+            == Some(mondrian_effects::EqualizeMode::POOLED_RGB.as_key())
+        {
+            "mondrian.effect.equalize.mode.pooled_rgb"
+        } else {
+            address
+        };
         if address.starts_with("mondrian.title.")
+            || address.starts_with("mondrian.effect.equalize.mode.")
             || address.starts_with("mondrian.mask.")
             || address.starts_with("mondrian.effect.builtin.")
             || address.starts_with("mondrian.effect.curves.")
@@ -1318,6 +1328,23 @@ fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equalize_inspector_localizes_current_and_stored_mode_addresses() {
+        let legacy = format!(
+            "mondrian.effect.equalize.mode.{}",
+            mondrian_effects::EqualizeMode::POOLED_RGB.as_key()
+        );
+        for (locale, expected) in [
+            (AppUiLocale::EnUs, "Pooled RGB"),
+            (AppUiLocale::ZhCn, "合并 RGB"),
+        ] {
+            let localizer = Localizer::new(locale).unwrap();
+            for address in [&legacy[..], "mondrian.effect.equalize.mode.pooled_rgb"] {
+                assert_eq!(localizer.parameter_text(address, "missing"), expected);
+            }
+        }
+    }
 
     #[test]
     fn builtin_parameter_presentations_cover_registered_schemas() {

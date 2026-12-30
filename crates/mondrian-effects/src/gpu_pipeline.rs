@@ -614,6 +614,8 @@ pub enum EffectGpuSpatialPass {
         grade: Arc<crate::film_damage::FilmDamage>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Whole-frame histogram, cumulative distribution and tone mapping.
+    Equalize { grade: crate::EqualizeGrade },
 }
 
 impl EffectGpuSpatialPass {
@@ -739,6 +741,7 @@ impl EffectGpuSpatialPass {
             Self::Abstraction { .. } => "abstraction",
             Self::Cartoon { .. } => "cartoon",
             Self::Mosaic { .. } => "mosaic",
+            Self::Equalize { .. } => "equalize",
             Self::MotionTile { .. } => "motion_tile",
             Self::Kaleidoscope { .. } => "kaleidoscope",
             Self::Scatter { .. } => "scatter",
@@ -891,7 +894,10 @@ impl EffectGpuSpatialPass {
             // The shade pre-blur and the ink edge pass need one more pixel.
             Self::Cartoon { grade } => grade.input_halo().0,
             // Every block is anchored to the full input's top-left corner.
-            Self::Mosaic { .. } | Self::MotionTile { .. } | Self::Kaleidoscope { .. } => u32::MAX,
+            Self::Equalize { .. }
+            | Self::Mosaic { .. }
+            | Self::MotionTile { .. }
+            | Self::Kaleidoscope { .. } => u32::MAX,
             Self::Scatter { grade } => grade.input_halo().map_or(u32::MAX, |halo| halo.0),
             Self::BrushStrokes { grade } => grade.input_halo().map_or(u32::MAX, |halo| halo.0),
             Self::Bevel { grade } => grade.input_halo().0,
@@ -1038,7 +1044,10 @@ impl EffectGpuSpatialPass {
             // Same reach as the horizontal halo.
             Self::Cartoon { grade } => grade.input_halo().1,
             // Same unbounded reach as the horizontal halo.
-            Self::Mosaic { .. } | Self::MotionTile { .. } | Self::Kaleidoscope { .. } => u32::MAX,
+            Self::Equalize { .. }
+            | Self::Mosaic { .. }
+            | Self::MotionTile { .. }
+            | Self::Kaleidoscope { .. } => u32::MAX,
             Self::Scatter { grade } => grade.input_halo().map_or(u32::MAX, |halo| halo.1),
             Self::BrushStrokes { grade } => grade.input_halo().map_or(u32::MAX, |halo| halo.1),
             Self::Bevel { grade } => grade.input_halo().1,
@@ -1874,6 +1883,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             Some(EffectGpuSpatialPass::FilmLook { grade: *grade })
         }
         EffectRenderOp::Mosaic { grade } => Some(EffectGpuSpatialPass::Mosaic { grade: *grade }),
+        EffectRenderOp::Equalize { grade } => {
+            Some(EffectGpuSpatialPass::Equalize { grade: *grade })
+        }
         EffectRenderOp::Scatter { grade } => Some(EffectGpuSpatialPass::Scatter { grade: *grade }),
         EffectRenderOp::BrushStrokes { grade } => {
             Some(EffectGpuSpatialPass::BrushStrokes { grade: *grade })
@@ -2417,22 +2429,38 @@ mod tests {
     }
 
     #[test]
-    fn equalize_is_a_full_frame_cpu_only_operation_without_gpu_admission() {
-        let op = EffectRenderOp::Equalize { grade: crate::EqualizeGrade::default() };
-        assert!(crate::spatial_pass_for(&op).is_none());
-        assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
-
-        let mut builder = EffectGraphBuilderState::new();
-        builder.append_unary(op);
-        let error = lower_effect_graph_to_gpu_pipeline(&compile(builder))
-            .expect_err("equalize is not admitted on GPU");
-        assert!(
-            matches!(
-                error,
-                EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { .. }
-            ),
-            "equalize must stop at CPU-only admission, got: {error:?}"
-        );
+    fn equalize_lowers_to_a_whole_frame_histogram_for_each_mode() {
+        for mode in crate::EqualizeMode::ALL {
+            let grade = crate::EqualizeGrade::new(mode, 63.5).unwrap();
+            let op = EffectRenderOp::Equalize { grade };
+            assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
+            let mut builder = EffectGraphBuilderState::new();
+            builder.append_unary(op);
+            let graph = compile(builder);
+            let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            let [EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+                panic!("expected a single global histogram stage")
+            };
+            assert!(
+                matches!(pass,EffectGpuSpatialPass::Equalize { grade: actual } if *actual==grade)
+            );
+            assert_eq!(pass.name(), "equalize");
+            assert_eq!(
+                (pass.horizontal_halo(), pass.vertical_halo()),
+                (u32::MAX, u32::MAX)
+            );
+            assert_eq!(
+                graph.node_execution_modes(*node_id),
+                Some(
+                    crate::EffectExecutionModes::CPU_F32
+                        .union(crate::EffectExecutionModes::GPU_F32)
+                )
+            );
+            assert_eq!(
+                graph.execution_envelope().aggregate().roi_propagation,
+                crate::EffectRoiPropagation::FullFrame
+            );
+        }
     }
 
     #[test]

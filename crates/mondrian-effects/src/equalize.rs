@@ -1,9 +1,8 @@
 //! Full-frame 8-bit-histogram tone equalization (`builtin.equalize`).
 //!
-//! The operator is deliberately a CPU Float32 whole-frame effect: it first
-//! builds quantized histograms over every straight-alpha pixel with coverage and
-//! then maps the frame through the resulting continuous LUTs. It never allocates a
-//! full-frame scratch plane; its working memory is the histogram and the LUTs.
+//! One whole-frame histogram over covered straight pixels, followed by
+//! continuous channel lookup tables. Both backends use fixed-size tables
+//! and preserve uncovered samples without an additional raster.
 
 use std::hash::{Hash, Hasher};
 
@@ -32,6 +31,9 @@ impl EqualizeMode {
     /// Every mode, in menu order.
     pub const ALL: [Self; 3] = [Self::Rgb, Self::Brightness, Self::PhotoshopStyle];
 
+    /// A single distribution for all three colour channels (stored choice 2).
+    pub const POOLED_RGB: Self = Self::ALL[2];
+
     /// Stable authored key.
     #[must_use]
     pub const fn as_key(self) -> &'static str {
@@ -48,9 +50,18 @@ impl EqualizeMode {
         Self::ALL.into_iter().find(|mode| mode.as_key() == key)
     }
 
-    /// Chinese fallback label; the localized catalogs supply the caption.
+    /// Generic inspector caption, independent of the persisted enum key.
     #[must_use]
     pub const fn label(self) -> &'static str {
+        ["RGB", "亮度", "合并 RGB"][self as usize]
+    }
+
+    /// Localization key for the current presentation of a stored choice.
+    pub const fn message_key(self) -> &'static str {
+        ["rgb", "brightness", "pooled_rgb"][self as usize]
+    }
+
+    pub(crate) const fn legacy_label(self) -> &'static str {
         match self {
             Self::Rgb => "RGB",
             Self::Brightness => "亮度",
@@ -58,7 +69,7 @@ impl EqualizeMode {
         }
     }
 
-    /// The default mode: the pooled Photoshop-style histogram.
+    /// The default pools the three colour channels into one histogram.
     #[must_use]
     pub const fn default_mode() -> Self {
         Self::PhotoshopStyle
@@ -114,6 +125,16 @@ impl EqualizeGrade {
     #[must_use]
     pub fn is_identity(self) -> bool {
         self.amount == 0.0
+    }
+
+    /// Mode ordinal, blend bits and the number of independent scans.
+    pub fn gpu_controls(self) -> [u32; 4] {
+        [
+            self.mode as u32,
+            (self.amount / 100.).to_bits(),
+            if self.mode == EqualizeMode::Rgb { 3 } else { 1 },
+            0,
+        ]
     }
 
     /// Hashes the canonical grade identity used by the compiled graph.
@@ -205,6 +226,73 @@ fn mix_to_pixel(pixel: &mut [f32; 4], equalized: [f32; 3], blend: f32) {
     pixel[2] = mixed[2];
 }
 
+// Merge one private table per chunk. No contention in the pixel loop and
+// no dependency on worker completion order (only integer sums are merged).
+fn equalize_with<const N: usize, E>(
+    pixels: &mut [[f32; 4]],
+    blend: f32,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+    vote: impl Fn(&mut [[u32; 256]; N], &[f32; 4]) + Sync,
+    map: impl Fn(&[EqualizeLut; N], &[f32; 4]) -> [f32; 3] + Sync,
+) -> Result<bool, E> {
+    use std::convert::Infallible;
+    let histograms = std::sync::Mutex::new([[0_u64; 256]; N]);
+    crate::parallel::render_controlled::<CHECKPOINT_STRIDE, _, Infallible, _>(
+        pixels,
+        |_, chunk| {
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            let mut local = [[0_u32; 256]; N];
+            for pixel in chunk {
+                if pixel[3] > 0. {
+                    vote(&mut local, pixel);
+                }
+            }
+            let mut output = histograms.lock().expect("histogram worker panicked");
+            for (global, partial) in output.iter_mut().zip(&local) {
+                for (count, &votes) in global.iter_mut().zip(partial) {
+                    *count += u64::from(votes);
+                }
+            }
+            Ok(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
+    checkpoint()?;
+    let histograms = histograms.into_inner().expect("histogram worker panicked");
+    let count = histograms[0].iter().sum();
+    if count == 0 {
+        return Ok(true);
+    }
+    let luts = histograms.map(|bins| EqualizeLut::from_histogram(&bins, count));
+    crate::parallel::render_controlled::<CHECKPOINT_STRIDE, _, Infallible, _>(
+        pixels,
+        |_, chunk| {
+            for pixel in chunk {
+                if pixel[3] > 0. {
+                    let tone = map(&luts, pixel);
+                    mix_to_pixel(pixel, tone, blend);
+                }
+            }
+            Ok(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
+    checkpoint()?;
+    Ok(true)
+}
+
+fn lookup(lut: &EqualizeLut, value: f32) -> f32 {
+    if lut.identity {
+        value
+    } else {
+        lut.values[quantize(value) as usize]
+    }
+}
+
 /// Applies equalization to a frame, yielding to `checkpoint` between chunks.
 ///
 /// The caller must pass the complete raster: the histogram is global. The
@@ -219,128 +307,48 @@ pub(crate) fn apply_equalize_f32_controlled<E>(
         return Ok(true);
     }
 
+    let blend = grade.amount() / 100.;
     match grade.mode() {
-        EqualizeMode::Rgb => {
-            let mut histograms = [[0_u64; 256]; 3];
-            let mut count = 0_u64;
-            for chunk in pixels.chunks(CHECKPOINT_STRIDE) {
-                checkpoint()?;
-                for pixel in chunk {
-                    if pixel[3] > 0.0 {
-                        count += 1;
-                        for channel in 0..3 {
-                            histograms[channel][quantize(pixel[channel]) as usize] += 1;
-                        }
-                    }
+        EqualizeMode::Rgb => equalize_with::<3, _>(
+            pixels,
+            blend,
+            checkpoint,
+            |bins, pixel| {
+                for (channel, histogram) in bins.iter_mut().enumerate() {
+                    histogram[quantize(pixel[channel]) as usize] += 1;
                 }
-            }
-            if count == 0 {
-                return Ok(true);
-            }
-            let luts = histograms.map(|histogram| EqualizeLut::from_histogram(&histogram, count));
-            let blend = grade.amount() / 100.0;
-            for chunk in pixels.chunks_mut(CHECKPOINT_STRIDE) {
-                checkpoint()?;
-                for pixel in chunk.iter_mut() {
-                    if pixel[3].is_nan() || pixel[3] <= 0.0 {
-                        continue;
-                    }
-                    let mut equalized = [0.0_f32; 3];
-                    for (channel, value) in equalized.iter_mut().enumerate() {
-                        let lut = &luts[channel];
-                        *value = if lut.identity {
-                            pixel[channel]
-                        } else {
-                            lut.values[quantize(pixel[channel]) as usize]
-                        };
-                    }
-                    mix_to_pixel(pixel, equalized, blend);
+            },
+            |tables, pixel| std::array::from_fn(|c| lookup(&tables[c], pixel[c])),
+        ),
+        EqualizeMode::Brightness => equalize_with::<1, _>(
+            pixels,
+            blend,
+            checkpoint,
+            |[bins], pixel| bins[brightness_level(pixel).0 as usize] += 1,
+            |[lut], pixel| {
+                let rgb = [pixel[0], pixel[1], pixel[2]];
+                if lut.identity {
+                    return rgb;
                 }
-            }
-            checkpoint()?;
-            Ok(true)
-        }
-        EqualizeMode::Brightness => {
-            let mut histogram = [0_u64; 256];
-            let mut count = 0_u64;
-            for chunk in pixels.chunks(CHECKPOINT_STRIDE) {
-                checkpoint()?;
-                for pixel in chunk {
-                    if pixel[3] > 0.0 {
-                        count += 1;
-                        let (bin, _) = brightness_level(pixel);
-                        histogram[bin as usize] += 1;
-                    }
+                let (bin, brightness) = brightness_level(pixel);
+                let tone = lut.values[bin as usize];
+                if brightness > 0. {
+                    let scale = tone / brightness;
+                    rgb.map(|v| v * scale)
+                } else {
+                    [tone; 3]
                 }
-            }
-            if count == 0 {
-                return Ok(true);
-            }
-            let lut = EqualizeLut::from_histogram(&histogram, count);
-            let blend = grade.amount() / 100.0;
-            for chunk in pixels.chunks_mut(CHECKPOINT_STRIDE) {
-                checkpoint()?;
-                for pixel in chunk.iter_mut() {
-                    if pixel[3].is_nan() || pixel[3] <= 0.0 {
-                        continue;
-                    }
-                    let equalized = if lut.identity {
-                        [pixel[0], pixel[1], pixel[2]]
-                    } else {
-                        let (bin, luminance) = brightness_level(pixel);
-                        let target = lut.values[bin as usize];
-                        if luminance > 0.0 {
-                            let scale = target / luminance;
-                            [pixel[0] * scale, pixel[1] * scale, pixel[2] * scale]
-                        } else {
-                            [target, target, target]
-                        }
-                    };
-                    mix_to_pixel(pixel, equalized, blend);
+            },
+        ),
+        EqualizeMode::POOLED_RGB => {
+            let vote = |[bins]: &mut [[u32; 256]; 1], pixel: &[f32; 4]| {
+                for &value in &pixel[..3] {
+                    bins[quantize(value) as usize] += 1;
                 }
-            }
-            checkpoint()?;
-            Ok(true)
-        }
-        EqualizeMode::PhotoshopStyle => {
-            let mut histogram = [0_u64; 256];
-            let mut samples = 0_u64;
-            for chunk in pixels.chunks(CHECKPOINT_STRIDE) {
-                checkpoint()?;
-                for pixel in chunk {
-                    if pixel[3] > 0.0 {
-                        for channel in 0..3 {
-                            histogram[quantize(pixel[channel]) as usize] += 1;
-                            samples += 1;
-                        }
-                    }
-                }
-            }
-            if samples == 0 {
-                return Ok(true);
-            }
-            let lut = EqualizeLut::from_histogram(&histogram, samples);
-            let blend = grade.amount() / 100.0;
-            for chunk in pixels.chunks_mut(CHECKPOINT_STRIDE) {
-                checkpoint()?;
-                for pixel in chunk.iter_mut() {
-                    if pixel[3].is_nan() || pixel[3] <= 0.0 {
-                        continue;
-                    }
-                    let equalized = if lut.identity {
-                        [pixel[0], pixel[1], pixel[2]]
-                    } else {
-                        [
-                            lut.values[quantize(pixel[0]) as usize],
-                            lut.values[quantize(pixel[1]) as usize],
-                            lut.values[quantize(pixel[2]) as usize],
-                        ]
-                    };
-                    mix_to_pixel(pixel, equalized, blend);
-                }
-            }
-            checkpoint()?;
-            Ok(true)
+            };
+            equalize_with(pixels, blend, checkpoint, vote, |[lut], pixel| {
+                std::array::from_fn(|c| lookup(lut, pixel[c]))
+            })
         }
     }
 }
@@ -395,7 +403,7 @@ mod tests {
         );
         assert_eq!(
             EqualizeMode::ALL.map(EqualizeMode::label),
-            ["RGB", "亮度", "Photoshop 样式"]
+            ["RGB", "亮度", "合并 RGB"]
         );
         for mode in EqualizeMode::ALL {
             assert_eq!(EqualizeMode::from_key(mode.as_key()), Some(mode));
@@ -501,7 +509,7 @@ mod tests {
         assert_eq!(bits(rgb[0]), bits([0.0, 1.0, 1.0, 1.0]));
         assert_eq!(bits(rgb[1]), bits([1.0, 0.0, 0.0, 0.5]));
 
-        // Photoshop style: pooled counts are 2, 4, 5, 6 of 6 for bins
+        // Pooled counts are 2, 4, 5, 6 of 6 for bins
         // 51, 102, 153, 204, so the continuous LUT is 0, 0.5, 0.75, 1.
         let pooled = apply(frame.clone(), &grade(EqualizeMode::PhotoshopStyle, 100.0));
         assert_eq!(bits(pooled[0]), bits([0.0, 0.5, 1.0, 1.0]));
@@ -738,6 +746,44 @@ mod tests {
     }
 
     #[test]
+    fn equalize_parallel_tables_cover_the_last_partial_chunk_exactly() {
+        let mut pixels: Vec<_> = (0..CHECKPOINT_STRIDE * 10 + 3)
+            .map(|i| {
+                let value = (i % 257) as f32 / 256.;
+                [value, value, value, if i % 11 == 0 { 0. } else { 0.25 }]
+            })
+            .collect();
+        let mut counts = [0u64; 256];
+        for pixel in &pixels {
+            if pixel[3] > 0. {
+                counts[quantize(pixel[0]) as usize] += 1;
+            }
+        }
+        let lut = EqualizeLut::from_histogram(&counts, counts.iter().sum());
+        let original = pixels.clone();
+        assert!(equalize_frame_f32(&mut pixels, &EqualizeGrade::default()));
+        for (old, new) in original.iter().zip(pixels) {
+            if old[3] == 0. {
+                assert_eq!(*old, new);
+            } else {
+                let expected = lut.values[quantize(old[0]) as usize];
+                assert_eq!(new, [expected, expected, expected, old[3]]);
+            }
+        }
+    }
+
+    #[test]
+    fn equalize_controls_match_the_scan_count_and_blend() {
+        for (i, mode) in EqualizeMode::ALL.into_iter().enumerate() {
+            let grade = grade(mode, 62.5);
+            assert_eq!(
+                grade.gpu_controls(),
+                [i as u32, 0.625f32.to_bits(), if i == 0 { 3 } else { 1 }, 0]
+            );
+        }
+    }
+
+    #[test]
     fn schema_pins_two_authored_parts_and_three_explicit_modes() {
         use crate::EffectType;
         use mondrian_core::automation::{ParameterUnit, PropertyValue};
@@ -769,10 +815,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["rgb", "brightness", "photoshop_style"]
         );
-        for option in &mode.descriptor.schema.enum_options {
+        for (option, suffix) in
+            mode.descriptor
+                .schema
+                .enum_options
+                .iter()
+                .zip(["rgb", "brightness", "pooled_rgb"])
+        {
             assert_eq!(
                 option.message_id,
-                format!("mondrian.effect.equalize.mode.{}", option.key)
+                format!("mondrian.effect.equalize.mode.{suffix}")
             );
         }
 
@@ -795,6 +847,35 @@ mod tests {
         assert_eq!(contract.hard_range.min, 0.0);
         assert_eq!(contract.hard_range.max, 100.0);
         assert_eq!(contract.step, Some(0.1));
+    }
+
+    #[test]
+    fn equalize_legacy_mode_metadata_round_trips_and_rejects_unrelated_changes() {
+        use crate::{compile_clip_effect_graph, instantiate_effect_node, EffectNode};
+        use mondrian_core::{TimelineTime, WorkingColorSpace};
+        let mut effect = instantiate_effect_node(EffectType::Equalize).unwrap();
+        let path = EffectType::Equalize.property_path("mode");
+        let mut property = effect.properties.property(&path).unwrap().clone();
+        let pooled = EqualizeMode::POOLED_RGB;
+        let option = property.descriptor.schema.enum_options.last_mut().unwrap();
+        option.display_name = pooled.legacy_label().to_owned();
+        option.message_id = format!("mondrian.effect.equalize.mode.{}", pooled.as_key());
+        effect.properties.upsert(property.clone());
+        let encoded = serde_json::to_string(&effect).unwrap();
+        let restored: EffectNode = serde_json::from_str(&encoded).unwrap();
+        let compile = |node: &EffectNode| {
+            compile_clip_effect_graph(
+                std::slice::from_ref(node),
+                &[],
+                TimelineTime::ZERO,
+                WorkingColorSpace::LinearRec709,
+            )
+        };
+        assert!(!compile(&restored).unwrap().graph().is_identity());
+        assert_eq!(restored, effect);
+        property.descriptor.schema.enum_options[0].message_id.push_str(".invalid");
+        effect.properties.upsert(property);
+        assert!(compile(&effect).is_err());
     }
 
     #[test]
@@ -832,7 +913,12 @@ mod tests {
             crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Equalize { grade }),
             0
         );
-        assert!(crate::spatial_pass_for(&EffectRenderOp::Equalize { grade }).is_none());
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&default).unwrap();
+        assert!(
+            matches!(pipeline.stages(), [crate::EffectGpuStage::Spatial {
+            pass:crate::EffectGpuSpatialPass::Equalize { grade: packed }, ..
+        }] if *packed==grade)
+        );
 
         effect
             .set_static_value_by_parameter(

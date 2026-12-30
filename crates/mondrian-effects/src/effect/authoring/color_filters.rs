@@ -1331,7 +1331,7 @@ pub(super) static EQUALIZE: Builtin = Builtin {
                     ParameterEnumOption::new(
                         mode.as_key(),
                         mode.label(),
-                        format!("mondrian.effect.equalize.mode.{}", mode.as_key()),
+                        format!("mondrian.effect.equalize.mode.{}", mode.message_key()),
                     )
                 })
                 .collect(),
