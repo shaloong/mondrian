@@ -104,3 +104,6 @@ impl<'de> Deserialize<'de> for Overflow {
         Err(D::Error::custom("motion entry count exceeds its limit"))
     }
 }
+
+#[cfg(test)]
+mod tests;

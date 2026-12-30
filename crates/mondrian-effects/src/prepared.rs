@@ -271,7 +271,10 @@ impl PreparedEffectStack {
                         if auxiliary_preview
                             && matches!(
                                 effect.effect_type,
-                                crate::EffectType::Stabilizer | crate::EffectType::PointTracker
+                                crate::EffectType::Stabilizer
+                                    | crate::EffectType::PointTracker
+                                    | crate::EffectType::AutoReframe
+                                    | crate::EffectType::RollingShutterRepair
                             ) =>
                     {
                         continue

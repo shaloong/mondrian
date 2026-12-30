@@ -20,6 +20,7 @@ mod paint;
 mod radio_waves;
 pub(crate) use caustics::legacy_caustics_properties;
 pub(crate) use radio_waves::legacy_radio_waves_properties;
+mod clip_motion;
 mod point_tracker;
 mod scribble;
 mod set_channels;
@@ -5311,6 +5312,9 @@ fn define_builtin_property(
     ) {
         descriptor = descriptor.with_animatable(false);
     }
+    if clip_motion::static_control(effect_type, parameter) {
+        descriptor = descriptor.with_animatable(false);
+    }
     if *effect_type == EffectType::RadioWaves && parameter == "frequency" {
         use mondrian_core::automation::ParameterInterpolation::{Hold, Linear};
         // Phase inversion requires the rate to stay between its nonnegative keys.
@@ -6178,6 +6182,14 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         ) => ParameterUnit::Unitless,
         (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
         (EffectType::ParticleSystem, "emitter_position") => ParameterUnit::Normalized,
+        (EffectType::PlanarTracker | EffectType::AutoReframe, "reference_frame") => {
+            ParameterUnit::Frames
+        }
+        (
+            EffectType::PlanarTracker | EffectType::AutoReframe | EffectType::RollingShutterRepair,
+            "rate" | "detail" | "smoothing" | "precision" | "expansion" | "sensitivity"
+            | "max_zoom",
+        ) => ParameterUnit::Percent,
         (EffectType::PointTracker, "reference_frame" | "smoothing") => ParameterUnit::Frames,
         (EffectType::PointTracker, "search_radius") => ParameterUnit::Pixels,
         (EffectType::Stabilizer, "smoothness" | "max_zoom" | "additional_zoom") => {
@@ -7581,7 +7593,11 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
                 ..cpu_linear
             }
         }
-        EffectType::Stabilizer | EffectType::PointTracker => EffectExecutionContract {
+        EffectType::Stabilizer
+        | EffectType::PointTracker
+        | EffectType::PlanarTracker
+        | EffectType::AutoReframe
+        | EffectType::RollingShutterRepair => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

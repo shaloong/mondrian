@@ -5,9 +5,12 @@
 //! media decoding, job scheduling, caching, and author transactions belong to
 //! the application adapter.
 
+pub mod baked_mesh;
 mod bounds;
+pub mod motion;
 pub mod planar;
 mod points;
+pub mod reframe;
 pub mod rolling;
 pub mod trajectories;
 

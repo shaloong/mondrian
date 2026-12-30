@@ -437,6 +437,17 @@ pub(super) static CHROMATIC_ABERRATION_REMOVAL: Builtin = Builtin {
     }),
 };
 
+// Share the prepared implementation while keeping each schema independently
+// registered, just like other members of the restoration family.
+const CLIP_MOTION: Builtin = Builtin {
+    define: clip_motion::define_properties,
+    factory: Factory::Prepared(|_| Arc::new(|effect, _, _| clip_motion::prepare(effect))),
+};
+
+pub(super) static PLANAR_TRACKER: Builtin = CLIP_MOTION;
+pub(super) static AUTO_REFRAME: Builtin = CLIP_MOTION;
+pub(super) static ROLLING_SHUTTER_REPAIR: Builtin = CLIP_MOTION;
+
 pub(super) static POINT_TRACKER: Builtin = Builtin {
     define: |properties, _| point_tracker::define_properties(properties),
     factory: Factory::Prepared(|_| Arc::new(|effect, _, _| point_tracker::prepare(effect))),

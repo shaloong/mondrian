@@ -254,9 +254,25 @@ builtin_catalog! {
     Caustics => ("caustics", "焦散", ["粒子与模拟"]),
     CardDance => ("card_dance", "卡片动画", ["粒子与模拟"]),
     PointTracker => ("point_tracker", "点跟踪", ["修复"]),
+    PlanarTracker => ("planar_tracker", "平面跟踪", ["修复"]),
+    RollingShutterRepair => ("rolling_shutter_repair", "果冻效应修复", ["修复"]),
+    AutoReframe => ("auto_reframe", "自动改幅", ["变换"]),
 }
 
 impl EffectType {
+    /// Requires one media clip's original samples, timing and interpretation.
+    /// Such effects have no unambiguous owner on a shared grade graph.
+    pub const fn requires_clip_media(&self) -> bool {
+        matches!(
+            self,
+            Self::Stabilizer
+                | Self::PointTracker
+                | Self::PlanarTracker
+                | Self::RollingShutterRepair
+                | Self::AutoReframe
+        )
+    }
+
     /// Borrow the canonical definition key for lookup without allocating.
     pub fn as_key(&self) -> &str {
         self.metadata().key

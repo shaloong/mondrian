@@ -120,20 +120,11 @@ pub(super) fn prepare(
             let rows = tracks.samples();
             let start = rows[0].time;
             let end = analysis.end();
-            // A topology probe can precede a trimmed clip. The final measurement
-            // covers the remaining fraction of the final presentation frame.
-            let time = if context.time == mondrian_core::TimelineTime::ZERO
-                && !(start..end).contains(&context.time)
-            {
-                start
-            } else if !(start..end).contains(&context.time) {
-                return Err(invalid(
-                    effect,
-                    "point tracking does not cover this clip time",
-                ));
-            } else {
-                context.time.min(rows[rows.len() - 1].time)
-            };
+            let (_, time) =
+                super::clip_motion::playback_times(&context, start, rows[rows.len() - 1].time, end)
+                    .ok_or_else(|| {
+                        invalid(effect, "point tracking does not cover this clip time")
+                    })?;
             if let Some(geometry) =
                 PointTrailsGrade::new(tracks, time, smoothing).map_err(|e| invalid(effect, e))?
             {

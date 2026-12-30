@@ -376,6 +376,12 @@ pub enum EffectType {
     CardDance,
     /// Measure point trajectories on source media and display their recent motion.
     PointTracker,
+    /// Track a surface and apply its measured deformation to another clip.
+    PlanarTracker,
+    /// Correct motion over one scanning exposure.
+    RollingShutterRepair,
+    /// Recompose the frame around a measured subject or action.
+    AutoReframe,
 }
 
 mod catalog;
