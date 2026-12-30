@@ -1313,16 +1313,7 @@ pub(crate) fn estimate_visual_spatial_plan(
         .scratch_texture_demand()
         .ok_or(GpuVisualFrameActiveWorkingSetEstimateError::ArithmeticOverflow { stage })?;
     let mut demand = GpuVisualFrameActiveTextureDemand { bytes: plan.scratch_bytes, textures };
-    // Empty geometry stages reuse their input resource.
-    let idle_geometry = plan.mask_path_strokes.values().filter(|layout| layout.is_empty()).count()
-        + plan.particle_systems.values().filter(|layout| layout.is_empty()).count();
-    let stage_outputs = u64::try_from(plan.stages.len() - idle_geometry)
-        .map_err(|_| GpuVisualFrameActiveWorkingSetEstimateError::ArithmeticOverflow { stage })?;
-    let output = plan.output_bounds.extent();
-    demand.checked_add(
-        repeated_texture_demand(output.width(), output.height(), stage_outputs, stage)?,
-        stage,
-    )?;
+    demand.checked_add(plan.stage_outputs, stage)?;
     let mut uploads = std::collections::HashSet::new();
     let mut transparent = std::collections::HashSet::new();
     for input in &spatial.auxiliary {
@@ -1531,6 +1522,37 @@ mod spatial_grant_tests {
         compile_reference_render_graph, lower_effect_graph_to_gpu_pipeline,
         EffectGraphBuilderState, EffectRenderOp, ShadowHighlightGrade,
     };
+
+    #[test]
+    fn mixed_spatial_grant_tracks_actual_stage_rasters_and_private_storage() {
+        use mondrian_effects::{DetailPreservingUpscaleGrade, InvertChannels, UpscaleAlpha};
+        let mut graph = EffectGraphBuilderState::new();
+        graph.append_unary(EffectRenderOp::Invert {
+            channels: InvertChannels::RedGreenAlpha,
+            blend_with_original: 0.25,
+        });
+        graph.append_unary(EffectRenderOp::DetailPreservingUpscale {
+            grade: DetailPreservingUpscaleGrade::new(200., 0., 50., UpscaleAlpha::Bicubic).unwrap(),
+        });
+        graph.append_unary(EffectRenderOp::GaussianBlur { radius: 3. });
+        let graph = compile_reference_render_graph(graph.finish()).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let plan = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, 320, 180).unwrap();
+        assert_eq!(plan.stage_outputs.textures, 3);
+        let spatial = GpuVisualSpatialPlan {
+            pipeline: Arc::new(pipeline),
+            auxiliary: Vec::new(),
+        };
+        let demand = estimate_visual_spatial_plan(&spatial, 320, 180).unwrap();
+        // The first output is still 320×180. The two remaining outputs
+        // and the private blur ping-pong plane are at 640×360.
+        assert_eq!(demand.textures, 4);
+        assert_eq!(
+            demand.bytes,
+            16 * (320 * 180 + 2 * 640 * 360) + plan.scratch_bytes
+        );
+        assert_exact_grant(demand);
+    }
 
     #[test]
     fn shadow_highlight_grant_covers_the_output_and_private_window() {

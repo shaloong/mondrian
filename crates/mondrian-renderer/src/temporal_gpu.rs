@@ -1337,17 +1337,27 @@ pub(crate) fn estimate_temporal_demand(
         bytes = bytes.saturating_add(texture_bytes(extent));
         textures = textures.saturating_add(1);
     }
+    // Temporal spatial steps preserve the schedule extent and use the
+    // same compositor pool. Private allocations and each table output
+    // survive independently, but the pool only grows to its high-water mark.
+    let mut pooled_planes = 0u64;
     for (step, chain) in schedule.steps().iter().zip(spatial_chains) {
-        let (output, extra_bytes, extra_textures) = if let Some(chain) = chain {
-            (
-                chain.output_bounds.extent(),
-                chain.scratch_bytes,
-                chain
-                    .scratch_texture_demand()
-                    .unwrap_or(u64::MAX)
-                    .saturating_add(chain.stages.len().saturating_sub(1) as u64),
-            )
-        } else if let Some(plan) = temporal_vector_blur_plan(extent, step.operation())? {
+        if let Some(chain) = chain {
+            let requested = u64::from(chain.scratch_texture_request());
+            let shared = pooled_planes.min(requested);
+            pooled_planes = pooled_planes.max(requested);
+            let reused = texture_bytes(extent).saturating_mul(shared);
+            bytes = bytes
+                .saturating_add(chain.stage_outputs.bytes)
+                .saturating_add(chain.scratch_bytes.saturating_sub(reused));
+            textures = textures.saturating_add(chain.stage_outputs.textures).saturating_add(
+                chain.scratch_texture_demand().unwrap_or(u64::MAX).saturating_sub(shared),
+            );
+            continue;
+        }
+        let (output, extra_bytes, extra_textures) = if let Some(plan) =
+            temporal_vector_blur_plan(extent, step.operation())?
+        {
             (extent, plan.scratch_bytes, u64::from(plan.draws - 1))
         } else if let Some(plan) = temporal_histogram_budget(extent, step.operation(), &limits)? {
             (extent, plan.bytes, plan.textures)
@@ -2282,6 +2292,35 @@ mod tests {
         assert!(
             stationary_probe[0] > stationary_probe[1] && stationary_probe[0] < stationary_probe[2]
         );
+    }
+
+    #[test]
+    fn temporal_spatial_grant_reuses_the_same_pool_for_both_instants() {
+        let extent = EffectFrameExtent::new(9, 7);
+        let schedule = frozen_schedule(extent, TimelineTime::new(1, 2).unwrap());
+        let chains = schedule
+            .steps()
+            .iter()
+            .map(|step| temporal_spatial_chain(extent, step.operation()))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let requests = chains
+            .iter()
+            .flatten()
+            .map(|plan| plan.scratch_texture_request())
+            .collect::<Vec<_>>();
+        assert_eq!(requests, [3, 3]);
+        let matte = GradientMatte {
+            extent,
+            historical: TimelineTime::new(1, 4).unwrap(),
+            copies: 0,
+        };
+        let demand = estimate_temporal_demand(&schedule, &matte, &chains, |_| false).unwrap();
+        // Each source, auxiliary picture and step output is retained. The
+        // two two-pass blurs run sequentially in the same three slots.
+        let retained = (schedule.leaves().len() + schedule.steps().len()) as u64;
+        assert_eq!(demand.textures, retained + 3);
+        assert_eq!(demand.bytes, (retained + 3) * 9 * 7 * 16);
     }
 
     #[test]

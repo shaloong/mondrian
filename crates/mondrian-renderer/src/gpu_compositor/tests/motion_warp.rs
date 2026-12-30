@@ -26,6 +26,19 @@ fn fractional_field() -> MotionWarpGrade {
 }
 
 #[tokio::test]
+async fn spatial_chain_motion_warp_planar_tracker_matches_surface_and_mirror() {
+    let mut curve = std::array::from_fn(|i| [(i % 3) as f64 * 0.5, (i / 3) as f64 * 0.5]);
+    curve[0] = [-0.063, 0.107];
+    curve[4] = [0.713, 0.341];
+    curve[5] = [1.05, 0.683];
+    curve[7] = [0.465, 1.116];
+    let surface = MotionWarpGrade::surface(curve).unwrap();
+    let mirror = MotionWarpGrade::surface(curve.map(|[x, y]| [1. - x, y])).unwrap();
+    assert_eq!(surface.gpu_payload_bytes(), 120);
+    check_maps([("surface", 4097, 35, surface), ("mirror", 103, 59, mirror)]).await;
+}
+
+#[tokio::test]
 async fn spatial_chain_motion_warp_rolling_shutter_repair_matches_fractional_field() {
     let field = fractional_field();
     assert_eq!(field.gpu_payload_bytes(), 33_848);
