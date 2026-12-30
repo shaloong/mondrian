@@ -1893,9 +1893,8 @@ impl EffectSpatialGpu {
                 BoxBlurPlan::for_pass(pass)?;
                 Ok(0)
             }
-            EffectGpuSpatialPass::FindEdges { .. } => Ok(0),
-            EffectGpuSpatialPass::Emboss { .. }
-            | EffectGpuSpatialPass::ColorEmboss { .. }
+            EffectGpuSpatialPass::FindEdges { .. } | EffectGpuSpatialPass::Emboss { .. } => Ok(0),
+            EffectGpuSpatialPass::ColorEmboss { .. }
             | EffectGpuSpatialPass::VrRotateSphere { .. }
             | EffectGpuSpatialPass::VrSphereToPlane { .. }
             | EffectGpuSpatialPass::VrProject2D { .. }
@@ -2471,16 +2470,15 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Emboss { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                return self.record_emboss(
+                self.record_uniform_pass(
                     device,
                     encoder,
-                    grade.gpu_controls(),
-                    grade.luminance_coefficients(),
+                    Kernel::Emboss,
+                    grade.spatial_uniforms(),
                     source,
                     destination,
-                    width,
-                    height,
                 );
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::ColorEmboss { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -3132,45 +3130,6 @@ impl EffectSpatialGpu {
             destination,
             scratch.get(1),
         )?;
-        Ok(destination.clone())
-    }
-
-    pub(crate) fn record_emboss(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        controls: [f32; 4],
-        luminance_coefficients: [f32; 3],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params: controls,
-            extra: [
-                luminance_coefficients[0],
-                luminance_coefficients[1],
-                luminance_coefficients[2],
-                0.0,
-            ],
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::Emboss,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
         Ok(destination.clone())
     }
 
@@ -6045,66 +6004,106 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         );
     }
 
+    fn compare_relief_kernel(
+        reference: impl Fn([f32; 4], &mut [[f32; 4]], usize, usize) -> EffectGpuSpatialPass,
+    ) {
+        let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+            .expect("GPU required for relief");
+        let adapter = context.adapter.get_info();
+        assert!(
+            matches!(
+                adapter.device_type,
+                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+            ),
+            "Relief requires a physical GPU: {adapter:?}"
+        );
+        let executor = EffectSpatialGpu::new(&context.device);
+        for (width, height, parameters) in [
+            (6u32, 4u32, [45., 4., 200., 0.25]),
+            (1, 1, [0., 0., 100., 0.]),
+            (1, 13, [90., 1., 100., 0.]),
+            (13, 1, [180., 2., 100., 0.5]),
+            (15, 7, [-73., 5.25, 360., 0.375]),
+            (15, 7, [31., 1000., 32767., 0.123]),
+            (15, 7, [71., 1000., 32767., 0.]),
+            (15, 7, [45., 0., 32767., 0.25]),
+            (15, 7, [30., 5., 0., 0.]),
+            (15, 7, [28., 1000., 32767., 1. - 5e-7]),
+            (4097, 3, [55., 3., 225., 0.1]),
+        ] {
+            let mut pixels = vec![[0.0_f32; 4]; (width * height) as usize];
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                let x = i % width as usize;
+                let y = i / width as usize;
+                if width == 6 {
+                    let value = 0.05 * (x + y) as f32;
+                    *pixel = if i == 5 {
+                        [0.; 4]
+                    } else {
+                        [value, value * 0.5, 0.75 - value * 0.1, 1.]
+                    };
+                } else {
+                    let value = (i % 13) as f32 * 0.17;
+                    let alpha = [1e-12, 1. / 65535., 0.25, 0., 1.][i % 5];
+                    *pixel = [value - 1., 1.75 - value, value * 0.53, alpha];
+                }
+            }
+            let mut cpu = pixels.clone();
+            let pass = reference(parameters, &mut cpu, width as usize, height as usize);
+            assert_eq!(EffectSpatialGpu::texture_pass_count(&pass).unwrap(), 0);
+            let source = upload(&context, &pixels, width, height);
+            let destination = scratch(&context, width, height, 1);
+            let mut encoder =
+                context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("mondrian.effect-spatial.relief-encoder"),
+                });
+            let output = executor
+                .record(
+                    &context.device,
+                    &mut encoder,
+                    &pass,
+                    &source,
+                    &destination,
+                    width,
+                    height,
+                )
+                .expect("recorded relief");
+            assert_eq!(output, destination[0]);
+            context.queue.submit(Some(encoder.finish()));
+            let gpu = readback(&context, &output, width, height);
+            assert_eq!(gpu.len(), cpu.len());
+            let mut peak = 0f32;
+            for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
+                for channel in 0..4 {
+                    let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();
+                    peak = peak.max(difference);
+                    assert!(
+                        difference <= 1.0e-4,
+                        "{parameters:?} pixel {index} channel {channel}: cpu {cpu_pixel:?} gpu {gpu_pixel:?}"
+                    );
+                }
+            }
+            eprintln!(
+                "{} raw {parameters:?} {width}x{height}: {peak:e}",
+                pass.name()
+            );
+        }
+    }
+
     #[test]
     fn gpu_emboss_matches_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU emboss parity test: no GPU adapter available");
-            return;
-        };
-        let width = 6_u32;
-        let height = 4_u32;
-        let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                let value = 0.05 * (x + y) as f32;
-                pixels[y * width as usize + x] = [value, value * 0.5, 0.75 - value * 0.1, 1.0];
-            }
-        }
-        pixels[5] = [0.0, 0.0, 0.0, 0.0];
-        let grade = mondrian_effects::emboss::EmbossGrade::for_space(
-            45.0,
-            4.0,
-            200.0,
-            0.25,
-            mondrian_core::WorkingColorSpace::LinearRec709,
-        )
-        .expect("grade");
-        let mut cpu = pixels.clone();
-        assert!(mondrian_effects::emboss::emboss_frame_f32(
-            &mut cpu,
-            width as usize,
-            height as usize,
-            grade
-        ));
-        let executor = EffectSpatialGpu::new(&context.device);
-        let source = upload(&context, &pixels, width, height);
-        let destination = scratch(&context, width, height, 1);
-        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("mondrian.effect-spatial.emboss-encoder"),
-        });
-        let output = executor
-            .record_emboss(
-                &context.device,
-                &mut encoder,
-                grade.gpu_controls(),
-                grade.luminance_coefficients(),
-                &source,
-                &destination[0],
-                width,
+        compare_relief_kernel(|[direction, height, contrast, blend], cpu, w, h| {
+            let grade = mondrian_effects::EmbossGrade::for_space(
+                direction,
                 height,
+                contrast,
+                blend,
+                mondrian_core::WorkingColorSpace::LinearRec709,
             )
-            .expect("recorded emboss");
-        context.queue.submit(Some(encoder.finish()));
-        let gpu = readback(&context, &output, width, height);
-        for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
-            for channel in 0..4 {
-                let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();
-                assert!(
-                    difference <= 1.0e-4,
-                    "pixel {index} channel {channel}: cpu {cpu_pixel:?} gpu {gpu_pixel:?}"
-                );
-            }
-        }
+            .unwrap();
+            assert!(mondrian_effects::emboss::emboss_frame_f32(cpu, w, h, grade));
+            EffectGpuSpatialPass::Emboss { grade }
+        });
     }
 
     #[test]

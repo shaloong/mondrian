@@ -626,40 +626,58 @@ fn fs_find_edges(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f3
     return vec4<f32>(mixed, clamp(center.a, 0.0, 1.0));
 }
 
+// At high contrast a single fused multiply-add can shift relief by multiple
+// display code values. Canonicalise signed zero to materialise the rounded
+// products and sums before subsequent operations.
+fn relief_rounded(v: vec3f) -> vec3f {
+    let bits = bitcast<vec3u>(v);
+    return bitcast<vec3f>(select(bits, vec3u(0u), bits == vec3u(0x80000000u)));
+}
+
+fn relief_sample(p: vec2i) -> vec3f {
+    let texel = load_clamped(p);
+    let alpha = clamp(texel.a, 0., 1.);
+    if alpha <= 0. { return vec3f(0.); }
+    let weighted = relief_rounded(texel.rgb * uniforms.extra.xyz);
+    let rg = relief_rounded(vec3f(weighted.r + weighted.g));
+    return relief_rounded((rg + vec3f(weighted.b)) * alpha);
+}
+
+fn relief_sum(a: vec3f, b: vec3f, c: vec3f) -> vec3f {
+    return relief_rounded(relief_rounded(a + 2. * b) + c);
+}
+
+fn directional_relief(p: vec2i) -> vec4f {
+    let centre = textureLoad(src, p, 0);
+    let controls = uniforms.params;
+    let blend = controls.w;
+    if blend >= 1. { return centre; }
+    if centre.a <= 0. { return vec4f(0.); }
+
+    var value = vec3f(0.5);
+    let gain = uniforms.extra.w;
+    if controls.z != 0. && gain != 0. {
+        let tl = relief_sample(p + vec2(-1, -1));
+        let t = relief_sample(p + vec2(0, -1));
+        let tr = relief_sample(p + vec2(1, -1));
+        let l = relief_sample(p + vec2(-1, 0));
+        let r = relief_sample(p + vec2(1, 0));
+        let bl = relief_sample(p + vec2(-1, 1));
+        let b = relief_sample(p + vec2(0, 1));
+        let br = relief_sample(p + vec2(1, 1));
+        let gx = relief_sum(tr, r, br) - relief_sum(tl, l, bl);
+        let gy = relief_sum(bl, b, br) - relief_sum(tl, t, tr);
+        let derivative = relief_rounded(gx * controls.x) - relief_rounded(gy * controls.y);
+        let scaled = relief_rounded(derivative * controls.z);
+        value = relief_rounded(value + relief_rounded(scaled * gain));
+    }
+    let mixed = relief_rounded(value * (1. - blend)) + relief_rounded(centre.rgb * blend);
+    return vec4f(mixed, clamp(centre.a, 0., 1.));
+}
+
 @fragment
 fn fs_emboss(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let dims = frame_dims();
-    let pixel = vec2<i32>(floor(position.xy));
-    let center = premultiply(load_clamped(pixel));
-    if (center.a <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let coefficients = uniforms.extra.xyz;
-    var derivative = 0.0;
-    let left = premultiply(load_clamped(pixel + vec2<i32>(-1, 0)));
-    let right = premultiply(load_clamped(pixel + vec2<i32>(1, 0)));
-    let top = premultiply(load_clamped(pixel + vec2<i32>(0, -1)));
-    let bottom = premultiply(load_clamped(pixel + vec2<i32>(0, 1)));
-    let top_left = premultiply(load_clamped(pixel + vec2<i32>(-1, -1)));
-    let top_right = premultiply(load_clamped(pixel + vec2<i32>(1, -1)));
-    let bottom_left = premultiply(load_clamped(pixel + vec2<i32>(-1, 1)));
-    let bottom_right = premultiply(load_clamped(pixel + vec2<i32>(1, 1)));
-    var horizontal = 0.0;
-    var vertical = 0.0;
-    for (var channel = 0; channel < 3; channel = channel + 1) {
-        let weight = coefficients[channel];
-        horizontal = horizontal
-            + weight * ((top_right[channel] + 2.0 * right[channel] + bottom_right[channel])
-                - (top_left[channel] + 2.0 * left[channel] + bottom_left[channel]));
-        vertical = vertical
-            + weight * ((bottom_left[channel] + 2.0 * bottom[channel] + bottom_right[channel])
-                - (top_left[channel] + 2.0 * top[channel] + top_right[channel]));
-    }
-    derivative = horizontal * uniforms.params.x - vertical * uniforms.params.y;
-    let value = 0.5 + derivative * uniforms.params.z;
-    let blend = clamp(uniforms.params.w, 0.0, 1.0);
-    let mixed = vec3<f32>(value) * (1.0 - blend) + center.rgb * blend;
-    return unpremultiply(vec4<f32>(mixed, center.a));
+    return directional_relief(vec2i(position.xy));
 }
 
 @fragment
