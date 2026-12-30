@@ -2,10 +2,17 @@ use super::*;
 use mondrian_core::{Rational, SampleAspectRatio, TimelineTimeRange};
 use mondrian_effects::{EffectFrameContext, EffectProjectGeometry, LutPreparationCache};
 
-fn program(offset: f32) -> PreparedEffectProgram {
+fn program(offset: f32, project_bound: bool) -> PreparedEffectProgram {
+    let [width, height] = if project_bound { [14, 15] } else { [7, 5] };
+    let geometry = EffectProjectGeometry::new(width, height, SampleAspectRatio::SQUARE).unwrap();
     let wire = |style: &str, a: [f32; 2], b: [f32; 2]| {
         let kind = EffectType::SimpleWireRemoval;
-        let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        let mut effect = if project_bound {
+            mondrian_effects::instantiate_effect_node_with_project_geometry(kind.clone(), geometry)
+                .unwrap()
+        } else {
+            mondrian_effects::instantiate_effect_node(kind.clone()).unwrap()
+        };
         for (key, value) in [
             ("point_a_x", PropertyValue::Float(a[0])),
             ("point_a_y", PropertyValue::Float(a[1])),
@@ -24,15 +31,25 @@ fn program(offset: f32) -> PreparedEffectProgram {
     };
     let frame_context = EffectFrameContext::new(
         Rational::FPS_25,
-        EffectProjectGeometry::new(7, 5, SampleAspectRatio::SQUARE).unwrap(),
+        geometry,
         TimelineTimeRange::new(TimelineTime::ZERO, TimelineTime::ONE).unwrap(),
     )
     .unwrap();
-    PreparedEffectProgram::prepare_hierarchical_with_frame_context(
-        &[
+    let effects = if project_bound {
+        // Downsampling 14×15 to 7×5 maps authored y=1 to row 0 and
+        // authored x=7 to x=3.25. The two strips use different scales.
+        [
+            wire("fade", [0., 1.], [6., 1.]),
+            wire("frame_offset", [7., 13.], [7., 4.]),
+        ]
+    } else {
+        [
             wire("fade", [0., 0.], [3., 0.]),
             wire("frame_offset", [3.25, 4.], [3.25, 1.]),
-        ],
+        ]
+    };
+    PreparedEffectProgram::prepare_hierarchical_with_frame_context(
+        &effects,
         &[],
         &[],
         &[],
@@ -45,6 +62,15 @@ fn program(offset: f32) -> PreparedEffectProgram {
 
 #[test]
 fn device_simple_wire_removal_samples_the_frozen_stage_at_the_exact_offset() {
+    compare_frozen_wire(false);
+}
+
+#[test]
+fn device_simple_wire_removal_grid_scales_spatial_and_temporal_strips_independently() {
+    compare_frozen_wire(true);
+}
+
+fn compare_frozen_wire(project_bound: bool) {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for wire removal");
     assert!(matches!(
@@ -70,7 +96,8 @@ fn device_simple_wire_removal_samples_the_frozen_stage_at_the_exact_offset() {
             ExecutionCancellationToken::new(),
         );
         let execution =
-            prepare_temporal_frame_execution(&program(offset), &request, |_| Ok(1)).unwrap();
+            prepare_temporal_frame_execution(&program(offset, project_bound), &request, |_| Ok(1))
+                .unwrap();
         let schedule = execution.plan_gpu_execution().unwrap();
         let hold = time == now;
         let samples = if hold { 1 } else { 2 };
@@ -152,6 +179,13 @@ fn device_simple_wire_removal_samples_the_frozen_stage_at_the_exact_offset() {
         );
         assert_eq!(actual[17], if hold { current } else { hidden });
         assert_eq!(actual[14], current);
+        if project_bound && !hold {
+            // At x=4 the signed distance is 1.5 project pixels, hence
+            // w=0.5 and the mixed coverage is (0.5+0.75)/2.
+            assert_eq!(actual[18][3], 0.625);
+            assert_eq!(actual[16], current);
+            assert_eq!(actual[7], current);
+        }
         assert_eq!(actual.len(), cpu.tile().pixels().len());
         for (a, b) in actual.iter().flatten().zip(cpu.tile().pixels().iter().flatten()) {
             assert!(
