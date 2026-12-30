@@ -6,6 +6,7 @@
 //! the application adapter.
 
 mod bounds;
+pub mod planar;
 mod points;
 pub mod rolling;
 pub mod trajectories;
