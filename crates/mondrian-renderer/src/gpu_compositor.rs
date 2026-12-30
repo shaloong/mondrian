@@ -6055,6 +6055,7 @@ mod tests {
     mod flip;
     mod kaleidoscope;
     mod lens_distortion;
+    mod lens_flare;
     mod magnify;
     mod mirror;
     mod mosaic;

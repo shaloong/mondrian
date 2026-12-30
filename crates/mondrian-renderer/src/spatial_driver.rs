@@ -341,6 +341,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     EffectGpuSpatialPass::LensDistortion { grade } => {
                         storage_payload(grade.gpu_upload_bytes(output.width(), output.height()))?
                     }
+                    EffectGpuSpatialPass::LensFlare { .. } => {
+                        storage_payload(mondrian_effects::LensFlareGrade::GPU_BYTES)?
+                    }
                     EffectGpuSpatialPass::WaveWarp { grade } => {
                         storage_payload(grade.gpu_upload_bytes(output.width(), output.height()))?
                     }

@@ -96,6 +96,7 @@ pub(crate) struct EffectSpatialGpu {
     directional_blur: crate::storage_remap::StorageRemap,
     radial_blur: crate::storage_remap::StorageRemap,
     lens_distortion: crate::storage_remap::StorageRemap,
+    lens_flare: crate::storage_remap::StorageRemap,
     magnify: crate::storage_remap::StorageRemap,
     split: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
@@ -141,6 +142,7 @@ impl EffectSpatialGpu {
             directional_blur: crate::storage_remap::StorageRemap::directional_blur(),
             radial_blur: crate::storage_remap::StorageRemap::radial_blur(),
             lens_distortion: crate::storage_remap::StorageRemap::lens_distortion(),
+            lens_flare: crate::storage_remap::StorageRemap::lens_flare(),
             magnify: crate::storage_remap::StorageRemap::magnify(),
             split: crate::storage_remap::StorageRemap::split(),
             advanced_lightning: std::sync::OnceLock::new(),
@@ -870,42 +872,6 @@ impl EffectSpatialGpu {
             &combine_uniform,
         );
         Ok(scratch[2].clone())
-    }
-
-    /// Records the lens flare stage.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_lens_flare(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        extra: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra,
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::LensFlare,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
     }
 
     /// Record the difference matte chain: one draw without a blur, two with it.
@@ -1960,7 +1926,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::BlankingFill { grade } => {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
             }
-            EffectGpuSpatialPass::LensFlare { .. } => Ok(1),
+            EffectGpuSpatialPass::LensFlare { .. } => Ok(0),
             EffectGpuSpatialPass::Bulge { .. } | EffectGpuSpatialPass::Spherize { .. } => Ok(0),
             EffectGpuSpatialPass::Twirl { .. } => Ok(0),
             EffectGpuSpatialPass::Mirror { .. } => Ok(0),
@@ -2776,17 +2742,9 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::LensFlare { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                let (params, extra) = grade.gpu_controls();
-                return self.record_lens_flare(
-                    device,
-                    encoder,
-                    params,
-                    extra,
-                    source,
-                    destination,
-                    width,
-                    height,
-                );
+                let words = grade.gpu_words(source.width(), source.height());
+                self.lens_flare.record(device, encoder, source, destination, &words)?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::ChromaticAberrationRemoval { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -5432,6 +5390,7 @@ mod tests {
     mod box_blur_tests;
     mod directional_blur;
     mod lens_distortion;
+    mod lens_flare;
     mod mirror;
     mod plasma;
     mod polar_coordinates;
@@ -9684,10 +9643,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
 
     #[test]
     fn gpu_lens_flare_matches_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU lens flare parity test: no GPU adapter available");
-            return;
-        };
+        let context = block_on(crate::GpuContext::new()).expect("GPU required for lens flare");
         let width = 17_u32;
         let height = 13_u32;
         let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
@@ -9735,21 +9691,20 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.lens-flare-encoder"),
                 });
-            let (params, extra) = grade.gpu_controls();
             let output = executor
-                .record_lens_flare(
+                .record(
                     &context.device,
                     &mut encoder,
-                    params,
-                    extra,
+                    &EffectGpuSpatialPass::LensFlare { grade },
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )
                 .expect("recorded lens flare");
             context.queue.submit(Some(encoder.finish()));
             let gpu = readback(&context, &output, width, height);
+            assert_eq!(cpu.len(), gpu.len());
             for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
                 for channel in 0..4 {
                     let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();

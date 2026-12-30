@@ -304,6 +304,21 @@ impl StorageRemap {
         }
     }
 
+    pub(crate) fn lens_flare() -> Self {
+        Self {
+            label: "mondrian.lens_flare",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("lens_flare.wgsl")
+            ),
+            payload: Payload::Fixed(mondrian_effects::LensFlareGrade::GPU_BYTES),
+            format_error: "lens_flare_texture_format",
+            budget_error: "lens_flare_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn motion_tile() -> Self {
         Self {
             label: "mondrian.motion_tile",
