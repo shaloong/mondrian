@@ -98,6 +98,7 @@ pub(crate) struct EffectSpatialGpu {
     mask_path_stroke: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
     particle_system: std::sync::OnceLock<crate::particle_system_gpu::ParticleGpu>,
     point_trails: std::sync::OnceLock<crate::point_trails_gpu::PointTrailsGpu>,
+    motion_warp: std::sync::OnceLock<crate::motion_warp_gpu::MotionWarpGpu>,
     detail_preserving_upscale:
         std::sync::OnceLock<crate::detail_preserving_upscale_gpu::DetailPreservingUpscaleGpu>,
     glass: std::sync::OnceLock<crate::glass_gpu::GlassGpu>,
@@ -163,6 +164,7 @@ impl EffectSpatialGpu {
             dashed_paths: std::sync::OnceLock::new(),
             particle_system: std::sync::OnceLock::new(),
             point_trails: std::sync::OnceLock::new(),
+            motion_warp: std::sync::OnceLock::new(),
             detail_preserving_upscale: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
             light_rays: std::sync::OnceLock::new(),
@@ -1849,6 +1851,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Sharpen { .. }
                 | EffectGpuSpatialPass::Equalize { .. }
                 | EffectGpuSpatialPass::PointTrails { .. }
+                | EffectGpuSpatialPass::MotionWarp { .. }
                 | EffectGpuSpatialPass::AutoCorrect { .. }
                 | EffectGpuSpatialPass::ShadowHighlight { .. }
                 | EffectGpuSpatialPass::BallAction { .. }
@@ -1871,6 +1874,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Sharpen { .. } => Ok(0),
             EffectGpuSpatialPass::EyedropperFill { .. } => Ok(0),
             EffectGpuSpatialPass::PointTrails { .. } => Ok(0),
+            EffectGpuSpatialPass::MotionWarp { .. } => Ok(0),
             EffectGpuSpatialPass::KeyMatte { .. } | EffectGpuSpatialPass::AutoCorrect {..}=> Ok(0),
             EffectGpuSpatialPass::ShadowHighlight { .. } => Ok(0),
             EffectGpuSpatialPass::UnsharpMask { gain, .. } => {
@@ -2183,6 +2187,16 @@ impl EffectSpatialGpu {
                 }
                 self.paint_bucket.record(device, encoder, *grade, source, destination)?;
                 return Ok(destination.clone());
+            }
+            EffectGpuSpatialPass::MotionWarp { grade } => {
+                let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                if width != source.width() || height != source.height() {
+                    return Err(EffectSpatialGpuError::UnsupportedPass("motion_warp_extent"));
+                }
+                self.motion_warp
+                    .get_or_init(|| crate::motion_warp_gpu::MotionWarpGpu::new(device))
+                    .record(device, encoder, source, output, grade)?;
+                return Ok(output.clone());
             }
             EffectGpuSpatialPass::PointTrails { .. } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;

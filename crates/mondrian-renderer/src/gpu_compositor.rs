@@ -6340,6 +6340,7 @@ mod tests {
     mod mirror;
     mod mosaic;
     mod motion_tile;
+    mod motion_warp;
     mod offset;
     mod paint_bucket;
     mod pixel_polly;

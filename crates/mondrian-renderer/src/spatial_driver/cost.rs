@@ -390,6 +390,9 @@ fn estimate_ns(
                 ..
             } => {
                 pixels = f64::from(output_extent.width()) * f64::from(output_extent.height());
+                if let EffectGpuSpatialPass::MotionWarp { grade } = pass {
+                    gpu += grade.gpu_payload_bytes() as f64 / GPU_EFFECTIVE_BANDWIDTH_BYTES_PER_NS;
+                }
                 if let EffectGpuSpatialPass::PointTrails { grade, .. } = pass {
                     // One device copy plus the bounded tile candidates. CPU
                     // skips empty tiles in place. Use the existing sparse path
@@ -515,6 +518,10 @@ fn three_way_color_taps(grade: &mondrian_effects::ThreeWayColorGrade) -> f64 {
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::MotionWarp { grade } = pass {
+        // Geometry estimate includes a different inverse for each mode.
+        return 0.9 + f64::from(grade.estimated_cost()) / 24.;
+    }
     if let EffectGpuSpatialPass::BallAction { grade } = pass {
         // Area fraction times the per-hit filter footprint. Scattering
         // adds a projection and an ordered gather over adjacent bins.
@@ -897,6 +904,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::MotionWarp { grade } = pass {
+        return f64::from(grade.estimated_cost());
+    }
     if let EffectGpuSpatialPass::BallAction { grade } = pass {
         return 10.0 + 4.0 * ball_action_taps(*grade);
     }
@@ -1347,6 +1357,7 @@ mod tests {
             pixel_polly_packets: Default::default(),
             spatial_passes,
             point_stages,
+            stage_outputs: Default::default(),
             scratch_textures: usize::try_from(largest).unwrap_or(usize::MAX).saturating_add(1),
             scratch_bytes: 0,
             scratch_extents: 1,

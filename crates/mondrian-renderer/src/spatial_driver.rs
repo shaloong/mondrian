@@ -22,6 +22,7 @@ use mondrian_effects::{
 use crate::product_gpu_working_texture_format;
 use crate::spatial_pass_gpu::{EffectSpatialGpu, EffectSpatialGpuError};
 
+mod budget;
 pub mod cost;
 
 pub use cost::{
@@ -101,11 +102,13 @@ pub struct GpuSpatialChainPlan {
     pub spatial_passes: u32,
     /// Number of standalone point stages.
     pub point_stages: u32,
-    /// Scratch textures a chain must acquire: the largest pass count plus one.
+    /// Pool request per extent. Direct and standalone point passes need no pool.
     pub scratch_textures: usize,
-    /// Bytes those scratch textures occupy at this raster extent.
+    /// Pooled texture bytes and all stage-private workspaces, excluding table outputs.
     pub scratch_bytes: u64,
-    /// Distinct raster extents recorded by spatial stages.
+    /// Every output retained in the frame table until the chain completes.
+    pub(crate) stage_outputs: crate::GpuVisualFrameActiveTextureDemand,
+    /// Distinct raster extents recorded by pooled spatial stages.
     pub(crate) scratch_extents: usize,
     /// Directly allocated working images. They count against active texture
     /// grants but must never inflate the reusable pool request.
@@ -245,14 +248,13 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     let mut spatial_passes = 0_u32;
     let mut point_stages = 0_u32;
     let mut largest_pass_count = 0_u32;
-    let mut direct_working_bytes = 0_u64;
-    let mut direct_scratch_bytes = 0_u64;
     let mut direct_scratch_textures = 0_u64;
     let mut retain_planes = |count: u64| {
         direct_scratch_textures = direct_scratch_textures.saturating_add(count);
     };
     let mut output_bounds = EffectRasterBounds::from_extent(EffectFrameExtent::new(width, height));
     let primary_extent = output_bounds.extent();
+    let mut workspace = budget::ChainWorkspace::new(primary_extent);
     let mut scratch_extents = std::collections::HashSet::new();
     for stage in pipeline.stages() {
         match stage {
@@ -271,6 +273,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     return Err(GpuSpatialChainBlocker::CropInPointStage { node_id });
                 }
                 point_stages = point_stages.saturating_add(1);
+                // Standalone point stages render into a fresh table resource.
+                // Their dynamic uniforms belong to the compositor page arena.
+                workspace.table_output(output_bounds.extent());
                 stages.push(GpuSpatialStagePlan::PointOps { operations: operations.clone() });
             }
             EffectGpuStage::Spatial { pass, .. } => {
@@ -322,6 +327,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     *grade = std::sync::Arc::new(grade.with_stage(primary_extent, output_bounds));
                 }
                 let direct_controls = match &resolved {
+                    EffectGpuSpatialPass::MotionWarp { grade } => {
+                        storage_payload(grade.gpu_payload_bytes())?
+                    }
                     EffectGpuSpatialPass::PointTrails { .. } => {
                         let plan =
                             crate::point_trails_gpu::plan(&resolved, output).map_err(|error| {
@@ -676,8 +684,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     retain_planes(u64::from(plan.passes.saturating_sub(1)));
                     minimum_draw_passes = plan.passes;
                     exact_draw_pixels = Some(plan.draw_pixels);
-                    direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
+                    workspace.dedicated(output, plan.working_bytes, plan.scratch_bytes);
                     0
                 } else if pass.multi_source_slots().is_some() {
                     // The projection belongs to the original layer. Freeze the stage's
@@ -704,9 +711,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     minimum_draw_passes = plan.draws;
                     retain_planes(u64::from(plan.private_textures));
                     exact_draw_pixels = Some(plan.draw_pixels);
-                    direct_working_bytes =
-                        direct_working_bytes.saturating_add(plan.working_bytes(output));
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
+                    workspace.dedicated(output, plan.working_bytes(output), plan.scratch_bytes);
                     0
                 } else if matches!(pass, EffectGpuSpatialPass::Glass { .. }) {
                     let plan =
@@ -724,8 +729,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     retain_planes(u64::from(plan.draws - 1));
                     minimum_draw_passes = plan.draws;
                     exact_draw_pixels = Some(plan.draw_pixels);
-                    direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
+                    workspace.dedicated(output, plan.working_bytes, plan.scratch_bytes);
                     0
                 } else if matches!(pass, EffectGpuSpatialPass::VectorBlur { .. }) {
                     let plan = crate::glass_gpu::VectorBlurGpuPlan::new(
@@ -748,8 +752,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     retain_planes(u64::from(plan.draws - 1));
                     minimum_draw_passes = plan.draws;
                     exact_draw_pixels = Some(plan.draw_pixels);
-                    direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
+                    workspace.dedicated(output, plan.working_bytes, plan.scratch_bytes);
                     0
                 } else if matches!(pass, EffectGpuSpatialPass::CameraLensBlur { .. }) {
                     let plan = crate::camera_lens_blur_gpu::LensBlurGpuBudget::new(
@@ -766,16 +769,10 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     retain_planes(1);
                     minimum_draw_passes = plan.mips + 1;
                     exact_draw_pixels = Some(plan.draw_pixels);
-                    direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
+                    workspace.dedicated(output, plan.working_bytes, plan.scratch_bytes);
                     0
                 } else if let Some(payload) = direct_controls {
-                    let texture_bytes = u64::from(output.width())
-                        .saturating_mul(u64::from(output.height()))
-                        .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
-                    direct_working_bytes = direct_working_bytes
-                        .saturating_add(texture_bytes.saturating_mul(2).saturating_add(payload));
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
+                    workspace.direct(output, payload);
                     0
                 } else if let EffectGpuSpatialPass::Paint { grade, sampling } = pass {
                     let sampling =
@@ -801,13 +798,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                                 detail: "Paint exceeds device storage limits".into(),
                             });
                         }
-                        let raster_bytes = u64::from(output.width())
-                            .saturating_mul(u64::from(output.height()))
-                            .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
-                        let data = packet.upload_bytes();
-                        direct_working_bytes = direct_working_bytes
-                            .saturating_add(raster_bytes.saturating_mul(2).saturating_add(data));
-                        direct_scratch_bytes = direct_scratch_bytes.saturating_add(data);
+                        workspace.direct(output, packet.upload_bytes());
                     }
                     paint_packets.insert(stages.len(), std::sync::Arc::new(packet));
                     0
@@ -816,10 +807,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         u64::from(output.width()).saturating_mul(u64::from(output.height()));
                     let pass_count = route.pass_count() as u64;
                     let raster_bytes = pixels.saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
-                    direct_working_bytes = direct_working_bytes
-                        .saturating_add(raster_bytes.saturating_mul(pass_count + 1));
-                    direct_scratch_bytes = direct_scratch_bytes
-                        .saturating_add(raster_bytes.saturating_mul(pass_count - 1));
+                    let intermediate = pass_count.saturating_sub(1);
+                    retain_planes(intermediate);
+                    workspace.direct(output, raster_bytes.saturating_mul(intermediate));
                     minimum_draw_passes = pass_count as u32;
                     exact_draw_pixels = Some(pixels.saturating_mul(pass_count));
                     0
@@ -851,30 +841,15 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             .zip([48, 8, 4])
                             .map(|(size, minimum)| size.max(minimum))
                             .sum::<u64>();
-                    let raster_bytes = u64::from(output.width())
-                        .saturating_mul(u64::from(output.height()))
-                        .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
-                    direct_working_bytes = direct_working_bytes
-                        .saturating_add(raster_bytes.saturating_mul(2).saturating_add(payload));
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
+                    workspace.direct(output, payload);
                     dead_pixel_packets.insert(stages.len(), std::sync::Arc::new(packet));
                     0
                 } else if let EffectGpuSpatialPass::PixelPolly { grade } = pass {
-                    let raster_bytes = u64::from(output.width())
-                        .saturating_mul(u64::from(output.height()))
-                        .saturating_mul(2 * GPU_SPATIAL_BYTES_PER_PIXEL);
-                    direct_working_bytes = direct_working_bytes.saturating_add(raster_bytes);
-                    if direct_working_bytes > GPU_SPATIAL_SCRATCH_BUDGET_BYTES {
-                        return Err(GpuSpatialChainBlocker::ScratchBudgetExceeded {
-                            required_bytes: direct_working_bytes,
-                            budget_bytes: GPU_SPATIAL_SCRATCH_BUDGET_BYTES,
-                        });
-                    }
                     let limits = wgpu::Limits::default();
                     let limit = limits
                         .max_storage_buffer_binding_size
                         .min(limits.max_buffer_size)
-                        .min(GPU_SPATIAL_SCRATCH_BUDGET_BYTES - direct_working_bytes);
+                        .min(workspace.packet_capacity(output)?);
                     let packet = mondrian_effects::pixel_polly::PixelPollyPacket::prepare(
                         grade,
                         input_extent,
@@ -887,9 +862,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                                 .into(),
                         }
                     })?;
-                    let payload = packet.upload_bytes();
-                    direct_working_bytes = direct_working_bytes.saturating_add(payload);
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
+                    workspace.direct(output, packet.upload_bytes());
                     pixel_polly_packets.insert(stages.len(), std::sync::Arc::new(packet));
                     0
                 } else if let EffectGpuSpatialPass::Liquify { grade, sampling } = pass {
@@ -913,13 +886,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             detail: "Liquify exceeds device storage limits".into(),
                         });
                     }
-                    let payload = packet.upload_bytes();
-                    let raster_bytes = u64::from(output.width())
-                        .saturating_mul(u64::from(output.height()))
-                        .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
-                    direct_working_bytes = direct_working_bytes
-                        .saturating_add(raster_bytes.saturating_mul(2).saturating_add(payload));
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
+                    workspace.direct(output, packet.upload_bytes());
                     liquify_packets.insert(stages.len(), packet);
                     0
                 } else if let EffectGpuSpatialPass::FilmDamage { grade, sampling } = pass {
@@ -936,9 +903,8 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     let scratch = raster_bytes
                         .saturating_mul(intermediate)
                         .saturating_add(crate::film_damage_gpu::FILM_DAMAGE_CONTROL_BYTES);
-                    direct_working_bytes = direct_working_bytes
-                        .saturating_add(raster_bytes.saturating_mul(2).saturating_add(scratch));
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(scratch);
+                    retain_planes(intermediate);
+                    workspace.direct(output, scratch);
                     minimum_draw_passes = 1 + u32::from(grade.has_blur());
                     0
                 } else if let EffectGpuSpatialPass::AdvancedLightning { grade, sampling } = pass {
@@ -958,10 +924,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             detail: error.to_string(),
                         }
                     })?;
-                    let raster_bytes = u64::from(output.width()) * u64::from(output.height()) * 16;
-                    direct_working_bytes = direct_working_bytes
-                        .saturating_add(raster_bytes.saturating_mul(2).saturating_add(geometry));
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(geometry);
+                    workspace.direct(output, geometry);
                     0
                 } else if matches!(pass, EffectGpuSpatialPass::LightRays { .. }) {
                     let plan = crate::light_rays_gpu::LightRaysGpuPlan::from_pass(pass, output)
@@ -978,8 +941,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     retain_planes(1);
                     minimum_draw_passes = plan.draws();
                     exact_draw_pixels = Some(plan.draw_pixels);
-                    direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
+                    workspace.dedicated(output, plan.working_bytes, plan.scratch_bytes);
                     0
                 } else if let EffectGpuSpatialPass::BilateralBlur { grade } = pass {
                     let plan = crate::bilateral_gpu::BilateralGpuPlan::new(
@@ -996,8 +958,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             detail: "bilateral grid exceeds the storage binding limit".into(),
                         }
                     })?;
-                    direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
+                    workspace.dedicated(output, plan.working_bytes, plan.scratch_bytes);
                     0
                 } else if let EffectGpuSpatialPass::ParticleSystem { particles, blend, sampling } =
                     pass
@@ -1034,20 +995,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     if layout.is_empty() {
                         minimum_draw_passes = 0;
                     } else {
-                        let payload = layout.payload_bytes();
-                        let output_bytes = u64::from(output.width())
-                            * u64::from(output.height())
-                            * GPU_SPATIAL_BYTES_PER_PIXEL;
-                        direct_working_bytes = direct_working_bytes
-                            .saturating_add(payload)
-                            .saturating_add(output_bytes);
-                        direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
-                        if direct_working_bytes > GPU_SPATIAL_SCRATCH_BUDGET_BYTES {
-                            return Err(GpuSpatialChainBlocker::ScratchBudgetExceeded {
-                                required_bytes: direct_working_bytes,
-                                budget_bytes: GPU_SPATIAL_SCRATCH_BUDGET_BYTES,
-                            });
-                        }
+                        workspace.direct(output, layout.payload_bytes());
                     }
                     particle_systems.insert(stages.len(), std::sync::Arc::new(layout));
                     0
@@ -1068,22 +1016,8 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     if layout.is_empty() {
                         minimum_draw_passes = 0;
                     } else {
-                        let payload = crate::mask_path_stroke_gpu::payload_bytes(&layout);
-                        let output_bytes = u64::from(output.width())
-                            * u64::from(output.height())
-                            * GPU_SPATIAL_BYTES_PER_PIXEL;
-                        direct_working_bytes = direct_working_bytes
-                            .saturating_add(payload)
-                            .saturating_add(output_bytes);
-                        direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
-                        // Do not retain an unbounded number of layouts until the
-                        // final aggregate scratch check below.
-                        if direct_working_bytes > GPU_SPATIAL_SCRATCH_BUDGET_BYTES {
-                            return Err(GpuSpatialChainBlocker::ScratchBudgetExceeded {
-                                required_bytes: direct_working_bytes,
-                                budget_bytes: GPU_SPATIAL_SCRATCH_BUDGET_BYTES,
-                            });
-                        }
+                        workspace
+                            .direct(output, crate::mask_path_stroke_gpu::payload_bytes(&layout));
                     }
                     mask_path_strokes.insert(stages.len(), std::sync::Arc::new(layout));
                     0
@@ -1096,14 +1030,17 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             detail: "actual source image sampling was not bound".into(),
                         });
                     }
-                    let bytes = grade.gpu_payload_byte_limit(output);
-                    direct_working_bytes = direct_working_bytes.saturating_add(bytes);
-                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(bytes);
+                    workspace.direct(output, grade.gpu_payload_byte_limit(output));
                     0
                 } else {
-                    scratch_extents.insert(output);
                     match EffectSpatialGpu::texture_pass_count(pass) {
                         Ok(passes) => {
+                            if passes > 0 {
+                                scratch_extents.insert(output);
+                                workspace.table_output(output);
+                            } else {
+                                workspace.direct(output, 0);
+                            }
                             // The inner/outer key's draw count is authored (2 to
                             // 5) while the texture-pass count only sizes the
                             // ping-pong pool, so the diagnostic budget must
@@ -1133,6 +1070,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         }
                     }
                 };
+                // Stop retaining geometry and private planes as soon as
+                // their subtotal alone is known to exceed the chain limit.
+                workspace.remaining(0)?;
                 let draw_passes = passes.max(minimum_draw_passes);
                 let draw_pixels = exact_draw_pixels.unwrap_or_else(|| {
                     u64::from(output.width()) * u64::from(output.height()) * u64::from(draw_passes)
@@ -1161,21 +1101,12 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
         return Err(GpuSpatialChainBlocker::EmptyChain);
     }
 
-    // The pool always holds one more texture than the largest pass count needs,
-    // so no stage's destination can alias the source it samples.
-    let scratch_textures = if largest_pass_count == 0
-        && (direct_working_bytes > 0
-            || !mask_path_strokes.is_empty()
-            || !particle_systems.is_empty()
-            || !paint_packets.is_empty())
-    {
+    // A nonempty pool needs one extra plane to avoid aliasing.
+    let scratch_textures = if largest_pass_count == 0 {
         0
     } else {
         usize::try_from(largest_pass_count).unwrap_or(usize::MAX).saturating_add(1)
     };
-    if scratch_extents.is_empty() && scratch_textures != 0 {
-        scratch_extents.insert(output_bounds.extent());
-    }
     let pixels = scratch_extents.iter().fold(0u64, |pixels, extent| {
         pixels.saturating_add(u64::from(extent.width()) * u64::from(extent.height()))
     });
@@ -1183,20 +1114,15 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
         .unwrap_or(u64::MAX)
         .saturating_mul(pixels)
         .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
-    let working_bytes = scratch_bytes.saturating_add(direct_working_bytes);
-    if working_bytes > GPU_SPATIAL_SCRATCH_BUDGET_BYTES {
-        return Err(GpuSpatialChainBlocker::ScratchBudgetExceeded {
-            required_bytes: working_bytes,
-            budget_bytes: GPU_SPATIAL_SCRATCH_BUDGET_BYTES,
-        });
-    }
+    workspace.remaining(scratch_bytes)?;
 
     Ok(GpuSpatialChainPlan {
         stages,
         spatial_passes,
         point_stages,
         scratch_textures,
-        scratch_bytes: scratch_bytes.saturating_add(direct_scratch_bytes),
+        scratch_bytes: scratch_bytes.saturating_add(workspace.private_bytes),
+        stage_outputs: workspace.outputs,
         scratch_extents: scratch_extents.len(),
         direct_scratch_textures,
         mask_path_strokes,
