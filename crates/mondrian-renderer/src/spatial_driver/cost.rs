@@ -554,6 +554,8 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "bilateral_blur" => 70.0,
         // The arc remap is a four-tap bilinear read and one write.
         "warp" => 0.6,
+        // One active footprint except where a pixel straddles both edges.
+        "split" => 1.2,
         // Wire removal reads up to two bilinear taps and writes one pixel.
         "wire_removal" => 0.6,
         // Roughen edges folds a two-octave fractal field, one bilinear tap and
@@ -727,7 +729,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     }
     match pass.name() {
         "box_blur" | "gaussian_blur" => 4.5,
-        "split" => 1.0,
+        "split" => 4.0,
         "channel_blur" => 3.0,
         "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
         "spherize" => 8.,

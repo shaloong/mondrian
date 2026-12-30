@@ -96,6 +96,7 @@ pub(crate) struct EffectSpatialGpu {
     radial_blur: crate::storage_remap::StorageRemap,
     lens_distortion: crate::storage_remap::StorageRemap,
     magnify: crate::storage_remap::StorageRemap,
+    split: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
@@ -139,6 +140,7 @@ impl EffectSpatialGpu {
             radial_blur: crate::storage_remap::StorageRemap::radial_blur(),
             lens_distortion: crate::storage_remap::StorageRemap::lens_distortion(),
             magnify: crate::storage_remap::StorageRemap::magnify(),
+            split: crate::storage_remap::StorageRemap::split(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
@@ -181,41 +183,6 @@ impl EffectSpatialGpu {
         Ok(destination.clone())
     }
 
-    /// Records the split stage.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_split(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        extra: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra,
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::Split,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
-    }
     /// Records the ripple pass.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_ripple(
@@ -2031,7 +1998,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Twirl { .. } => Ok(0),
             EffectGpuSpatialPass::Mirror { .. } => Ok(0),
             EffectGpuSpatialPass::Plasma { .. } => Ok(0),
-            EffectGpuSpatialPass::Split { .. } => Ok(1),
+            EffectGpuSpatialPass::Split { .. } => Ok(0),
             EffectGpuSpatialPass::LinearColorKey { .. } => Ok(1),
             EffectGpuSpatialPass::ColorOffset { .. } => Ok(0),
             // At most two draws: the horizontal difference plane feeds one
@@ -2715,17 +2682,17 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Split { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                let (params, extra) = grade.gpu_controls();
-                return self.record_split(
+                let packet = grade
+                    .projection_packet(source.width(), source.height())
+                    .ok_or(EffectSpatialGpuError::UnsupportedPass("split_layout"))?;
+                self.split.record(
                     device,
                     encoder,
-                    params,
-                    extra,
                     source,
                     destination,
-                    width,
-                    height,
-                );
+                    bytemuck::cast_slice(&packet),
+                )?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Flip { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -7002,11 +6969,22 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 
     #[test]
+    fn split_shader_validates() {
+        let module = naga::front::wgsl::parse_str(crate::storage_remap::SPLIT_SHADER)
+            .expect("split shader parses");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("split shader validates");
+    }
+
+    #[test]
     fn gpu_split_matches_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU split parity test: no GPU adapter available");
-            return;
-        };
+        let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+            .expect("GPU required for split");
+        let executor = EffectSpatialGpu::new(&context.device);
         let width = 14_u32;
         let height = 12_u32;
         let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
@@ -7018,49 +6996,56 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         }
         pixels[19] = [0.0, 0.0, 0.0, 0.0];
         pixels[92] = [2.5, -0.75, 1.25, 0.5];
+        pixels[93] = [2., -4., 9., 0.];
+        pixels[94] = [-1., 0.125, 2., 1e-12];
         for (point_a, point_b, split) in [
             ([0.0_f32, 0.0], [13.0_f32, 0.0], 6.0_f32),
             ([0.0, 6.0], [0.0, 11.0], 2.5),
             ([0.3, 0.0], [13.3, 11.0], 3.5),
+            ([0., 0.], [11., 11.], 1.25),
+            ([1_000_000., 1_000_000.], [-1_000_000., -1_000_000.], 0.625),
+            ([0., 5.75], [13., 5.75], 250.),
         ] {
-            let grade =
-                mondrian_effects::SplitGrade::new(point_a, point_b, split).expect("split grade");
-            let mut cpu = pixels.clone();
-            assert!(mondrian_effects::split_frame_f32(
-                &mut cpu,
-                width as usize,
-                height as usize,
-                grade,
-            ));
-            let executor = EffectSpatialGpu::new(&context.device);
-            let source = upload(&context, &pixels, width, height);
-            let destination = scratch(&context, width, height, 1);
-            let mut encoder =
-                context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("mondrian.effect-spatial.split-encoder"),
-                });
-            let (params, extra) = grade.gpu_controls();
-            let output = executor
-                .record_split(
-                    &context.device,
-                    &mut encoder,
-                    params,
-                    extra,
-                    &source,
-                    &destination[0],
-                    width,
-                    height,
-                )
-                .expect("recorded split");
-            context.queue.submit(Some(encoder.finish()));
-            let gpu = readback(&context, &output, width, height);
-            for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
-                for channel in 0..4 {
-                    let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();
-                    assert!(
+            for grade in [
+                mondrian_effects::SplitGrade::new(point_a, point_b, split).unwrap(),
+                mondrian_effects::SplitGrade::opening(point_a, point_b, split).unwrap(),
+            ] {
+                let mut cpu = pixels.clone();
+                assert!(mondrian_effects::split_frame_f32(
+                    &mut cpu,
+                    width as usize,
+                    height as usize,
+                    grade,
+                ));
+                let source = upload(&context, &pixels, width, height);
+                let destination = scratch(&context, width, height, 1);
+                let mut encoder =
+                    context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("mondrian.effect-spatial.split-encoder"),
+                    });
+                let pass = EffectGpuSpatialPass::Split { grade };
+                assert_eq!(EffectSpatialGpu::texture_pass_count(&pass), Ok(0));
+                let output = executor
+                    .record(
+                        &context.device,
+                        &mut encoder,
+                        &pass,
+                        &source,
+                        &destination,
+                        width,
+                        height,
+                    )
+                    .expect("recorded split");
+                context.queue.submit(Some(encoder.finish()));
+                let gpu = readback(&context, &output, width, height);
+                for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
+                    for channel in 0..4 {
+                        let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();
+                        assert!(
                         difference <= 1.0e-4,
                         "split {point_a:?} pixel {index} channel {channel}: cpu {cpu_pixel:?} gpu {gpu_pixel:?}"
                     );
+                    }
                 }
             }
         }

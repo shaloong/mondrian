@@ -1290,24 +1290,6 @@ fn fs_linear_color_key(@builtin(position) position: vec4<f32>) -> @location(0) v
     return vec4<f32>(sample.rgb, sample.a * linear_key_coverage(sample.rgb));
 }
 
-/// Split: samples one side of the authored line and slides it along the normal.
-@fragment
-fn fs_split(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = position.xy - vec2<f32>(0.5);
-    let line = vec2<f32>(
-        uniforms.params.z - uniforms.params.x,
-        uniforms.params.w - uniforms.params.y,
-    );
-    let line_length = max(length(line), 1.0e-6);
-    let normal = vec2<f32>(-line.y / line_length, line.x / line_length);
-    let offset = pixel - vec2<f32>(uniforms.params.x, uniforms.params.y);
-    let signed = dot(offset, normal);
-    let half = uniforms.extra.x * 0.5;
-    let shift = select(-half, half, signed >= 0.0);
-    let sampled = pixel - normal * shift;
-    return unpremultiply(sample_bilinear_premultiplied(sampled.x, sampled.y));
-}
-
 /// Wire removal: clones from a parallel displacement across the authored line.
 @fragment
 fn fs_wire_removal(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {

@@ -6068,6 +6068,7 @@ mod tests {
     mod sharpen;
     mod spatial_parity;
     mod spherize;
+    mod split;
     mod surface_map;
     mod twirl;
     mod wave_warp;

@@ -109,7 +109,6 @@ kernels! {
     LinearColorKey => (Spatial, Primary, "linear_color_key", "fs_linear_color_key"),
     ColorOffset => (Spatial, Primary, "color_offset", "fs_color_offset"),
     GrowBounds => (Spatial, Primary, "grow-bounds", "fs_grow_bounds"),
-    Split => (Spatial, Primary, "split", "fs_split"),
     Cartoon => (Composite, Composite, "cartoon", "fs_cartoon"),
     FilmLook => (Composite, Composite, "film-look", "fs_film_look"),
     PictureInPicture => (Composite, PictureInPicture, "picture-in-picture", "fs_picture_in_picture"),

@@ -47,7 +47,25 @@ pub(crate) const MAGNIFY_SHADER: &str = concat!(
     include_str!("magnify.wgsl")
 );
 
+pub(crate) const SPLIT_SHADER: &str = concat!(
+    include_str!("raster_pattern.wgsl"),
+    "\n",
+    include_str!("split.wgsl")
+);
+
 impl StorageRemap {
+    pub(crate) fn split() -> Self {
+        Self {
+            label: "mondrian.split",
+            shader: SPLIT_SHADER,
+            // Three header records plus at least one scanline.
+            payload: Payload::Variable { minimum: 128 },
+            format_error: "split_texture_format",
+            budget_error: "split_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn magnify() -> Self {
         Self {
             label: "mondrian.magnify",
