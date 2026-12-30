@@ -4377,13 +4377,9 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        // COL-01 Lumetri Color Stage A+B+C is CPU Float32 only, deterministic,
-        // stateless and current-frame with no GPU admission or point kind. The
-        // creative sharpen and Stage C mask refine / local sharpen are bounded
-        // passes inside this one FullFrame op (no separate spatial pass, no
-        // halo); the primary pipeline requires the complete frame ROI.
+        // All grading phases use the same complete input raster.
         EffectRenderOp::LumetriColor { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },

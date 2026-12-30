@@ -1776,7 +1776,7 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
         for (parameter, label, default, minimum, maximum, step) in [
             (
                 "hsl_denoise",
-                "降噪",
+                "蒙版降噪",
                 defaults.hsl_denoise,
                 crate::lumetri_color::LUMETRI_COLOR_MIN_HSL_DENOISE,
                 crate::lumetri_color::LUMETRI_COLOR_MAX_HSL_DENOISE,
@@ -1784,7 +1784,7 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
             ),
             (
                 "hsl_blur",
-                "模糊",
+                "蒙版模糊",
                 defaults.hsl_blur,
                 crate::lumetri_color::LUMETRI_COLOR_MIN_HSL_BLUR,
                 crate::lumetri_color::LUMETRI_COLOR_MAX_HSL_BLUR,
@@ -1903,10 +1903,7 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
                 effect_id: effect.id,
                 reason: error.to_string(),
             })?;
-            // COL-01 Stage A+B+C: the exact identity emits no op. Every active
-            // grade is one CPU Float32 FullFrame op (creative sharpen, HSL mask
-            // refine, local sharpening and vignette all run inside that op);
-            // there is no legacy dialect, fallback or GPU lowering.
+            // All stages share one FullFrame grade. Identity emits no work.
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::LumetriColor { grade });
             }

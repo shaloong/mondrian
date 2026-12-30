@@ -1208,9 +1208,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ShadowHighlightTemporal { .. } => "shadow_highlight_temporal",
         EffectRenderOp::ColorCompressor { .. } => "color_compressor",
         EffectRenderOp::GamutMapping { .. } => "gamut_mapping",
-        // COL-01 Lumetri Color is CPU-only: there is no
-        // `EffectGpuPointOp::LumetriColor` variant and no spatial pass.
-        // Lowering reaches the typed `UnsupportedOperation` blocker below.
+        // Integrated grading uses the dedicated multipass image pipeline.
         EffectRenderOp::LumetriColor { .. } => "lumetri_color",
         EffectRenderOp::ColorCurves { .. } => "color_curves",
         EffectRenderOp::HueSaturationLightness { .. } => "hue_saturation_lightness",

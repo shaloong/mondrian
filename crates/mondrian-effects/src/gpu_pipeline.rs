@@ -284,6 +284,11 @@ pub enum EffectGpuSpatialPass {
         /// Authored flare parameters.
         grade: crate::LensFlareGrade,
     },
+    /// Integrated primary grading, secondary keying and vignette.
+    IntegratedColor {
+        /// Validated author controls and working-space coefficients.
+        grade: Arc<crate::LumetriColorGrade>,
+    },
     /// Frame-seeded lattice with one or three independent noise fields.
     FilmGrain {
         /// Frozen time, stock and grain controls.
@@ -769,6 +774,7 @@ impl EffectGpuSpatialPass {
             Self::Choker { .. } => "choker",
             Self::Minimax { .. } => "minimax",
             Self::LensFlare { .. } => "lens_flare",
+            Self::IntegratedColor { .. } => "lumetri_color",
             Self::FilmGrain { .. } => "film_grain",
             Self::Bulge { .. } => "bulge",
             Self::Plasma { .. } => "plasma",
@@ -915,6 +921,7 @@ impl EffectGpuSpatialPass {
             Self::Choker { .. } => u32::MAX,
             Self::Minimax { .. } => u32::MAX,
             Self::LensFlare { .. } => 0,
+            Self::IntegratedColor { ref grade } => grade.device_plan().halo(),
             Self::FilmGrain { .. } => 0,
             Self::Bulge { .. } => u32::MAX,
             Self::Plasma { .. } => 0,
@@ -1077,6 +1084,7 @@ impl EffectGpuSpatialPass {
             Self::Choker { .. } => u32::MAX,
             Self::Minimax { .. } => u32::MAX,
             Self::LensFlare { .. } => 0,
+            Self::IntegratedColor { ref grade } => grade.device_plan().halo(),
             Self::FilmGrain { .. } => 0,
             Self::Bulge { .. } => u32::MAX,
             Self::Plasma { .. } => 0,
@@ -1970,6 +1978,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::Minimax { grade } => Some(EffectGpuSpatialPass::Minimax { grade: *grade }),
         EffectRenderOp::LensFlare { grade } => {
             Some(EffectGpuSpatialPass::LensFlare { grade: *grade })
+        }
+        EffectRenderOp::LumetriColor { grade } => {
+            Some(EffectGpuSpatialPass::IntegratedColor { grade: Arc::new(*grade) })
         }
         EffectRenderOp::FilmGrain { grade } => {
             Some(EffectGpuSpatialPass::FilmGrain { grade: Arc::new(*grade), origin: [0, 0] })

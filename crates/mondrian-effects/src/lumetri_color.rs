@@ -226,17 +226,18 @@
 //!
 //! # Operation properties
 //!
-//! CPU Float32 only, deterministic, stateless, `CURRENT_FRAME`, FullFrame,
+//! CPU and GPU Float32, deterministic, stateless, `CURRENT_FRAME`, FullFrame,
 //! `GeneralDag`, hash/shape tag `204`, cost `12`, reserved upper bound of two
 //! RGBA-f32 scratch frames. Point-only grades allocate no scratch. The spatial
 //! path (`creative_sharpen`, effective HSL refine, or local sharpen) peaks at
 //! eight f32 planes = two RGBA-f32 frame equivalents: Stage B's before-sharpen
 //! scratch plus the `pre` scratch, then `pre` plus the mask raw/denoise/blur
 //! work planes, then `pre`, the final mask and the local-correction q planes.
-//! The declared upper bound stays `2`; there is no GPU point kind, WGSL kernel
-//! or separate spatial pass: GPU lowering reaches the typed
-//! `UnsupportedOperation { op: "lumetri_color" }` refusal and RGBA8 execution
-//! fails with `requires_float32`.
+//! The device executes one spatial stage with a grade-specific pass plan.
+//! RGBA8 execution still fails with `requires_float32`.
+
+mod device;
+pub use device::{ColorGradeControls, ColorGradePlan};
 
 use std::collections::HashSet;
 use std::fmt;
@@ -727,15 +728,28 @@ fn vibrance_saturation_value(
     all_finite(out).then_some(out)
 }
 
+fn temperature_gains(temperature: f32, tint: f32) -> [f32; 3] {
+    let u = temperature / 300.0;
+    let v = tint / 300.0;
+    [
+        exp2(0.5 * u + 0.25 * v),
+        exp2(-0.5 * v),
+        exp2(-0.5 * u + 0.25 * v),
+    ]
+}
+
+fn balance_gains(tint: f32) -> [f32; 3] {
+    let u = tint / 150.0;
+    let outer = exp2(0.25 * u);
+    [outer, exp2(-0.5 * u), outer]
+}
+
 /// Green/magenta tint-balance primitive. `tint == 0` is an exact skip.
 fn tint_balance_value(rgb: [f32; 3], tint: f32) -> Option<[f32; 3]> {
     if tint == 0.0 {
         return Some(rgb);
     }
-    let u = tint / 150.0;
-    let red_gain = exp2(0.25 * u);
-    let green_gain = exp2(-0.5 * u);
-    let blue_gain = exp2(0.25 * u);
+    let [red_gain, green_gain, blue_gain] = balance_gains(tint);
     let out = [rgb[0] * red_gain, rgb[1] * green_gain, rgb[2] * blue_gain];
     all_finite(out).then_some(out)
 }
@@ -751,11 +765,8 @@ fn look_graded_value(
 ) -> Option<[f32; 3]> {
     let mut x = rgb;
     if profile.temperature != 0.0 || profile.tint != 0.0 {
-        let u = profile.temperature / 300.0;
-        let v = profile.tint / 300.0;
-        let red_gain = exp2(0.5 * u + 0.25 * v);
-        let green_gain = exp2(-0.5 * v);
-        let blue_gain = exp2(-0.5 * u + 0.25 * v);
+        let [red_gain, green_gain, blue_gain] =
+            temperature_gains(profile.temperature, profile.tint);
         x = [x[0] * red_gain, x[1] * green_gain, x[2] * blue_gain];
         if !all_finite(x) {
             return None;
@@ -1749,11 +1760,7 @@ impl LumetriColorGrade {
 
     fn apply_temperature_tint(&self, rgb: [f32; 3]) -> [f32; 3] {
         let p = &self.parameters;
-        let u = p.temperature / 300.0;
-        let v = p.tint / 300.0;
-        let red_gain = exp2(0.5 * u + 0.25 * v);
-        let green_gain = exp2(-0.5 * v);
-        let blue_gain = exp2(-0.5 * u + 0.25 * v);
+        let [red_gain, green_gain, blue_gain] = temperature_gains(p.temperature, p.tint);
         [rgb[0] * red_gain, rgb[1] * green_gain, rgb[2] * blue_gain]
     }
 
@@ -1907,11 +1914,8 @@ impl LumetriColorGrade {
         let p = &self.parameters;
         let mut q = rgb;
         if p.hsl_correction_temperature != 0.0 || p.hsl_correction_tint != 0.0 {
-            let u = p.hsl_correction_temperature / 300.0;
-            let v = p.hsl_correction_tint / 300.0;
-            let red_gain = exp2(0.5 * u + 0.25 * v);
-            let green_gain = exp2(-0.5 * v);
-            let blue_gain = exp2(-0.5 * u + 0.25 * v);
+            let [red_gain, green_gain, blue_gain] =
+                temperature_gains(p.hsl_correction_temperature, p.hsl_correction_tint);
             q = [q[0] * red_gain, q[1] * green_gain, q[2] * blue_gain];
             if !all_finite(q) {
                 return None;
@@ -2627,9 +2631,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
     // effective mask stays 1.0 and no mask scratch is allocated.
     // ------------------------------------------------------------------
     let parameters = grade.parameters();
-    let mask_needed = grade.mask_is_needed();
-    let mut effective_mask = vec![1.0_f32; pixel_count];
-    if mask_needed {
+    let refined = if grade.mask_is_needed() {
         let mut raw = vec![0.0_f32; pixel_count];
         for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
             checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
@@ -2665,21 +2667,19 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
                     let last_row = (row + 1).min(height - 1);
                     let first_column = column.saturating_sub(1);
                     let last_column = (column + 1).min(width - 1);
-                    let mut values = Vec::with_capacity(9);
+                    let mut values = [0.0_f32; 9];
+                    let mut length = 0;
                     for neighbour_row in first_row..=last_row {
                         for neighbour_column in first_column..=last_column {
                             let neighbour_index = neighbour_row * width + neighbour_column;
                             if pre[neighbour_index][3] != 0.0 {
-                                values.push(raw[neighbour_index]);
+                                values[length] = raw[neighbour_index];
+                                length += 1;
                             }
                         }
                     }
-                    if values.is_empty() {
-                        out[index] = raw[index];
-                        continue;
-                    }
-                    values.sort_unstable_by(|left, right| left.total_cmp(right));
-                    let length = values.len();
+                    // The eligible centre is always included.
+                    values[..length].sort_unstable_by(f32::total_cmp);
                     let median = if length % 2 == 1 {
                         values[length / 2]
                     } else {
@@ -2689,6 +2689,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
                         raw[index] + (parameters.hsl_denoise / 100.0) * (median - raw[index]);
                 }
             }
+            drop(raw);
             out
         } else {
             raw
@@ -2725,7 +2726,8 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
                     };
                 }
             }
-            let mut out = vec![0.0_f32; pixel_count];
+            // The horizontal pass has consumed every source mask value.
+            let mut out = denoised;
             for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
                 checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
                 let start = chunk_index * CHECKPOINT_PIXELS;
@@ -2749,28 +2751,22 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
                         count += 1;
                     }
                     out[index] = if count == 0 {
-                        denoised[index]
+                        out[index]
                     } else {
-                        (sum / count as f32).clamp(0.0, 1.0)
+                        sum / count as f32
                     };
                 }
             }
             out
         } else {
-            denoised.into_iter().map(|value| value.clamp(0.0, 1.0)).collect()
+            denoised
         };
-        for (index, value) in effective_mask.iter_mut().enumerate() {
-            if pre[index][3] == 0.0 {
-                *value = 0.0;
-            } else {
-                *value = if parameters.hsl_invert_mask {
-                    1.0 - blurred[index]
-                } else {
-                    blurred[index]
-                };
-            }
-        }
-    }
+        Some(blurred)
+    } else {
+        None
+    };
+    let mask_at =
+        |index: usize| refined.as_ref().map_or(1.0, |mask| grade.effective_mask(mask[index]));
 
     // Show Mask is terminal: eligible pixels that reached Stage C publish the
     // effective mask as gray RGB and skip local correction and vignette. A
@@ -2784,7 +2780,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
                 if pre[index][3] != 1.0 {
                     continue;
                 }
-                let mask = effective_mask[index];
+                let mask = mask_at(index);
                 let alpha = pixel[3];
                 *pixel = [mask, mask, mask, alpha];
             }
@@ -2795,13 +2791,13 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
 
     let correction_active = grade.correction_is_active();
     let local_sharpen_spatial = correction_active && parameters.hsl_correction_sharpen != 0.0;
-    // Local sharpen needs the neighbour q values. One three-plane RGB scratch
-    // plus a per-pixel state byte (0 ineligible, 1 finite q, 2 fallback to the
-    // original bits) keeps the peak at pre (4) + mask (1) + q (3) f32 planes.
-    let mut q_scratch: Option<(Vec<[f32; 3]>, Vec<u8>)> = None;
+    // A failed correction with a nonzero mask must restore the original.
+    // Reuse the existing fallback flag after mask construction. In a zero
+    // mask lane the published pre value stays valid, and q still contributes
+    // the original RGB to neighbouring means. Peak: pre(4) + mask(1) + q(3).
+    let mut q_scratch = None;
     if local_sharpen_spatial {
         let mut q = vec![[0.0_f32; 3]; pixel_count];
-        let mut state = vec![0_u8; pixel_count];
         for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
             checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
             let start = chunk_index * CHECKPOINT_PIXELS;
@@ -2815,23 +2811,23 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
                     // Stage B failed: this eligible pixel's fallback RGB is its
                     // original RGB and that is its contribution to a mean.
                     q[index] = [pixel[0], pixel[1], pixel[2]];
-                    state[index] = 2;
                     continue;
                 }
                 let pre_rgb = [pre[index][0], pre[index][1], pre[index][2]];
                 match grade.correction_pre_sharpen(pre_rgb) {
                     Some(value) if all_finite(value) => {
                         q[index] = value;
-                        state[index] = 1;
                     }
                     _ => {
                         q[index] = [pixel[0], pixel[1], pixel[2]];
-                        state[index] = 2;
+                        if mask_at(index) != 0.0 {
+                            pre[index][3] = -1.0;
+                        }
                     }
                 }
             }
         }
-        q_scratch = Some((q, state));
+        q_scratch = Some(q);
     }
 
     // Final output pass. The frame still holds the original pixels, so every
@@ -2845,45 +2841,41 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
                 continue;
             }
             let pre_rgb = [pre[index][0], pre[index][1], pre[index][2]];
-            let mask = effective_mask[index];
+            let mask = mask_at(index);
             let mut x = pre_rgb;
             if correction_active && mask != 0.0 {
-                let corrected: Option<[f32; 3]> = if let Some((q, state)) = &q_scratch {
-                    if state[index] != 1 {
+                let corrected: Option<[f32; 3]> = if let Some(q) = &q_scratch {
+                    let q0 = q[index];
+                    let row = index / width;
+                    let column = index % width;
+                    let first_row = row.saturating_sub(1);
+                    let last_row = (row + 1).min(height - 1);
+                    let first_column = column.saturating_sub(1);
+                    let last_column = (column + 1).min(width - 1);
+                    let mut sum = [0.0_f32; 3];
+                    let mut count = 0_u32;
+                    for neighbour_row in first_row..=last_row {
+                        for neighbour_column in first_column..=last_column {
+                            let neighbour_index = neighbour_row * width + neighbour_column;
+                            if pre[neighbour_index][3] == 0.0 {
+                                continue;
+                            }
+                            let value = q[neighbour_index];
+                            sum[0] += value[0];
+                            sum[1] += value[1];
+                            sum[2] += value[2];
+                            count += 1;
+                        }
+                    }
+                    if count == 0 {
                         None
                     } else {
-                        let q0 = q[index];
-                        let row = index / width;
-                        let column = index % width;
-                        let first_row = row.saturating_sub(1);
-                        let last_row = (row + 1).min(height - 1);
-                        let first_column = column.saturating_sub(1);
-                        let last_column = (column + 1).min(width - 1);
-                        let mut sum = [0.0_f32; 3];
-                        let mut count = 0_u32;
-                        for neighbour_row in first_row..=last_row {
-                            for neighbour_column in first_column..=last_column {
-                                let neighbour_index = neighbour_row * width + neighbour_column;
-                                if state[neighbour_index] == 0 {
-                                    continue;
-                                }
-                                let value = q[neighbour_index];
-                                sum[0] += value[0];
-                                sum[1] += value[1];
-                                sum[2] += value[2];
-                                count += 1;
-                            }
-                        }
-                        if count == 0 {
-                            None
-                        } else {
-                            let mean = [
-                                sum[0] / count as f32,
-                                sum[1] / count as f32,
-                                sum[2] / count as f32,
-                            ];
-                            grade.correction_after_sharpen(q0, mean)
-                        }
+                        let mean = [
+                            sum[0] / count as f32,
+                            sum[1] / count as f32,
+                            sum[2] / count as f32,
+                        ];
+                        grade.correction_after_sharpen(q0, mean)
                     }
                 } else {
                     grade.correction_value(pre_rgb)

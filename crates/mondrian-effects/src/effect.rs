@@ -1934,18 +1934,10 @@ pub enum EffectRenderOp {
         /// compilation fails closed when a reachable Custom node is unbound.
         processor: Option<CustomEffectProcessorBinding>,
     },
-    /// COL-01 Lumetri Color Stage A: a validated clean-room CPU Float32
-    /// Basic Correction + HDR scalar-domain grade on straight working RGB.
-    ///
-    /// This is a new effect (`builtin.lumetri_color`) with no legacy op or
-    /// dialect, no GPU lowering, no point kind and no spatial pass. It takes
-    /// hash/shape tag 204 (next free 205), cost 12, the reserved upper bound of
-    /// two RGBA-f32 scratch frames for the future spatial stages, and
-    /// CPU_F32-only, FullFrame, GeneralDag, deterministic CURRENT_FRAME
-    /// requirements.
+    /// Integrated Float32 grading, secondary selection and vignette.
+    /// The scalar and device kernels share the frozen 13/20/36-key grade.
     LumetriColor {
-        /// Validated thirteen-control Stage A grade compiled for one working
-        /// colour space.
+        /// Validated controls and working-space luminance.
         grade: crate::LumetriColorGrade,
     },
 }
@@ -8044,12 +8036,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::LumetriColor => EffectExecutionContract {
-            // COL-01 Stage A+B+C is CPU Float32 only: no GPU pass, admission or
-            // U8/temporal path exists. Deterministic, stateless, CURRENT_FRAME
-            // and frame lifetime come from cpu_linear; the full multi-stage
-            // pipeline is FullFrame and its reserved spatial headroom makes
-            // the authored topology a GeneralDag.
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             topology: EffectGraphTopology::GeneralDag,
             ..cpu_linear

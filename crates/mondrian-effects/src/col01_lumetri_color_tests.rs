@@ -2,7 +2,7 @@
 //!
 //! Covers the fresh 36-key schema and workbook order, the new `builtin.lumetri_color`
 //! registry identity, hash/shape tag 204, cost 12, the reserved scratch ceiling,
-//! CPU-only FullFrame admission, authored animation/placement, fail-closed
+//! Float32 FullFrame admission, authored animation/placement, fail-closed
 //! validation, the four groups, the 13-key Stage A and 20-key Stage A+B prefix
 //! compatibility, every Stage B/C control and graph-vs-kernel parity.
 //! Kernel-level unit oracles live in `lumetri_color.rs`; the oracle below is an
@@ -1383,8 +1383,8 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
         ("hsl_remove_color", "移除颜色"),
         ("hsl_show_mask", "显示蒙版"),
         ("hsl_invert_mask", "反转蒙版"),
-        ("hsl_denoise", "降噪"),
-        ("hsl_blur", "模糊"),
+        ("hsl_denoise", "蒙版降噪"),
+        ("hsl_blur", "蒙版模糊"),
         ("hsl_correction_temperature", "更正·色温"),
         ("hsl_correction_tint", "更正·色调"),
         ("hsl_correction_contrast", "更正·对比度"),
@@ -2003,10 +2003,18 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
         0
     );
     assert_eq!(op.cache_policy(), crate::EffectCachePolicy::Deterministic);
-    assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
+    let pass = crate::gpu_pipeline::spatial_pass_for(&op).unwrap();
+    assert_eq!(
+        pass,
+        crate::EffectGpuSpatialPass::IntegratedColor { grade: default_grade.into() }
+    );
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (0, 0));
 
     let requirements = crate::graph::render_op_requirements(&op);
-    assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirements.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirements.roi_from_effect_input,
         EffectRoiPropagation::FullFrame
@@ -2023,7 +2031,10 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
 
     let definition = effect_definition(&EffectType::LumetriColor).expect("definition");
     let contract = definition.execution_contract();
-    assert_eq!(contract.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        contract.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
     assert_eq!(
         contract.temporal_input,
@@ -4850,7 +4861,29 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
 }
 
 #[test]
-fn requirements_name_gpu_refusal_and_u8_requires_float32_are_typed_and_cpu_only() {
+fn integrated_color_previous_mask_captions_keep_the_same_frozen_grade() {
+    let current = node_from_params(&all_active_parameters());
+    let mut saved = serde_json::to_value(&current).unwrap();
+    for (name, label) in [("hsl_denoise", "降噪"), ("hsl_blur", "模糊")] {
+        saved["properties"]["properties"][path(name)]["descriptor"]["display_name"] =
+            serde_json::Value::String(label.to_owned());
+    }
+    let previous: EffectNode = serde_json::from_value(saved).unwrap();
+    assert_eq!(
+        previous.properties.property(&path("hsl_blur")).unwrap().descriptor.display_name,
+        "模糊"
+    );
+    let graph = compile_clip_effect_graph(&[previous], &[], tt(0), WS).unwrap();
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    assert!(
+        matches!(pipeline.stages(), [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::IntegratedColor { grade }, ..
+    }] if grade.semantic_fingerprint() == node_grade(&current).semantic_fingerprint())
+    );
+}
+
+#[test]
+fn integrated_color_admits_a_float_spatial_pass_and_refuses_u8_and_point_lowering() {
     let params = all_active_parameters();
     let node = node_from_params(&params);
     let grade = node_grade(&node);
@@ -4861,7 +4894,14 @@ fn requirements_name_gpu_refusal_and_u8_requires_float32_are_typed_and_cpu_only(
         crate::adjustment::render_op_f32_scratch_frame_upper_bound(&op),
         2
     );
-    assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
+    let pass = crate::gpu_pipeline::spatial_pass_for(&op).unwrap();
+    assert_eq!(
+        pass,
+        crate::EffectGpuSpatialPass::IntegratedColor { grade: grade.into() }
+    );
+    assert_eq!(pass.name(), crate::gpu_plan::operation_name(&op));
+    assert_eq!(pass.horizontal_halo(), grade.device_plan().halo());
+    assert_eq!(pass.vertical_halo(), grade.device_plan().halo());
     // The declared two-RGBA-f32 reserve is fixed for the op; the spatial path
     // peaks at 2 RGBA-f32 equivalents (8 f32 planes) and every point-only path
     // allocates none (point-only 0, spatial == the declared 2).
@@ -4899,28 +4939,25 @@ fn requirements_name_gpu_refusal_and_u8_requires_float32_are_typed_and_cpu_only(
         crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "lumetri_color", .. }
     ));
 
-    // The compiled active graph is CPU Float32 only: GPU admission and whole-
-    // graph lowering fail, while the CPU Float32 path runs.
+    // The whole grade remains one spatial stage even with both sharpen filters.
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&node), &[], tt(0), WS)
         .expect("compile active Lumetri Color");
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
-    match compiled
+    compiled
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32,
         )
-        .expect_err("Lumetri Color is CPU-only")
-    {
-        crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted { backend, .. } => {
-            assert_eq!(backend, EffectProcessingBackend::Gpu);
-        }
-        other => panic!("unexpected GPU admission error: {other:?}"),
-    }
+        .unwrap();
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    assert!(
+        matches!(pipeline.stages(), [crate::EffectGpuStage::Spatial {pass: actual, ..}] if *actual == pass)
+    );
     assert!(lower_effect_graph_to_gpu_plan(&compiled).is_err());
     assert!(
         apply_compiled_effect_graph(&[0u8; 4], 1, 1, &compiled, 0).is_err(),
-        "the compiled U8 route refuses the CPU-only Float32 op"
+        "the compiled U8 route refuses the Float32 op"
     );
 
     // Raw RGBA8 op arm refuses explicitly with the op name and
