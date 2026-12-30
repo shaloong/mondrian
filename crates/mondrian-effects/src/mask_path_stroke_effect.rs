@@ -41,13 +41,13 @@ impl MaskPathStrokeGeometry {
     }
 
     pub(crate) fn scribble(
-        shape: MaskShape,
+        shapes: Vec<MaskShape>,
         grade: StrokeGrade,
         controls: MaskPathStrokeControls,
         hatch: ScribbleHatch,
     ) -> Self {
         Self {
-            shapes: [shape].into(),
+            shapes: shapes.into(),
             grade,
             controls,
             hatch: Some(hatch),

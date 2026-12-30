@@ -1,9 +1,13 @@
 use super::*;
-use crate::{instantiate_effect_node, lower_effect_graph_to_gpu_pipeline, EffectType, MaskShape};
+use crate::{
+    apply_compiled_effect_graph_rgba_f32, instantiate_effect_node,
+    lower_effect_graph_to_gpu_pipeline, EffectColorDomain, EffectFloatFrameView, EffectFrameExtent,
+    EffectType, EffectValueFormat, EffectWorkingPrecision, MaskShape,
+};
 use mondrian_core::{
     automation::{InterpolationType, Keyframe, PropertyMutation},
     mask_data::{MaskParticipation, MaskShapeInterpolation},
-    MaskId, PropertyHost,
+    ColorFrameAlpha, ImageSampling, MaskId, PropertyHost,
 };
 
 const SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec709;
@@ -53,6 +57,93 @@ fn prepare(
 
 fn draws(graph: &CompiledEffectGraph) -> usize {
     lower_effect_graph_to_gpu_pipeline(graph).unwrap().spatial_stage_count()
+}
+
+#[test]
+fn scribble_legacy_schema_preserves_single_path_identity_and_rejects_partial_controls() {
+    let selected = mask(0.125);
+    let mut current = instantiate_effect_node(EffectType::Scribble).unwrap();
+    set(
+        &mut current,
+        "path",
+        PropertyValue::MaskReference(Some(selected.id)),
+    );
+    let compile = |node: &EffectNode| {
+        prepare(node, std::slice::from_ref(&selected))
+            .unwrap()
+            .evaluate(TimelineTime::ZERO)
+            .unwrap()
+    };
+    let reference = compile(&current);
+    assert_eq!(current.properties.iter().count(), 15);
+    for (name, impact) in [
+        (
+            "all_masks",
+            mondrian_core::automation::ParameterCacheImpact::Topology,
+        ),
+        (
+            "sequential_fill",
+            mondrian_core::automation::ParameterCacheImpact::Value,
+        ),
+    ] {
+        let property =
+            current.properties.property(&EffectType::Scribble.property_path(name)).unwrap();
+        assert_eq!(property.descriptor.schema.cache_impact, impact);
+    }
+    for omit in ["all_masks", "sequential_fill"] {
+        let mut partial = current.clone();
+        partial
+            .properties
+            .remove_property(&EffectType::Scribble.property_path(omit))
+            .unwrap();
+        assert!(matches!(
+            prepare(&partial, std::slice::from_ref(&selected)),
+            Err(EffectGraphBuildError::InvalidAuthorState { .. })
+        ));
+    }
+    set(&mut current, "sequential_fill", PropertyValue::Bool(false));
+    assert_eq!(reference.identity(), compile(&current).identity());
+    for key in ["all_masks", "sequential_fill"] {
+        current
+            .properties
+            .remove_property(&EffectType::Scribble.property_path(key))
+            .unwrap();
+    }
+    let mut legacy: EffectNode =
+        serde_json::from_slice(&serde_json::to_vec(&current).unwrap()).unwrap();
+    assert_eq!(reference.identity(), compile(&legacy).identity());
+    assert_eq!(legacy.properties.iter().count(), 13);
+    legacy
+        .properties
+        .remove_property(&EffectType::Scribble.property_path("end"))
+        .unwrap();
+    assert!(prepare(&legacy, &[selected]).is_err());
+}
+
+#[test]
+fn scribble_all_masks_keeps_authored_order_across_hold_animation() {
+    let later = TimelineTime::new(2, 3).unwrap();
+    let mut effect = instantiate_effect_node(EffectType::Scribble).unwrap();
+    let path = EffectType::Scribble.property_path("all_masks");
+    for (time, all) in [(TimelineTime::ZERO, false), (later, true)] {
+        effect
+            .properties
+            .set_keyframe(
+                &path,
+                Keyframe::from_preset(time, PropertyValue::Bool(all), InterpolationType::Hold),
+            )
+            .unwrap();
+    }
+    let mut masks = [mask(0.0), mask(0.5)];
+    let program = prepare(&effect, &masks).unwrap();
+    assert_eq!(draws(&program.evaluate(TimelineTime::ZERO).unwrap()), 0);
+    let active = program.evaluate(later).unwrap();
+    assert_eq!(draws(&active), 1);
+    masks.reverse();
+    assert_ne!(
+        active.identity(),
+        prepare(&effect, &masks).unwrap().evaluate(later).unwrap().identity()
+    );
 }
 
 #[test]
@@ -121,13 +212,91 @@ fn scribble_roundtrips_exact_mask_binding_and_seed_changes_graph_identity() {
 }
 
 #[test]
-fn scribble_fills_both_concave_spans_and_leaves_the_gap_transparent() {
-    use crate::{
-        apply_compiled_effect_graph_rgba_f32, EffectColorDomain, EffectFloatFrameView,
-        EffectFrameExtent, EffectValueFormat, EffectWorkingPrecision,
+fn scribble_sequential_and_independent_trim_have_one_union_of_coverage() {
+    let mut effect = instantiate_effect_node(EffectType::Scribble).unwrap();
+    set(
+        &mut effect,
+        "path",
+        PropertyValue::MaskReference(Some(MaskId::new())),
+    );
+    set(&mut effect, "all_masks", PropertyValue::Bool(true));
+    for (name, value) in [
+        ("angle", 0.0),
+        ("curvature", 0.0),
+        ("curvature_variation", 0.0),
+        ("spacing_variation", 0.0),
+        ("spacing", 9.0),
+        ("end", 50.0),
+        ("opacity", 0.5),
+    ] {
+        set(&mut effect, name, PropertyValue::Float(value));
+    }
+    let source = [[0.0; 4]; 1000];
+    let format = EffectValueFormat::new(
+        EffectWorkingPrecision::Float32,
+        EffectColorDomain::SceneLinearRgb,
+        ColorFrameAlpha::StraightCoverage,
+    );
+    let sample = |effect: &EffectNode, masks: &[MaskComponent]| {
+        let graph = prepare(effect, masks).unwrap().evaluate(TimelineTime::ZERO).unwrap();
+        assert_eq!(draws(&graph), 1);
+        let frame = apply_compiled_effect_graph_rgba_f32(
+            EffectFloatFrameView::new(
+                EffectFrameExtent::new(100, 10),
+                format,
+                ImageSampling::UNIT_SQUARE,
+                &source,
+            ),
+            &graph,
+            0,
+        )
+        .unwrap();
+        [14usize, 24, 44, 64, 74].map(|x| frame.pixels()[400 + x][3])
     };
-    use mondrian_core::{ColorFrameAlpha, ImageSampling};
+    let mut masks = [mask(0.1), mask(0.6)];
+    assert_eq!(sample(&effect, &masks), [0.5, 0.5, 0., 0., 0.]);
+    masks.reverse();
+    assert_eq!(sample(&effect, &masks), [0., 0., 0., 0.5, 0.5]);
+    set(&mut effect, "sequential_fill", PropertyValue::Bool(false));
+    assert_eq!(sample(&effect, &masks), [0.5, 0., 0., 0.5, 0.]);
+    set(&mut effect, "end", PropertyValue::Float(100.0));
+    assert_eq!(
+        sample(&effect, &[mask(0.1), mask(0.1)]),
+        [0.5, 0.5, 0., 0., 0.]
+    );
+}
 
+#[test]
+fn scribble_all_masks_checks_active_geometry_and_refuses_ambiguous_or_oversized_sets() {
+    let mut effect = instantiate_effect_node(EffectType::Scribble).unwrap();
+    set(&mut effect, "all_masks", PropertyValue::Bool(true));
+    let mut open = MaskComponent::new(
+        "open".into(),
+        crate::MaskEvaluation {
+            shape: MaskShape::Path { points: vec![], closed: false },
+            ..Default::default()
+        },
+    );
+    open.participation = MaskParticipation::EffectOnly;
+    let closed = mask(0.1);
+    assert!(
+        matches!(prepare(&effect,&[closed.clone(),open.clone()]), Err(EffectGraphBuildError::InvalidAuthorState { reason,.. }) if reason.contains("closed"))
+    );
+    open.enabled = false;
+    assert!(prepare(&effect, std::slice::from_ref(&open)).is_err());
+    assert!(prepare(&effect, &[closed.clone(), open.clone()]).is_ok());
+    open.id = closed.id;
+    assert!(prepare(&effect, &[closed, open]).is_err());
+    let many = (0..=crate::mask_path_stroke::MASK_PATH_STROKE_MAX_PATHS)
+        .map(|_| mask(0.1))
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(prepare(&effect,&many), Err(EffectGraphBuildError::InvalidAuthorState {reason,..}) if reason.contains("resolved shapes"))
+    );
+}
+
+#[test]
+fn scribble_fills_both_concave_spans_and_leaves_the_gap_transparent() {
     let selected = MaskComponent::new(
         "concave stencil".into(),
         crate::MaskEvaluation {

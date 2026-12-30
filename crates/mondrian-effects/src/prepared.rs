@@ -660,7 +660,7 @@ pub(crate) fn validate_effect_schema_in_project(
             }
         })?
     };
-    let expected = resolved
+    let mut expected = resolved
         .iter()
         .map(|(_, property)| {
             (
@@ -679,6 +679,17 @@ pub(crate) fn validate_effect_schema_in_project(
             )
         })
         .collect::<HashMap<_, _>>();
+    if effect.effect_type == crate::EffectType::Scribble {
+        // The original 13-key definition predates both mask controls.
+        // Accept only a complete pair or neither, without rewriting the bag.
+        let additions = ["all_masks", "sequential_fill"]
+            .map(|key| effect.effect_type.parameter_id(key).expect("builtin Scribble parameter"));
+        if additions.iter().all(|id| !actual.contains_key(id)) {
+            for id in additions {
+                expected.remove(&id);
+            }
+        }
+    }
     if effect.effect_type == crate::EffectType::Lut3D {
         // CMT-01's three apply controls are additive: old projects omit them
         // and therefore resolve their defaults in the evaluator without
@@ -2111,7 +2122,10 @@ pub(crate) fn validate_parameter_schemas(
 }
 
 fn mask_path_stroke_may_use_all_masks(effect: &EffectNode) -> bool {
-    if effect.effect_type != crate::EffectType::MaskPathStroke {
+    if !matches!(
+        effect.effect_type,
+        crate::EffectType::MaskPathStroke | crate::EffectType::Scribble
+    ) {
         return false;
     }
     let all_masks = effect.effect_type.parameter_id("all_masks").expect("builtin All Masks");

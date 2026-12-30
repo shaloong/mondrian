@@ -320,7 +320,7 @@ impl MaskPathStrokeLayout {
             return Ok(layout);
         }
         checked_position(physical_extent)?;
-        admit_shapes(shapes, &mut work)?;
+        admit_shapes(shapes.iter())?;
         layout.primitives = match hatch {
             Some(hatch) => {
                 hatch::make_primitives(shapes, physical_extent, controls, hatch, &mut work)?
@@ -571,35 +571,32 @@ fn push_bounded<T>(
     Ok(())
 }
 
-fn admit_shapes<E>(
-    shapes: &[MaskShape],
-    work: &mut Work<'_, impl FnMut() -> Result<(), E>>,
-) -> Result<(), ControlledMaskPathStrokeError<E>> {
+/// Validate size metadata before cloning a resolved selection or flattening it.
+/// Only one count per contour is inspected, with fewer than CHECKPOINT_STRIDE entries.
+pub(crate) fn admit_shapes<'a>(
+    shapes: impl ExactSizeIterator<Item = &'a MaskShape>,
+) -> Result<(), MaskPathStrokeError> {
     if shapes.len() > MASK_PATH_STROKE_MAX_PATHS {
         return Err(MaskPathStrokeError::BudgetExceeded {
             resource: "resolved shapes",
             limit: MASK_PATH_STROKE_MAX_PATHS,
-        }
-        .into());
+        });
     }
     let mut total_points = 0;
     for shape in shapes {
-        work.tick()?;
         if let MaskShape::Path { points, .. } = shape {
             if points.len() > MAX_MASK_PATH_POINTS {
                 return Err(MaskPathStrokeError::BudgetExceeded {
                     resource: "points per Mask Path",
                     limit: MAX_MASK_PATH_POINTS,
-                }
-                .into());
+                });
             }
             total_points += points.len();
             if total_points > MASK_PATH_STROKE_MAX_AUTHORED_POINTS {
                 return Err(MaskPathStrokeError::BudgetExceeded {
                     resource: "authored points",
                     limit: MASK_PATH_STROKE_MAX_AUTHORED_POINTS,
-                }
-                .into());
+                });
             }
         }
     }

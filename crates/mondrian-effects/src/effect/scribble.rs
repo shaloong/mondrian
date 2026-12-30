@@ -33,6 +33,13 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
         define_builtin_property(properties, &kind, key, GROUP, label, value, min, max, step);
     };
     scalar("path", "蒙版路径", PropertyValue::MaskReference(None), None);
+    scalar("all_masks", "所有蒙版", PropertyValue::Bool(false), None);
+    scalar(
+        "sequential_fill",
+        "顺序填充路径",
+        PropertyValue::Bool(true),
+        None,
+    );
     scalar(
         "color",
         "颜色",
@@ -117,9 +124,11 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
 }
 
 pub(super) fn graph_builder() -> EffectGraphBuilder {
-    let [path, style, color, opacity, width, angle, spacing, spacing_variation, curvature, curvature_variation, seed, start, end] =
+    let [path, all_masks, sequential_fill, style, color, opacity, width, angle, spacing, spacing_variation, curvature, curvature_variation, seed, start, end] =
         [
             "path",
+            "all_masks",
+            "sequential_fill",
             "paint_style",
             "color",
             "opacity",
@@ -140,15 +149,48 @@ pub(super) fn graph_builder() -> EffectGraphBuilder {
             effect_id: effect.id,
             reason,
         };
-        let Some(path) = effect
-            .evaluate_mask_reference_parameter(&path)
-            .ok_or_else(|| invalid("Scribble requires a static Clip mask reference".into()))?
-        else {
-            return Ok(());
+        let (all_masks, sequential) = match (
+            effect.evaluate_parameter(&all_masks, context.time),
+            effect.evaluate_parameter(&sequential_fill, context.time),
+        ) {
+            (None, None) => (false, true),
+            (Some(PropertyValue::Bool(all)), Some(PropertyValue::Bool(sequential))) => {
+                (all, sequential)
+            }
+            _ => {
+                return Err(invalid(
+                    "Scribble mask controls must be a pair of booleans".into(),
+                ))
+            }
         };
-        let mask = graph.resolve_effect_mask(path).map_err(|error| invalid(error.to_string()))?;
-        if matches!(mask.shape, MaskShape::Path { closed: false, .. }) {
-            return Err(invalid("Scribble requires a closed mask".into()));
+        let masks = if all_masks {
+            let masks = graph
+                .resolve_all_enabled_effect_masks()
+                .map_err(|error| invalid(error.to_string()))?;
+            if masks.is_empty() {
+                return Err(invalid(
+                    "All Masks requires at least one enabled clip mask".into(),
+                ));
+            }
+            masks
+        } else {
+            let Some(path) = effect
+                .evaluate_mask_reference_parameter(&path)
+                .ok_or_else(|| invalid("Scribble requires a static Clip mask reference".into()))?
+            else {
+                return Ok(());
+            };
+            vec![graph.resolve_effect_mask(path).map_err(|error| invalid(error.to_string()))?]
+        };
+        crate::mask_path_stroke::admit_shapes(masks.iter().map(|mask| &mask.shape))
+            .map_err(|error| invalid(error.to_string()))?;
+        if masks
+            .iter()
+            .any(|mask| matches!(mask.shape, MaskShape::Path { closed: false, .. }))
+        {
+            return Err(invalid(
+                "Scribble requires a closed mask for each path".into(),
+            ));
         }
         let style = effect
             .evaluate_enum_parameter(&style, context.time)
@@ -186,10 +228,15 @@ pub(super) fn graph_builder() -> EffectGraphBuilder {
         if !hatch.angle.is_finite() {
             return Err(invalid("Scribble angle must be finite".into()));
         }
-        let controls =
-            MaskPathStrokeControls::new(true, float(&start, 0.0), float(&end, 100.0), 0.0)
-                .map_err(|error| invalid(error.to_string()))?;
-        let geometry = MaskPathStrokeGeometry::scribble(mask.shape.clone(), grade, controls, hatch);
+        let controls = MaskPathStrokeControls::new(
+            masks.len() == 1 || sequential,
+            float(&start, 0.0),
+            float(&end, 100.0),
+            0.0,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let shapes = masks.into_iter().map(|mask| mask.shape.clone()).collect();
+        let geometry = MaskPathStrokeGeometry::scribble(shapes, grade, controls, hatch);
         if !geometry.is_identity() {
             graph.append_unary(EffectRenderOp::MaskPathStroke { geometry: Arc::new(geometry) });
         }

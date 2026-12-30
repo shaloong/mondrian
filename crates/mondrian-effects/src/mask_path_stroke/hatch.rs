@@ -82,6 +82,8 @@ struct Segment {
 struct HatchPath {
     segments: Vec<Segment>,
     length: f64,
+    rows: usize,
+    visits: usize,
 }
 
 impl HatchPath {
@@ -183,28 +185,77 @@ pub(super) fn make_primitives<E>(
         }
         .into());
     }
-    let [shape] = shapes else {
-        return Err(MaskPathStrokeError::InvalidGeometry {
-            reason: "scribble needs one closed mask",
-        }
-        .into());
-    };
     let mut vertices = Vec::new();
-    let contour = flatten_shape(shape, extent, &mut vertices, work)?;
-    if !contour.closed {
-        return Err(MaskPathStrokeError::InvalidGeometry {
-            reason: "scribble needs a closed mask",
-        }
-        .into());
-    }
+    let mut path = HatchPath::default();
+    let mut out = Vec::new();
+    let mut begin = 0;
     let (sin, cos) = f64::from(hatch.angle).rem_euclid(360.0).to_radians().sin_cos();
     let along = DVec2::new(cos, sin);
     let across = DVec2::new(-sin, cos);
     let project = |p: DVec2| DVec2::new(p.dot(along), p.dot(across));
     let unproject = |p: DVec2| along * p.x + across * p.y;
-    let mut edges = Vec::new();
-    for pair in vertices[contour.start..contour.end].windows(2) {
+    for (index, shape) in shapes.iter().enumerate() {
         work.tick()?;
+        let contour = flatten_shape(shape, extent, &mut vertices, work)?;
+        if !contour.closed {
+            return Err(MaskPathStrokeError::InvalidGeometry {
+                reason: "scribble needs a closed mask",
+            }
+            .into());
+        }
+        append_contour(
+            &vertices[contour.start..contour.end],
+            project,
+            hatch,
+            &mut path,
+            work,
+        )?;
+        if controls.sequential() && index + 1 < shapes.len() {
+            continue;
+        }
+        // Restart the distance axis only after trimming the full sequence or
+        // one independent contour. Keep the segment count global even when
+        // trimming removes every primitive from an earlier contour.
+        let lo = path.length * f64::from(controls.start_percent()) / 100.0;
+        let hi = path.length * f64::from(controls.end_percent()) / 100.0;
+        for segment in &path.segments[begin..] {
+            work.tick()?;
+            let within = (
+                (lo - segment.distance).max(0.0),
+                (hi - segment.distance).min(segment.length),
+            );
+            if within.1 > within.0 {
+                let sample = |d| unproject(segment.start.lerp(segment.end, d / segment.length));
+                record_primitive(&mut out, sample(within.0), sample(within.1))?;
+            }
+        }
+        begin = path.segments.len();
+        path.length = 0.0;
+    }
+    Ok(out)
+}
+
+// Contour-local scan state prevents turns across disjoint masks. Row and
+// edge visit budgets, like flattened vertices, cover the entire effect.
+fn append_contour<E>(
+    vertices: &[super::Vertex],
+    project: impl Fn(DVec2) -> DVec2,
+    hatch: ScribbleHatch,
+    path: &mut HatchPath,
+    work: &mut Work<'_, impl FnMut() -> Result<(), E>>,
+) -> Result<(), ControlledMaskPathStrokeError<E>> {
+    // A retraced line has no interior. Projecting its pieces separately can
+    // round coincident crossings apart and leave a row of tiny brush dabs.
+    if vertices.len() < 4 {
+        return Ok(());
+    }
+    let origin = vertices[0].point;
+    let axis = vertices[1].point - origin;
+    let mut non_collinear = false;
+    let mut edges = Vec::new();
+    for pair in vertices.windows(2) {
+        work.tick()?;
+        non_collinear = non_collinear || axis.perp_dot(pair[1].point - origin) != 0.0;
         let a = project(pair[0].point);
         let b = project(pair[1].point);
         let increasing = a.y <= b.y;
@@ -216,23 +267,23 @@ pub(super) fn make_primitives<E>(
             "scribble edges",
         )?;
     }
-    drop(vertices);
+    if !non_collinear {
+        return Ok(());
+    }
     let mut order = Vec::new();
     order
         .try_reserve_exact(edges.len())
         .map_err(|_| MaskPathStrokeError::AllocationFailed { resource: "scribble edge order" })?;
     order.extend(0..edges.len());
     order.sort_unstable_by(|&a, &b| edges[a].low.y.total_cmp(&edges[b].low.y));
-    let Some(&first) = order.first() else {
-        return Ok(Vec::new());
-    };
-    let first = edges[first];
+    let first = edges[order[0]];
     let spacing = f64::from(hatch.spacing);
     let jitter = f64::from(hatch.spacing_variation).min(spacing * 0.45);
     let first_row = ((first.low.y - jitter) / spacing - 0.5).ceil() as i64;
     let max_y = edges.iter().map(|edge| edge.high.y).fold(first.high.y, f64::max);
     let last_row = ((max_y + jitter) / spacing - 0.5).floor() as i64;
-    if last_row - first_row >= MAX_ROWS as i64 {
+    path.rows += (last_row - first_row + 1).max(0) as usize;
+    if path.rows > MAX_ROWS {
         return Err(MaskPathStrokeError::BudgetExceeded {
             resource: "scribble rows",
             limit: MAX_ROWS,
@@ -243,8 +294,6 @@ pub(super) fn make_primitives<E>(
     let mut active: Vec<usize> = Vec::new();
     let mut hits = Vec::new();
     let mut next_edge = 0;
-    let mut visits = 0usize;
-    let mut path = HatchPath::default();
     let mut previous = None;
     for index in first_row..=last_row {
         work.tick()?;
@@ -270,7 +319,7 @@ pub(super) fn make_primitives<E>(
             next_edge += 1;
         }
         hits.clear();
-        account_visits(&mut visits, active.len())?;
+        account_visits(&mut path.visits, active.len())?;
         for &id in &active {
             work.tick()?;
             let edge = edges[id];
@@ -305,7 +354,7 @@ pub(super) fn make_primitives<E>(
             let [left_inner, right_inner] = [left + inset, right - inset];
             let mut bow = band.min(inset);
             if bow > 0.0 {
-                account_visits(&mut visits, active.len())?;
+                account_visits(&mut path.visits, active.len())?;
                 for &id in &active {
                     work.tick()?;
                     bow = bow.min(0.8 * edges[id].distance_bound(left_inner, right_inner, row));
@@ -327,7 +376,7 @@ pub(super) fn make_primitives<E>(
             if let Some((_, previous_hit)) =
                 previous.filter(|(previous_index, _)| *previous_index == index - 1)
             {
-                account_visits(&mut visits, MAX_TURN_EDGES)?;
+                account_visits(&mut path.visits, MAX_TURN_EDGES)?;
                 path.append_turn(&edges, previous_hit, start_hit, spacing * 4.0)?;
             }
             if bow == 0.0 {
@@ -340,21 +389,7 @@ pub(super) fn make_primitives<E>(
             previous = Some((index, end_hit));
         }
     }
-    let lo = path.length * f64::from(controls.start_percent()) / 100.0;
-    let hi = path.length * f64::from(controls.end_percent()) / 100.0;
-    let mut out = Vec::new();
-    for segment in path.segments {
-        work.tick()?;
-        let within = (
-            (lo - segment.distance).max(0.0),
-            (hi - segment.distance).min(segment.length),
-        );
-        if within.1 > within.0 {
-            let sample = |d| unproject(segment.start.lerp(segment.end, d / segment.length));
-            record_primitive(&mut out, sample(within.0), sample(within.1))?;
-        }
-    }
-    Ok(out)
+    Ok(())
 }
 
 fn account_visits(visits: &mut usize, amount: usize) -> Result<(), MaskPathStrokeError> {
@@ -381,6 +416,95 @@ mod tests {
     use super::*;
     use crate::{EffectFrameExtent, StrokeGrade, StrokePaintStyle};
     use mondrian_core::ImageSampling;
+
+    const STRAIGHT: ScribbleHatch = ScribbleHatch {
+        angle: 0.0,
+        spacing: 8.0,
+        spacing_variation: 0.0,
+        curvature: 0.0,
+        curvature_variation: 0.0,
+        seed: 1,
+    };
+
+    fn rect(x: f32, width: f32) -> MaskShape {
+        MaskShape::Rectangle { x, y: 0.0, width, height: 1.0, corner_radius: 0.0 }
+    }
+
+    #[test]
+    fn scribble_unequal_runs_trim_physical_lengths_without_cross_mask_turns() {
+        let shapes = [
+            rect(0.0, 0.125),
+            MaskShape::Path { points: vec![], closed: true },
+            rect(0.25, 0.0),
+            rect(0.5, 0.375),
+        ];
+        let trim = |sequential| {
+            make_primitives(
+                &shapes,
+                DVec2::new(128.0, 8.0),
+                MaskPathStrokeControls::new(sequential, 12.5, 62.5, 0.0).unwrap(),
+                STRAIGHT,
+                &mut Work::new(&mut || Ok::<_, ()>(())),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|p| p.endpoints)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(trim(true), [[8., 4., 16., 4.], [64., 4., 88., 4.]]);
+        assert_eq!(trim(false), [[2., 4., 10., 4.], [70., 4., 94., 4.]]);
+    }
+
+    #[test]
+    fn scribble_rotated_retraced_contour_does_not_leave_dots() {
+        let line = MaskShape::Ellipse {
+            center: glam::Vec2::splat(0.5),
+            radii: glam::Vec2::new(0.0, 0.45),
+        };
+        let shapes = [rect(0.1, 0.0), line, rect(0.5, 0.375)];
+        let lay_out = |selection: &[MaskShape]| {
+            make_primitives(
+                selection,
+                DVec2::new(128.0, 128.0),
+                MaskPathStrokeControls::default(),
+                ScribbleHatch { angle: 31.0, ..STRAIGHT },
+                &mut Work::new(&mut || Ok::<_, ()>(())),
+            )
+            .unwrap()
+        };
+        assert!(lay_out(&shapes[..2]).is_empty());
+        assert_eq!(lay_out(&shapes), lay_out(&shapes[2..]));
+    }
+
+    #[test]
+    fn scribble_scan_budgets_are_shared_across_contours() {
+        let mut vertices = Vec::new();
+        let mut checkpoint = || Ok::<_, ()>(());
+        let mut work = Work::new(&mut checkpoint);
+        flatten_shape(&rect(0.0, 1.0), DVec2::splat(8.), &mut vertices, &mut work).unwrap();
+        let mut append = |path: &mut HatchPath| {
+            append_contour(&vertices, std::convert::identity, STRAIGHT, path, &mut work)
+        };
+        let mut path = HatchPath { rows: MAX_ROWS - 1, ..Default::default() };
+        append(&mut path).unwrap();
+        assert_eq!(path.rows, MAX_ROWS);
+        assert!(matches!(
+            append(&mut path),
+            Err(ControlledMaskPathStrokeError::Layout(
+                MaskPathStrokeError::BudgetExceeded { resource: "scribble rows", .. }
+            ))
+        ));
+        path.rows = 0;
+        path.visits = MAX_EDGE_VISITS - path.visits;
+        append(&mut path).unwrap();
+        assert_eq!(path.visits, MAX_EDGE_VISITS);
+        assert!(matches!(
+            append(&mut path),
+            Err(ControlledMaskPathStrokeError::Layout(
+                MaskPathStrokeError::BudgetExceeded { resource: "scribble edge visits", .. }
+            ))
+        ));
+    }
 
     #[test]
     fn scribble_rejects_extreme_row_count_before_emitting_geometry() {

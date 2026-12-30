@@ -1321,7 +1321,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 5977;
+    const EXPECTED_MESSAGE_COUNT: usize = 5979;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -3042,6 +3042,33 @@ mod tests {
                 trailing.iter().any(|line| line.starts_with("effect-auto-correct = ")),
                 "{locale} Auto Correct block must stay last"
             );
+        }
+    }
+
+    #[test]
+    fn gen14_scribble_mask_controls_use_inspector_labels_and_animated_booleans() {
+        use mondrian_core::PropertyValue;
+        use mondrian_effects::{instantiate_effect_node, EffectType};
+
+        let effect = instantiate_effect_node(EffectType::Scribble).unwrap();
+        let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
+        let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+        for (name, default, chinese, english) in [
+            ("all_masks", false, "所有蒙版", "All Masks"),
+            (
+                "sequential_fill",
+                true,
+                "顺序填充路径",
+                "Fill Paths Sequentially",
+            ),
+        ] {
+            let row = effect.properties.property(&effect.effect_type.property_path(name)).unwrap();
+            let schema = &row.descriptor.schema;
+            assert!(schema.is_animatable);
+            assert_eq!(schema.default_value, PropertyValue::Bool(default));
+            assert_eq!(row.descriptor.display_name, chinese);
+            assert_eq!(zh.parameter_text(&schema.message_id, "missing"), chinese);
+            assert_eq!(en.parameter_text(&schema.message_id, "missing"), english);
         }
     }
 

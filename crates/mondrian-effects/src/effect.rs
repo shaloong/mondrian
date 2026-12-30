@@ -5193,7 +5193,10 @@ fn define_builtin_property(
                 ));
         }
     }
-    if matches!(effect_type, EffectType::Qualifier) && parameter == "matte_preview" {
+    if matches!(
+        (effect_type, parameter),
+        (EffectType::Qualifier, "matte_preview") | (EffectType::Scribble, "all_masks")
+    ) {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
     }
     if matches!(effect_type, EffectType::LumetriColor)
