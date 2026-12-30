@@ -71,6 +71,8 @@ pub(crate) enum EffectSpatialGpuError {
     #[error(transparent)]
     VideoCollage(#[from] mondrian_effects::VideoCollageError),
     #[error(transparent)]
+    CardDance(#[from] mondrian_effects::CardDanceError),
+    #[error(transparent)]
     Caustics(#[from] mondrian_effects::CausticsError),
     #[error(transparent)]
     FilmDamage(#[from] mondrian_effects::film_damage::FilmDamageError),
@@ -1846,6 +1848,7 @@ impl EffectSpatialGpu {
                 | EffectGpuSpatialPass::ShadowHighlight { .. }
                 | EffectGpuSpatialPass::BallAction { .. }
                 | EffectGpuSpatialPass::Caustics { .. }
+                | EffectGpuSpatialPass::CardDance { .. }
                 | EffectGpuSpatialPass::PaintBucket { .. }
                 | EffectGpuSpatialPass::EyedropperFill { .. }
                 | EffectGpuSpatialPass::KeyMatte { feather: None, .. }
@@ -2037,6 +2040,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
             EffectGpuSpatialPass::Caustics { .. } => Ok(0),
+            EffectGpuSpatialPass::CardDance { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
@@ -2506,7 +2510,9 @@ impl EffectSpatialGpu {
                     "mask_path_stroke_direct_output",
                 ));
             }
-            EffectGpuSpatialPass::Caustics { .. } | EffectGpuSpatialPass::VideoCollage { .. } => {
+            EffectGpuSpatialPass::Caustics { .. }
+            | EffectGpuSpatialPass::CardDance { .. }
+            | EffectGpuSpatialPass::VideoCollage { .. } => {
                 return Err(EffectSpatialGpuError::UnsupportedPass(
                     "multi_source_direct_output",
                 ));

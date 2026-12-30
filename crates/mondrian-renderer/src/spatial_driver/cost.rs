@@ -454,6 +454,7 @@ fn estimate_ns(
                         | EffectGpuSpatialPass::SurfaceMap { .. }
                         | EffectGpuSpatialPass::LightingEffects { .. }
                         | EffectGpuSpatialPass::Caustics { .. }
+                        | EffectGpuSpatialPass::CardDance { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                 ) {
                     *draw_pixels as f64
@@ -860,6 +861,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             _ => 1.5,
         },
         "caustics" => 3.5,
+        "card_dance" => 6.0,
         "video_collage" => 2.0,
         "blanking_fill" => match pass {
             EffectGpuSpatialPass::BlankingFill { grade } if grade.warps_top_layer() => 1.4,
@@ -1097,6 +1099,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             _ => 4.0,
         },
         "caustics" => 28.0,
+        "card_dance" => 45.0,
         "video_collage" => 12.0,
         "blanking_fill" => match pass {
             EffectGpuSpatialPass::BlankingFill { grade } if grade.warps_top_layer() => 3.0,

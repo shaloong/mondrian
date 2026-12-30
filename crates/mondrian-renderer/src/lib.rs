@@ -23,6 +23,7 @@ pub mod context;
 mod cpu_visual_execution;
 pub use cpu_visual_execution::TimelineCpuVisualExecutionLease;
 mod auto_correct_gpu;
+mod card_dance_gpu;
 mod caustics_gpu;
 mod cpu_yuv;
 mod creative_lut_gpu;

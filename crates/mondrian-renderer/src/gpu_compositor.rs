@@ -1503,6 +1503,7 @@ impl GpuFrameCompositor {
                         EffectGpuSpatialPass::Glass { .. }
                         | EffectGpuSpatialPass::VectorBlur { .. }
                         | EffectGpuSpatialPass::Caustics { .. }
+                        | EffectGpuSpatialPass::CardDance { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. },
                     ) => true,
                     _ => false,
@@ -6168,6 +6169,7 @@ fn spatial_failure_pass(error: &crate::spatial_pass_gpu::EffectSpatialGpuError) 
         }
         crate::spatial_pass_gpu::EffectSpatialGpuError::Glass(_) => "glass",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Caustics(_) => "caustics",
+        crate::spatial_pass_gpu::EffectSpatialGpuError::CardDance(_) => "card_dance",
         crate::spatial_pass_gpu::EffectSpatialGpuError::VideoCollage(_) => "video_collage",
         crate::spatial_pass_gpu::EffectSpatialGpuError::FilmDamage(_) => "film_damage",
         crate::spatial_pass_gpu::EffectSpatialGpuError::DeadPixelFixer(_) => "dead_pixel_fixer",
@@ -6311,6 +6313,7 @@ mod tests {
     mod box_blur;
     mod brush_strokes;
     mod bulge;
+    mod card_dance;
     mod caustics;
     mod chroma_key;
     mod color_offset;
