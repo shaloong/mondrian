@@ -1674,6 +1674,14 @@ fn legacy_chroma_key_removes_bright_and_shadowed_green_without_keying_black() {
 fn authored_hsl_runs_in_float_without_clipping_hdr_or_alpha() {
     let mut effect =
         instantiate_effect_node(EffectType::HueSaturationLightness).expect("HSL definition");
+    let default = compile_clip_effect_graph(
+        std::slice::from_ref(&effect),
+        &[],
+        tt(0),
+        TEST_WORKING_SPACE,
+    )
+    .expect("default HSL");
+    assert!(default.graph().is_identity());
     effect
         .apply_property_mutation(PropertyMutation::SetStaticValue {
             path: EffectType::HueSaturationLightness.property_path("hue"),
@@ -1683,31 +1691,50 @@ fn authored_hsl_runs_in_float_without_clipping_hdr_or_alpha() {
     let compiled =
         compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).expect("compile HSL");
     assert!(crate::compiled_effect_graph_supports_rgba_f32(&compiled));
-    assert!(compiled
+    compiled
         .execution_envelope()
         .admit_single_frame_backend(
             crate::EffectProcessingBackend::Gpu,
             crate::EffectWorkingPrecision::Float32,
         )
-        .is_err());
+        .expect("HSL admits a float GPU frame");
+    let plan = crate::lower_effect_graph_to_gpu_plan(&compiled).expect("fused HSL");
+    assert_eq!(
+        plan.operations(),
+        &[crate::EffectGpuPointOp::HueSaturationLightness {
+            grade: crate::HslGrade::new(180.0, 1.0, 0.0).expect("HSL controls"),
+        }]
+    );
+    assert_eq!(
+        plan.processing_domain(),
+        crate::EffectColorDomain::SceneLinearRgb
+    );
     assert_eq!(
         crate::apply_compiled_effect_graph_rgba_f32(
             crate::EffectFloatFrameView::new(
-                crate::EffectFrameExtent::new(1, 1),
+                crate::EffectFrameExtent::new(3, 1),
                 crate::EffectValueFormat::new(
                     crate::EffectWorkingPrecision::Float32,
                     crate::EffectColorDomain::SceneLinearRgb,
                     mondrian_core::ColorFrameAlpha::StraightCoverage
                 ),
                 mondrian_core::ImageSampling::UNIT_SQUARE,
-                &[[2.0, -1.0, -1.0, 0.4]]
+                &[
+                    [2.0, -1.0, -1.0, 0.4],
+                    [2.0, -1.0, -1.0, 0.0],
+                    [2.0, -1.0, -1.0, f32::EPSILON],
+                ]
             ),
             &compiled,
             0
         )
         .expect("execute HSL")
         .pixels(),
-        vec![[-1.0, 2.0, 2.0, 0.4]],
+        vec![
+            [-1.0, 2.0, 2.0, 0.4],
+            [2.0, -1.0, -1.0, 0.0],
+            [-1.0, 2.0, 2.0, f32::EPSILON],
+        ],
     );
 }
 

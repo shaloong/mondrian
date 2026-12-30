@@ -3633,7 +3633,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             ..cpu_float
         },
         EffectRenderOp::HueSaturationLightness { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_float
         },
         // These operations produce a matte. Only the exact scene-linear to

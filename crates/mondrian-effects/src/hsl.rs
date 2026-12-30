@@ -28,6 +28,15 @@ impl HslGrade {
         self.hue_degrees == 0.0 && self.saturation == 1.0 && self.lightness == 0.0
     }
 
+    fn hue_sextants(self) -> f32 {
+        self.hue_degrees / 60.0
+    }
+
+    /// Packed rotation in six-sector units, saturation multiplier and lightness offset.
+    pub fn gpu_controls(self) -> [f32; 4] {
+        [self.hue_sextants(), self.saturation, self.lightness, 0.0]
+    }
+
     /// Apply the controls without clipping negative or extended-range RGB.
     pub fn apply(self, rgb: [f32; 3]) -> [f32; 3] {
         if self.is_identity() {
@@ -40,15 +49,31 @@ impl HslGrade {
             let chroma = maximum - minimum;
             if chroma > f32::EPSILON && chroma.is_finite() {
                 let sector = if maximum == rgb[0] {
-                    ((rgb[1] - rgb[2]) / chroma).rem_euclid(6.0)
+                    let red = (rgb[1] - rgb[2]) / chroma;
+                    if red < 0.0 {
+                        red + 6.0
+                    } else {
+                        red
+                    }
                 } else if maximum == rgb[1] {
                     (rgb[2] - rgb[0]) / chroma + 2.0
                 } else {
                     (rgb[0] - rgb[1]) / chroma + 4.0
                 };
-                let rotated = (sector + self.hue_degrees / 60.0).rem_euclid(6.0);
-                let second = chroma * (1.0 - (rotated.rem_euclid(2.0) - 1.0).abs());
-                let primary = match rotated.floor() as u32 {
+                // Half a turn in either direction bounds the sum to [-3, 9].
+                // One wrap and the even sector index suffice for the triangle wave.
+                let shifted = sector + self.hue_sextants();
+                let rotated = if shifted >= 6.0 {
+                    shifted - 6.0
+                } else if shifted < 0.0 {
+                    shifted + 6.0
+                } else {
+                    shifted
+                };
+                let index = rotated as u32;
+                let phase = rotated - (index & !1) as f32;
+                let second = chroma * (1.0 - (phase - 1.0).abs());
+                let primary = match index {
                     0 => [chroma, second, 0.0],
                     1 => [second, chroma, 0.0],
                     2 => [0.0, chroma, second],
@@ -62,7 +87,12 @@ impl HslGrade {
         if self.saturation != 1.0 {
             let maximum = adjusted[0].max(adjusted[1]).max(adjusted[2]);
             let minimum = adjusted[0].min(adjusted[1]).min(adjusted[2]);
-            let midpoint = (maximum + minimum) * 0.5;
+            let midpoint = if maximum.abs().max(minimum.abs()) > f32::MAX * 0.5 {
+                // Keep finite same-sign highlights and shadows finite.
+                maximum * 0.5 + minimum * 0.5
+            } else {
+                (maximum + minimum) * 0.5
+            };
             adjusted = adjusted.map(|channel| midpoint + (channel - midpoint) * self.saturation);
         }
         if self.lightness != 0.0 {
@@ -94,6 +124,41 @@ pub enum HslGradeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sectors_wrap_across_red_and_preserve_tied_primaries() {
+        let wheel = [
+            [3.0, -1.0, -1.0],
+            [3.0, 3.0, -1.0],
+            [-1.0, 3.0, -1.0],
+            [-1.0, 3.0, 3.0],
+            [-1.0, -1.0, 3.0],
+            [3.0, -1.0, 3.0],
+        ];
+        for shift in -3_i32..=3 {
+            let grade = HslGrade::new(60.0 * shift as f32, 1.0, 0.0).unwrap();
+            for (i, pixel) in wheel.into_iter().enumerate() {
+                let expected = wheel[(i as i32 + shift).rem_euclid(6) as usize];
+                assert_eq!(grade.apply(pixel), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn hsl_respects_chroma_threshold_and_extreme_neutrals() {
+        let rotation = HslGrade::new(-120.0, 1.0, 0.0).unwrap();
+        let barely_red = [f32::EPSILON, 0.0, 0.0];
+        assert_eq!(rotation.apply(barely_red), barely_red);
+        let chroma = f32::EPSILON * 2.0;
+        assert_eq!(rotation.apply([chroma, 0.0, 0.0]), [0.0, 0.0, chroma]);
+        let grade = HslGrade::new(30.0, 2.0, 0.0).unwrap();
+        for value in [-f32::MAX, -4.0, 0.0, 2.0, f32::MAX] {
+            assert_eq!(grade.apply([value; 3]), [value; 3]);
+        }
+        let grade = HslGrade::new(-30.0, 2.0, 0.25).unwrap();
+        assert_eq!(grade.gpu_controls(), [-0.5, 2.0, 0.25, 0.0]);
+        assert_eq!(grade.apply([3.0, -1.0, -1.0]), [5.25, -2.75, 1.25]);
+    }
 
     #[test]
     fn hue_turn_and_saturation_preserve_extended_range() {

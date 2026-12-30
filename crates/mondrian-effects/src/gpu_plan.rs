@@ -104,6 +104,10 @@ pub enum EffectGpuPointOp {
         flags: u32,
         blend_with_original: f32,
     },
+    /// Unbounded scene-linear rotation, midpoint saturation and additive lightness.
+    HueSaturationLightness {
+        grade: crate::HslGrade,
+    },
     /// Hue, saturation, and lightness adjustment scoped to one authored hue band.
     ///
     /// The grade is carried whole and backends read exact controls through
@@ -1037,6 +1041,9 @@ pub(crate) fn lower_point_op(
             sqrt_input: *sqrt_input,
             options: crate::Lut3DOptions::default(),
         }),
+        EffectRenderOp::HueSaturationLightness { grade } => {
+            Ok(EffectGpuPointOp::HueSaturationLightness { grade: *grade })
+        }
         EffectRenderOp::HueSaturation { grade } => {
             Ok(EffectGpuPointOp::HueSaturation { grade: *grade })
         }
