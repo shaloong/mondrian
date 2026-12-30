@@ -2366,8 +2366,8 @@ parameter-mondrian-effect-builtin-tritone-shadows-label = Shadows
 effect-offset = Offset
 parameter-group-offset = Offset
 parameter-mondrian-effect-builtin-offset-blend-with-original-label = Blend With Original
-parameter-mondrian-effect-builtin-offset-shift-x-label = Shift X
-parameter-mondrian-effect-builtin-offset-shift-y-label = Shift Y
+parameter-mondrian-effect-builtin-offset-shift-x-label = Horizontal Center Shift
+parameter-mondrian-effect-builtin-offset-shift-y-label = Vertical Center Shift
 
 ## Bulge 凸出
 effect-bulge = Bulge

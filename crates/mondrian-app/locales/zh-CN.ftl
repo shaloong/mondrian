@@ -2294,8 +2294,8 @@ parameter-mondrian-effect-builtin-tritone-shadows-label = 阴影
 effect-offset = 偏移
 parameter-group-offset = 偏移
 parameter-mondrian-effect-builtin-offset-blend-with-original-label = 与原始图像混合
-parameter-mondrian-effect-builtin-offset-shift-x-label = 水平偏移
-parameter-mondrian-effect-builtin-offset-shift-y-label = 垂直偏移
+parameter-mondrian-effect-builtin-offset-shift-x-label = 中心水平位移
+parameter-mondrian-effect-builtin-offset-shift-y-label = 中心垂直位移
 
 ## Bulge 凸出
 effect-bulge = 凸出

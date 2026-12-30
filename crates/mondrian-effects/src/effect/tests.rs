@@ -7258,6 +7258,75 @@ fn author_offset_more(mut effect: EffectNode, parameter: &str, value: PropertyVa
 }
 
 #[test]
+fn offset_compiled_project_grid_tracks_resolution_and_admits_the_device() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let mut node =
+        instantiate_effect_node_with_project_geometry(EffectType::Offset, geometry).unwrap();
+    node = author_offset_more(node, "shift_x", PropertyValue::Float(480.));
+    node = author_offset_more(node, "shift_y", PropertyValue::Float(-540.));
+    let saved: EffectNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compile =
+        |node| compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let compiled = compile(saved);
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::Offset { grade },
+        node_id,
+    }] = pipeline.stages()
+    else {
+        panic!("offset should lower to one spatial pass");
+    };
+    assert_eq!(
+        compiled.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    assert_eq!(
+        compiled.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    assert_eq!(grade.wrapped_shift(13, 7), (3.25, 3.5));
+    assert_eq!(
+        grade.gpu_controls_for_grid(13, 7),
+        [[9., 3., 0., 0.], [0.125, 0.375, 0.125, 0.375]]
+    );
+    let op = EffectRenderOp::Offset { grade: *grade };
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frame_upper_bound(&op),
+        1
+    );
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    let mut legacy = node.clone();
+    legacy.params = serde_json::json!({});
+    let old = compile(legacy);
+    assert_ne!(compiled.semantic_fingerprint(), old.semantic_fingerprint());
+    let old = offset_op(old.graph()).unwrap();
+    assert_eq!(old.wrapped_shift(13, 7), (12., 6.));
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Offset { grade: old }),
+        0
+    );
+    node.params["offset_reference_grid_v1"] = serde_json::json!([0, 1]);
+    assert!(matches!(
+        build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+}
+
+#[test]
+fn offset_budget_distinguishes_fractional_sampling_and_elides_project_cycles() {
+    let grade = crate::OffsetGrade::new([1.5, 0.], 0.).unwrap();
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Offset { grade }),
+        1
+    );
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let node = instantiate_effect_node_with_project_geometry(EffectType::Offset, geometry).unwrap();
+    let node = author_offset_more(node, "shift_x", PropertyValue::Float(-3840.));
+    let graph = build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert!(offset_op(&graph).is_none());
+}
+
+#[test]
 fn offset_defaults_compile_to_identity() {
     let effect = instantiate_effect_node(EffectType::Offset).expect("registered offset definition");
     let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)

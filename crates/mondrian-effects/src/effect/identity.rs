@@ -912,6 +912,9 @@ impl EffectRenderOp {
                 }
             }
             EffectRenderOp::Offset { grade } => {
+                if let Some(grid) = grade.reference_grid() {
+                    grid.hash(state);
+                }
                 for value in grade.gpu_controls() {
                     value.to_bits().hash(state);
                 }

@@ -1798,6 +1798,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+    if let EffectRenderOp::Offset { grade } = op {
+        return usize::from(grade.may_require_filtering());
+    }
     if let EffectRenderOp::GaussianBlur { radius } = op {
         return usize::from(
             valid_gaussian_radius(*radius)
@@ -2045,7 +2048,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Levels { .. } => 0,
         EffectRenderOp::LinearColorKey { .. } => 0,
         EffectRenderOp::Convolution { .. } | EffectRenderOp::FindEdges { .. } => 1,
-        EffectRenderOp::Offset { .. } => 0,
+        EffectRenderOp::Offset { .. } => 1,
         EffectRenderOp::Twirl { grade } => !grade.is_identity() as usize,
         EffectRenderOp::Spherize { grade } => !grade.is_identity() as usize,
         // The kernel snapshots the straight frame, premultiplies a copy, and

@@ -138,14 +138,18 @@ pub(super) static OFFSET: Builtin = Builtin {
             let shift_x = effect.evaluate_f32_parameter(&shift_x_id, context.time, 0.0);
             let shift_y = effect.evaluate_f32_parameter(&shift_y_id, context.time, 0.0);
             let blend = effect.evaluate_f32_parameter(&blend_id, context.time, 0.0) / 100.0;
-            let grade = crate::OffsetGrade::new([shift_x, shift_y], blend);
-            let Ok(grade) = grade else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: "offset shift or blend is outside the declared range".to_owned(),
-                });
+            let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
             };
+            let mut grade = crate::OffsetGrade::new([shift_x, shift_y], blend)
+                .map_err(|error| invalid(error.to_string()))?;
+            if let Some(grid) = reference_grid(effect, OFFSET_GRID)? {
+                grade = grade.with_reference_grid(grid).map_err(|_| {
+                    invalid("offset reference grid must have positive dimensions".to_owned())
+                })?;
+            }
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::Offset { grade });
             }

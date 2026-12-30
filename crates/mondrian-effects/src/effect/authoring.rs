@@ -276,6 +276,7 @@ const RADIAL_GRID: &str = "radial_reference_grid_v1";
 const SPHERIZE_GRID: &str = "spherize_reference_grid_v1";
 const TWIRL_GRID: &str = "twirl_reference_grid_v1";
 const MAGNIFY_GRID: &str = "magnify_reference_grid_v1";
+const OFFSET_GRID: &str = "offset_reference_grid_v1";
 
 /// The first Twirl descriptor represented degrees as an unbounded unitless
 /// float. This is a read-only admission rule, not a schema rewrite. Validate
@@ -317,6 +318,12 @@ pub(super) fn initialize_instance(
     effect: &mut EffectNode,
     geometry: EffectProjectGeometry,
 ) -> Result<(), EffectDefinitionError> {
+    // A relative centre displacement scales with the project grid but
+    // does not require the half-pixel bias of an absolute point.
+    if effect.effect_type == EffectType::Offset {
+        effect.params[OFFSET_GRID] = serde_json::json!([geometry.width(), geometry.height()]);
+        return Ok(());
+    }
     let (key, limit) = match effect.effect_type {
         EffectType::Flip => (FLIP_GRID, crate::flip::FLIP_MAX_CENTRE_PIXELS),
         EffectType::RadialBlur => (RADIAL_GRID, f32::MAX),
