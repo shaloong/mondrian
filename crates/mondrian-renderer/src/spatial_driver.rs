@@ -392,6 +392,14 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     EffectGpuSpatialPass::LensFlare { .. } => {
                         storage_payload(mondrian_effects::LensFlareGrade::GPU_BYTES)?
                     }
+                    EffectGpuSpatialPass::IntegratedColor { grade } => {
+                        let plan = grade.device_plan();
+                        minimum_draw_passes = plan.draws();
+                        Some(crate::spatial_pass_gpu::IntegratedColorGpu::scratch_bytes(
+                            plan,
+                            [output.width(), output.height()],
+                        ))
+                    }
                     EffectGpuSpatialPass::FilmGrain { grade, .. } => {
                         storage_payload(grade.gpu_upload_bytes(output.width(), output.height()))?
                     }

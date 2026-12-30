@@ -24,6 +24,8 @@ mod box_filter;
 mod compute;
 pub(crate) use box_filter::BoxBlurPlan;
 mod eyedropper_fill;
+mod integrated_color;
+pub(crate) use integrated_color::IntegratedColorGpu;
 mod luma_key;
 pub(crate) use eyedropper_fill::EyedropperPlan;
 mod key_matte;
@@ -108,6 +110,7 @@ pub(crate) struct EffectSpatialGpu {
     radial_blur: crate::storage_remap::StorageRemap,
     lens_distortion: crate::storage_remap::StorageRemap,
     lens_flare: crate::storage_remap::StorageRemap,
+    integrated_color: IntegratedColorGpu,
     film_grain: crate::storage_remap::StorageRemap,
     simple_wire_removal: crate::storage_remap::StorageRemap,
     magnify: crate::storage_remap::StorageRemap,
@@ -161,6 +164,7 @@ impl EffectSpatialGpu {
             radial_blur: crate::storage_remap::StorageRemap::radial_blur(),
             lens_distortion: crate::storage_remap::StorageRemap::lens_distortion(),
             lens_flare: crate::storage_remap::StorageRemap::lens_flare(),
+            integrated_color: Default::default(),
             film_grain: crate::storage_remap::StorageRemap::film_grain(),
             simple_wire_removal: crate::storage_remap::StorageRemap::simple_wire_removal(),
             magnify: crate::storage_remap::StorageRemap::magnify(),
@@ -1981,6 +1985,7 @@ impl EffectSpatialGpu {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
             }
             EffectGpuSpatialPass::LensFlare { .. } => Ok(0),
+            EffectGpuSpatialPass::IntegratedColor { .. } => Ok(0),
             EffectGpuSpatialPass::FilmGrain { .. } => Ok(0),
             EffectGpuSpatialPass::SimpleWireRemoval { .. } => Ok(0),
             EffectGpuSpatialPass::Bulge { .. } | EffectGpuSpatialPass::Spherize { .. } => Ok(0),
@@ -2869,6 +2874,11 @@ impl EffectSpatialGpu {
                     destination,
                     &words,
                 )?;
+                return Ok(destination.clone());
+            }
+            EffectGpuSpatialPass::IntegratedColor { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                self.integrated_color.record(device, encoder, grade, source, destination)?;
                 return Ok(destination.clone());
             }
             EffectGpuSpatialPass::FilmGrain { grade, origin } => {
@@ -5533,6 +5543,7 @@ mod tests {
     mod directional_blur;
     mod equalize;
     mod eyedropper_fill;
+    mod integrated_color;
     mod lens_distortion;
     mod lens_flare;
     mod luma_key;

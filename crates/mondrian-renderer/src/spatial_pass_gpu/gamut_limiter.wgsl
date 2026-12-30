@@ -79,22 +79,6 @@ fn coefficient(i: u32) -> Pair {
     return Pair(controls.rows[2u * i].w, controls.rows[2u * i + 1u].w);
 }
 
-// Range reduction keeps |r| <= ln(2)/2. Only the leading terms require
-// compensated arithmetic. The tail contributes less than 0.0007 to exp(r).
-fn exp2_pair(x: Pair) -> Pair {
-    if (x.x >= 128.0) { return Pair(bitcast<f32>(0x7f800000u), 0.0); }
-    if (x.x < -126.0) { return Pair(0.0); }
-    let n = round(x.x);
-    let r = mul_pair(Pair(x.x - n, x.y), LN_2);
-    let u = r.x;
-    let tail = 1.0/24.0 + u * (1.0/120.0 + u * (1.0/720.0 + u * (1.0/5040.0 +
-        u * (1.0/40320.0 + u * (1.0/362880.0 + u * (1.0/3628800.0 + u / 39916800.0))))));
-    let r2 = mul_pair(r, r);
-    let cubic = mul_pair(mul_pair(r2, r), Pair(1.0 / 6.0, -4.967053731e-9));
-    let small = add_pair(cubic, Pair(r2.x * r2.x * tail, 0.0));
-    let value = add_pair(Pair(1.0, 0.0), add_pair(r, add_pair(r2 * 0.5, small)));
-    return value * bitcast<f32>(u32(i32(n) + 127) << 23u);
-}
 
 fn log_decode(v: f32, knee: f32) -> f32 {
     if (v <= knee) {

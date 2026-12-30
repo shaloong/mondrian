@@ -513,6 +513,14 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             0.75
         };
     }
+    if let EffectGpuSpatialPass::IntegratedColor { grade } = pass {
+        let plan = grade.device_plan();
+        return 2.
+            + f64::from(plan.draws())
+            + 1.5 * f64::from(plan.median)
+            + 4.0 * f64::from(plan.local)
+            + 0.12 * f64::from(plan.radius);
+    }
     if let EffectGpuSpatialPass::FilmGrain { grade, .. } = pass {
         // One texel fetch, tone shaping and four integer hashes per sample.
         return 1. + 0.5 * f64::from(grade.lattice_samples());
@@ -804,6 +812,14 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             6. + 0.27 * f64::from(*length)
         };
     }
+    if let EffectGpuSpatialPass::IntegratedColor { grade } = pass {
+        let plan = grade.device_plan();
+        return 8.
+            + 4. * f64::from(plan.draws())
+            + 12. * f64::from(plan.median)
+            + 9. * f64::from(plan.local)
+            + 1.4 * f64::from(plan.radius);
+    }
     if let EffectGpuSpatialPass::FilmGrain { grade, .. } = pass {
         return 4. + 2. * f64::from(grade.lattice_samples());
     }
@@ -1027,6 +1043,29 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn integrated_color_prunes_unused_passes_from_both_cost_estimates() {
+        use mondrian_effects::{LumetriColorGrade, LumetriColorParameters};
+        let make = |blur| EffectGpuSpatialPass::IntegratedColor {
+            grade: LumetriColorGrade::new(
+                LumetriColorParameters {
+                    hsl_blur: blur,
+                    hsl_show_mask: true,
+                    hsl_set_color: [0.1, 0.4, 0.3, 1.],
+                    ..Default::default()
+                },
+                mondrian_core::WorkingColorSpace::LinearRec709,
+            )
+            .unwrap()
+            .into(),
+        };
+        for rate in [gpu_ns_per_px, cpu_ns_per_px] {
+            assert!(rate(&make(0.)) < rate(&make(1.)));
+            assert_eq!(rate(&make(1.)), rate(&make(20.)));
+            assert!(rate(&make(20.)) < rate(&make(1000.)));
+        }
+    }
 
     #[test]
     fn film_grain_cost_tracks_fields_and_temporal_interpolation() {

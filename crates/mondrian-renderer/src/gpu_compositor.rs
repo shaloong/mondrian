@@ -6283,6 +6283,7 @@ mod tests {
     mod flip;
     mod gamut_limiter;
     mod hsl;
+    mod integrated_color;
     mod kaleidoscope;
     mod lens_distortion;
     mod lens_flare;
