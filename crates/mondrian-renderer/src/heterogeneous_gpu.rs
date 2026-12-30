@@ -1315,7 +1315,7 @@ fn record_gpu_suffix(
                         resources.resource_pool.map(Arc::as_ref),
                         crate::gpu_compositor::KeySelectionInput::new(
                             input_handle,
-                            *producer,
+                            producer,
                             working_color_space,
                         )?,
                     )?;
@@ -2502,7 +2502,28 @@ fn gpu_recording_device_demand(
                 })?
             }
             PreparedHeterogeneousGpuDispatch::KeyMatte { producer, .. } => {
-                u64::from(producer.gpu_pass_count())
+                // The typed matte owns one output texture. Internal reduction
+                // dispatches share private scalar buffers within this node.
+                let extent = plan.frame_extent();
+                let size = [extent.width(), extent.height()];
+                if let mondrian_effects::GpuMatteSelection::QualifierKeyer(keyer) = producer
+                    && !crate::spatial_pass_gpu::qualifier_keyer::fits(
+                        keyer,
+                        size,
+                        &wgpu::Limits::default(),
+                    )
+                {
+                    return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                        reason: "gpu_keyer_storage_binding_limit",
+                    });
+                }
+                let scratch = producer.scratch_bytes(u64::from(size[0]) * u64::from(size[1]));
+                bytes = bytes.checked_add(scratch).ok_or(
+                    HeterogeneousGpuContinuationError::InvalidPlan {
+                        reason: "gpu_recording_byte_count_overflow",
+                    },
+                )?;
+                1
             }
             PreparedHeterogeneousGpuDispatch::Qualifier { qualifier, .. } => {
                 u64::from(qualifier.gpu_pass_count())
@@ -3761,7 +3782,7 @@ mod tests {
         let mut qualifier = EffectNode::with_defaults(EffectType::Qualifier);
         // KEY-14: this tracer deliberately exercises the frozen legacy 19-key
         // Qualifier dialect (tag 14/15, old CPU/GPU lane). Fresh nodes carry the
-        // 39-key HSL Keyer bag and are CPU-only (`QualifierKeyer`, tag 202).
+        // 41-key HSL Keyer bag with its own dispatch (`QualifierKeyer`, tag 202).
         qualifier.properties = mondrian_effects::legacy_qualifier_properties();
         let samples = QualifierSampleSet::new(vec![
             QualifierSample::new([0.0, 1.0, 0.0], QualifierSampleOperation::Include),
@@ -3796,7 +3817,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_hsl_keyer_routes_the_complete_cpu_prefix_without_gpu_dispatch() {
+    fn fresh_hsl_keyer_routes_both_dialects_to_the_typed_device_suffix() {
         // Both the frozen Stage-A bag and today's Stage-B controls are HSL
         // Keyer inputs. Neither may dispatch the legacy GPU qualifier.
         let fresh = EffectNode::with_defaults(EffectType::Qualifier);
@@ -3813,7 +3834,7 @@ mod tests {
         assert_eq!(stage_a.properties.iter().count(), 39);
         for fresh in [fresh, stage_a] {
             let compiled = mondrian_effects::compile_clip_effect_graph(
-                &[fresh],
+                &[EffectNode::with_defaults(EffectType::GaussianBlur), fresh],
                 &[],
                 TimelineTime::ZERO,
                 WORKING_SPACE,
@@ -3830,17 +3851,27 @@ mod tests {
                 capability.environment(),
                 capability.request(EXTENT, generous_graph_budget()),
             )
-            .expect("fresh HSL Keyer plans as a complete CPU graph");
-            assert!(!prepared.cpu_nodes().is_empty());
-            assert!(
-                prepared.gpu_suffix().node_ids().is_empty(),
-                "KEY-14 fresh nodes are CPU-only; there is no GPU qualifier dispatch"
-            );
-            assert!(prepared.gpu_suffix().steps().is_empty());
+            .expect("fresh HSL Keyer plans after a single CPU blur");
+            assert_eq!(prepared.cpu_nodes().len(), 1);
+            let suffix = prepared.gpu_suffix();
+            assert_eq!(suffix.node_ids().len(), 2);
+            assert!(suffix.steps().iter().any(|step| matches!(
+                step,
+                PreparedHeterogeneousGpuStep::Dispatch(
+                    PreparedHeterogeneousGpuDispatch::KeyMatte {
+                        producer: mondrian_effects::GpuMatteSelection::QualifierKeyer(_),
+                        ..
+                    }
+                )
+            )));
             assert_eq!(
                 prepared.plan().output_materialization(),
-                prepared.gpu_suffix().input_materializations()[0]
+                suffix.output_materialization()
             );
+            let demand = gpu_recording_device_demand(prepared.plan(), suffix).unwrap();
+            let image = u64::from(EXTENT.width()) * u64::from(EXTENT.height()) * 16;
+            assert_eq!(demand.materializations, 3);
+            assert_eq!(demand.bytes, 3 * image + 512);
         }
     }
 

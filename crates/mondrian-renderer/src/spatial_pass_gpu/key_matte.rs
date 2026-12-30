@@ -28,6 +28,16 @@ impl EffectSpatialGpu {
         let controls = match producer {
             GpuMatteSelection::ChromaKey(keyer) => keyer.gpu_controls(apply_inverted),
             GpuMatteSelection::ChromaKeyWorkbook(keyer) => keyer.gpu_controls(apply_inverted),
+            GpuMatteSelection::QualifierKeyer(keyer) => {
+                return self.qualifier_keyer.record(
+                    device,
+                    encoder,
+                    source,
+                    destination,
+                    keyer,
+                    apply_inverted,
+                );
+            }
             GpuMatteSelection::LumaKey(prepared) => {
                 self.record_luma_key(
                     device,

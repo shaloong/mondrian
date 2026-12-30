@@ -376,13 +376,13 @@ pub struct GpuPointEffectRecord {
 /// A key selection is valid only on a straight scene-linear working raster.
 pub(crate) struct KeySelectionInput<'a> {
     source: &'a GpuColorFrameHandle,
-    producer: mondrian_effects::GpuMatteSelection,
+    producer: &'a mondrian_effects::GpuMatteSelection,
 }
 
 impl<'a> KeySelectionInput<'a> {
     pub(crate) fn new(
         source: &'a GpuColorFrameHandle,
-        producer: mondrian_effects::GpuMatteSelection,
+        producer: &'a mondrian_effects::GpuMatteSelection,
         working_color_space: mondrian_core::WorkingColorSpace,
     ) -> Result<Self, GpuCompositeError> {
         validate_qualifier_input(source, working_color_space)?;
@@ -3630,7 +3630,7 @@ impl GpuFrameCompositor {
                 encoder,
                 &source.texture,
                 &target.resource().texture,
-                &input.producer,
+                input.producer,
                 None,
             )
             .map_err(|error| GpuCompositeError::SpatialChainFailed {
@@ -6298,6 +6298,7 @@ mod tests {
     mod point_parity;
     mod polar_coordinates;
     mod prism;
+    mod qualifier_keyer;
     mod radial_blur;
     mod ripple;
     mod scatter;

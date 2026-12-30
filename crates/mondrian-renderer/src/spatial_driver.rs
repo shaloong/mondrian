@@ -352,7 +352,21 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     }
                     EffectGpuSpatialPass::KeyMatte { producer, feather, .. } => {
                         minimum_draw_passes = producer.gpu_pass_count();
-                        let mut bytes = producer.gpu_controls_size();
+                        let size = [output.width(), output.height()];
+                        if let mondrian_effects::GpuMatteSelection::QualifierKeyer(keyer) = producer
+                            && !crate::spatial_pass_gpu::qualifier_keyer::fits(
+                                keyer,
+                                size,
+                                &wgpu::Limits::default(),
+                            )
+                        {
+                            return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: "qualifier matte exceeds device binding limits".into(),
+                            });
+                        }
+                        let mut bytes =
+                            producer.scratch_bytes(u64::from(size[0]) * u64::from(size[1]));
                         if feather.is_some() {
                             let blur_draws =
                                 2 * mondrian_effects::box_blur::MatteFeatherKernel::ITERATIONS;

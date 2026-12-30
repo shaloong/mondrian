@@ -329,6 +329,45 @@ fn gamut_limiter_rates(grade: &mondrian_effects::GamutLimiterGrade) -> (f64, f64
     }
 }
 
+/// Estimated total nanoseconds per output pixel. Blur reach is not a tap count:
+/// the rolling sum pays setup once per 128 pixels. Each morphology row is
+/// visited by a single horizontal level. Divide only the GPU total by draws.
+fn qualifier_keyer_rates(keyer: &mondrian_effects::PreparedQualifierKeyer) -> (f64, f64) {
+    use mondrian_effects::qualifier_keyer::KeyerGpuStage;
+    let samples = if keyer.mode() == mondrian_effects::QualifierMode::ThreeDimensional {
+        keyer.samples().len() as f64
+    } else {
+        0.
+    };
+    let mut gpu = 3. + 0.45 * samples;
+    let mut cpu = 14. + 3. * samples;
+    if keyer.pre_filter() > 0. {
+        gpu += 2.;
+        cpu += 18.;
+    }
+    if keyer.post_filter() > 0. {
+        gpu += 4.;
+        cpu += 30.;
+    }
+    keyer.visit_gpu_stages(|stage| match stage {
+        KeyerGpuStage::BoxAxis { radius, .. } => {
+            let taps = f64::from(radius * 2 + 1);
+            gpu += 1. + 0.24 * if radius > 4 { taps / 128. + 2. } else { taps };
+            cpu += 3.;
+        }
+        KeyerGpuStage::Morph { start, end, .. } => {
+            let rows = f64::from(2 * (end - start) - u32::from(start == 0));
+            gpu += 0.6 + 0.22 * rows;
+            cpu += 1.4 + 0.8 * rows;
+        }
+        KeyerGpuStage::Direct
+        | KeyerGpuStage::Select
+        | KeyerGpuStage::Tone
+        | KeyerGpuStage::Finish => {}
+    });
+    (gpu, cpu)
+}
+
 /// Candidate costs in nanoseconds, using the raster written by each stage.
 fn estimate_ns(
     plan: &GpuSpatialChainPlan,
@@ -486,6 +525,16 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         return gamut_limiter_rates(grade).0;
     }
     if let EffectGpuSpatialPass::KeyMatte { producer, feather, .. } = pass {
+        if let mondrian_effects::GpuMatteSelection::QualifierKeyer(keyer) = producer {
+            let (selection, _) = qualifier_keyer_rates(keyer);
+            let passes = f64::from(keyer.gpu_pass_count());
+            return feather.map_or(selection / passes, |kernel| {
+                let axes =
+                    2. * f64::from(mondrian_effects::box_blur::MatteFeatherKernel::ITERATIONS);
+                let taps = 2. * f64::from(kernel.box_radius().ceil()) + 1.;
+                (selection + axes * (0.6 + 0.23 * taps) + 0.6) / (passes + axes + 1.)
+            });
+        }
         let reach = producer.required_input_halo_pixels();
         let selection = 1.5 + f64::from(reach);
         return feather.map_or(selection, |kernel| {
@@ -822,7 +871,12 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         return gamut_limiter_rates(grade).1;
     }
     if let EffectGpuSpatialPass::KeyMatte { producer, feather, .. } = pass {
-        let selection = 8. + 5. * f64::from(producer.required_input_halo_pixels());
+        let selection = match producer {
+            mondrian_effects::GpuMatteSelection::QualifierKeyer(keyer) => {
+                qualifier_keyer_rates(keyer).1
+            }
+            _ => 8. + 5. * f64::from(producer.required_input_halo_pixels()),
+        };
         return selection + if feather.is_some() { 36. } else { 0. };
     }
     if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {

@@ -30,6 +30,7 @@ mod luma_key;
 pub(crate) use eyedropper_fill::EyedropperPlan;
 mod key_matte;
 mod prism;
+pub(crate) mod qualifier_keyer;
 pub(crate) use prism::PrismPlan;
 mod three_way_color;
 pub(crate) use three_way_color::ThreeWayColorPlan;
@@ -76,6 +77,7 @@ pub(crate) enum EffectSpatialGpuError {
 pub(crate) struct EffectSpatialGpu {
     wide_box: std::sync::OnceLock<box_filter::WideBox>,
     sharpen: std::sync::OnceLock<compute::Sharpen>,
+    qualifier_keyer: qualifier_keyer::KeyerGpu,
     chroma_key: std::sync::OnceLock<compute::ImageCompute<[[f32; 4]; 3]>>,
     eyedropper_fill: std::sync::OnceLock<eyedropper_fill::EyedropperGpu>,
     luma_key: std::sync::OnceLock<compute::ImageCompute<[[u32; 4]; 2]>>,
@@ -132,6 +134,7 @@ impl EffectSpatialGpu {
             pipelines: Pipelines::new(device),
             wide_box: std::sync::OnceLock::new(),
             sharpen: std::sync::OnceLock::new(),
+            qualifier_keyer: qualifier_keyer::KeyerGpu::default(),
             chroma_key: std::sync::OnceLock::new(),
             eyedropper_fill: std::sync::OnceLock::new(),
             luma_key: std::sync::OnceLock::new(),
@@ -5564,6 +5567,7 @@ mod tests {
     mod mirror;
     mod plasma;
     mod polar_coordinates;
+    mod qualifier_keyer_device;
     mod radial_blur;
     mod remap_parity;
     mod sharpen;

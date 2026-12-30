@@ -672,6 +672,23 @@ fn record_temporal_schedule(
                 ));
             }
             per_stage_spatial_scratch = per_stage_spatial_scratch.saturating_add(bytes);
+        } else if let TemporalGpuStepOperation::KeyMatte { producer, .. } = step.operation() {
+            if let mondrian_effects::GpuMatteSelection::QualifierKeyer(keyer) = producer
+                && !crate::spatial_pass_gpu::qualifier_keyer::fits(
+                    keyer,
+                    [extent.width(), extent.height()],
+                    &device.limits(),
+                )
+            {
+                return Err(TemporalGpuExecutionError::Composite(
+                    GpuCompositeError::SpatialChainFailed {
+                        pass: "qualifier_keyer",
+                        detail: "matte exceeds device binding limits".into(),
+                    },
+                ));
+            }
+            per_stage_spatial_scratch = per_stage_spatial_scratch
+                .saturating_add(producer.scratch_bytes(extent_pixels as u64));
         } else if matches!(step.operation(), TemporalGpuStepOperation::Deflicker { .. }) {
             if !crate::deflicker_gpu::fits(extent, &device.limits()) {
                 return Err(TemporalGpuExecutionError::Composite(
@@ -959,7 +976,7 @@ fn record_temporal_schedule(
                         Some(resource_pool.as_ref()),
                         crate::gpu_compositor::KeySelectionInput::new(
                             &input_handle(*input)?,
-                            *producer,
+                            producer,
                             working_color_space,
                         )
                         .map_err(TemporalGpuExecutionError::Composite)?,
@@ -1299,6 +1316,9 @@ pub(crate) fn estimate_temporal_demand(
             (extent, plan.scratch_bytes, 1)
         } else if matches!(step.operation(), TemporalGpuStepOperation::Deflicker { .. }) {
             (extent, crate::deflicker_gpu::SCRATCH_BYTES, 0)
+        } else if let TemporalGpuStepOperation::KeyMatte { producer, .. } = step.operation() {
+            let pixels = u64::from(extent.width()) * u64::from(extent.height());
+            (extent, producer.scratch_bytes(pixels), 0)
         } else {
             let scratch = match step.operation() {
                 TemporalGpuStepOperation::Qualifier { qualifier, .. } => {
