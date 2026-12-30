@@ -186,6 +186,23 @@ impl StorageRemap {
         }
     }
 
+    pub(crate) fn mirror() -> Self {
+        Self {
+            label: "mondrian.mirror",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("associated_sample.wgsl"),
+                "\n",
+                include_str!("mirror.wgsl")
+            ),
+            payload: Payload::Raster(mondrian_effects::MirrorGrade::gpu_upload_bytes),
+            format_error: "mirror_texture_format",
+            budget_error: "mirror_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn bulge() -> Self {
         Self {
             label: "mondrian.bulge",

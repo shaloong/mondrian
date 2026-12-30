@@ -2811,21 +2811,6 @@ fn fs_crop_zoom(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
 }
 
 @fragment
-fn fs_mirror(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
-    let centre = uniforms.params.xy;
-    let angle = radians(uniforms.params.z);
-    let normal = vec2<f32>(-sin(angle), cos(angle));
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let signed = dot(delta, normal);
-    if (signed >= 0.0) {
-        return load_clamped(pixel);
-    }
-    let sample_x = f32(pixel.x) - 2.0 * signed * normal.x;
-    let sample_y = f32(pixel.y) - 2.0 * signed * normal.y;
-    return unpremultiply(sample_bilinear_premultiplied(sample_x, sample_y));
-}
-@fragment
 fn fs_offset(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // Projection is constant across the frame. Host-side integer reduction
     // keeps the fractional phase independent of the fragment's magnitude.

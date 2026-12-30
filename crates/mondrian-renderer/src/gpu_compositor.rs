@@ -6055,6 +6055,7 @@ mod tests {
     mod kaleidoscope;
     mod lens_distortion;
     mod magnify;
+    mod mirror;
     mod mosaic;
     mod motion_tile;
     mod offset;

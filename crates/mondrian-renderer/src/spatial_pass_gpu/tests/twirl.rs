@@ -2,9 +2,7 @@ use super::*;
 
 #[test]
 fn gpu_twirl_preserves_hidden_colours_and_resolves_the_full_angle_at_eight_k() {
-    let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("GPU required for twirl");
-    let executor = EffectSpatialGpu::new(&context.device);
+    let parity = super::remap_parity::RemapParity::new();
     for (width, height, angle, radius, centre) in [
         (1, 1, 360000., 100., [0., 0.]),
         (13, 17, 90., 0., [6., 2.]),
@@ -21,53 +19,8 @@ fn gpu_twirl_preserves_hidden_colours_and_resolves_the_full_angle_at_eight_k() {
     ] {
         let grade = mondrian_effects::TwirlGrade::new(angle, radius, centre).unwrap();
         let pass = EffectGpuSpatialPass::Twirl { grade };
-        assert_eq!(EffectSpatialGpu::texture_pass_count(&pass).unwrap(), 0);
-        let mut pixels: Vec<_> = (0..width * height)
-            .map(|i| {
-                let x = (i * 43 % 127) as f32 / 126.;
-                [
-                    3. * x - 1.,
-                    1. - x,
-                    0.5 - x,
-                    [0., 0., 1e-22, 0., 1. / 65535., 0.5, 1.][(i % 7) as usize],
-                ]
-            })
-            .collect();
-        let source = upload(&context, &pixels, width, height);
-        let buffers = scratch(&context, width, height, 1);
-        let mut encoder = context.device.create_command_encoder(&Default::default());
-        let result = executor
-            .record(
-                &context.device,
-                &mut encoder,
-                &pass,
-                &source,
-                &buffers,
-                width,
-                height,
-            )
-            .unwrap();
-        assert_eq!(result, buffers[0]);
-        context.queue.submit(Some(encoder.finish()));
-        let gpu = readback(&context, &result, width, height);
-        assert!(mondrian_effects::twirl_frame_f32(
-            &mut pixels,
-            width as usize,
-            height as usize,
-            grade
-        ));
-        assert_eq!(gpu.len(), pixels.len());
-        let mut peak = 0f32;
-        for (i, (a, b)) in pixels.iter().zip(&gpu).enumerate() {
-            for c in 0..4 {
-                let error = (a[c] - b[c]).abs();
-                assert!(
-                    error <= 1e-4,
-                    "{width}x{height} {grade:?}, pixel {i}, CPU {a:?}, GPU {b:?}"
-                );
-                peak = peak.max(error);
-            }
-        }
-        eprintln!("twirl raw {width}x{height} {grade:?}: {peak:e}");
+        parity.compare(&pass, width, height, |pixels, w, h| {
+            mondrian_effects::twirl_frame_f32(pixels, w, h, grade)
+        });
     }
 }

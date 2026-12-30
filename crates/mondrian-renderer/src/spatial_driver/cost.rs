@@ -447,6 +447,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             1.5
         };
     }
+    if let EffectGpuSpatialPass::Mirror { grade } = pass {
+        return if grade.is_axis_aligned() { 1. } else { 2. };
+    }
     if matches!(pass, EffectGpuSpatialPass::Twirl { .. }) {
         // Two axis terms, two interpolated trigonometric lookups, one bilinear sample.
         return 4.;
@@ -667,6 +670,9 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     if let EffectGpuSpatialPass::WaveWarp { grade } = pass {
         return 2. + 7. * f64::from(grade.quality().samples_per_axis()).powi(2);
     }
+    if let EffectGpuSpatialPass::Mirror { grade } = pass {
+        return if grade.is_axis_aligned() { 1.5 } else { 6. };
+    }
     if let EffectGpuSpatialPass::Plasma { controls } = pass {
         return 5.0 + 0.6 * f64::from(controls.echo_taps());
     }
@@ -691,7 +697,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     }
     match pass.name() {
         "box_blur" | "gaussian_blur" => 4.5,
-        "mirror" | "split" => 1.0,
+        "split" => 1.0,
         "channel_blur" => 3.0,
         "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
         "spherize" => 8.,
