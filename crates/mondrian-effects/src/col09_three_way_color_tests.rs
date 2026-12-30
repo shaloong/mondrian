@@ -2,7 +2,7 @@
 //!
 //! Covers the fresh 50-key schema/dialect, the preserved 35-key Stage A
 //! secondary-neutral dialect, the frozen legacy Primaries
-//! dialect (hash 11 / shape 12 / CPU+GPU pixels), op tag 203 / shape 203 CPU
+//! dialect (hash 11 / shape 12 / CPU+GPU pixels), op tag 203 / shape 203 CPU+GPU
 //! admission, hash sensitivity, effective controls, animation/placement, and
 //! graph-vs-kernel parity. Kernel unit oracles live in `three_way_color.rs`.
 
@@ -627,12 +627,12 @@ fn expected_schema() -> Vec<ExpectedRow> {
                 ("none", "无", "builtin.color_wheel.invert.none"),
                 (
                     "invert_limit_color",
-                    "反转限制颜色",
+                    "细化前反转选区",
                     "builtin.color_wheel.invert.invert_limit_color",
                 ),
                 (
                     "invert_mask",
-                    "反转蒙版",
+                    "细化后反转蒙版",
                     "builtin.color_wheel.invert.invert_mask",
                 ),
             ],
@@ -880,7 +880,10 @@ fn fresh_default_is_identity_and_threshold_changes_leave_no_op_while_primary_cha
     let binding = &compiled.stage_bindings()[0];
     assert!(binding.emitted_nodes().is_empty());
     let contract = binding.contract();
-    assert_eq!(contract.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        contract.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
     assert_eq!(contract.determinism, EffectDeterminism::Deterministic);
     assert_eq!(
@@ -888,19 +891,13 @@ fn fresh_default_is_identity_and_threshold_changes_leave_no_op_while_primary_cha
         EffectTemporalInputExtent::CURRENT_FRAME
     );
     assert_eq!(contract.topology, EffectGraphTopology::LinearChain);
-    match compiled
+    compiled
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32,
         )
-        .expect_err("the fresh v2 identity is still CPU-only")
-    {
-        crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted { backend, .. } => {
-            assert_eq!(backend, EffectProcessingBackend::Gpu)
-        }
-        other => panic!("unexpected GPU admission error: {other:?}"),
-    }
+        .expect("GPU Float32 three-way contract");
 
     // Thresholds and softness alone are inert without a non-neutral wheel
     // block and do not defeat identity elision.
@@ -958,8 +955,7 @@ fn fresh_default_is_identity_and_threshold_changes_leave_no_op_while_primary_cha
     assert_eq!(run_frame(&gain_only, &pixels, 4, 1), output);
     assert_ne!(signature(&gain_only), signature(&default_node));
 
-    // Definition envelope: CPU|GPU union + FullFrame; the fresh non-identity
-    // stage narrows to CPU-only FullFrame and the legacy lane stays possible.
+    // FullFrame covers both three-way dialects at every keyframe.
     let definition = effect_definition(&EffectType::ColorWheel).expect("definition");
     let envelope = definition.execution_contract();
     assert_eq!(
@@ -972,7 +968,7 @@ fn fresh_default_is_identity_and_threshold_changes_leave_no_op_while_primary_cha
         .expect("compile non-identity three-way");
     assert_eq!(
         compiled_gain.stage_bindings()[0].contract().execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     assert_eq!(
         compiled_gain.stage_bindings()[0].contract().roi_propagation,
@@ -2285,7 +2281,7 @@ fn placement_namespacing_keeps_parameter_ids_signature_pixels_and_validation() {
 }
 
 #[test]
-fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
+fn fresh_op_tags_cost_scratch_gpu_admission_and_names_are_exact() {
     let node = fresh(&[
         ("master_hue_angle", PropertyValue::Float(30.0)),
         ("input_gray_level", PropertyValue::Float(1.4)),
@@ -2302,7 +2298,7 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
         crate::adjustment::render_op_tile_scratch_bytes(op, 16, 9),
         0
     );
-    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(op), 1);
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(op), 0);
     assert_eq!(
         crate::adjustment::render_op_f32_scratch_frame_upper_bound(op),
         1
@@ -2312,7 +2308,12 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
             <= crate::THREE_WAY_COLOR_MAX_MASK_PLANES,
         "reserved two f32 planes fit the declared ceiling"
     );
-    assert!(crate::gpu_pipeline::spatial_pass_for(op).is_none());
+    let pass = crate::gpu_pipeline::spatial_pass_for(op).expect("three-way GPU stage");
+    assert_eq!(pass.name(), "three_way_color");
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (0, 0));
+    assert!(
+        matches!((&pass,op),(crate::EffectGpuSpatialPass::ThreeWayColor{grade:device},EffectRenderOp::ThreeWayColor{grade}) if device.as_ref()==grade)
+    );
     assert_eq!(
         crate::execution::effect_render_op_name(op),
         "three_way_color"
@@ -2329,7 +2330,7 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
     }
     assert!(matches!(
         crate::gpu_plan::lower_point_op(crate::EffectGraphNodeId(0), op)
-            .expect_err("three-way op has no GPU lowering"),
+            .expect_err("three-way op requires a dedicated stage"),
         crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "three_way_color", .. }
     ));
     let op_node = graph
@@ -2349,13 +2350,11 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
     assert_eq!(
         crate::heterogeneous_execution::cpu_node_scratch_frames(op_node)
             .expect("scratch accounting"),
-        1,
-        "reserved upper bound is one RGBA-f32 frame (two f32 mask planes)"
+        0,
+        "pointwise three-way grading requires no mask storage"
     );
 
-    // The spatial Stage B path (soften/edge/invert) keeps the same op tag,
-    // cost 8 and two-f32-plane scratch ceiling; no new spatial pass or point
-    // kind is introduced.
+    // Refinement retains the original identity and adds two scalar planes.
     let spatial_node = fresh(&[
         ("master_hue_angle", PropertyValue::Float(30.0)),
         ("soften", PropertyValue::Float(2.0)),
@@ -2379,10 +2378,15 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
         crate::adjustment::render_op_f32_scratch_frame_upper_bound(spatial_op),
         1
     );
-    assert!(crate::gpu_pipeline::spatial_pass_for(spatial_op).is_none());
+    let pass = crate::gpu_pipeline::spatial_pass_for(spatial_op).expect("three-way GPU stage");
+    assert_eq!(pass.name(), "three_way_color");
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (3, 3));
+    assert!(
+        matches!((&pass,spatial_op),(crate::EffectGpuSpatialPass::ThreeWayColor{grade:device},EffectRenderOp::ThreeWayColor{grade}) if device.as_ref()==grade)
+    );
     assert!(matches!(
         crate::gpu_plan::lower_point_op(crate::EffectGraphNodeId(0), spatial_op)
-            .expect_err("spatial three-way op has no GPU lowering"),
+            .expect_err("spatial three-way op requires a dedicated stage"),
         crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "three_way_color", .. }
     ));
     let spatial_op_node = spatial_graph
@@ -2416,25 +2420,33 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
             EffectWorkingPrecision::Float32
         )
         .is_ok());
-    match compiled
+    compiled
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32,
         )
-        .expect_err("fresh three-way is CPU-only")
-    {
-        crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted { backend, .. } => {
-            assert_eq!(backend, EffectProcessingBackend::Gpu)
-        }
-        other => panic!("unexpected GPU admission error: {other:?}"),
-    }
+        .expect("GPU Float32 three-way contract");
     assert!(
         crate::lower_effect_graph_to_gpu_plan(&compiled).is_err(),
-        "CPU-only three-way graph cannot lower to a GPU plan"
+        "the fused point planner cannot execute a spatial stage"
     );
+    let refined =
+        compile_clip_effect_graph(&[spatial_node], &[], tt(0), WS).expect("compile secondary");
+    for (graph, halo) in [(&compiled, 0), (&refined, 3)] {
+        let pipeline =
+            crate::lower_effect_graph_to_gpu_pipeline(graph).expect("three-way GPU pipeline");
+        let [crate::EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
+            panic!("expected one three-way spatial stage")
+        };
+        assert_eq!(pass.name(), "three_way_color");
+        assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (halo, halo));
+    }
     let contract = compiled.stage_bindings()[0].contract();
-    assert_eq!(contract.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        contract.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
     assert_eq!(contract.determinism, EffectDeterminism::Deterministic);
     assert_eq!(
@@ -2449,7 +2461,10 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
     assert_eq!(contract.topology, EffectGraphTopology::LinearChain);
     // Exact op requirements used by the per-node planner.
     let requirements = crate::graph::render_op_requirements(op);
-    assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirements.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirements.roi_from_effect_input,
         EffectRoiPropagation::FullFrame
@@ -2464,7 +2479,7 @@ fn fresh_op_tags_cost_scratch_cpu_only_gpu_refusal_and_names_are_exact() {
     // requires_float32 without touching the destination.
     assert!(
         crate::apply_compiled_effect_graph(&[0u8; 4], 1, 1, &compiled, 0).is_err(),
-        "compiled U8 route refuses the CPU-only Float32 op"
+        "compiled U8 route refuses the Float32 op"
     );
     let mut u8_buffer = vec![37_u8; 4];
     match crate::adjustment::apply_render_op(&mut u8_buffer, 1, 1, op, 0)
@@ -2693,7 +2708,7 @@ fn cpu_graph_kernel_parity_alpha_nonfinite_and_checkpoint_cancellation() {
 }
 
 #[test]
-fn fresh_heterogeneous_work_routes_the_complete_graph_to_its_cpu_prefix() {
+fn three_way_color_uses_the_image_gpu_pipeline_and_respects_the_mixed_partition() {
     use crate::{
         EffectExecutionEnvironment, EffectExecutionLane, EffectExecutionLaneId,
         EffectExecutionTransfer, EffectGraphExecutionBudget, EffectGraphExecutionRequest,
@@ -2755,16 +2770,29 @@ fn fresh_heterogeneous_work_routes_the_complete_graph_to_its_cpu_prefix() {
     let node = fresh(&[("master_saturation", PropertyValue::Float(40.0))]);
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&node), &[], tt(0), WS)
         .expect("compile fresh three-way");
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::ThreeWayColor { .. },
+        node_id,
+    }] = pipeline.stages()
+    else {
+        panic!("the complete image graph must lower to one device grade")
+    };
+    let full = compiled.plan_heterogeneous_execution(&environment, request).unwrap();
+    assert!(full.steps().iter().any(|step| matches!(
+        step,
+        crate::EffectGraphExecutionStep::Dispatch {
+            node,
+            backend: EffectProcessingBackend::Gpu,
+            ..
+        } if node == node_id
+    )));
+    // The mixed executor reserves its suffix for point and graph-local
+    // kernels. Ordinary image passes stay in its scalar prefix.
     let work = PreparedHeterogeneousEffectWork::prepare(compiled, &environment, request)
         .expect("fresh three-way graph prepares for the heterogeneous runtime");
-    assert!(
-        !work.cpu_nodes().is_empty(),
-        "the three-way op must be a CPU prefix node"
-    );
-    assert!(
-        work.gpu_suffix().node_ids().is_empty(),
-        "a fresh three-way graph has no GPU suffix; it routes by CPU fallback"
-    );
+    assert_eq!(work.cpu_nodes(), [*node_id]);
+    assert!(work.gpu_suffix().node_ids().is_empty());
     assert!(work.gpu_suffix().steps().is_empty());
 }
 

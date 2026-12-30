@@ -753,12 +753,12 @@ pub(super) static COLOR_WHEEL: Builtin = Builtin {
                 ParameterEnumOption::new("none", "无", "builtin.color_wheel.invert.none"),
                 ParameterEnumOption::new(
                     "invert_limit_color",
-                    "反转限制颜色",
+                    "细化前反转选区",
                     "builtin.color_wheel.invert.invert_limit_color",
                 ),
                 ParameterEnumOption::new(
                     "invert_mask",
-                    "反转蒙版",
+                    "细化后反转蒙版",
                     "builtin.color_wheel.invert.invert_mask",
                 ),
             ],

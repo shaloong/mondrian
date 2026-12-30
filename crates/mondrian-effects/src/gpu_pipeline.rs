@@ -57,6 +57,11 @@ pub enum EffectGpuSpatialPass {
         /// Absolute per-channel difference dead zone.
         threshold: f32,
     },
+    /// Three-way grading with an optional spatially refined secondary mask.
+    ThreeWayColor {
+        /// Shared, validated wheel controls and working-space luminance.
+        grade: Arc<crate::ThreeWayColorGrade>,
+    },
     /// Radial dispersion followed by separable Gaussian blur and vignette.
     PrismBlur {
         /// Validated optical controls.
@@ -731,6 +736,7 @@ impl EffectGpuSpatialPass {
             Self::KeyMatte { .. } => "key_matte",
             Self::Sharpen { .. } => "sharpen",
             Self::UnsharpMask { .. } => "unsharp_mask",
+            Self::ThreeWayColor { .. } => "three_way_color",
             Self::PrismBlur { .. } => "prism_blur",
             Self::ChromaticAberration { .. } => "chromatic_aberration",
             Self::GaussianBlur { .. } => "gaussian_blur",
@@ -869,6 +875,7 @@ impl EffectGpuSpatialPass {
             Self::UnsharpMask { radius, .. } => {
                 crate::adjustment::gaussian_blur_input_halo(radius).unwrap_or(u32::MAX)
             }
+            Self::ThreeWayColor { ref grade } => grade.required_input_halo_pixels(),
             Self::ChromaticAberration { .. } | Self::PrismBlur { .. } => u32::MAX,
             Self::GaussianBlur { grade } => grade.axis_halo().0,
             Self::BoxBlur { radius, iterations, direction, .. } => {
@@ -1032,9 +1039,10 @@ impl EffectGpuSpatialPass {
     /// Vertical reach of the kernel in source pixels.
     pub fn vertical_halo(&self) -> u32 {
         match *self {
-            Self::KeyMatte { .. } | Self::Sharpen { .. } | Self::UnsharpMask { .. } => {
-                self.horizontal_halo()
-            }
+            Self::ThreeWayColor { .. }
+            | Self::KeyMatte { .. }
+            | Self::Sharpen { .. }
+            | Self::UnsharpMask { .. } => self.horizontal_halo(),
             Self::SimpleWireRemoval { grade } => grade.axis_halo()[1],
             Self::ChromaticAberration { .. } | Self::PrismBlur { .. } => u32::MAX,
             Self::GaussianBlur { grade } => grade.axis_halo().1,
@@ -1853,6 +1861,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
                 radius,
                 threshold: threshold.max(0.0),
             })
+        }
+        EffectRenderOp::ThreeWayColor { grade } => {
+            Some(EffectGpuSpatialPass::ThreeWayColor { grade: Arc::new(*grade) })
         }
         EffectRenderOp::PrismBlur { grade } => {
             Some(EffectGpuSpatialPass::PrismBlur { grade: *grade })

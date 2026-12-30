@@ -20258,8 +20258,8 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
             effect.properties[49].enum_labels,
             std::collections::BTreeMap::from([
                 ("none".to_owned(), "无".to_owned()),
-                ("invert_limit_color".to_owned(), "反转限制颜色".to_owned()),
-                ("invert_mask".to_owned(), "反转蒙版".to_owned()),
+                ("invert_limit_color".to_owned(), "细化前反转选区".to_owned()),
+                ("invert_mask".to_owned(), "细化后反转蒙版".to_owned()),
             ]),
             "invert menu labels are localized from the FTL option messages"
         );

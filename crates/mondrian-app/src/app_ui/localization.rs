@@ -6311,14 +6311,14 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
         ),
         (
             "invert_limit_color",
-            "反转限制颜色",
-            "Invert Limit Color",
+            "细化前反转选区",
+            "Invert Selection Before Refinement",
             "parameter-builtin-color-wheel-invert-invert-limit-color",
         ),
         (
             "invert_mask",
-            "反转蒙版",
-            "Invert Mask",
+            "细化后反转蒙版",
+            "Invert Mask After Refinement",
             "parameter-builtin-color-wheel-invert-invert-mask",
         ),
     ];

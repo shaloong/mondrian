@@ -1221,10 +1221,8 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         // Lowering reaches the typed `UnsupportedOperation` blocker below.
         // Legacy `Qualifier` keeps its GPU lane.
         EffectRenderOp::QualifierKeyer { .. } => "qualifier_keyer",
-        // COL-09 Stage A Three-Way Color is CPU-only: there is no
-        // `EffectGpuPointOp::ThreeWayColor` variant and no spatial pass.
-        // Lowering reaches the typed `UnsupportedOperation` blocker below.
-        // Legacy `Primaries` keeps its GPU lane.
+        // The dedicated three-way stage may read a neighbourhood. Only
+        // legacy primaries belong to the fused point lane.
         EffectRenderOp::ThreeWayColor { .. } => "three_way_color",
         EffectRenderOp::MattePreview { .. } => "matte_preview",
         EffectRenderOp::GaussianBlur { .. } => "gaussian_blur",

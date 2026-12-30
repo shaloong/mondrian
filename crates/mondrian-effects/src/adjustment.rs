@@ -1806,6 +1806,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+    if let EffectRenderOp::ThreeWayColor { grade } = op {
+        return usize::from(!grade.is_identity() && grade.required_input_halo_pixels() > 0);
+    }
     if let EffectRenderOp::Split { grade } = op {
         return usize::from(!grade.is_identity());
     }
@@ -1875,9 +1878,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // KEY-14 reserves at most two scalar f32 planes (8 bytes/pixel) and
         // conservatively charges one RGBA-f32 scratch frame (16 bytes/pixel).
         EffectRenderOp::QualifierKeyer { .. } => 1,
-        // COL-09 reserves at most two scalar f32 mask planes for the future
-        // Stage B secondary pass (8 bytes/pixel) and conservatively charges one
-        // RGBA-f32 scratch frame (16 bytes/pixel). Stage A allocates none.
+        // Two scalar mask planes (8 bytes/pixel) fit in one RGBA-f32 frame.
         EffectRenderOp::ThreeWayColor { .. } => 1,
         // COL-01 reserves up to two RGBA-f32 frame equivalents for its spatial
         // Stage B sharpen and Stage C passes (mask refine, box blur, local

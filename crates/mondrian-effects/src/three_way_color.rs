@@ -108,10 +108,10 @@
 //! canonical 50-field hash always covers the actual authored secondary fields,
 //! and the working-space luminance coefficients.
 //!
-//! The grade is CPU Float32 only, full-frame, cost `8`. There is no GPU
-//! lowering, point kind or spatial pass; rendering reaches the typed
-//! `UnsupportedOperation { op: "three_way_color" }` refusal. Nothing here
-//! claims host Three-Way Color Corrector pixel equality.
+//! CPU and GPU share frame-constant controls. The full-frame contract covers
+//! pointwise grading and neighbourhood refinement of the secondary mask.
+
+mod primary;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -287,6 +287,7 @@ const MIN_INPUT_GAMMA: f32 = 0.1;
 const MAX_INPUT_GAMMA: f32 = 9.97;
 /// Cooperative checkpoint granularity of the scalar full-frame pass.
 const CHECKPOINT_PIXELS: usize = 4096;
+const MAX_SOFTEN_RADIUS: usize = 50;
 
 fn canonical_zero(value: f32) -> f32 {
     if value == 0.0 {
@@ -1052,7 +1053,7 @@ fn validate_parameters(parameters: &ThreeWayColorParameters) -> Result<(), Three
         0.0,
         100.0,
     )?;
-    check_float("soften", parameters.soften, 0.0, 50.0)?;
+    check_float("soften", parameters.soften, 0.0, MAX_SOFTEN_RADIUS as f32)?;
     check_float("edge_thinning", parameters.edge_thinning, -100.0, 100.0)?;
     Ok(())
 }
@@ -1235,7 +1236,7 @@ impl ThreeWayColorGrade {
         if rgb.iter().any(|channel| !channel.is_finite()) || self.is_identity() {
             return rgb;
         }
-        let corrected = self.apply_pipeline(rgb);
+        let corrected = self.primary().apply(rgb);
         if self.parameters.stage_b_is_neutral() {
             corrected
         } else {
@@ -1272,196 +1273,6 @@ impl ThreeWayColorGrade {
             Ok::<(), std::convert::Infallible>(())
         })
         .expect("the infallible three-way checkpoint cannot fail");
-    }
-
-    fn apply_pipeline(&self, mut x: [f32; 3]) -> [f32; 3] {
-        x = self.reference_balance(x);
-        x = self.input_levels(x);
-        let y = dot(x, self.luminance).clamp(0.0, 1.0);
-        let (shadow_weight, midtone_weight, highlight_weight) = self.tone_weights(y);
-        x = self.wheel_stage(x, shadow_weight, midtone_weight, highlight_weight);
-        self.output_levels(x)
-    }
-
-    fn reference_balance(&self, x: [f32; 3]) -> [f32; 3] {
-        let p = &self.parameters;
-        if p.reference_balance_is_default() {
-            return x;
-        }
-        let reference_log = THREE_WAY_COLOR_REFERENCE_GRAY.ln();
-        let mut out = x;
-        for (channel, value) in out.iter_mut().enumerate() {
-            let gray = p.gray_balance[channel].clamp(MIN_CHANNEL_SAMPLE, MAX_GRAY_SAMPLE);
-            let exponent =
-                (reference_log / gray.ln()).clamp(MIN_REFERENCE_EXPONENT, MAX_REFERENCE_EXPONENT);
-            let shifted = *value - p.black_balance[channel];
-            let powered = signed_pow(shifted, exponent);
-            *value = powered / p.white_balance[channel].max(MIN_CHANNEL_SAMPLE);
-        }
-        out
-    }
-
-    fn input_levels(&self, x: [f32; 3]) -> [f32; 3] {
-        let p = &self.parameters;
-        let reference_log = THREE_WAY_COLOR_REFERENCE_GRAY.ln();
-        let mut black = [0.0_f32; 3];
-        let mut white = [0.0_f32; 3];
-        let mut gamma = [0.0_f32; 3];
-        for channel in 0..3 {
-            black[channel] =
-                (p.input_black_level / 255.0 + p.input_black_picker[channel]).clamp(0.0, 1.0);
-            white[channel] =
-                (p.input_white_level / 255.0 + p.input_white_picker[channel] - 1.0).clamp(0.0, 1.0);
-            let gray = p.input_gray_picker[channel].clamp(MIN_CHANNEL_SAMPLE, MAX_GRAY_SAMPLE);
-            gamma[channel] = (p.input_gray_level * gray.ln() / reference_log)
-                .clamp(MIN_INPUT_GAMMA, MAX_INPUT_GAMMA);
-        }
-        if (0..3)
-            .all(|channel| black[channel] == 0.0 && white[channel] == 1.0 && gamma[channel] == 1.0)
-        {
-            return x;
-        }
-        let mut out = x;
-        for channel in 0..3 {
-            let t = if white[channel] == black[channel] {
-                if x[channel] > black[channel] {
-                    1.0
-                } else {
-                    0.0
-                }
-            } else {
-                (x[channel] - black[channel]) / (white[channel] - black[channel])
-            };
-            out[channel] = t.max(0.0).powf(1.0 / gamma[channel]);
-        }
-        out
-    }
-
-    fn tone_weights(&self, y: f32) -> (f32, f32, f32) {
-        let p = &self.parameters;
-        let shadow_threshold = p.shadow_threshold / 255.0;
-        let shadow_softness = p.shadow_softness / 255.0;
-        let highlight_threshold = p.highlight_threshold / 255.0;
-        let highlight_softness = p.highlight_softness / 255.0;
-        let shadow = 1.0
-            - crate::hsl_space::smoothstep(
-                shadow_threshold - shadow_softness,
-                shadow_threshold + shadow_softness,
-                y,
-            );
-        let highlight = crate::hsl_space::smoothstep(
-            highlight_threshold - highlight_softness,
-            highlight_threshold + highlight_softness,
-            y,
-        );
-        let midtone = (1.0 - shadow - highlight).clamp(0.0, 1.0);
-        (shadow, midtone, highlight)
-    }
-
-    fn wheel_stage(&self, x: [f32; 3], shadow: f32, midtone: f32, highlight: f32) -> [f32; 3] {
-        let p = &self.parameters;
-        let mut x = self.apply_wheel_block(
-            x,
-            WheelBlock {
-                hue_angle: p.master_hue_angle,
-                balance_magnitude: p.master_balance_magnitude,
-                balance_gain: p.master_balance_gain,
-                balance_angle: p.master_balance_angle,
-                saturation: p.master_saturation,
-            },
-        );
-        let shadow_block = self.apply_wheel_block(
-            x,
-            WheelBlock {
-                hue_angle: p.shadow_hue_angle,
-                balance_magnitude: p.shadow_balance_magnitude,
-                balance_gain: p.shadow_balance_gain,
-                balance_angle: p.shadow_balance_angle,
-                saturation: p.shadow_saturation,
-            },
-        );
-        x = mix(x, shadow_block, shadow);
-        let midtone_block = self.apply_wheel_block(
-            x,
-            WheelBlock {
-                hue_angle: p.midtone_hue_angle,
-                balance_magnitude: p.midtone_balance_magnitude,
-                balance_gain: p.midtone_balance_gain,
-                balance_angle: p.midtone_balance_angle,
-                saturation: p.midtone_saturation,
-            },
-        );
-        x = mix(x, midtone_block, midtone);
-        let highlight_block = self.apply_wheel_block(
-            x,
-            WheelBlock {
-                hue_angle: p.highlight_hue_angle,
-                balance_magnitude: p.highlight_balance_magnitude,
-                balance_gain: p.highlight_balance_gain,
-                balance_angle: p.highlight_balance_angle,
-                saturation: p.highlight_saturation,
-            },
-        );
-        mix(x, highlight_block, highlight)
-    }
-
-    fn apply_wheel_block(&self, mut v: [f32; 3], block: WheelBlock) -> [f32; 3] {
-        if block.hue_angle != 0.0 {
-            let (high, low) = crate::hsl_space::extremes(v);
-            let chroma = high - low;
-            if chroma > crate::hsl_space::NEUTRAL_CHROMA {
-                let hue = crate::hsl_space::hue_turns(v, high, chroma);
-                let rotated = (hue + block.hue_angle / 360.0).rem_euclid(1.0);
-                v = crate::hsl_space::from_hue_chroma_lightness(
-                    rotated,
-                    chroma,
-                    (high + low) / 2.0,
-                );
-            }
-        }
-        if block.balance_magnitude != 0.0 {
-            let luma = dot(v, self.luminance).clamp(0.0, 1.0);
-            let pure =
-                crate::hsl_space::from_hue_chroma_lightness(block.balance_angle / 360.0, 1.0, 0.5);
-            let pure_luma = dot(pure, self.luminance);
-            let axis = [
-                pure[0] - pure_luma,
-                pure[1] - pure_luma,
-                pure[2] - pure_luma,
-            ];
-            let peak = axis[0].abs().max(axis[1].abs()).max(axis[2].abs());
-            let scale = luma * (block.balance_magnitude / 100.0) * (block.balance_gain / 50.0);
-            let axis = [axis[0] / peak, axis[1] / peak, axis[2] / peak];
-            v = [
-                v[0] + scale * axis[0],
-                v[1] + scale * axis[1],
-                v[2] + scale * axis[2],
-            ];
-        }
-        if block.saturation != 100.0 {
-            let luma = dot(v, self.luminance);
-            let saturation = block.saturation / 100.0;
-            v = [
-                luma + (v[0] - luma) * saturation,
-                luma + (v[1] - luma) * saturation,
-                luma + (v[2] - luma) * saturation,
-            ];
-        }
-        v
-    }
-
-    fn output_levels(&self, x: [f32; 3]) -> [f32; 3] {
-        let p = &self.parameters;
-        if p.output_levels_are_default() {
-            return x;
-        }
-        let black = p.output_black_level / 255.0;
-        let white = p.output_white_level / 255.0;
-        [
-            black + x[0] * (white - black),
-            black + x[1] * (white - black),
-            black + x[2] * (white - black),
-        ]
     }
 
     /// Pointwise secondary application for a non-spatial grade (or a 1×1
@@ -1617,14 +1428,19 @@ impl ThreeWayColorGrade {
                     &mask,
                     &mut scratch,
                     source,
-                    width,
-                    height,
+                    [width, height],
                     radius,
                     true,
                     checkpoint,
                 )?;
                 box_blur_axis(
-                    &scratch, &mut mask, source, width, height, radius, false, checkpoint,
+                    &scratch,
+                    &mut mask,
+                    source,
+                    [width, height],
+                    radius,
+                    false,
+                    checkpoint,
                 )?;
             }
             if p.edge_thinning != 0.0 {
@@ -1663,6 +1479,7 @@ impl ThreeWayColorGrade {
         height: usize,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<(), ThreeWayColorExecutionError<E>> {
+        let primary = self.primary();
         let mask = self.build_effective_secondary_mask(frame, width, height, checkpoint)?;
         for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
             checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
@@ -1673,7 +1490,7 @@ impl ThreeWayColorGrade {
                 }
                 let index = start + offset;
                 let x0 = [pixel[0], pixel[1], pixel[2]];
-                let corrected = self.apply_pipeline(x0);
+                let corrected = primary.apply(x0);
                 let rgb = blend_secondary(x0, corrected, mask[index]);
                 *pixel = [rgb[0], rgb[1], rgb[2], pixel[3]];
             }
@@ -1690,15 +1507,6 @@ impl Default for ThreeWayColorGrade {
         )
         .expect("the documented three-way defaults are valid and neutral")
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WheelBlock {
-    hue_angle: f32,
-    balance_magnitude: f32,
-    balance_gain: f32,
-    balance_angle: f32,
-    saturation: f32,
 }
 
 fn mix(a: [f32; 3], b: [f32; 3], weight: f32) -> [f32; 3] {
@@ -1733,13 +1541,11 @@ fn blend_secondary(x0: [f32; 3], corrected: [f32; 3], mask: f32) -> [f32; 3] {
 /// ineligible sample carries weight zero (and is not counted). A window with
 /// no eligible sample keeps its centre value. Lines are processed one at a
 /// time with a cooperative checkpoint at the start of each line.
-#[allow(clippy::too_many_arguments)]
 fn box_blur_axis<E>(
     source: &[f32],
     destination: &mut [f32],
     pixels: &[[f32; 4]],
-    width: usize,
-    height: usize,
+    [width, height]: [usize; 2],
     radius: usize,
     horizontal: bool,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
@@ -1749,33 +1555,42 @@ fn box_blur_axis<E>(
     } else {
         (width, height, width, 1_usize)
     };
-    let last = (line_len - 1) as i64;
-    let radius = radius as i64;
+    // Stage a contiguous tile with a repeated-edge halo. The mask is in [0,1],
+    // so a negative sample can mark an ineligible pixel. Preserve scalar tap
+    // order and avoid reading strided RGBA data for every tap on the second axis.
+    const TILE: usize = 1024;
+    let mut samples = [0.0_f32; TILE + 2 * MAX_SOFTEN_RADIUS];
     for line in 0..line_count {
         checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
-        let line_start = line * line_step;
-        for position in 0..line_len {
-            let mut sum = 0.0_f32;
-            let mut count = 0_usize;
-            for offset in -radius..=radius {
-                let sample = (position as i64 + offset).clamp(0, last) as usize;
-                let (sample_x, sample_y) = if horizontal {
-                    (sample, line)
+        let start = line * line_step;
+        for tile in (0..line_len).step_by(TILE) {
+            let len = TILE.min(line_len - tile);
+            let values = &mut samples[..len + 2 * radius];
+            for (j, value) in values.iter_mut().enumerate() {
+                let sample = (tile + j).saturating_sub(radius).min(line_len - 1);
+                let index = start + sample * stride;
+                *value = if pixel_is_eligible(&pixels[index]) {
+                    source[index]
                 } else {
-                    (line, sample)
+                    -1.
                 };
-                let index = sample_y * width + sample_x;
-                if pixel_is_eligible(&pixels[index]) {
-                    sum += source[index];
-                    count += 1;
-                }
             }
-            let centre = line_start + position * stride;
-            destination[centre] = if count == 0 {
-                source[centre]
-            } else {
-                sum / count as f32
-            };
+            for (position, window) in values.windows(2 * radius + 1).enumerate() {
+                let mut sum = 0.0_f32;
+                let mut count = 0_usize;
+                for &value in window {
+                    if value >= 0. {
+                        sum += value;
+                        count += 1;
+                    }
+                }
+                let centre = start + (tile + position) * stride;
+                destination[centre] = if count == 0 {
+                    source[centre]
+                } else {
+                    sum / count as f32
+                };
+            }
         }
     }
     checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)
@@ -1784,7 +1599,6 @@ fn box_blur_axis<E>(
 /// Eligible-weighted boundary-clamped 3×3 mean unsharp step:
 /// `clamp(m + k*(m - mean3x3(m)), 0, 1)`. No eligible neighbour keeps the
 /// centre sample. The destination must not alias `source`.
-#[allow(clippy::too_many_arguments)]
 fn edge_thin<E>(
     source: &[f32],
     destination: &mut [f32],
@@ -2097,10 +1911,23 @@ pub fn apply_three_way_color_rgba_f32_controlled<E>(
     if spatial {
         grade.apply_spatial_frame_controlled(frame, width, height, checkpoint)?;
     } else {
+        let primary = (!grade.is_identity()).then(|| grade.primary());
+        let secondary = !grade.parameters.stage_b_is_neutral();
         for chunk in frame.chunks_mut(CHECKPOINT_PIXELS) {
             checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
-            for pixel in chunk {
-                *pixel = grade.apply_pixel(*pixel);
+            if let Some(primary) = &primary {
+                for pixel in chunk {
+                    if pixel_is_eligible(pixel) {
+                        let x0 = [pixel[0], pixel[1], pixel[2]];
+                        let corrected = primary.apply(x0);
+                        let rgb = if secondary {
+                            grade.apply_pointwise_secondary(x0, corrected)
+                        } else {
+                            corrected
+                        };
+                        pixel[..3].copy_from_slice(&rgb);
+                    }
+                }
             }
         }
     }
@@ -2111,6 +1938,41 @@ pub fn apply_three_way_color_rgba_f32_controlled<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximum_soften_preserves_scalar_order_across_tile_boundaries() {
+        let len = 4097;
+        let samples: Vec<_> = (0..len).map(|i| (i % 113) as f32 / 112.).collect();
+        let pixels: Vec<_> = (0..len).map(|i| [0., 0., 0., f32::from(i % 7 != 0)]).collect();
+        let expected: Vec<_> = (0..len)
+            .map(|centre: usize| {
+                let mut sum = 0.;
+                let mut count = 0;
+                for j in 0..=2 * MAX_SOFTEN_RADIUS {
+                    let i = (centre + j).saturating_sub(MAX_SOFTEN_RADIUS).min(len - 1);
+                    if pixels[i][3] > 0. {
+                        sum += samples[i];
+                        count += 1;
+                    }
+                }
+                sum / count as f32
+            })
+            .collect();
+        for (extent, horizontal) in [([len, 1], true), ([1, len], false)] {
+            let mut actual = vec![0.; len];
+            box_blur_axis(
+                &samples,
+                &mut actual,
+                &pixels,
+                extent,
+                MAX_SOFTEN_RADIUS,
+                horizontal,
+                &mut || Ok::<(), ()>(()),
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn wheel_identity_sets_are_disjoint_and_reject_same_size_substitutions() {
@@ -2428,11 +2290,11 @@ mod tests {
         let output_offset = grade_with(|p| p.output_black_level = 10.0);
         let negative = [-0.25_f32, 2.0, -0.0];
         assert_eq!(
-            output_offset.input_levels(negative).map(f32::to_bits),
+            output_offset.primary().input_levels(negative).map(f32::to_bits),
             negative.map(f32::to_bits)
         );
         assert_eq!(
-            gamma.input_levels([-0.25, 2.0, 0.0])[0].to_bits(),
+            gamma.primary().input_levels([-0.25, 2.0, 0.0])[0].to_bits(),
             0.0_f32.to_bits(),
             "a non-identity levels stage clamps negative t through max(t,0)"
         );
@@ -2441,11 +2303,11 @@ mod tests {
     #[test]
     fn tone_weights_partition_softness_hard_step_and_overlap_are_bounded() {
         let defaults = grade_with(|_| {});
-        assert_eq!(defaults.tone_weights(0.1), (1.0, 0.0, 0.0));
-        assert_eq!(defaults.tone_weights(0.5), (0.0, 1.0, 0.0));
-        weights_close(defaults.tone_weights(0.9), (0.0, 0.0, 1.0), 0.0);
+        assert_eq!(defaults.primary().tone_weights(0.1), (1.0, 0.0, 0.0));
+        assert_eq!(defaults.primary().tone_weights(0.5), (0.0, 1.0, 0.0));
+        weights_close(defaults.primary().tone_weights(0.9), (0.0, 0.0, 1.0), 0.0);
         weights_close(
-            defaults.tone_weights(64.0_f32 / 255.0),
+            defaults.primary().tone_weights(64.0_f32 / 255.0),
             (0.5, 0.5, 0.0),
             2.0e-6,
         );
@@ -2458,10 +2320,16 @@ mod tests {
         });
         let shadow_threshold = 128.0_f32 / 255.0;
         let highlight_threshold = 192.0_f32 / 255.0;
-        assert_eq!(hard.tone_weights(shadow_threshold - 1.0e-5).0, 1.0);
-        assert_eq!(hard.tone_weights(shadow_threshold).0, 0.0);
-        assert_eq!(hard.tone_weights(highlight_threshold - 1.0e-5).2, 0.0);
-        assert_eq!(hard.tone_weights(highlight_threshold).2, 1.0);
+        assert_eq!(
+            hard.primary().tone_weights(shadow_threshold - 1.0e-5).0,
+            1.0
+        );
+        assert_eq!(hard.primary().tone_weights(shadow_threshold).0, 0.0);
+        assert_eq!(
+            hard.primary().tone_weights(highlight_threshold - 1.0e-5).2,
+            0.0
+        );
+        assert_eq!(hard.primary().tone_weights(highlight_threshold).2, 1.0);
 
         // Overlapping ranges are legal: both side blocks act and midtone is
         // clamped to zero without renormalising shadow/highlight.
@@ -2471,9 +2339,9 @@ mod tests {
             p.highlight_threshold = 100.0;
             p.highlight_softness = 0.0;
         });
-        assert_eq!(overlap.tone_weights(0.1), (1.0, 0.0, 0.0));
-        assert_eq!(overlap.tone_weights(0.5), (1.0, 0.0, 1.0));
-        assert_eq!(overlap.tone_weights(0.9), (0.0, 0.0, 1.0));
+        assert_eq!(overlap.primary().tone_weights(0.1), (1.0, 0.0, 0.0));
+        assert_eq!(overlap.primary().tone_weights(0.5), (1.0, 0.0, 1.0));
+        assert_eq!(overlap.primary().tone_weights(0.9), (0.0, 0.0, 1.0));
 
         // Every sampled weight is finite and bounded, and midtone never goes
         // negative even where shadow + highlight exceed one.
@@ -2484,7 +2352,7 @@ mod tests {
                 (&hard, "hard"),
                 (&overlap, "overlap"),
             ] {
-                let (ws, wm, wh) = grade.tone_weights(y);
+                let (ws, wm, wh) = grade.primary().tone_weights(y);
                 for weight in [ws, wm, wh] {
                     assert!(weight.is_finite(), "{label} y={y}");
                     assert!((0.0..=1.0).contains(&weight), "{label} y={y}: {weight}");
@@ -2723,7 +2591,7 @@ mod tests {
         });
         let sample = [0.7_f32, 0.45, 0.35];
         let y = dot(sample, l);
-        let (ws, wm, wh) = order.tone_weights(y);
+        let (ws, wm, wh) = order.primary().tone_weights(y);
         close(ws, 1.0, 1.0e-6);
         close(wm, 0.0, 1.0e-6);
         close(wh, 1.0, 1.0e-6);
@@ -3900,17 +3768,22 @@ mod tests {
         })
         .expect("edge-first reference");
         let mut scratch = vec![0.0_f32; 5];
-        box_blur_axis(&edge_first, &mut scratch, &row, 5, 1, 1, true, &mut || {
-            Ok::<(), ()>(())
-        })
+        box_blur_axis(
+            &edge_first,
+            &mut scratch,
+            &row,
+            [5, 1],
+            1,
+            true,
+            &mut || Ok::<(), ()>(()),
+        )
         .expect("edge-first blur");
         let mut edge_first_blurred = vec![0.0_f32; 5];
         box_blur_axis(
             &scratch,
             &mut edge_first_blurred,
             &row,
-            5,
-            1,
+            [5, 1],
             1,
             false,
             &mut || Ok::<(), ()>(()),
@@ -4311,6 +4184,6 @@ mod tests {
     }
 
     fn defaults_weights(grade: &ThreeWayColorGrade, y: f32) -> (f32, f32, f32) {
-        grade.tone_weights(y)
+        grade.primary().tone_weights(y)
     }
 }

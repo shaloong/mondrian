@@ -2531,18 +2531,13 @@ fn evaluate_instance_into_builder(
                     violation: Box::new(violation),
                 }
             })?;
-            // COL-09: a fresh three-way identity default emits no op. The
-            // generic no-op requirement is the identity union (CPU+GPU,
-            // PixelLocal); the authored dialect is CPU-only and FullFrame, so
-            // report that narrowed contract consistently for the v2 node even
-            // when it is an identity. Legacy four-key bags (including an empty
-            // legacy bag) keep the union/PixelLocal result computed above.
+            // An identity three-way grade emits no op but retains the same
+            // FullFrame contract as a keyed grade. Legacy primaries stay local.
             let binding_contract = if instance.effect.effect_type == crate::EffectType::ColorWheel
                 && crate::three_way_color::color_wheel_uses_three_way_dialect(&instance.effect)
                 && staged.node_ids_since(checkpoint).is_empty()
             {
                 EffectExecutionContract {
-                    execution_modes: EffectExecutionModes::CPU_F32,
                     roi_propagation: EffectRoiPropagation::FullFrame,
                     ..contract
                 }

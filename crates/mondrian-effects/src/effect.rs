@@ -846,16 +846,9 @@ pub enum EffectRenderOp {
     Primaries {
         grade: crate::PrimariesGrade,
     },
-    /// COL-09 Stage A+B Three-Way Color Corrector additive v2 dialect for
-    /// `builtin.color_wheel`: a validated clean-room CPU Float32 pipeline
-    /// (per-pixel or full-frame spatial secondary refinement), full-frame only.
-    ///
-    /// The legacy `Primaries { grade }` op above keeps hash tag 11, shape tag
-    /// 12, its old pixels and the old CPU+GPU lane. This op takes hash/shape
-    /// tag 203 (next free 204/204), cost 8 and the reserved ceiling of two f32
-    /// mask planes (allocated only for a spatial refine). Its 50 canonical
-    /// controls (a Stage A bag carries the 15 neutral secondary defaults) and
-    /// working-space luminance coefficients are exactly the validated grade.
+    /// Three-way grading for the 35- and 50-key dialects of `builtin.color_wheel`.
+    /// Both backends use the same canonical controls and working-space weights.
+    /// Four-key projects retain the separate Primaries operation.
     ThreeWayColor {
         grade: crate::ThreeWayColorGrade,
     },
@@ -7083,13 +7076,8 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_linear
         },
-        // COL-09 additive v2 on builtin.color_wheel: legacy four-key
-        // Primaries bags keep the old CPU+GPU PixelLocal contract, while the
-        // fresh 50-key three-way dialect (and any valid 35-key Stage A bag)
-        // emits `ThreeWayColor` (CPU_F32 only, FullFrame). The definition
-        // envelope is the union; per-node dialect narrowing in prepared.rs
-        // preserves legacy GPU admission and reports the v2 node as CPU-only
-        // FullFrame (including the identity default, which emits no op).
+        // The legacy four-key dialect narrows to PixelLocal. FullFrame covers
+        // the secondary refinement in three-way grading on both backends.
         EffectType::ColorWheel => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
