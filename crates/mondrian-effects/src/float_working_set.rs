@@ -164,7 +164,7 @@ pub(crate) fn reservations(
                 },
                 0,
             ),
-            EffectGraphNodeKind::VideoCollage { .. } => {
+            EffectGraphNodeKind::MultiSource { .. } => {
                 let extent = taken.first().ok_or_else(|| missing(*id))?.extent;
                 let capacity = pool.acquire(bytes(extent)?, false);
                 (Raster { extent, capacity, borrowed: false }, 0)
@@ -258,7 +258,7 @@ pub(crate) fn reservations(
             raster.extent,
         ));
         let retains_input =
-            !changes_grid && !matches!(node.kind, EffectGraphNodeKind::VideoCollage { .. });
+            !changes_grid && !matches!(node.kind, EffectGraphNodeKind::MultiSource { .. });
         for overlay in taken.into_iter().skip(usize::from(retains_input)) {
             pool.release(overlay);
         }

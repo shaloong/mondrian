@@ -112,12 +112,12 @@ pub enum TemporalGpuStepOperation {
         /// Admitted single-stage pipeline in the schedule's working space.
         plan: Arc<CompiledEffectGpuPipeline>,
     },
-    /// Compose the current temporal value with the exact auxiliary cells.
-    VideoCollage {
+    /// A spatial stage with ordered optional ports and frozen auxiliary leaves.
+    MultiSource {
         /// Current value and the destination grid.
         input: TemporalGpuValue,
-        /// The spatial Collage pass, including the authored slot of each tile.
-        pass: crate::EffectGpuSpatialPass,
+        /// Single-stage plan with slots in kernel order and actual sampling.
+        plan: Arc<CompiledEffectGpuPipeline>,
         /// Bound leaf values, deduplicated by the graph slot.
         auxiliary: Arc<[(u32, TemporalGpuValue)]>,
     },
@@ -929,27 +929,32 @@ impl PreparedEffectTemporalExecution {
                                 pass,
                             }
                         }
-                        EffectGraphNodeKind::VideoCollage { input, sources, grade } => {
+                        EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                             let mut bindings = Vec::new();
-                            let slots = sources.iter().map(|source| source.map(|source| {
-                                let leaf = gpu_value(program, node_input(program, context, source)?)?;
+                            let pass = effect.gpu_pass(sources, |source| {
+                                let leaf =
+                                    gpu_value(program, node_input(program, context, source)?)?;
                                 let TemporalGpuValue::Auxiliary { slot, .. } = leaf else {
                                     return Err(EffectTemporalGpuPlanBlocker::UnsupportedNode {
-                                        node_id, kind: "video collage source is not an auxiliary leaf",
+                                        node_id,
+                                        kind: "multi-source input is not an auxiliary leaf",
                                     });
                                 };
                                 if !bindings.iter().any(|(bound_slot, _)| *bound_slot == slot) {
                                     bindings.push((slot, leaf));
                                 }
                                 Ok(slot)
-                            }).transpose()).collect::<Result<Arc<[_]>, _>>()?;
-                            TemporalGpuStepOperation::VideoCollage {
+                            })?;
+                            let plan = CompiledEffectGpuPipeline::temporal_spatial_stage(
+                                &frozen.graph,
+                                *input,
+                                node_id,
+                                pass,
+                            )
+                            .with_image_sampling(request.sampling());
+                            TemporalGpuStepOperation::MultiSource {
                                 input: gpu_value(program, node_input(program, context, *input)?)?,
-                                pass: crate::EffectGpuSpatialPass::VideoCollage {
-                                    grade: *grade,
-                                    slots,
-                                    sampling: Some(request.sampling()),
-                                },
+                                plan: Arc::new(plan),
                                 auxiliary: bindings.into(),
                             }
                         }
@@ -1119,7 +1124,7 @@ mod tests {
             TemporalGpuStepOperation::TemporalBlend { input, sample, .. } => {
                 vec![*input, *sample]
             }
-            TemporalGpuStepOperation::VideoCollage { input, auxiliary, .. } => {
+            TemporalGpuStepOperation::MultiSource { input, auxiliary, .. } => {
                 std::iter::once(*input)
                     .chain(auxiliary.iter().map(|(_, value)| *value))
                     .collect()

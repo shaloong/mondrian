@@ -97,7 +97,7 @@ pub(super) fn temporal_scalar_required_bytes(
                         }
                         working.release_bytes(bytes)?;
                     }
-                    EffectGraphNodeKind::VideoCollage { input, sources, .. } => {
+                    EffectGraphNodeKind::MultiSource { input, sources, .. } => {
                         let input = temporal_program.address_for_input(context, *input)?;
                         plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
                         let mut auxiliary_inputs = HashSet::new();

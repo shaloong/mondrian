@@ -3424,8 +3424,8 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                             self.working.release_bytes(self.auxiliary_bytes[&auxiliary])?;
                             output
                         }
-                        EffectGraphNodeKind::VideoCollage { input, sources, grade } => {
-                            self.video_collage(context, input, &sources, grade, control)?
+                        EffectGraphNodeKind::MultiSource { input, sources, effect } => {
+                            self.multi_source(context, input, &sources, &effect, control)?
                         }
                         EffectGraphNodeKind::Source => {
                             return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
@@ -4316,35 +4316,32 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
         Ok(current)
     }
 
-    fn video_collage(
+    fn multi_source(
         &mut self,
         context: usize,
         input: EffectGraphNodeId,
         sources: &[Option<EffectGraphNodeId>],
-        grade: crate::VideoCollageGrade,
+        effect: &crate::MultiSourceEffect,
         control: &mut crate::EffectProcessorControl<'_>,
     ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
         if !self.raster_region.is_full_frame() {
             return Err(EffectTemporalExecutionError::InvalidRoiProjection {
-                reason: "video collage requires the full input grid",
+                reason: effect.full_grid_requirement(),
             });
         }
         let primary = self.take_value(self.temporal_program.address_for_input(context, input)?)?;
         let mut images = HashMap::new();
-        let mut tiles = Vec::with_capacity(sources.len());
-        for source in sources {
-            let address = source
-                .map(|id| self.temporal_program.address_for_input(context, id))
-                .transpose()?;
-            if let Some(address) = address
-                && let std::collections::hash_map::Entry::Vacant(entry) = images.entry(address)
-            {
+        // Temporal scheduling holds one lease per external address. Ports
+        // retain their authored order and can share a lease.
+        let ports = crate::multi_source::resolve_sources(sources, |id| {
+            let address = self.temporal_program.address_for_input(context, id)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = images.entry(address) {
                 let (extent, sampling, format) = self.auxiliary_image(address)?;
                 entry.insert((extent, sampling, format, self.take_value(address)?));
             }
-            tiles.push(address);
-        }
-        let rasters = tiles
+            Ok::<_, EffectTemporalExecutionError>(address)
+        })?;
+        let rasters = ports
             .iter()
             .map(|address| {
                 address.map(|address| {
@@ -4367,12 +4364,9 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
             &primary,
         );
         self.working.reserve_frame()?;
-        let output = crate::video_collage::apply_video_collage_controlled(
-            frame,
-            &rasters,
-            grade,
-            &mut || processor_input_checkpoint(self.request, control),
-        )?;
+        let output = effect.apply_controlled(frame, &rasters, &mut || {
+            processor_input_checkpoint(self.request, control)
+        })?;
         drop(rasters);
         for (address, image) in images {
             drop(image);

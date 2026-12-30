@@ -1184,7 +1184,7 @@ pub(crate) fn node_kind_name(kind: &EffectGraphNodeKind) -> &'static str {
         EffectGraphNodeKind::MultiInput { .. } => "multi_input",
         EffectGraphNodeKind::ExternalInput { .. } => "external_input",
         EffectGraphNodeKind::AuxiliaryEffect { .. } => "auxiliary_effect",
-        EffectGraphNodeKind::VideoCollage { .. } => "video_collage",
+        EffectGraphNodeKind::MultiSource { effect, .. } => effect.name(),
     }
 }
 

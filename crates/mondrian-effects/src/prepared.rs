@@ -4455,14 +4455,11 @@ fn remap_graph_node_kind(
             sampling: *sampling,
             output_matte: *output_matte,
         },
-        EffectGraphNodeKind::VideoCollage { input, sources, grade } => {
-            EffectGraphNodeKind::VideoCollage {
+        EffectGraphNodeKind::MultiSource { input, sources, effect } => {
+            EffectGraphNodeKind::MultiSource {
                 input: remap(*input)?,
-                sources: sources
-                    .iter()
-                    .map(|id| id.map(remap).transpose())
-                    .collect::<Result<_, _>>()?,
-                grade: *grade,
+                sources: crate::multi_source::resolve_sources(sources, remap)?.into(),
+                effect: effect.clone(),
             }
         }
         EffectGraphNodeKind::MultiInput { inputs, blend_mode, opacity } => {

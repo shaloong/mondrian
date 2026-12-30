@@ -645,7 +645,7 @@ fn execute_effect_graph_with_auxiliary(
                 validate_auxiliary_frame(frame, *slot, width, height)?;
                 outputs.insert(node.id, frame.pixels.to_vec());
             }
-            EffectGraphNodeKind::VideoCollage { .. } => {
+            EffectGraphNodeKind::MultiSource { .. } => {
                 return Err(EffectExecutionError::InvalidGraph);
             }
             EffectGraphNodeKind::AuxiliaryEffect {
@@ -2992,7 +2992,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         Ok(frame)
                     })?
                 }
-                EffectGraphNodeKind::VideoCollage { input, sources, grade } => {
+                EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                     let mut primary = buffers.take(
                         &mut remaining_uses,
                         *input,
@@ -3017,49 +3017,40 @@ fn execute_scalar_float_graph_on_bank<'a>(
                     let Some((frame, origin)) = primary.into_image() else {
                         return Err(unsupported_float_graph_node(
                             node.id,
-                            "video_collage_requires_primary_raster",
+                            effect.primary_raster_requirement(),
                         ));
                     };
-                    let mut rasters = Vec::with_capacity(sources.len());
-                    for source in sources.iter() {
-                        match source {
-                            None => rasters.push(None),
-                            Some(id) => {
-                                let Some(EffectGraphNodeKind::ExternalInput { slot, .. }) =
-                                    compiled.graph().node(*id).map(|node| &node.kind)
-                                else {
-                                    return Err(EffectFloatExecutionError::VideoCollage(
-                                        crate::VideoCollageError::Sources,
-                                    ));
-                                };
-                                let raster = auxiliary
-                                    .iter()
-                                    .find(|binding| binding.slot == *slot)
-                                    .ok_or(EffectFloatExecutionError::AuxiliaryInput(
-                                        EffectExecutionError::AuxiliaryFrameMissing { slot: *slot },
-                                    ))?
-                                    .raster;
-                                let uses = remaining_uses.get_mut(id).ok_or(
-                                    EffectFloatExecutionError::MissingOutput { node_id: *id },
-                                )?;
-                                *uses = uses.checked_sub(1).ok_or(
-                                    EffectFloatExecutionError::MissingOutput { node_id: *id },
-                                )?;
-                                rasters.push(Some(raster));
-                            }
-                        }
-                    }
+                    let rasters = crate::multi_source::resolve_sources(sources, |id| {
+                        let Some(EffectGraphNodeKind::ExternalInput { slot, .. }) =
+                            compiled.graph().node(id).map(|node| &node.kind)
+                        else {
+                            return Err(EffectFloatExecutionError::MissingOutput { node_id: id });
+                        };
+                        let raster = auxiliary
+                            .iter()
+                            .find(|binding| binding.slot == *slot)
+                            .ok_or(EffectFloatExecutionError::AuxiliaryInput(
+                                EffectExecutionError::AuxiliaryFrameMissing { slot: *slot },
+                            ))?
+                            .raster;
+                        // Scalar liveness counts logical edges, even if their
+                        // port values alias a read-only host raster.
+                        let uses = remaining_uses
+                            .get_mut(&id)
+                            .ok_or(EffectFloatExecutionError::MissingOutput { node_id: id })?;
+                        *uses = uses
+                            .checked_sub(1)
+                            .ok_or(EffectFloatExecutionError::MissingOutput { node_id: id })?;
+                        Ok(raster)
+                    })?;
                     let output_bytes = (frame.width() as usize)
                         .checked_mul(frame.height() as usize)
                         .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<[f32; 4]>()))
                         .ok_or(crate::EffectFloatFrameError::ExtentOverflow)?;
                     buffers.admit(output_bytes, scope, peak_working_bytes, control)?;
-                    let pixels = crate::video_collage::apply_video_collage_controlled(
-                        frame.view(),
-                        &rasters,
-                        *grade,
-                        &mut || scalar_checkpoint(control),
-                    )?;
+                    let pixels = effect.apply_controlled(frame.view(), &rasters, &mut || {
+                        scalar_checkpoint(control)
+                    })?;
                     let format =
                         frame.format().with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
                     let output = crate::EffectFloatFrame::from_validated_parts(
@@ -4485,7 +4476,7 @@ fn validate_float_effect_graph_shape(
             | EffectGraphNodeKind::MatteMix { .. }
             | EffectGraphNodeKind::PreviewWindow { .. }
             | EffectGraphNodeKind::GrainSampleBoxes { .. }
-            | EffectGraphNodeKind::VideoCollage { .. }
+            | EffectGraphNodeKind::MultiSource { .. }
             | EffectGraphNodeKind::MultiInput { .. } => {}
         }
     }

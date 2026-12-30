@@ -469,11 +469,11 @@ pub enum EffectGraphNodeKind {
         /// Emit a separate AlphaMask on the primary grid using the Set Matte kernel.
         output_matte: bool,
     },
-    /// One spatial output with a canvas input and an optional external image per cell.
-    VideoCollage {
+    /// A primary canvas and ordered optional external images on their own grids.
+    MultiSource {
         input: EffectGraphNodeId,
         sources: Arc<[Option<EffectGraphNodeId>]>,
-        grade: crate::VideoCollageGrade,
+        effect: crate::MultiSourceEffect,
     },
 }
 
@@ -528,7 +528,7 @@ impl EffectGraphNode {
             EffectGraphNodeKind::AuxiliaryEffect { input, auxiliary, .. } => {
                 vec![input, auxiliary]
             }
-            EffectGraphNodeKind::VideoCollage { input, ref sources, .. } => {
+            EffectGraphNodeKind::MultiSource { input, ref sources, .. } => {
                 std::iter::once(input).chain(sources.iter().flatten().copied()).collect()
             }
         }
@@ -665,11 +665,11 @@ impl EffectGraphIdentity {
                     filter.hash(&mut writer);
                     out_of_bounds.hash(&mut writer);
                 }
-                EffectGraphNodeKind::VideoCollage { input, sources, grade } => {
+                EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                     15u8.hash(&mut writer);
                     input.hash(&mut writer);
                     sources.hash(&mut writer);
-                    hash_render_op(&EffectRenderOp::VideoCollage { grade: *grade }, &mut writer);
+                    hash_render_op(&effect.render_op(), &mut writer);
                 }
             }
         }
@@ -792,8 +792,9 @@ impl EffectRenderGraph {
                 EffectGraphNodeKind::AuxiliaryEffect { op, .. } => {
                     render_op_retained_bytes_estimate(op)
                 }
-                EffectGraphNodeKind::VideoCollage { sources, .. } => {
+                EffectGraphNodeKind::MultiSource { sources, effect, .. } => {
                     std::mem::size_of_val(sources.as_ref())
+                        .saturating_add(render_op_retained_bytes_estimate(&effect.render_op()))
                 }
                 EffectGraphNodeKind::GrainSampleBoxes { placement, .. } => {
                     placement.boxes().map_or(0, |boxes| boxes.retained_bytes())
@@ -1611,7 +1612,7 @@ impl CompiledEffectGraph {
             matches!(
                 node.kind,
                 EffectGraphNodeKind::AuxiliaryEffect { .. }
-                    | EffectGraphNodeKind::VideoCollage { .. }
+                    | EffectGraphNodeKind::MultiSource { .. }
             ) && self.schedule.ordered_nodes.contains(&node.id)
         })
     }
@@ -1658,7 +1659,7 @@ impl CompiledEffectGraph {
                             Some(EffectGraphNodeKind::ExternalInput { .. })
                         )
                         && self.external_auxiliary_is_read_only(*auxiliary) => {}
-                EffectGraphNodeKind::VideoCollage { input, sources, .. }
+                EffectGraphNodeKind::MultiSource { input, sources, .. }
                     if Some(*input) == previous
                         && sources
                             .iter()
@@ -1688,7 +1689,7 @@ impl CompiledEffectGraph {
             && self.graph.nodes.iter().all(|node| {
                 matches!(node.kind, EffectGraphNodeKind::AuxiliaryEffect { input, auxiliary, .. }
                     if auxiliary == producer && input != producer)
-                    || matches!(&node.kind, EffectGraphNodeKind::VideoCollage { input, sources, .. }
+                    || matches!(&node.kind, EffectGraphNodeKind::MultiSource { input, sources, .. }
                         if *input != producer && sources.contains(&Some(producer)))
                     || !node.input_ids().contains(&producer)
                     || !self.schedule.ordered_nodes.contains(&node.id)
@@ -1844,7 +1845,7 @@ impl CompiledEffectGraph {
                 | EffectGraphNodeKind::MatteMix { .. }
                 | EffectGraphNodeKind::PreviewWindow { .. }
                 | EffectGraphNodeKind::GrainSampleBoxes { .. }
-                | EffectGraphNodeKind::VideoCollage { .. }
+                | EffectGraphNodeKind::MultiSource { .. }
                 | EffectGraphNodeKind::MultiInput { .. } => {}
             }
         }
@@ -2098,7 +2099,7 @@ enum EffectGraphNodeShape {
         input: EffectGraphNodeId,
         auxiliary: EffectGraphNodeId,
     },
-    VideoCollage {
+    MultiSource {
         id: EffectGraphNodeId,
         input: EffectGraphNodeId,
         sources: Arc<[Option<EffectGraphNodeId>]>,
@@ -2125,7 +2126,7 @@ impl PreparedEffectGraphTopology {
                 EffectGraphNodeShape::MultiInput { inputs, .. } => {
                     inputs.capacity().saturating_mul(std::mem::size_of::<EffectGraphNodeId>())
                 }
-                EffectGraphNodeShape::VideoCollage { sources, .. } => {
+                EffectGraphNodeShape::MultiSource { sources, .. } => {
                     std::mem::size_of_val(sources.as_ref())
                 }
                 _ => 0,
@@ -2470,15 +2471,13 @@ fn derive_implementation_requirements<'a>(
             } => requirement_for(*input, &requirements)
                 .merge_branches(requirement_for(*auxiliary, &requirements))
                 .compose_node(auxiliary_effect_node_requirements(op, *role, *sampling)),
-            EffectGraphNodeKind::VideoCollage { input, sources, grade } => sources
+            EffectGraphNodeKind::MultiSource { input, sources, effect } => sources
                 .iter()
                 .flatten()
                 .fold(requirement_for(*input, &requirements), |merged, id| {
                     merged.merge_branches(requirement_for(*id, &requirements))
                 })
-                .compose_node(render_op_requirements(&EffectRenderOp::VideoCollage {
-                    grade: *grade,
-                })),
+                .compose_node(render_op_requirements(&effect.render_op())),
         };
         requirements.insert(node.id, derived);
     }
@@ -2567,10 +2566,8 @@ fn raw_node_implementation_requirements(
         EffectGraphNodeKind::AuxiliaryEffect { op, role, sampling, .. } => {
             Some(auxiliary_effect_node_requirements(op, *role, *sampling))
         }
-        EffectGraphNodeKind::VideoCollage { grade, .. } => {
-            Some(render_op_requirements(&EffectRenderOp::VideoCollage {
-                grade: *grade,
-            }))
+        EffectGraphNodeKind::MultiSource { effect, .. } => {
+            Some(render_op_requirements(&effect.render_op()))
         }
     }
 }
@@ -3250,7 +3247,7 @@ impl EffectGraphBuilderState {
     /// Declare a host auxiliary raster for this layer.
     ///
     /// The returned value is a zero-input producer; it must be consumed by
-    /// [`Self::add_auxiliary_effect`] or compilation refuses the graph. The
+    /// [`Self::add_auxiliary_effect`] or [`Self::append_multi_source`]. The
     /// alpha declaration is derived from `format`; use
     /// [`Self::append_external_input_with`] to widen it or to retime the raster.
     pub fn append_external_input(
@@ -3515,13 +3512,22 @@ impl EffectGraphBuilderState {
         grade: crate::VideoCollageGrade,
         sources: impl Into<Arc<[Option<EffectGraphNodeId>]>>,
     ) -> EffectGraphNodeId {
+        self.append_multi_source(crate::MultiSourceEffect::VideoCollage(grade), sources)
+    }
+
+    /// Append an ordered image kernel. Every bound port must be an external leaf.
+    pub fn append_multi_source(
+        &mut self,
+        effect: crate::MultiSourceEffect,
+        sources: impl Into<Arc<[Option<EffectGraphNodeId>]>>,
+    ) -> EffectGraphNodeId {
         let id = self.alloc_id();
         self.graph.nodes.push(EffectGraphNode {
             id,
-            kind: EffectGraphNodeKind::VideoCollage {
+            kind: EffectGraphNodeKind::MultiSource {
                 input: self.current_output,
                 sources: sources.into(),
-                grade,
+                effect,
             },
         });
         self.current_output = id;
@@ -4961,7 +4967,7 @@ pub(crate) fn compile_effect_domain_plan(
                     target_domain
                 }
             }
-            EffectGraphNodeKind::VideoCollage { input, sources, .. } => {
+            EffectGraphNodeKind::MultiSource { input, sources, .. } => {
                 let target = EffectColorDomain::SceneLinearRgb;
                 for id in std::iter::once(input).chain(sources.iter().flatten()) {
                     let from = *plan.node_output_domains.get(id)?;
@@ -5262,9 +5268,9 @@ fn auxiliary_slot_declarations(
                     declare(*slot, *role, *sampling)?;
                 }
             }
-            EffectGraphNodeKind::VideoCollage { input, sources, grade } => {
-                let invalid = EffectGraphError::InvalidVideoCollageSources { node: node.id };
-                if sources.len() != grade.tile_count()
+            EffectGraphNodeKind::MultiSource { input, sources, effect } => {
+                let invalid = effect.invalid_sources(node.id);
+                if sources.len() != effect.source_count()
                     || matches!(
                         graph.node(*input).map(|node| &node.kind),
                         Some(EffectGraphNodeKind::ExternalInput { .. })
@@ -5507,8 +5513,8 @@ fn effect_graph_shape(graph: &EffectRenderGraph) -> Option<EffectGraphShape> {
                     auxiliary: *auxiliary,
                 }
             }
-            EffectGraphNodeKind::VideoCollage { input, sources, .. } => {
-                EffectGraphNodeShape::VideoCollage {
+            EffectGraphNodeKind::MultiSource { input, sources, .. } => {
+                EffectGraphNodeShape::MultiSource {
                     id: node.id,
                     input: *input,
                     sources: Arc::clone(sources),
@@ -5929,8 +5935,8 @@ pub(crate) fn compile_effect_node_profiles(
                     output_cache_enabled,
                 }
             }
-            EffectGraphNodeKind::VideoCollage { input, sources, grade } => {
-                let op = EffectRenderOp::VideoCollage { grade: *grade };
+            EffectGraphNodeKind::MultiSource { input, sources, effect } => {
+                let op = effect.render_op();
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 15u8.hash(&mut hasher);
                 op.hash_signature(&mut hasher);
@@ -6068,6 +6074,93 @@ mod tests {
             topology: EffectGraphTopology::GeneralDag,
             ..EffectExecutionContract::IDENTITY
         }
+    }
+
+    #[test]
+    fn multi_source_video_collage_keeps_existing_identity_bytes() {
+        use std::hash::{Hash, Hasher};
+
+        let grade = crate::VideoCollageGrade::new(2, 1, 4., 5., 1., [0.5; 4]).unwrap();
+        let mut builder = EffectGraphBuilderState::new();
+        let primary = builder.source();
+        let sources: Arc<[Option<EffectGraphNodeId>]> = Arc::from([None, None]);
+        let output = builder.append_video_collage(grade, Arc::clone(&sources));
+        let graph = builder.finish();
+        assert_eq!(graph.nodes.len(), 2);
+        let mut legacy = EffectGraphIdentityWriter::default();
+        legacy.write(b"mondrian.effect-graph-identity.v1");
+        Some(output).hash(&mut legacy);
+        2usize.hash(&mut legacy);
+        primary.hash(&mut legacy);
+        0u8.hash(&mut legacy);
+        output.hash(&mut legacy);
+        15u8.hash(&mut legacy);
+        primary.hash(&mut legacy);
+        sources.hash(&mut legacy);
+        EffectRenderOp::VideoCollage { grade }.hash_signature(&mut legacy);
+        assert_eq!(graph.semantic_identity().canonical, legacy.finish_bytes());
+
+        let mut native = EffectGraphBuilderState::new();
+        native.append_multi_source(crate::MultiSourceEffect::VideoCollage(grade), sources);
+        let native = native.finish();
+        assert_eq!(native.semantic_identity(), graph.semantic_identity());
+        assert_eq!(
+            prepare_effect_graph_topology(&graph).unwrap().structural_signature(),
+            prepare_effect_graph_topology(&native).unwrap().structural_signature()
+        );
+    }
+
+    #[test]
+    fn multi_source_video_collage_rejects_bad_arity_and_non_external_ports() {
+        let grade = crate::VideoCollageGrade::new(2, 1, 0., 0., 0., [0.; 4]).unwrap();
+        for wrong_count in [true, false] {
+            let mut builder = EffectGraphBuilderState::new();
+            let ports = if wrong_count {
+                vec![None]
+            } else {
+                vec![None, Some(builder.source())]
+            };
+            let node = builder.append_video_collage(grade, ports);
+            let graph = builder.finish();
+            assert_eq!(
+                validate_auxiliary_graph(&graph),
+                Err(EffectGraphError::InvalidVideoCollageSources { node })
+            );
+            assert!(compile_reference_render_graph(graph).is_none());
+        }
+    }
+
+    #[test]
+    fn multi_source_video_collage_preserves_holes_and_aliases_in_gpu_slot_order() {
+        let grade = crate::VideoCollageGrade::new(4, 1, 0., 0., 0., [0.; 4]).unwrap();
+        let mut builder = EffectGraphBuilderState::new();
+        let format = crate::EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            mondrian_core::ColorFrameAlpha::StraightCoverage,
+        );
+        let a = builder.append_external_input(4, format, EffectColorDomainContract::SCENE_LINEAR);
+        let b = builder.append_external_input(2, format, EffectColorDomainContract::SCENE_LINEAR);
+        builder.append_video_collage(grade, [Some(a), None, Some(b), Some(a)]);
+        let mut graph = builder.finish();
+        let compiled = compile_reference_render_graph(graph.clone()).unwrap();
+        assert_eq!(compiled.auxiliary_inputs().len(), 2);
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+        let [crate::EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
+            panic!("expected one spatial multi-source pass");
+        };
+        assert_eq!(
+            pass.multi_source_slots().unwrap(),
+            [Some(4), None, Some(2), Some(4)]
+        );
+        assert_eq!(pass.external_slots().collect::<Vec<_>>(), [4, 2, 4]);
+        let EffectGraphNodeKind::MultiSource { sources, .. } =
+            &mut graph.nodes.last_mut().unwrap().kind
+        else {
+            panic!("expected ordered external ports");
+        };
+        Arc::make_mut(sources).swap(0, 2);
+        assert_ne!(graph.semantic_identity(), *compiled.identity());
     }
 
     #[test]

@@ -742,12 +742,18 @@ impl EffectGpuSpatialPass {
         }
     }
 
-    /// Direct host slots in sampling order. A collage may read a slot in several cells.
+    /// All logical ports of a multi-source stage, including unbound ports.
+    /// `Some` identifies the kernel even when no external images are bound.
+    pub fn multi_source_slots(&self) -> Option<&[Option<u32>]> {
+        match self {
+            Self::VideoCollage { slots, .. } => Some(slots),
+            _ => None,
+        }
+    }
+
+    /// Direct host slots in sampling order, including repeated references.
     pub fn external_slots(&self) -> impl Iterator<Item = u32> + '_ {
-        let many = match self {
-            Self::VideoCollage { slots, .. } => slots.as_ref(),
-            _ => &[],
-        };
+        let many = self.multi_source_slots().unwrap_or_default();
         self.auxiliary_slot()
             .flatten()
             .into_iter()
@@ -1794,28 +1800,17 @@ pub fn lower_effect_graph_to_gpu_pipeline(
                     Some(pass),
                 )
             }
-            EffectGraphNodeKind::VideoCollage { input, sources, grade } => {
+            EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                 require_gpu_f32(compiled, node_id)?;
-                let slots = sources
-                    .iter()
-                    .map(|source| {
-                        source
-                            .map(|source| {
-                                match compiled.graph().node(source).map(|node| &node.kind) {
-                                    Some(EffectGraphNodeKind::ExternalInput { slot, .. }) => {
-                                        Ok(*slot)
-                                    }
-                                    _ => Err(EffectGpuPlanBlocker::UnsupportedTopology {
-                                        node_id,
-                                        kind: "video_collage_source",
-                                    }),
-                                }
-                            })
-                            .transpose()
-                    })
-                    .collect::<Result<Arc<[_]>, _>>()?;
-                let pass =
-                    EffectGpuSpatialPass::VideoCollage { grade: *grade, slots, sampling: None };
+                let pass = effect.gpu_pass(sources, |source| {
+                    match compiled.graph().node(source).map(|node| &node.kind) {
+                        Some(EffectGraphNodeKind::ExternalInput { slot, .. }) => Ok(*slot),
+                        _ => Err(EffectGpuPlanBlocker::UnsupportedTopology {
+                            node_id,
+                            kind: "multi_source_input",
+                        }),
+                    }
+                })?;
                 (*input, None, EffectColorDomain::SceneLinearRgb, Some(pass))
             }
             kind => {

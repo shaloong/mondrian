@@ -338,7 +338,7 @@ pub(super) fn node_layout(
             let image = image_values::tightened_layout(image)?;
             super::spatial::auxiliary_layout(node, image, extent, op, *output_matte)
         }
-        EffectGraphNodeKind::VideoCollage { input, .. } => {
+        EffectGraphNodeKind::MultiSource { input, .. } => {
             let mut image = buffers.take_layout(uses, *input, scope, peak, control)?;
             if image_domain_transition_reads_pixels(compiled, Some(node.id), *input) {
                 image = image_values::tightened_layout(image)?;

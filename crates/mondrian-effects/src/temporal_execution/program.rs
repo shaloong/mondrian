@@ -318,7 +318,7 @@ impl TemporalProgramBuilder<'_> {
                 self.add_use(input_address)?;
                 self.add_use(auxiliary_address)?;
             }
-            EffectGraphNodeKind::VideoCollage { input, sources, .. } => {
+            EffectGraphNodeKind::MultiSource { input, sources, .. } => {
                 let input = self.visit_graph_value(context, input)?;
                 self.add_use(input)?;
                 let mut slots = HashSet::new();
@@ -327,7 +327,7 @@ impl TemporalProgramBuilder<'_> {
                         self.contexts[context].graph.graph().node(source).map(|node| &node.kind)
                     else {
                         return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
-                            reason: "video collage tile lacks a host source binding",
+                            reason: "multi-source input lacks a host source binding",
                         });
                     };
                     if slots.insert(*slot) {

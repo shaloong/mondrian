@@ -3252,7 +3252,7 @@ fn hash_effect_operation_shape(
             );
         }
         EffectGraphNodeKind::ExternalInput { .. }
-        | EffectGraphNodeKind::VideoCollage { .. }
+        | EffectGraphNodeKind::MultiSource { .. }
         | EffectGraphNodeKind::AuxiliaryEffect { .. } => {
             return Err(
                 PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
@@ -4866,7 +4866,7 @@ fn execute_cpu_dag_prefix(
             EffectGraphNodeKind::Source
             | EffectGraphNodeKind::CustomSource { .. }
             | EffectGraphNodeKind::ExternalInput { .. }
-            | EffectGraphNodeKind::VideoCollage { .. }
+            | EffectGraphNodeKind::MultiSource { .. }
             | EffectGraphNodeKind::AuxiliaryEffect { .. } => {
                 return Err(
                     PreparedHeterogeneousEffectWorkError::UnsupportedCpuOperation {
@@ -6470,7 +6470,7 @@ pub(crate) fn cpu_node_scratch_frames(
         EffectGraphNodeKind::MultiInput { inputs, .. } if !inputs.is_empty() => Ok(0),
         EffectGraphNodeKind::Source
         | EffectGraphNodeKind::CustomSource { .. }
-        | EffectGraphNodeKind::VideoCollage { .. }
+        | EffectGraphNodeKind::MultiSource { .. }
         | EffectGraphNodeKind::MultiInput { .. } => {
             Err(PreparedHeterogeneousEffectWorkError::UnsupportedCpuOperation { node: node.id })
         }

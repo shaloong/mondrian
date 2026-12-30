@@ -99,6 +99,8 @@ pub mod grain_temporal;
 mod preview_window;
 pub use preview_window::EffectPreviewWindow;
 pub mod grow_bounds;
+mod multi_source;
+pub use multi_source::MultiSourceEffect;
 pub mod video_collage;
 pub use glass::{
     GlassChannel, GlassEffectLight, GlassError, GlassGpuControls, GlassGrade, GlassHeightPlan,
