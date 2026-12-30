@@ -116,6 +116,39 @@ fn compare_grade(
 }
 
 #[tokio::test]
+async fn gpu_white_balance_matches_the_prepared_correction_in_every_working_space() {
+    let gpu = crate::GpuContext::new().await.expect("GPU required for white balance parity");
+    let context = PointParityContext::new(gpu);
+    let mut peak = 0.0_f32;
+    for space in SPACES {
+        for (kelvin, tint, strength, sample) in [
+            (1000., -150., 100., [1.; 3]),
+            (20000., 150., 100., [1.; 3]),
+            (6500., 0., 100., [0.25, 0.45, 0.31]),
+            (4300., -13., 37.5, [0.8, 1., 0.52]),
+            (9800., 72., 81., [2., 1.7, 1.3]),
+        ] {
+            let grade = mondrian_effects::WhiteBalanceWorkbookGrade::new(
+                kelvin, tint, strength, sample, space,
+            )
+            .unwrap();
+            peak = peak.max(compare_grade(
+                &context,
+                space,
+                EffectRenderOp::WhiteBalanceWorkbook { grade },
+            ));
+        }
+        let grade = mondrian_effects::WhiteBalanceGrade::new(0.4, -0.2, space).unwrap();
+        peak = peak.max(compare_grade(
+            &context,
+            space,
+            EffectRenderOp::WhiteBalance { grade },
+        ));
+    }
+    eprintln!("White balance peak absolute RGBA error: {peak:e}");
+}
+
+#[tokio::test]
 async fn gpu_crop_feather_matches_the_cpu_kernel() {
     let gpu = crate::GpuContext::new().await.expect("GPU required for crop parity");
     let context = PointParityContext::new(gpu);
