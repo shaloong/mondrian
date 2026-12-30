@@ -1,21 +1,22 @@
-//! Read one Float32 image, write one storage image, and bind a typed
-//! uniform. Each kernel owns its grid and can reuse a binding across draws.
+//! Typed Float32 compute pipelines. A multi-dispatch job builds one shader
+//! module and binding layout, and reuses its input, output and workspace.
 use crate::gpu_command::GpuCommandEncoder;
 use wgpu::util::DeviceExt as _;
 
-pub(super) struct ImageCompute<T> {
+struct ImageStages<T, const N: usize> {
     label: &'static str,
     controls: std::marker::PhantomData<T>,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    stages: [wgpu::ComputePipeline; N],
 }
 
-impl<T: bytemuck::Pod> ImageCompute<T> {
-    pub(super) fn new(
+impl<T: bytemuck::Pod, const N: usize> ImageStages<T, N> {
+    fn new(
         device: &wgpu::Device,
         label: &'static str,
         shader: &'static str,
-        entry_point: &'static str,
+        names: [&'static str; N],
+        scratch_inputs: Option<usize>,
     ) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -23,34 +24,49 @@ impl<T: bytemuck::Pod> ImageCompute<T> {
             visibility: wgpu::ShaderStages::COMPUTE,
             count: None,
         };
+        let texture = |binding| {
+            entry(
+                binding,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            )
+        };
+        let mut entries = vec![
+            texture(0),
+            entry(
+                1,
+                wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba32Float,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+            ),
+            entry(
+                2,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<T>() as u64),
+                },
+            ),
+        ];
+        if let Some(inputs) = scratch_inputs {
+            entries.push(entry(
+                3,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            ));
+            entries.extend((1..inputs).map(|i| texture(3 + i as u32)));
+        }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
-            entries: &[
-                entry(
-                    0,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                entry(
-                    1,
-                    wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                ),
-                entry(
-                    2,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<T>() as u64),
-                    },
-                ),
-            ],
+            entries: &entries,
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
@@ -61,55 +77,67 @@ impl<T: bytemuck::Pod> ImageCompute<T> {
             label: Some(label),
             source: wgpu::ShaderSource::Wgsl(shader.into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some(entry_point),
-            compilation_options: Default::default(),
-            cache: None,
+        let stages = names.map(|entry_point| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry_point),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            })
         });
         Self {
-            layout,
-            pipeline,
             label,
+            layout,
+            stages,
             controls: std::marker::PhantomData,
         }
     }
 
-    pub(super) fn bind(
+    fn bind(
         &self,
         device: &wgpu::Device,
         input: &wgpu::TextureView,
         output: &wgpu::TextureView,
         controls: &T,
+        extra: &[wgpu::BindGroupEntry<'_>],
     ) -> wgpu::BindGroup {
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(self.label),
             contents: bytemuck::bytes_of(controls),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(input),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(output),
+            },
+            wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+        ];
+        let extended;
+        let bindings = if extra.is_empty() {
+            entries.as_slice()
+        } else {
+            extended = [entries.as_slice(), extra].concat();
+            extended.as_slice()
+        };
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(self.label),
             layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(output),
-                },
-                wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
-            ],
+            entries: bindings,
         })
     }
 
-    pub(super) fn dispatch(
+    fn dispatch(
         &self,
         encoder: &mut dyn GpuCommandEncoder,
         group: &wgpu::BindGroup,
+        stage: usize,
         x: u32,
         y: u32,
     ) {
@@ -117,9 +145,92 @@ impl<T: bytemuck::Pod> ImageCompute<T> {
             label: Some(self.label),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(&self.stages[stage]);
         pass.set_bind_group(0, group, &[]);
         pass.dispatch_workgroups(x, y, 1);
+    }
+}
+
+pub(super) struct ImageCompute<T>(ImageStages<T, 1>);
+impl<T: bytemuck::Pod> ImageCompute<T> {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        label: &'static str,
+        shader: &'static str,
+        entry_point: &'static str,
+    ) -> Self {
+        Self(ImageStages::new(device, label, shader, [entry_point], None))
+    }
+    pub(super) fn bind(
+        &self,
+        device: &wgpu::Device,
+        input: &wgpu::TextureView,
+        output: &wgpu::TextureView,
+        controls: &T,
+    ) -> wgpu::BindGroup {
+        self.0.bind(device, input, output, controls, &[])
+    }
+    pub(super) fn dispatch(
+        &self,
+        encoder: &mut dyn GpuCommandEncoder,
+        group: &wgpu::BindGroup,
+        x: u32,
+        y: u32,
+    ) {
+        self.0.dispatch(encoder, group, 0, x, y)
+    }
+}
+
+/// Bindings 0..=2 match ImageCompute. The writable storage buffer occupies
+/// slot 3 and any further input images follow it starting at slot 4.
+pub(crate) struct ScratchImageCompute<T, const N: usize, const INPUTS: usize = 1>(
+    ImageStages<T, N>,
+);
+impl<T: bytemuck::Pod, const N: usize, const INPUTS: usize> ScratchImageCompute<T, N, INPUTS> {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        label: &'static str,
+        shader: &'static str,
+        entries: [&'static str; N],
+    ) -> Self {
+        const {
+            assert!(INPUTS > 0 && N > 0);
+        }
+        Self(ImageStages::new(
+            device,
+            label,
+            shader,
+            entries,
+            Some(INPUTS),
+        ))
+    }
+    pub(crate) fn bind(
+        &self,
+        device: &wgpu::Device,
+        inputs: [&wgpu::TextureView; INPUTS],
+        output: &wgpu::TextureView,
+        controls: &T,
+        scratch: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let extra: [_; INPUTS] = std::array::from_fn(|i| wgpu::BindGroupEntry {
+            binding: 3 + i as u32,
+            resource: if i == 0 {
+                scratch.as_entire_binding()
+            } else {
+                wgpu::BindingResource::TextureView(inputs[i])
+            },
+        });
+        self.0.bind(device, inputs[0], output, controls, &extra)
+    }
+    pub(crate) fn dispatch(
+        &self,
+        encoder: &mut dyn GpuCommandEncoder,
+        group: &wgpu::BindGroup,
+        stage: usize,
+        x: u32,
+        y: u32,
+    ) {
+        self.0.dispatch(encoder, group, stage, x, y)
     }
 }
 

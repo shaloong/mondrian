@@ -107,6 +107,9 @@ pub struct GpuSpatialChainPlan {
     pub scratch_bytes: u64,
     /// Distinct raster extents recorded by spatial stages.
     pub(crate) scratch_extents: usize,
+    /// Directly allocated working images. They count against active texture
+    /// grants but must never inflate the reusable pool request.
+    pub(crate) direct_scratch_textures: u64,
     // Retained immutable payloads are keyed by lowered stage index.
     pub(crate) mask_path_strokes:
         HashMap<usize, std::sync::Arc<mondrian_effects::mask_path_stroke::MaskPathStrokeLayout>>,
@@ -123,6 +126,14 @@ pub struct GpuSpatialChainPlan {
 }
 
 impl GpuSpatialChainPlan {
+    /// Pooled images across raster sizes plus private intermediate textures.
+    pub(crate) fn scratch_texture_demand(&self) -> Option<u64> {
+        self.scratch_textures
+            .checked_mul(self.scratch_extents)
+            .and_then(|n| u64::try_from(n).ok())
+            .and_then(|n| n.checked_add(self.direct_scratch_textures))
+    }
+
     /// Scratch textures as the pool's `u32` request.
     pub fn scratch_texture_request(&self) -> u32 {
         u32::try_from(self.scratch_textures).unwrap_or(u32::MAX)
@@ -233,6 +244,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     let mut largest_pass_count = 0_u32;
     let mut direct_working_bytes = 0_u64;
     let mut direct_scratch_bytes = 0_u64;
+    let mut direct_scratch_textures = 0_u64;
     let mut output_bounds = EffectRasterBounds::from_extent(EffectFrameExtent::new(width, height));
     let primary_extent = output_bounds.extent();
     let mut scratch_extents = std::collections::HashSet::new();
@@ -322,6 +334,32 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         } else {
                             storage_payload(plan.gpu_packet_byte_limit())?
                         }
+                    }
+                    EffectGpuSpatialPass::ShadowHighlight { grade } => {
+                        let budget = crate::shadow_highlight_gpu::budget(
+                            grade,
+                            output,
+                            1,
+                            &wgpu::Limits::default(),
+                        )
+                        .ok_or_else(|| {
+                            GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: "shadow/highlight window exceeds device limits".into(),
+                            }
+                        })?;
+                        minimum_draw_passes = budget.draws;
+                        direct_scratch_textures =
+                            direct_scratch_textures.saturating_add(budget.textures);
+                        // One luma histogram, optional mass scan, two sliding passes
+                        // and a single 256-lane reduction of the clip anchors.
+                        exact_draw_pixels = Some(
+                            (3 + u64::from(grade.parameters().auto_amounts))
+                                * u64::from(output.width())
+                                * u64::from(output.height())
+                                + 256,
+                        );
+                        Some(budget.bytes)
                     }
                     EffectGpuSpatialPass::AutoCorrect { grade } => {
                         let budget = crate::auto_correct_gpu::budget(
@@ -1047,6 +1085,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
         scratch_textures,
         scratch_bytes: scratch_bytes.saturating_add(direct_scratch_bytes),
         scratch_extents: scratch_extents.len(),
+        direct_scratch_textures,
         mask_path_strokes,
         particle_systems,
         paint_packets,

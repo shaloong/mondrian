@@ -6371,6 +6371,7 @@ mod tests {
     mod radial_blur;
     mod ripple;
     mod scatter;
+    mod shadow_highlight;
     mod sharpen;
     mod simple_wire_removal;
     mod spatial_parity;

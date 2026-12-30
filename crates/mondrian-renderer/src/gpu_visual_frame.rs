@@ -1310,9 +1310,7 @@ pub(crate) fn estimate_visual_spatial_plan(
     )?;
     let stage = GpuVisualFrameActiveWorkingSetStage::Effects;
     let textures = plan
-        .scratch_textures
-        .checked_mul(plan.scratch_extents)
-        .and_then(|count| u64::try_from(count).ok())
+        .scratch_texture_demand()
         .ok_or(GpuVisualFrameActiveWorkingSetEstimateError::ArithmeticOverflow { stage })?;
     let mut demand = GpuVisualFrameActiveTextureDemand { bytes: plan.scratch_bytes, textures };
     // Empty geometry stages reuse their input resource.
@@ -1524,4 +1522,60 @@ pub(crate) fn visual_auxiliary_bindings(
             policy: input.policy,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod spatial_grant_tests {
+    use super::*;
+    use mondrian_effects::{
+        compile_reference_render_graph, lower_effect_graph_to_gpu_pipeline,
+        EffectGraphBuilderState, EffectRenderOp, ShadowHighlightGrade,
+    };
+
+    #[test]
+    fn shadow_highlight_grant_covers_the_output_and_private_window() {
+        let mut graph = EffectGraphBuilderState::new();
+        graph.append_unary(EffectRenderOp::ShadowHighlight {
+            grade: ShadowHighlightGrade::default(),
+        });
+        let graph = compile_reference_render_graph(graph.finish()).unwrap();
+        let spatial = GpuVisualSpatialPlan {
+            pipeline: Arc::new(lower_effect_graph_to_gpu_pipeline(&graph).unwrap()),
+            auxiliary: vec![],
+        };
+        let effects = estimate_visual_spatial_plan(&spatial, 640, 360).unwrap();
+        assert_eq!(effects.textures, 2);
+        assert_eq!(effects.bytes, 640 * 360 * 32 + 20_960);
+        assert_exact_grant(effects);
+    }
+
+    fn assert_exact_grant(effects: GpuVisualFrameActiveTextureDemand) {
+        // Input materialization is admitted by its own stage. Isolate the
+        // amount this stage adds to the enclosing visual frame.
+        let estimate = GpuVisualFrameActiveWorkingSetEstimate {
+            effects,
+            total: effects,
+            ..Default::default()
+        };
+        let admit = |bytes, textures| {
+            GpuVisualFrameExecutionResourceGrant::new(bytes, textures).admit(estimate)
+        };
+        assert!(admit(effects.bytes, effects.textures).is_ok());
+        for (bytes, textures) in [
+            (effects.bytes - 1, effects.textures),
+            (effects.bytes, effects.textures - 1),
+        ] {
+            assert_eq!(
+                admit(bytes, textures),
+                Err(
+                    GpuVisualFrameActiveWorkingSetAdmissionError::GrantExceeded {
+                        required_bytes: effects.bytes,
+                        required_textures: effects.textures,
+                        granted_bytes: bytes,
+                        granted_textures: textures,
+                    }
+                )
+            );
+        }
+    }
 }

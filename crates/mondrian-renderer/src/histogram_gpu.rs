@@ -54,6 +54,9 @@ pub(crate) fn budget(
         mondrian_effects::EffectGpuSpatialPass::AutoCorrect { grade } => {
             crate::auto_correct_gpu::budget(grade, extent, len, limits)
         }
+        mondrian_effects::EffectGpuSpatialPass::ShadowHighlight { grade } => {
+            crate::shadow_highlight_gpu::budget(grade, extent, len, limits)
+        }
         _ => None,
     }
 }

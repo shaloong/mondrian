@@ -1340,8 +1340,9 @@ pub(crate) fn estimate_temporal_demand(
             (
                 chain.output_bounds.extent(),
                 chain.scratch_bytes,
-                (chain.scratch_textures as u64)
-                    .saturating_mul(chain.scratch_extents as u64)
+                chain
+                    .scratch_texture_demand()
+                    .unwrap_or(u64::MAX)
                     .saturating_add(chain.stages.len().saturating_sub(1) as u64),
             )
         } else if let Some(plan) = temporal_vector_blur_plan(extent, step.operation())? {
@@ -1495,6 +1496,7 @@ mod tests {
     mod auto_correct;
     mod deflicker;
     mod film_grain;
+    mod shadow_highlight;
     mod simple_wire_removal;
 
     fn echo_over_set_matte(spatial_prefix: bool) -> PreparedEffectProgram {

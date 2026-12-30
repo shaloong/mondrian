@@ -23,6 +23,7 @@
 mod box_filter;
 mod compute;
 pub(crate) use box_filter::BoxBlurPlan;
+pub(crate) use compute::ScratchImageCompute;
 mod eyedropper_fill;
 mod integrated_color;
 pub(crate) use integrated_color::IntegratedColorGpu;
@@ -94,6 +95,7 @@ pub(crate) struct EffectSpatialGpu {
     equalize: crate::equalize_gpu::EqualizeGpu,
     histogram: crate::histogram_gpu::HistogramGpu,
     auto_correct: crate::auto_correct_gpu::AutoCorrectGpu,
+    shadow_highlight: crate::shadow_highlight_gpu::ShadowHighlightGpu,
     three_way_color: three_way_color::ThreeWayColorGpu,
     pub(crate) mosaic: crate::mosaic_gpu::MosaicGpu,
     pub(crate) drop_shadow: crate::drop_shadow_gpu::DropShadowGpu,
@@ -151,6 +153,7 @@ impl EffectSpatialGpu {
             surfaces: Default::default(),
             histogram: Default::default(),
             auto_correct: Default::default(),
+            shadow_highlight: Default::default(),
             equalize: Default::default(),
             three_way_color: Default::default(),
             mosaic: Default::default(),
@@ -1812,6 +1815,9 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::AutoCorrect { grade } => {
                 self.auto_correct.record(device, encoder, &self.histogram, window, *grade)
             }
+            EffectGpuSpatialPass::ShadowHighlight { grade } => {
+                self.shadow_highlight.record(device, encoder, &self.histogram, window, grade)
+            }
             _ => Err(EffectSpatialGpuError::UnsupportedPass("histogram_kernel")),
         }
     }
@@ -1823,6 +1829,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Sharpen { .. }
                 | EffectGpuSpatialPass::Equalize { .. }
                 | EffectGpuSpatialPass::AutoCorrect { .. }
+                | EffectGpuSpatialPass::ShadowHighlight { .. }
                 | EffectGpuSpatialPass::EyedropperFill { .. }
                 | EffectGpuSpatialPass::KeyMatte { feather: None, .. }
         )
@@ -1839,6 +1846,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Sharpen { .. } => Ok(0),
             EffectGpuSpatialPass::EyedropperFill { .. } => Ok(0),
             EffectGpuSpatialPass::KeyMatte { .. } | EffectGpuSpatialPass::AutoCorrect {..}=> Ok(0),
+            EffectGpuSpatialPass::ShadowHighlight { .. } => Ok(0),
             EffectGpuSpatialPass::UnsharpMask { gain, .. } => {
                 Ok(if *gain == 0.0 { 1 } else { 2 })
             }
@@ -2112,15 +2120,14 @@ impl EffectSpatialGpu {
                 self.three_way_color.record(device, encoder, grade, source, destination)?;
                 return Ok(destination.clone());
             }
-            EffectGpuSpatialPass::AutoCorrect { grade } => {
+            EffectGpuSpatialPass::AutoCorrect { .. }
+            | EffectGpuSpatialPass::ShadowHighlight { .. } => {
                 let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                if grade.execution_admission().is_err()
-                    || width != source.width()
+                if width != source.width()
                     || height != source.height()
+                    || matches!(pass,EffectGpuSpatialPass::AutoCorrect {grade} if grade.execution_admission().is_err())
                 {
-                    return Err(EffectSpatialGpuError::UnsupportedPass(
-                        "auto_correct_static",
-                    ));
+                    return Err(EffectSpatialGpuError::UnsupportedPass("histogram_static"));
                 }
                 self.record_histogram_window(
                     device,
@@ -5611,6 +5618,7 @@ mod tests {
     mod qualifier_keyer_device;
     mod radial_blur;
     mod remap_parity;
+    mod shadow_highlight;
     mod sharpen;
     mod simple_wire_removal;
     mod spherize;

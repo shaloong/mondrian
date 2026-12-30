@@ -584,6 +584,15 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             0.75
         };
     }
+    if let EffectGpuSpatialPass::ShadowHighlight { grade } = pass {
+        let [a, b] = grade.local_radii();
+        // Shared horizontal tile, then 64-row vertical strips. The second
+        // radius adds a running sum without another texture pass.
+        return 5.
+            + f64::from(grade.parameters().auto_amounts)
+            + 2. * f64::from(a != b)
+            + f64::from(a.max(b)) / 32.;
+    }
     if let EffectGpuSpatialPass::IntegratedColor { grade } = pass {
         let plan = grade.device_plan();
         return 2.
@@ -897,6 +906,11 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             6. + 0.27 * f64::from(*length)
         };
     }
+    if let EffectGpuSpatialPass::ShadowHighlight { grade } = pass {
+        let [a, b] = grade.local_radii();
+        // Sliding raw sums need one update per output at either radius.
+        return 15. + f64::from(grade.parameters().auto_amounts) + 6. * f64::from(a != b);
+    }
     if let EffectGpuSpatialPass::IntegratedColor { grade } = pass {
         let plan = grade.device_plan();
         return 8.
@@ -1131,6 +1145,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shadow_highlight_prunes_a_single_manual_mask_and_shares_equal_windows() {
+        use mondrian_effects::{ShadowHighlightGrade, ShadowHighlightParameters};
+        let make = |auto, radius, amount| EffectGpuSpatialPass::ShadowHighlight {
+            grade: ShadowHighlightGrade::new(
+                ShadowHighlightParameters {
+                    auto_amounts: auto,
+                    shadow_radius: 10.,
+                    highlight_radius: radius,
+                    highlight_amount: amount,
+                    ..Default::default()
+                },
+                mondrian_core::WorkingColorSpace::LinearRec709,
+            )
+            .unwrap(),
+        };
+        for rate in [cpu_ns_per_px, gpu_ns_per_px] {
+            assert_eq!(rate(&make(false, 100., 0.)), rate(&make(false, 10., 100.)));
+            assert!(rate(&make(false, 10., 100.)) < rate(&make(false, 100., 100.)));
+            assert!(rate(&make(false, 100., 100.)) < rate(&make(true, 100., 100.)));
+        }
+    }
+
+    #[test]
     fn integrated_color_prunes_unused_passes_from_both_cost_estimates() {
         use mondrian_effects::{LumetriColorGrade, LumetriColorParameters};
         let make = |blur| EffectGpuSpatialPass::IntegratedColor {
@@ -1231,6 +1268,7 @@ mod tests {
             scratch_textures: usize::try_from(largest).unwrap_or(usize::MAX).saturating_add(1),
             scratch_bytes: 0,
             scratch_extents: 1,
+            direct_scratch_textures: 0,
             output_bounds: mondrian_effects::EffectRasterBounds::from_extent(
                 mondrian_effects::EffectFrameExtent::new(0, 0),
             ),

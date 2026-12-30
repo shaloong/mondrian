@@ -43,6 +43,7 @@ mod mask_path_stroke_gpu;
 mod mosaic_gpu;
 mod paint_gpu;
 mod particle_system_gpu;
+mod shadow_highlight_gpu;
 pub mod spatial_driver;
 mod spatial_pass_gpu;
 pub mod stabilization;
