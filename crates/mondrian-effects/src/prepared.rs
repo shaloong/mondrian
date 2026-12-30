@@ -2311,12 +2311,14 @@ fn specialize_builtin_definition(
         | crate::EffectType::Glass
         | crate::EffectType::VectorBlur
         | crate::EffectType::CameraLensBlur
+        | crate::EffectType::DepthBlur
         | crate::EffectType::LightingEffects => {
             let parameter = match effect.effect_type {
                 crate::EffectType::SetMatte => "matte_source",
                 crate::EffectType::Glass => "bump_map",
                 crate::EffectType::VectorBlur => "vector_map",
                 crate::EffectType::CameraLensBlur => "blur_map",
+                crate::EffectType::DepthBlur => "depth_map",
                 crate::EffectType::LightingEffects => "bump_layer",
                 _ => unreachable!("only single-map effects enter this branch"),
             };

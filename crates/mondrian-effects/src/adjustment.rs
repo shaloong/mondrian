@@ -642,6 +642,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::DepthBlur { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
@@ -1768,7 +1769,8 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::LightRays { grade } => {
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
-        EffectRenderOp::CameraLensBlur { grade } => {
+        EffectRenderOp::CameraLensBlur { grade }
+        | crate::EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade(grade) } => {
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
         EffectRenderOp::AdvancedLightning { grade } if grade.has_emission() => {
@@ -2037,7 +2039,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::DetailPreservingUpscale { .. } => 1,
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => 1,
         EffectRenderOp::LightRays { .. } => 1,
-        EffectRenderOp::CameraLensBlur { .. } => 1,
+        EffectRenderOp::CameraLensBlur { .. } | EffectRenderOp::DepthBlur { .. } => 1,
         EffectRenderOp::SurfaceMap { .. } | EffectRenderOp::LightingEffects { .. } => 1,
         EffectRenderOp::AdvancedLightning { .. } => 1,
         EffectRenderOp::Paint { .. } => 2,
@@ -3332,6 +3334,7 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::Glass { .. }
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::DepthBlur { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::VideoCollage { .. } => Ok(false),

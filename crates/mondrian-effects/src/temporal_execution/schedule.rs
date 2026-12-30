@@ -80,7 +80,10 @@ pub(super) fn temporal_scalar_required_bytes(
                                     crate::GlassHeightPlan::scratch_bytes(demand.frame_extent()),
                                 ))?;
                             }
-                            crate::EffectRenderOp::CameraLensBlur { grade } => {
+                            crate::EffectRenderOp::CameraLensBlur { grade }
+                            | crate::EffectRenderOp::DepthBlur {
+                                grade: crate::DepthBlurGrade(grade),
+                            } => {
                                 working
                                     .ensure_transient(frame_bytes.saturating_add(
                                         grade.scratch_bytes(demand.frame_extent()),

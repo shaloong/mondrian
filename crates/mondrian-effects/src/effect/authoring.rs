@@ -60,6 +60,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::ZoomBlur => &blurs::ZOOM_BLUR,
         EffectType::VectorBlur => &blurs::VECTOR_BLUR,
         EffectType::CameraLensBlur => &blurs::CAMERA_LENS_BLUR,
+        EffectType::DepthBlur => &blurs::DEPTH_BLUR,
         EffectType::CompoundBlur => &blurs::COMPOUND_BLUR,
 
         EffectType::Invert => &channels::INVERT,

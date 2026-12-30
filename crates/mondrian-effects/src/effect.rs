@@ -1813,6 +1813,10 @@ pub enum EffectRenderOp {
     CameraLensBlur {
         grade: Arc<crate::CameraLensBlurGrade>,
     },
+    /// Elliptical blur outside a sharp band of an explicit depth map.
+    DepthBlur {
+        grade: crate::DepthBlurGrade,
+    },
     /// Branching light over the current raster's Alpha obstacle field.
     AdvancedLightning {
         grade: Arc<crate::advanced_lightning::AdvancedLightningGrade>,
@@ -2509,6 +2513,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::CameraLensBlur { grade } => {
                 formatter.debug_struct("CameraLensBlur").field("grade", grade).finish()
+            }
+            Self::DepthBlur { grade } => {
+                formatter.debug_struct("DepthBlur").field("grade", grade).finish()
             }
             Self::AdvancedLightning { grade } => {
                 formatter.debug_struct("AdvancedLightning").field("grade", grade).finish()
@@ -3299,7 +3306,7 @@ impl EffectRenderOp {
             EffectRenderOp::Glass { .. } => 24,
             EffectRenderOp::VectorBlur { .. } => 32,
             EffectRenderOp::LightRays { grade } => grade.estimated_cost(),
-            EffectRenderOp::CameraLensBlur { .. } => 192,
+            EffectRenderOp::CameraLensBlur { .. } | EffectRenderOp::DepthBlur { .. } => 192,
             EffectRenderOp::AdvancedLightning { grade } => grade.estimated_cost(),
             EffectRenderOp::SurfaceMap { .. } => 76,
             EffectRenderOp::LightingEffects { .. } => 35,
@@ -6470,6 +6477,9 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::CameraLensBlur, "rotation") => ParameterUnit::Degrees,
         (EffectType::CameraLensBlur, "roundness" | "saturation" | "gain") => ParameterUnit::Percent,
         (EffectType::CameraLensBlur, "focal_distance" | "threshold") => ParameterUnit::Normalized,
+        (EffectType::DepthBlur, "radius_x" | "radius_y") => ParameterUnit::Pixels,
+        (EffectType::DepthBlur, "focal_point" | "depth_of_field") => ParameterUnit::Normalized,
+        (EffectType::DepthBlur, "z_scale") => ParameterUnit::Percent,
         (EffectType::SurfaceMap, "radius" | "offset") => ParameterUnit::Pixels,
         (
             EffectType::SurfaceMap,
@@ -7424,6 +7434,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::DisplacementMap
         | EffectType::VectorBlur
         | EffectType::CameraLensBlur
+        | EffectType::DepthBlur
         | EffectType::SurfaceMap
         | EffectType::LightingEffects
         | EffectType::Glass

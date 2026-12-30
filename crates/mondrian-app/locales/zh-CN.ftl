@@ -5091,6 +5091,25 @@ parameter-mondrian-effect-light-rays-composite-add = 相加
 parameter-mondrian-effect-light-rays-composite-screen = 滤色
 parameter-mondrian-effect-light-rays-composite-normal = 正常
 
+effect-depth-blur = 深度模糊
+parameter-group-depth-blur = 深度模糊
+parameter-mondrian-effect-builtin-depth-blur-depth-map-label = 深度图
+parameter-mondrian-effect-builtin-depth-blur-map-channel-label = 深度通道
+parameter-mondrian-effect-builtin-depth-blur-map-filter-label = 深度图采样
+parameter-mondrian-effect-builtin-depth-blur-lock-xy-label = 锁定横纵半径
+parameter-mondrian-effect-builtin-depth-blur-radius-x-label = 水平模糊半径
+parameter-mondrian-effect-builtin-depth-blur-radius-y-label = 垂直模糊半径
+parameter-mondrian-effect-builtin-depth-blur-focal-point-label = 焦平面
+parameter-mondrian-effect-builtin-depth-blur-depth-of-field-label = 对焦范围宽度
+parameter-mondrian-effect-builtin-depth-blur-z-scale-label = 深度缩放
+parameter-mondrian-effect-depth-blur-map-channel-luminance = 亮度
+parameter-mondrian-effect-depth-blur-map-channel-red = 红色
+parameter-mondrian-effect-depth-blur-map-channel-green = 绿色
+parameter-mondrian-effect-depth-blur-map-channel-blue = 蓝色
+parameter-mondrian-effect-depth-blur-map-channel-alpha = Alpha
+parameter-mondrian-effect-depth-blur-map-filter-linear = 双线性
+parameter-mondrian-effect-depth-blur-map-filter-nearest = 最近邻
+
 effect-camera-lens-blur = 景深模糊
 parameter-group-camera-lens-blur-iris = 光圈属性
 parameter-group-camera-lens-blur-map = 模糊图

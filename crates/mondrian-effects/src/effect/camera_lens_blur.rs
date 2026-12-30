@@ -1,5 +1,7 @@
 //! Authoring and graph lowering for Camera Lens Blur.
 
+pub(super) mod depth;
+
 use super::{
     builtin_parameter_id, define_builtin_enum_property, define_builtin_property,
     EffectColorDomainContract, EffectGraphBuildError, EffectGraphBuilder,
@@ -153,7 +155,10 @@ fn menu<T>(
                 ParameterEnumOption::new(
                     option,
                     label,
-                    format!("mondrian.effect.camera_lens_blur.{key}.{option}"),
+                    format!(
+                        "mondrian.effect.{}.{key}.{option}",
+                        kind.property_namespace()
+                    ),
                 )
             })
             .collect(),
@@ -231,7 +236,35 @@ fn read_menu<T: Copy>(
     choices
         .iter()
         .find_map(|&(key, _, value)| (chosen.as_deref() == Some(key)).then_some(value))
-        .ok_or_else(|| invalid(effect, format!("invalid Camera Lens Blur parameter {id}")))
+        .ok_or_else(|| invalid(effect, format!("invalid lens map parameter {id}")))
+}
+
+fn append_map(
+    graph: &mut crate::EffectGraphBuilderState,
+    effect: &EffectNode,
+    map: &ParameterId,
+    op: EffectRenderOp,
+    sampling: crate::AuxiliarySampling,
+) -> Result<(), EffectGraphBuildError> {
+    let producer = graph.append_visual_source_input(
+        effect,
+        map,
+        EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        ),
+        EffectColorDomainContract::SCENE_LINEAR,
+    )?;
+    let output = graph.add_auxiliary_effect(
+        graph.current_output(),
+        producer,
+        op,
+        AuxiliaryRole::Map,
+        sampling,
+    );
+    graph.set_current_output(output);
+    Ok(())
 }
 
 pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
@@ -282,26 +315,7 @@ pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
             Some(VisualSourceReference::Unbound) => {
                 graph.append_unary(op);
             }
-            Some(_) => {
-                let producer = graph.append_visual_source_input(
-                    effect,
-                    &map,
-                    EffectValueFormat::new(
-                        EffectWorkingPrecision::Float32,
-                        EffectColorDomain::SceneLinearRgb,
-                        ColorFrameAlpha::StraightCoverage,
-                    ),
-                    EffectColorDomainContract::SCENE_LINEAR,
-                )?;
-                let output = graph.add_auxiliary_effect(
-                    graph.current_output(),
-                    producer,
-                    op,
-                    AuxiliaryRole::Map,
-                    sampling,
-                );
-                graph.set_current_output(output);
-            }
+            Some(_) => append_map(graph, effect, &map, op, sampling)?,
             None => return Err(invalid(effect, "invalid Camera Lens Blur source")),
         }
         Ok(())

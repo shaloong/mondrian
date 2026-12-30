@@ -235,6 +235,7 @@ operation_tags! {
     ThreeWayColor => (203, 203),
     LumetriColor => (204, 204),
     SurfaceMap => (207, 205),
+    DepthBlur => (208, 206),
 }
 
 impl SignatureTag {
@@ -1371,6 +1372,7 @@ impl EffectRenderOp {
             EffectRenderOp::CameraLensBlur { grade } => {
                 grade.hash_state(state);
             }
+            EffectRenderOp::DepthBlur { grade } => grade.0.hash_state(state),
             EffectRenderOp::AdvancedLightning { grade } => {
                 grade.hash_state(state);
             }

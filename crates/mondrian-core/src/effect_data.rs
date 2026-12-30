@@ -368,6 +368,8 @@ pub enum EffectType {
     LumetriColor,
     /// Project a texture onto a lit sphere or open cylinder.
     SurfaceMap,
+    /// Blur by the distance from a focal band on an explicit depth map.
+    DepthBlur,
 }
 
 mod catalog;

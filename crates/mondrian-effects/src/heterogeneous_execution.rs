@@ -3227,6 +3227,7 @@ fn hash_effect_operation_shape(
                 | EffectRenderOp::Glass { .. }
                 | EffectRenderOp::VectorBlur { .. }
                 | EffectRenderOp::CameraLensBlur { .. }
+                | EffectRenderOp::DepthBlur { .. }
                 | EffectRenderOp::SurfaceMap { .. }
                 | EffectRenderOp::LightingEffects { .. }),
             role: crate::AuxiliaryRole::Map,
@@ -4648,7 +4649,9 @@ fn execute_cpu_dag_prefix(
                 )?
             }
             EffectGraphNodeKind::AuxiliaryEffect {
-                op: EffectRenderOp::CameraLensBlur { grade },
+                op:
+                    EffectRenderOp::CameraLensBlur { grade }
+                    | EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade(grade) },
                 role: crate::AuxiliaryRole::Map,
                 sampling,
                 ..
@@ -6376,6 +6379,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::VectorBlur { .. }
             | crate::EffectRenderOp::LightRays { .. }
             | crate::EffectRenderOp::CameraLensBlur { .. }
+            | crate::EffectRenderOp::DepthBlur { .. }
             | crate::EffectRenderOp::AdvancedLightning { .. }
             | crate::EffectRenderOp::Paint { .. }
             | crate::EffectRenderOp::Liquify { .. }

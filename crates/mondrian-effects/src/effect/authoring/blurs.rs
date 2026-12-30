@@ -1541,6 +1541,11 @@ pub(super) static CAMERA_LENS_BLUR: Builtin = Builtin {
     factory: Factory::Frame(camera_lens_blur::graph_builder),
 };
 
+pub(super) static DEPTH_BLUR: Builtin = Builtin {
+    define: camera_lens_blur::depth::define_properties,
+    factory: Factory::Frame(camera_lens_blur::depth::graph_builder),
+};
+
 pub(super) static COMPOUND_BLUR: Builtin = Builtin {
     define: |properties, effect_type| {
         const GROUP: &str = "复合模糊";

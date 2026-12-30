@@ -74,11 +74,12 @@ mod rgba_mips;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 192;
+const EXPECTED_BUILTIN_COUNT: usize = 193;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
-    camera_lens_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade, CameraLensBlurParameters,
-    LensMapChannel, LensMapPlacement,
+    camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,
+    CameraLensBlurParameters, DepthBlurError, DepthBlurGrade, DepthBlurParameters, LensMapChannel,
+    LensMapPlacement,
 };
 mod light_rays_field;
 mod light_rays_trace;

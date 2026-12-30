@@ -4664,6 +4664,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::VectorBlur { .. } => "vector_blur",
         EffectRenderOp::LightRays { .. } => "light_rays",
         EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
+        EffectRenderOp::DepthBlur { .. } => "depth_blur",
         EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
         EffectRenderOp::Paint { .. } => "paint",
         EffectRenderOp::Liquify { .. } => "liquify",

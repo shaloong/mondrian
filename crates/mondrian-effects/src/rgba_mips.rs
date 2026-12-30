@@ -115,16 +115,25 @@ impl RgbaMipPyramid {
         let end = self.levels[index + 1].sample(uv, edge);
         std::array::from_fn(|c| start[c] * (1.0 - blend) + end[c] * blend)
     }
+
+    /// Keep a disabled blur axis on its exact pixel row or column.
+    pub(crate) fn sample_base_pixels(&self, center: [f32; 2], edge: MipEdge) -> [f32; 4] {
+        self.levels[0].sample_center(center, edge)
+    }
 }
 
 impl Level {
     fn sample(&self, uv: [f32; 2], edge: MipEdge) -> [f32; 4] {
+        self.sample_center(std::array::from_fn(|i| uv[i] * self.size[i] as f32), edge)
+    }
+
+    fn sample_center(&self, center: [f32; 2], edge: MipEdge) -> [f32; 4] {
         if self.pixels.is_empty() {
             return [0.0; 4];
         }
         let repeat = !matches!(edge, MipEdge::Transparent);
         let [x, y] = std::array::from_fn(|axis| {
-            let position = uv[axis] * self.size[axis] as f32 - PIXEL_CENTRE;
+            let position = center[axis] - PIXEL_CENTRE;
             if repeat {
                 position.clamp(0.0, (self.size[axis] - 1) as f32)
             } else {

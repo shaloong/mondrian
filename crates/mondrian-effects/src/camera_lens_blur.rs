@@ -1,7 +1,10 @@
 //! Float32 Camera Lens Blur grade and raster materialization.
 
 mod aperture;
+mod depth;
 mod sampling;
+
+pub use depth::{depth_blur_frame_f32, DepthBlurError, DepthBlurGrade, DepthBlurParameters};
 
 use self::aperture::{blur_radius, Aperture, ApertureError, ApertureTap, FOCUS_EPSILON};
 use self::sampling::{ApertureSampling, HighlightControls};
@@ -77,6 +80,7 @@ impl Default for CameraLensBlurParameters {
 pub struct CameraLensBlurGrade {
     parameters: CameraLensBlurParameters,
     aperture: Aperture,
+    depth: Option<depth::DepthResponse>,
 }
 
 /// Exact delivery geometry used by both raster executors to sample focus.
@@ -116,7 +120,7 @@ impl CameraLensBlurGrade {
         }
         let aperture = Aperture::new(p.blades, p.roundness, p.aspect, p.rotation, p.fringe)
             .map_err(CameraLensBlurError::Aperture)?;
-        Ok(Self { parameters, aperture })
+        Ok(Self { parameters, aperture, depth: None })
     }
 
     /// Whether the lens operation can leave every source sample unchanged.
@@ -149,17 +153,29 @@ impl CameraLensBlurGrade {
         .into_iter()
         .chain(p.luminance)
         .for_each(|value| value.to_bits().hash(state));
+        // The original lens profile must keep its exact persisted signature.
+        if let Some(d) = self.depth {
+            d.axes.map(f32::to_bits).hash(state);
+            d.slope.to_bits().hash(state);
+            d.half_width.to_bits().hash(state);
+            d.filter.identity_code().hash(state);
+        }
     }
 
     /// Estimate peak scratch bytes for the mip pyramid and aperture tap storage.
     pub fn scratch_bytes(self, extent: EffectFrameExtent) -> usize {
-        peak_bytes(extent, level_count(extent))
+        peak_bytes(extent, self.mip_levels(extent))
             .saturating_add(120 * std::mem::size_of::<ApertureTap>())
     }
 
     /// Number of resolution levels used for lens sampling.
     pub fn mip_levels(self, extent: EffectFrameExtent) -> u32 {
-        level_count(extent)
+        // Coarser 2D levels would mix pixels across a disabled blur axis.
+        if self.depth.is_some_and(|d| d.axes.contains(&0.)) {
+            1
+        } else {
+            level_count(extent)
+        }
     }
 
     /// Number of RGBA texels across all sampled pyramid levels.
@@ -184,11 +200,16 @@ impl CameraLensBlurGrade {
         let nearest = map.is_some_and(|map| map.policy.filter == AuxiliaryFilter::Nearest);
         let float_cells = [
             [p.gain, p.threshold, p.saturation, u8::from(p.linear) as f32],
-            [p.luminance[0], p.luminance[1], p.luminance[2], 0.0],
+            [
+                p.luminance[0],
+                p.luminance[1],
+                p.luminance[2],
+                self.depth.map_or(0., |d| d.slope),
+            ],
             [
                 p.radius,
                 p.focus,
-                u8::from(p.invert) as f32,
+                self.depth.map_or(u8::from(p.invert) as f32, |d| d.half_width),
                 u8::from(map.is_some()) as f32,
             ],
             [
@@ -235,7 +256,7 @@ impl CameraLensBlurGrade {
         };
         AuxiliarySampling::new(
             AuxiliaryCoordinateMapping::FrameTransform,
-            AuxiliaryFilter::Linear,
+            self.depth.map_or(AuxiliaryFilter::Linear, |d| d.filter),
             boundary,
         )
     }
@@ -268,7 +289,10 @@ impl CameraLensBlurGrade {
     fn prepare(self, sampling: ImageSampling) -> (ApertureSampling, Vec<ApertureTap>) {
         let p = self.parameters;
         let physical = physical_step(sampling);
-        let sampling = ApertureSampling::new(p.aspect, p.rotation, physical.map(f32::recip));
+        let sampling = match self.depth {
+            Some(d) => d.sampling(physical),
+            None => ApertureSampling::new(p.aspect, p.rotation, physical.map(f32::recip)),
+        };
         (sampling, self.aperture.sample(sampling.quality(p.radius)))
     }
 }
@@ -434,7 +458,7 @@ pub(crate) fn lens_blur_pixels<E: From<EffectFloatFrameError>>(
         auxiliary.is_none().then(|| aperture.footprints(p.radius, taps.len(), scales));
     let mips = RgbaMipPyramid::prepare(
         extent,
-        level_count(extent),
+        grade.mip_levels(extent),
         |[x, y]| highlights.prepare(primary.pixels()[y * w + x]),
         checkpoint,
     )?;
@@ -457,7 +481,10 @@ pub(crate) fn lens_blur_pixels<E: From<EffectFloatFrameError>>(
             let uv = [(t[0] * x + t[1] * y) + t[2], (t[3] * x + t[4] * y) + t[5]];
             grade.channel(sample_auxiliary_f32(map, uv, sampling))
         });
-        let radius = blur_radius(p.radius, map, p.focus, p.invert);
+        let radius = match grade.depth {
+            Some(d) => map.map_or(0., |depth| d.radius(depth, p.focus, p.radius)),
+            None => blur_radius(p.radius, map, p.focus, p.invert),
+        };
         if radius == 0.0 {
             output.push(pixel);
             continue;
@@ -465,7 +492,11 @@ pub(crate) fn lens_blur_pixels<E: From<EffectFloatFrameError>>(
         let footprints =
             constant_footprints.unwrap_or_else(|| aperture.footprints(radius, taps.len(), scales));
         let convolved = aperture.gather(center, radius, &taps, footprints, |[x, y], lod| {
-            mips.sample([x / w as f32, y / h as f32], lod, edge)
+            if grade.depth.is_some() && aperture.minor_length == 0. {
+                mips.sample_base_pixels([x, y], edge)
+            } else {
+                mips.sample([x / w as f32, y / h as f32], lod, edge)
+            }
         });
         output.push(highlights.finish(convolved));
     }
@@ -475,6 +506,7 @@ pub(crate) fn lens_blur_pixels<E: From<EffectFloatFrameError>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod depth_blur;
     use crate::{
         AuxiliaryPolicy, AuxiliaryResolution, EffectColorDomain, EffectValueFormat,
         EffectWorkingPrecision,

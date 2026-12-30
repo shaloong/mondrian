@@ -5163,6 +5163,25 @@ parameter-mondrian-effect-light-rays-composite-add = Add
 parameter-mondrian-effect-light-rays-composite-screen = Screen
 parameter-mondrian-effect-light-rays-composite-normal = Normal
 
+effect-depth-blur = Depth Blur
+parameter-group-depth-blur = Depth Blur
+parameter-mondrian-effect-builtin-depth-blur-depth-map-label = Depth Map
+parameter-mondrian-effect-builtin-depth-blur-map-channel-label = Depth Channel
+parameter-mondrian-effect-builtin-depth-blur-map-filter-label = Depth Map Sampling
+parameter-mondrian-effect-builtin-depth-blur-lock-xy-label = Link Radii
+parameter-mondrian-effect-builtin-depth-blur-radius-x-label = Horizontal Blur Radius
+parameter-mondrian-effect-builtin-depth-blur-radius-y-label = Vertical Blur Radius
+parameter-mondrian-effect-builtin-depth-blur-focal-point-label = Focal Plane
+parameter-mondrian-effect-builtin-depth-blur-depth-of-field-label = In-Focus Width
+parameter-mondrian-effect-builtin-depth-blur-z-scale-label = Depth Scale
+parameter-mondrian-effect-depth-blur-map-channel-luminance = Luminance
+parameter-mondrian-effect-depth-blur-map-channel-red = Red
+parameter-mondrian-effect-depth-blur-map-channel-green = Green
+parameter-mondrian-effect-depth-blur-map-channel-blue = Blue
+parameter-mondrian-effect-depth-blur-map-channel-alpha = Alpha
+parameter-mondrian-effect-depth-blur-map-filter-linear = Bilinear
+parameter-mondrian-effect-depth-blur-map-filter-nearest = Nearest Neighbor
+
 effect-camera-lens-blur = Camera Lens Blur
 parameter-group-camera-lens-blur-iris = Iris Properties
 parameter-group-camera-lens-blur-map = Blur Map

@@ -1319,14 +1319,16 @@ pub(crate) fn lower_auxiliary_spatial_pass(
                 external_slot,
             })
         }
-        (EffectRenderOp::CameraLensBlur { grade }, crate::AuxiliaryRole::Map) => {
-            Some(EffectGpuSpatialPass::CameraLensBlur {
-                grade: Arc::clone(grade),
-                sampling: None,
-                auxiliary: Some(sampling),
-                external_slot,
-            })
-        }
+        (
+            EffectRenderOp::CameraLensBlur { grade }
+            | crate::EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade(grade) },
+            crate::AuxiliaryRole::Map,
+        ) => Some(EffectGpuSpatialPass::CameraLensBlur {
+            grade: Arc::clone(grade),
+            sampling: None,
+            auxiliary: Some(sampling),
+            external_slot,
+        }),
         (EffectRenderOp::SurfaceMap { grade }, crate::AuxiliaryRole::Map) => {
             Some(EffectGpuSpatialPass::SurfaceMap {
                 grade: Arc::clone(grade),
@@ -2242,6 +2244,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             output_matte: false,
         }),
         EffectRenderOp::DisplacementMap { .. } => None,
+        EffectRenderOp::DepthBlur { .. } => None,
         // A difference matte always reads a second raster, so a unary node has
         // no slot to lower; the auxiliary path supplies one.
         EffectRenderOp::DifferenceMatte { .. } => None,

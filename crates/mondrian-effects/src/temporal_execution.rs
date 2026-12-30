@@ -3364,7 +3364,11 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                     control,
                                 )?;
                                 true
-                            } else if let crate::EffectRenderOp::CameraLensBlur { grade } = &op {
+                            } else if let crate::EffectRenderOp::CameraLensBlur { grade }
+                            | crate::EffectRenderOp::DepthBlur {
+                                grade: crate::DepthBlurGrade(grade),
+                            } = &op
+                            {
                                 output = self.camera_lens_blur(
                                     output,
                                     Some((raster, sampling)),
@@ -5281,6 +5285,7 @@ pub(crate) fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::VectorBlur { .. } => "vector_blur",
         crate::EffectRenderOp::LightRays { .. } => "light_rays",
         crate::EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
+        crate::EffectRenderOp::DepthBlur { .. } => "depth_blur",
         crate::EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
         crate::EffectRenderOp::Paint { .. } => "paint",
         crate::EffectRenderOp::Liquify { .. } => "liquify",

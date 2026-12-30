@@ -250,6 +250,7 @@ builtin_catalog! {
     GamutMapping => ("gamut_mapping", "色域映射", ["颜色", "调色"]),
     LumetriColor => ("lumetri_color", "综合调色", ["颜色", "调色"]),
     SurfaceMap => ("surface_map", "曲面贴图", ["变形"]),
+    DepthBlur => ("depth_blur", "深度模糊", ["模糊与锐化"]),
 }
 
 impl EffectType {

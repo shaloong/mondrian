@@ -974,6 +974,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "模糊图" => Some("parameter-group-camera-lens-blur-map"),
         "散景高光" => Some("parameter-group-camera-lens-blur-highlights"),
         "景深模糊" => Some("parameter-group-camera-lens-blur-boundary"),
+        "深度模糊" => Some("parameter-group-depth-blur"),
         "高级闪电" => Some("parameter-group-advanced-lightning"),
         "光照环境" => Some("parameter-group-lighting-effects-surface"),
         "液化笔刷" => Some("parameter-group-liquify-brush"),
@@ -1321,7 +1322,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6005;
+    const EXPECTED_MESSAGE_COUNT: usize = 6023;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2502,7 +2503,8 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 192);
+        assert_eq!(universe.len(), 193);
+        assert!(universe.contains("builtin.depth_blur"));
         assert!(universe.contains("builtin.surface_map"));
         assert!(universe.contains("builtin.lumetri_color"));
         assert!(universe.contains("builtin.color_compressor"));
@@ -2536,6 +2538,103 @@ mod tests {
             ),
             "Auto Correct"
         );
+    }
+
+    #[test]
+    fn depth_blur_labels_cover_the_explicit_image_and_both_sampling_modes() {
+        let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
+        let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+        assert_eq!(
+            builtin_parameter_group_message_id("深度模糊"),
+            Some("parameter-group-depth-blur")
+        );
+        for (key, zh_label, en_label) in [
+            ("effect-depth-blur", "深度模糊", "Depth Blur"),
+            ("parameter-group-depth-blur", "深度模糊", "Depth Blur"),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-depth-map-label",
+                "深度图",
+                "Depth Map",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-map-channel-label",
+                "深度通道",
+                "Depth Channel",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-map-filter-label",
+                "深度图采样",
+                "Depth Map Sampling",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-lock-xy-label",
+                "锁定横纵半径",
+                "Link Radii",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-radius-x-label",
+                "水平模糊半径",
+                "Horizontal Blur Radius",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-radius-y-label",
+                "垂直模糊半径",
+                "Vertical Blur Radius",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-focal-point-label",
+                "焦平面",
+                "Focal Plane",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-depth-of-field-label",
+                "对焦范围宽度",
+                "In-Focus Width",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-z-scale-label",
+                "深度缩放",
+                "Depth Scale",
+            ),
+            (
+                "parameter-mondrian-effect-depth-blur-map-channel-luminance",
+                "亮度",
+                "Luminance",
+            ),
+            (
+                "parameter-mondrian-effect-depth-blur-map-channel-red",
+                "红色",
+                "Red",
+            ),
+            (
+                "parameter-mondrian-effect-depth-blur-map-channel-green",
+                "绿色",
+                "Green",
+            ),
+            (
+                "parameter-mondrian-effect-depth-blur-map-channel-blue",
+                "蓝色",
+                "Blue",
+            ),
+            (
+                "parameter-mondrian-effect-depth-blur-map-channel-alpha",
+                "Alpha",
+                "Alpha",
+            ),
+            (
+                "parameter-mondrian-effect-depth-blur-map-filter-linear",
+                "双线性",
+                "Bilinear",
+            ),
+            (
+                "parameter-mondrian-effect-depth-blur-map-filter-nearest",
+                "最近邻",
+                "Nearest Neighbor",
+            ),
+        ] {
+            assert_eq!(zh.text(key), zh_label);
+            assert_eq!(en.text(key), en_label);
+        }
     }
 
     #[test]

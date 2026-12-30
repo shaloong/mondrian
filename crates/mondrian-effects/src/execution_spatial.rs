@@ -37,7 +37,10 @@ impl EffectRenderOp {
     pub(super) fn map_kernel(&self) -> Option<MapKernel<'_>> {
         match self {
             Self::VectorBlur { grade } => Some(MapKernel::Vector(grade)),
-            Self::CameraLensBlur { grade } => Some(MapKernel::Lens(grade)),
+            Self::CameraLensBlur { grade }
+            | crate::EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade(grade) } => {
+                Some(MapKernel::Lens(grade))
+            }
             Self::SurfaceMap { grade } => Some(MapKernel::Surface(grade)),
             Self::LightingEffects { grade } => Some(MapKernel::Lighting(grade)),
             Self::Glass { grade, lighting, projection } => {

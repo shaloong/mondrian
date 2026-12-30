@@ -4151,6 +4151,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::DepthBlur { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
@@ -5201,6 +5202,10 @@ fn auxiliary_slot_declarations(
     };
     for node in &graph.nodes {
         match &node.kind {
+            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::DepthBlur { .. }, .. }
+            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::DepthBlur { .. }, .. } => {
+                return Err(EffectGraphError::InvalidAuxiliaryFormat { node: node.id });
+            }
             EffectGraphNodeKind::AuxiliaryEffect {
                 input,
                 auxiliary,
@@ -5221,6 +5226,17 @@ fn auxiliary_slot_declarations(
                 let auxiliary = graph
                     .node(*auxiliary)
                     .ok_or(EffectGraphError::NonExternalAuxiliaryInput { node: node.id })?;
+                if let EffectRenderOp::DepthBlur { grade } = op
+                    && (*role != AuxiliaryRole::Map
+                        || *sampling != grade.auxiliary_sampling()
+                        || !matches!(auxiliary.kind, EffectGraphNodeKind::ExternalInput {
+                            format, ..
+                        } if format.precision() == crate::EffectWorkingPrecision::Float32
+                            && format.domain() == EffectColorDomain::SceneLinearRgb
+                            && format.alpha().is_straight_compatible()))
+                {
+                    return Err(EffectGraphError::InvalidAuxiliaryFormat { node: node.id });
+                }
                 if matches!(op, EffectRenderOp::CleanPlate { .. })
                     && (*role != AuxiliaryRole::Layer
                         || *sampling != crate::clean_plate::PLATE_SAMPLING
