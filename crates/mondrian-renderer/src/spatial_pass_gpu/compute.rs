@@ -3,7 +3,7 @@
 use crate::gpu_command::GpuCommandEncoder;
 use wgpu::util::DeviceExt as _;
 
-pub(super) struct ImageStages<T, const N: usize, const STORAGE: usize = 0> {
+pub(crate) struct ImageStages<T, const N: usize, const STORAGE: usize = 0> {
     label: &'static str,
     controls: std::marker::PhantomData<T>,
     layout: wgpu::BindGroupLayout,
@@ -11,7 +11,7 @@ pub(super) struct ImageStages<T, const N: usize, const STORAGE: usize = 0> {
 }
 
 impl<T: bytemuck::Pod, const N: usize, const STORAGE: usize> ImageStages<T, N, STORAGE> {
-    pub(super) fn new(
+    pub(crate) fn new(
         device: &wgpu::Device,
         label: &'static str,
         shader: &'static str,
@@ -95,7 +95,7 @@ impl<T: bytemuck::Pod, const N: usize, const STORAGE: usize> ImageStages<T, N, S
         }
     }
 
-    pub(super) fn bind(
+    pub(crate) fn bind(
         &self,
         device: &wgpu::Device,
         input: &wgpu::TextureView,
@@ -133,7 +133,7 @@ impl<T: bytemuck::Pod, const N: usize, const STORAGE: usize> ImageStages<T, N, S
         })
     }
 
-    pub(super) fn dispatch(
+    pub(crate) fn dispatch(
         &self,
         encoder: &mut dyn GpuCommandEncoder,
         group: &wgpu::BindGroup,

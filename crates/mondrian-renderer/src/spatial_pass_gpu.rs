@@ -26,7 +26,7 @@ mod compute;
 mod paint_bucket;
 pub(crate) use ball_action::BallActionPlan;
 pub(crate) use box_filter::BoxBlurPlan;
-pub(crate) use compute::ScratchImageCompute;
+pub(crate) use compute::{ImageStages, ScratchImageCompute};
 pub(crate) use paint_bucket::PaintBucketPlan;
 mod eyedropper_fill;
 mod integrated_color;
@@ -70,6 +70,8 @@ pub(crate) enum EffectSpatialGpuError {
     Glass(#[from] mondrian_effects::GlassError),
     #[error(transparent)]
     VideoCollage(#[from] mondrian_effects::VideoCollageError),
+    #[error(transparent)]
+    Caustics(#[from] mondrian_effects::CausticsError),
     #[error(transparent)]
     FilmDamage(#[from] mondrian_effects::film_damage::FilmDamageError),
     #[error(transparent)]
@@ -1843,6 +1845,7 @@ impl EffectSpatialGpu {
                 | EffectGpuSpatialPass::AutoCorrect { .. }
                 | EffectGpuSpatialPass::ShadowHighlight { .. }
                 | EffectGpuSpatialPass::BallAction { .. }
+                | EffectGpuSpatialPass::Caustics { .. }
                 | EffectGpuSpatialPass::PaintBucket { .. }
                 | EffectGpuSpatialPass::EyedropperFill { .. }
                 | EffectGpuSpatialPass::KeyMatte { feather: None, .. }
@@ -2033,6 +2036,7 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
+            EffectGpuSpatialPass::Caustics { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
@@ -2502,9 +2506,9 @@ impl EffectSpatialGpu {
                     "mask_path_stroke_direct_output",
                 ));
             }
-            EffectGpuSpatialPass::VideoCollage { .. } => {
+            EffectGpuSpatialPass::Caustics { .. } | EffectGpuSpatialPass::VideoCollage { .. } => {
                 return Err(EffectSpatialGpuError::UnsupportedPass(
-                    "video_collage_direct_output",
+                    "multi_source_direct_output",
                 ));
             }
             EffectGpuSpatialPass::SetMatte { sampling: None, .. } => {

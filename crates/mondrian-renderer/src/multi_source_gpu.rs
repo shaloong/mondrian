@@ -86,6 +86,7 @@ pub(crate) fn plan(
     extent: EffectFrameExtent,
 ) -> Result<ResourcePlan, EffectSpatialGpuError> {
     match pass {
+        EffectGpuSpatialPass::Caustics { .. } => crate::caustics_gpu::plan(pass, extent),
         EffectGpuSpatialPass::VideoCollage { .. } => crate::video_collage_gpu::plan(pass, extent),
         _ => Err(EffectSpatialGpuError::UnsupportedPass(pass.name())),
     }
@@ -93,6 +94,7 @@ pub(crate) fn plan(
 
 #[derive(Default)]
 pub(crate) struct MultiSourceGpu {
+    caustics: OnceLock<crate::caustics_gpu::CausticsGpu>,
     collage: OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
 }
 
@@ -122,6 +124,10 @@ impl MultiSourceGpu {
             return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
         }
         match pass {
+            EffectGpuSpatialPass::Caustics { .. } => self
+                .caustics
+                .get_or_init(|| crate::caustics_gpu::CausticsGpu::new(job.device))
+                .record(job),
             EffectGpuSpatialPass::VideoCollage { .. } => self
                 .collage
                 .get_or_init(|| crate::video_collage_gpu::VideoCollageGpu::new(job.device))

@@ -453,6 +453,7 @@ fn estimate_ns(
                         | EffectGpuSpatialPass::CameraLensBlur { .. }
                         | EffectGpuSpatialPass::SurfaceMap { .. }
                         | EffectGpuSpatialPass::LightingEffects { .. }
+                        | EffectGpuSpatialPass::Caustics { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                 ) {
                     *draw_pixels as f64
@@ -858,6 +859,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             EffectGpuSpatialPass::LightRays { grade, .. } if grade.needs_mips() => 85.0,
             _ => 1.5,
         },
+        "caustics" => 3.5,
         "video_collage" => 2.0,
         "blanking_fill" => match pass {
             EffectGpuSpatialPass::BlankingFill { grade } if grade.warps_top_layer() => 1.4,
@@ -1094,6 +1096,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             EffectGpuSpatialPass::LightRays { grade, .. } if grade.needs_mips() => 420.0,
             _ => 4.0,
         },
+        "caustics" => 28.0,
         "video_collage" => 12.0,
         "blanking_fill" => match pass {
             EffectGpuSpatialPass::BlankingFill { grade } if grade.warps_top_layer() => 3.0,
