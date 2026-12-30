@@ -86,6 +86,7 @@ pub(crate) struct EffectSpatialGpu {
     scatter: crate::storage_remap::StorageRemap,
     brush_strokes: crate::storage_remap::StorageRemap,
     bulge: crate::storage_remap::StorageRemap,
+    spherize: crate::storage_remap::StorageRemap,
     plasma: crate::storage_remap::StorageRemap,
     wave_warp: crate::storage_remap::StorageRemap,
     directional_blur: crate::storage_remap::StorageRemap,
@@ -124,6 +125,7 @@ impl EffectSpatialGpu {
             scatter: crate::storage_remap::StorageRemap::scatter(),
             brush_strokes: crate::storage_remap::StorageRemap::brush_strokes(),
             bulge: crate::storage_remap::StorageRemap::bulge(),
+            spherize: crate::storage_remap::StorageRemap::spherize(),
             plasma: crate::storage_remap::StorageRemap::plasma(),
             wave_warp: crate::storage_remap::StorageRemap::wave_warp(),
             directional_blur: crate::storage_remap::StorageRemap::directional_blur(),
@@ -1893,7 +1895,6 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::ColorEmboss { .. }
             | EffectGpuSpatialPass::Offset { .. }
             | EffectGpuSpatialPass::Twirl { .. }
-            | EffectGpuSpatialPass::Spherize { .. }
             | EffectGpuSpatialPass::VrRotateSphere { .. }
             | EffectGpuSpatialPass::VrSphereToPlane { .. }
             | EffectGpuSpatialPass::VrProject2D { .. }
@@ -2057,7 +2058,7 @@ impl EffectSpatialGpu {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
             }
             EffectGpuSpatialPass::LensFlare { .. } => Ok(1),
-            EffectGpuSpatialPass::Bulge { .. } => Ok(0),
+            EffectGpuSpatialPass::Bulge { .. } | EffectGpuSpatialPass::Spherize { .. } => Ok(0),
             EffectGpuSpatialPass::Plasma { .. } => Ok(0),
             EffectGpuSpatialPass::Split { .. } => Ok(1),
             EffectGpuSpatialPass::LinearColorKey { .. } => Ok(1),
@@ -2531,15 +2532,9 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Spherize { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                return self.record_spherize(
-                    device,
-                    encoder,
-                    grade.gpu_controls(),
-                    source,
-                    destination,
-                    width,
-                    height,
-                );
+                let words = grade.gpu_words(source.width(), source.height());
+                self.spherize.record(device, encoder, source, destination, &words)?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::VrRotateSphere { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -3257,56 +3252,6 @@ impl EffectSpatialGpu {
         Ok(destination.clone())
     }
 
-    /// Records the radial blur pass.
-    ///
-    /// `params` carries the centre, the tap count and the mode tag (`1` spin,
-    /// `2` zoom); `extra` carries the authored amount and the jitter seed. The
-    /// tap positions and the jitter hash are byte-for-byte the CPU kernel's, so
-    /// the two paths sample the same points.
-    /// Records the sub-pixel translation.
-    ///
-    /// `params` carries the shift and the blend with the original. Sampling
-    /// wraps around the frame exactly like the CPU kernel, and the blend works
-    /// on premultiplied colour so transparent neighbours cannot tint the
-    /// result.
-    /// Records the spherize distortion.
-    ///
-    /// `params` carries the centre and the sphere radius in pixels. The
-    /// inverse mapping uses the same `asin` falloff as the CPU kernel and
-    /// returns pixels at or beyond the rim untouched.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_spherize(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra: [0.0; 4],
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::Spherize,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
-    }
     /// Records the virtual-reality sphere rotation.
     ///
     /// `params` carries the horizontal and vertical fields of view in radians
@@ -5919,6 +5864,7 @@ mod tests {
     mod plasma;
     mod radial_blur;
     mod sharpen;
+    mod spherize;
     mod wave_warp;
 
     use super::*;
@@ -10260,10 +10206,8 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     #[test]
     fn gpu_spherize_matches_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU spherize parity test: no GPU adapter available");
-            return;
-        };
+        let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+            .expect("GPU required for spherize");
         let width = 13_u32;
         let height = 11_u32;
         let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
@@ -10297,18 +10241,19 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     label: Some("mondrian.effect-spatial.spherize-encoder"),
                 });
             let output = executor
-                .record_spherize(
+                .record(
                     &context.device,
                     &mut encoder,
-                    grade.gpu_controls(),
+                    &EffectGpuSpatialPass::Spherize { grade },
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )
                 .expect("recorded spherize");
             context.queue.submit(Some(encoder.finish()));
             let gpu = readback(&context, &output, width, height);
+            assert_eq!(gpu.len(), cpu.len());
             for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
                 for channel in 0..4 {
                     let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();

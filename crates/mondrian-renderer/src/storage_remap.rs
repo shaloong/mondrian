@@ -135,6 +135,21 @@ impl StorageRemap {
         }
     }
 
+    pub(crate) fn spherize() -> Self {
+        Self {
+            label: "mondrian.spherize",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("spherize.wgsl")
+            ),
+            payload: Payload::Raster(mondrian_effects::SpherizeGrade::gpu_upload_bytes),
+            format_error: "spherize_texture_format",
+            budget_error: "spherize_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn bulge() -> Self {
         Self {
             label: "mondrian.bulge",

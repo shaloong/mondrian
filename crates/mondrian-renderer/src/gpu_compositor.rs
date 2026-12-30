@@ -6060,6 +6060,7 @@ mod tests {
     mod scatter;
     mod sharpen;
     mod spatial_parity;
+    mod spherize;
     mod surface_map;
     mod wave_warp;
 

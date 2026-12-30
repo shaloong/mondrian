@@ -776,24 +776,6 @@ fn sample_bilinear_wrapped(fragment: vec2<f32>) -> vec4<f32> {
 }
 
 @fragment
-fn fs_spherize(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let dims = frame_dims();
-    let pixel = vec2<i32>(position.xy);
-    let centre = uniforms.params.xy;
-    let radius = uniforms.params.z;
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let distance = length(delta);
-    if (radius <= 0.0 || distance >= radius || distance <= 0.0) {
-        return load_clamped(pixel);
-    }
-    let sample_distance = radius * asin(distance / radius) / 1.5707963267948966;
-    let scale = sample_distance / distance;
-    let sample_x = centre.x + delta.x * scale;
-    let sample_y = centre.y + delta.y * scale;
-    return unpremultiply(sample_bilinear_premultiplied(sample_x, sample_y));
-}
-
-@fragment
 fn fs_vr_rotate_sphere(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(position.xy);
     let frame_layout = uniforms.extra.z;
