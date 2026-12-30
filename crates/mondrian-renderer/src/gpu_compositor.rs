@@ -1847,6 +1847,33 @@ impl GpuFrameCompositor {
                                 None,
                             )?;
                         }
+                    } else if let EffectGpuSpatialPass::PrismBlur { grade } = pass
+                        && grade.is_blur_active()
+                    {
+                        // The output is also the first dispersion plane when
+                        // dispersion is active. Only one intermediate is needed.
+                        let intermediate = create_working_resource(
+                            device,
+                            ids,
+                            working_descriptor,
+                            "gpu-prism-intermediate",
+                            resource_pool,
+                        )?;
+                        let destination = &output.resource().texture;
+                        let result = self
+                            .spatial
+                            .record_prism(
+                                device,
+                                encoder,
+                                crate::spatial_pass_gpu::PrismPlan::Prism(*grade),
+                                &current_texture,
+                                &[destination.clone(), intermediate.resource().texture.clone()],
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
+                        debug_assert_eq!(&result, destination);
                     } else if let EffectGpuSpatialPass::Mosaic { grade } = pass {
                         self.spatial.mosaic.record(
                             device,
@@ -6194,6 +6221,7 @@ mod tests {
     mod point_color;
     mod point_parity;
     mod polar_coordinates;
+    mod prism;
     mod radial_blur;
     mod ripple;
     mod scatter;
@@ -23366,7 +23394,7 @@ colorspaces:
             passes
         );
         let source = key_cleaner_upload(context, pixels, width, height);
-        let scratch = key_cleaner_scratch(context, width, height, passes as usize);
+        let scratch = key_cleaner_scratch(context, width, height, passes.max(1) as usize);
         let mut encoder = context
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

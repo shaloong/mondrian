@@ -280,6 +280,21 @@ impl StorageRemap {
         }
     }
 
+    pub(crate) fn prism() -> Self {
+        Self {
+            label: "mondrian.prism_blur",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("spatial_pass_gpu/prism.wgsl")
+            ),
+            payload: Payload::Variable { minimum: 16 },
+            format_error: "prism_blur_texture_format",
+            budget_error: "prism_blur_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn bulge() -> Self {
         Self {
             label: "mondrian.bulge",

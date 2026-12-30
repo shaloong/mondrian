@@ -425,6 +425,24 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if matches!(pass, EffectGpuSpatialPass::ChromaticAberration { .. }) {
+        return 1.1;
+    }
+    if let EffectGpuSpatialPass::PrismBlur { grade } = pass {
+        // Charge the optical pass once and each axis by its actual tap count.
+        let optics = if grade.is_dispersion_active() {
+            2.5
+        } else {
+            0.
+        };
+        let blur = if grade.is_blur_active() {
+            2. * (0.35 + 0.1 * (2 * grade.gaussian_radius() + 1) as f64)
+        } else {
+            0.
+        };
+        let draws = crate::spatial_pass_gpu::PrismPlan::Prism(*grade).draws();
+        return (0.4 + optics + blur) / f64::from(draws);
+    }
     if let EffectGpuSpatialPass::ColorOffset { grade } = pass {
         return 0.3 + 0.15 * f64::from(grade.source_taps());
     }
@@ -726,6 +744,22 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if matches!(pass, EffectGpuSpatialPass::ChromaticAberration { .. }) {
+        return 9.;
+    }
+    if let EffectGpuSpatialPass::PrismBlur { grade } = pass {
+        let optics = if grade.is_dispersion_active() {
+            32.
+        } else {
+            0.
+        };
+        let blur = if grade.is_blur_active() {
+            2. * (2 * grade.gaussian_radius() + 1) as f64
+        } else {
+            0.
+        };
+        return 5. + optics + blur;
+    }
     if let EffectGpuSpatialPass::ColorOffset { grade } = pass {
         return 1. + 0.65 * f64::from(grade.source_taps());
     }

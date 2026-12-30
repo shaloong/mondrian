@@ -437,6 +437,23 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             output.height(),
                         ))?
                     }
+                    EffectGpuSpatialPass::ChromaticAberration { amount } => {
+                        let plan = crate::spatial_pass_gpu::PrismPlan::Legacy(*amount);
+                        storage_payload(plan.packet_bytes(output.width(), output.height()))?
+                    }
+                    EffectGpuSpatialPass::PrismBlur { grade } => {
+                        let plan = crate::spatial_pass_gpu::PrismPlan::Prism(*grade);
+                        minimum_draw_passes = plan.draws();
+                        let bytes = plan.packet_bytes(output.width(), output.height());
+                        let intermediate = if plan.scratch_planes() > 1 {
+                            u64::from(output.width())
+                                * u64::from(output.height())
+                                * GPU_SPATIAL_BYTES_PER_PIXEL
+                        } else {
+                            0
+                        };
+                        storage_payload(bytes)?.map(|controls| controls + intermediate)
+                    }
                     EffectGpuSpatialPass::Bulge { .. } => {
                         storage_payload(mondrian_effects::BulgeGrade::gpu_upload_bytes(
                             output.width(),

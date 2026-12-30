@@ -27,6 +27,8 @@ mod eyedropper_fill;
 mod luma_key;
 pub(crate) use eyedropper_fill::EyedropperPlan;
 mod key_matte;
+mod prism;
+pub(crate) use prism::PrismPlan;
 mod pipelines;
 use pipelines::{Kernel, Pipelines};
 
@@ -93,6 +95,7 @@ pub(crate) struct EffectSpatialGpu {
     kaleidoscope: crate::storage_remap::StorageRemap,
     scatter: crate::storage_remap::StorageRemap,
     brush_strokes: crate::storage_remap::StorageRemap,
+    prism: crate::storage_remap::StorageRemap,
     bulge: crate::storage_remap::StorageRemap,
     ripple: crate::storage_remap::StorageRemap,
     spherize: crate::storage_remap::StorageRemap,
@@ -144,6 +147,7 @@ impl EffectSpatialGpu {
             kaleidoscope: crate::storage_remap::StorageRemap::kaleidoscope(),
             scatter: crate::storage_remap::StorageRemap::scatter(),
             brush_strokes: crate::storage_remap::StorageRemap::brush_strokes(),
+            prism: crate::storage_remap::StorageRemap::prism(),
             bulge: crate::storage_remap::StorageRemap::bulge(),
             ripple: crate::storage_remap::StorageRemap::ripple(),
             spherize: crate::storage_remap::StorageRemap::spherize(),
@@ -1794,6 +1798,8 @@ impl EffectSpatialGpu {
         pass: &EffectGpuSpatialPass,
     ) -> Result<u32, EffectSpatialGpuError> {
         match pass {
+            EffectGpuSpatialPass::ChromaticAberration { .. } => Ok(0),
+            EffectGpuSpatialPass::PrismBlur { grade } => Ok(PrismPlan::Prism(*grade).scratch_planes()),
             EffectGpuSpatialPass::Sharpen { .. } => Ok(0),
             EffectGpuSpatialPass::EyedropperFill { .. } => Ok(0),
             EffectGpuSpatialPass::KeyMatte { .. } => Ok(0),
@@ -2665,6 +2671,24 @@ impl EffectSpatialGpu {
                     .ok_or(EffectSpatialGpuError::UnsupportedPass("plasma_axis_layout"))?;
                 self.plasma.record(device, encoder, source, destination, &words)?;
                 return Ok(destination.clone());
+            }
+            EffectGpuSpatialPass::ChromaticAberration { amount } => {
+                return self.record_prism(
+                    device,
+                    encoder,
+                    PrismPlan::Legacy(*amount),
+                    source,
+                    scratch,
+                );
+            }
+            EffectGpuSpatialPass::PrismBlur { grade } => {
+                return self.record_prism(
+                    device,
+                    encoder,
+                    PrismPlan::Prism(*grade),
+                    source,
+                    scratch,
+                );
             }
             EffectGpuSpatialPass::Bulge { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
