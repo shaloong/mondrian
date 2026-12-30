@@ -6049,6 +6049,7 @@ mod tests {
     mod crop_zoom;
     mod directional_blur;
     mod drop_shadow;
+    mod find_edges;
     mod flip;
     mod kaleidoscope;
     mod lens_distortion;

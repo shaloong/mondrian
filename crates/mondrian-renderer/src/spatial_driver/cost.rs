@@ -473,7 +473,8 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // texture reads and one write that bound every pass.
         "channel_blur" => 0.5,
         // Neighbourhood kernels and whole-chain morphology jobs cost more.
-        "bevel" | "convolution" | "glow" | "matte_refine" | "deband" | "fill_matte" => 0.9,
+        "bevel" | "convolution" | "find_edges" | "glow" | "matte_refine" | "deband"
+        | "fill_matte" => 0.9,
         // The key cleaner is three separable morphology passes: one axis of
         // taps per pass, against the two reads and one write that bound it.
         "key_cleaner" => 0.9,

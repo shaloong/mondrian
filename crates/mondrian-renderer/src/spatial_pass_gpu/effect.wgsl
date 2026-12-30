@@ -557,21 +557,21 @@ fn fs_dust_scratches(@builtin(position) position: vec4<f32>) -> @location(0) vec
 }
 
 fn sobel_magnitude(pixel: vec2<i32>) -> f32 {
-    let top_left = premultiply(load_clamped(pixel + vec2<i32>(-1, -1)));
-    let top_center = premultiply(load_clamped(pixel + vec2<i32>(0, -1)));
-    let top_right = premultiply(load_clamped(pixel + vec2<i32>(1, -1)));
-    let middle_left = premultiply(load_clamped(pixel + vec2<i32>(-1, 0)));
-    let middle_right = premultiply(load_clamped(pixel + vec2<i32>(1, 0)));
-    let bottom_left = premultiply(load_clamped(pixel + vec2<i32>(-1, 1)));
-    let bottom_center = premultiply(load_clamped(pixel + vec2<i32>(0, 1)));
-    let bottom_right = premultiply(load_clamped(pixel + vec2<i32>(1, 1)));
+    let top_left = premultiply(textureLoad(src, pixel + vec2<i32>(-1, -1), 0));
+    let top_center = premultiply(textureLoad(src, pixel + vec2<i32>(0, -1), 0));
+    let top_right = premultiply(textureLoad(src, pixel + vec2<i32>(1, -1), 0));
+    let middle_left = premultiply(textureLoad(src, pixel + vec2<i32>(-1, 0), 0));
+    let middle_right = premultiply(textureLoad(src, pixel + vec2<i32>(1, 0), 0));
+    let bottom_left = premultiply(textureLoad(src, pixel + vec2<i32>(-1, 1), 0));
+    let bottom_center = premultiply(textureLoad(src, pixel + vec2<i32>(0, 1), 0));
+    let bottom_right = premultiply(textureLoad(src, pixel + vec2<i32>(1, 1), 0));
     var magnitude = 0.0;
     for (var channel = 0; channel < 3; channel = channel + 1) {
         let gx = (top_right[channel] + 2.0 * middle_right[channel] + bottom_right[channel])
             - (top_left[channel] + 2.0 * middle_left[channel] + bottom_left[channel]);
         let gy = (bottom_left[channel] + 2.0 * bottom_center[channel] + bottom_right[channel])
             - (top_left[channel] + 2.0 * top_center[channel] + top_right[channel]);
-        magnitude = magnitude + gx * gx + gy * gy;
+        magnitude = magnitude + (gx * gx + gy * gy);
     }
     return sqrt(magnitude);
 }
@@ -611,7 +611,9 @@ fn fs_bevel(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 fn fs_find_edges(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let dims = frame_dims();
     let pixel = vec2<i32>(floor(position.xy));
-    let center = premultiply(load_clamped(pixel));
+    let center = textureLoad(src, pixel, 0);
+    let blend = uniforms.params.x;
+    if (blend >= 1.0) { return center; }
     if (center.a <= 0.0) {
         return vec4<f32>(0.0);
     }
@@ -620,9 +622,8 @@ fn fs_find_edges(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f3
         magnitude = sobel_magnitude(pixel);
     }
     let edge = select(1.0 - magnitude, magnitude, uniforms.params.y > 0.5);
-    let blend = clamp(uniforms.params.x, 0.0, 1.0);
     let mixed = edge * (1.0 - blend) + center.rgb * blend;
-    return unpremultiply(vec4<f32>(mixed, center.a));
+    return vec4<f32>(mixed, clamp(center.a, 0.0, 1.0));
 }
 
 @fragment

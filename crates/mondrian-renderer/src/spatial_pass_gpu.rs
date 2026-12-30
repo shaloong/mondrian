@@ -1893,9 +1893,8 @@ impl EffectSpatialGpu {
                 BoxBlurPlan::for_pass(pass)?;
                 Ok(0)
             }
-            // Every single-pass kernel needs one texture pass.
-            EffectGpuSpatialPass::FindEdges { .. }
-            | EffectGpuSpatialPass::Emboss { .. }
+            EffectGpuSpatialPass::FindEdges { .. } => Ok(0),
+            EffectGpuSpatialPass::Emboss { .. }
             | EffectGpuSpatialPass::ColorEmboss { .. }
             | EffectGpuSpatialPass::Offset { .. }
             | EffectGpuSpatialPass::VrRotateSphere { .. }
@@ -2460,16 +2459,15 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::FindEdges { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                return self.record_find_edges(
+                self.record_uniform_pass(
                     device,
                     encoder,
-                    grade.blend_with_original(),
-                    grade.invert(),
+                    Kernel::FindEdges,
+                    grade.gpu_controls(),
                     source,
                     destination,
-                    width,
-                    height,
                 );
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Emboss { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -3134,46 +3132,6 @@ impl EffectSpatialGpu {
             destination,
             scratch.get(1),
         )?;
-        Ok(destination.clone())
-    }
-
-    /// Records the find edges pass: one fullscreen pass over the frame.
-    pub(crate) fn record_find_edges(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        blend_with_original: f32,
-        invert: bool,
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params: [
-                blend_with_original.clamp(0.0, 1.0),
-                f32::from(u8::from(invert)),
-                0.0,
-                0.0,
-            ],
-            extra: [1.0, 1.0, 0.0, 1.0],
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::FindEdges,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
         Ok(destination.clone())
     }
 
@@ -6293,58 +6251,84 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
 
     #[test]
     fn gpu_find_edges_matches_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU find edges parity test: no GPU adapter available");
-            return;
-        };
-        let width = 6_u32;
-        let height = 5_u32;
-        let pixel_count = (width * height) as usize;
-        let mut pixels = vec![[0.1_f32, 0.2, 0.3, 1.0]; pixel_count];
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                if x >= 3 {
-                    pixels[y * width as usize + x] = [1.5, 0.5, 0.25, 1.0];
+        let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+            .expect("GPU required for Find Edges");
+        let adapter = context.adapter.get_info();
+        assert!(
+            matches!(
+                adapter.device_type,
+                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+            ),
+            "Find Edges requires a physical GPU: {adapter:?}"
+        );
+        let executor = EffectSpatialGpu::new(&context.device);
+        for (width, height, blend, invert) in [
+            (6u32, 5u32, 0.25, true),
+            (1, 1, 0., false),
+            (1, 9, 0.4, true),
+            (9, 2, 0., false),
+            (13, 7, 0., true),
+            (13, 7, 0.125, false),
+            (13, 7, 1., false),
+        ] {
+            let mut pixels = vec![[0.1_f32, 0.2, 0.3, 1.0]; (width * height) as usize];
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                if i % width as usize >= 3 {
+                    *pixel = [1.5, 0.5, 0.25, 1.0];
+                }
+                if width != 6 {
+                    pixel[3] = [1e-12, 0.25, 1. / 65535., 0., 1.][i % 5];
+                    if i % 7 == 3 {
+                        *pixel = [20., -4., 1.5, 0.];
+                    }
                 }
             }
-        }
-        pixels[2 * width as usize + 1] = [0.0, 0.0, 0.0, 0.0];
-        let grade = FindEdgesGrade::new(0.25, true).expect("grade");
-        let mut cpu = pixels.clone();
-        assert!(find_edges_frame_f32(
-            &mut cpu,
-            width as usize,
-            height as usize,
-            grade
-        ));
-        let executor = EffectSpatialGpu::new(&context.device);
-        let source = upload(&context, &pixels, width, height);
-        let destination = scratch(&context, width, height, 1);
-        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("mondrian.effect-spatial.find-edges-encoder"),
-        });
-        let output = executor
-            .record_find_edges(
-                &context.device,
-                &mut encoder,
-                grade.blend_with_original(),
-                grade.invert(),
-                &source,
-                &destination[0],
-                width,
-                height,
-            )
-            .expect("recorded find edges");
-        context.queue.submit(Some(encoder.finish()));
-        let gpu = readback(&context, &output, width, height);
-        for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
-            for channel in 0..4 {
-                let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();
-                assert!(
-                    difference <= 1.0e-4,
-                    "pixel {index} channel {channel}: cpu {cpu_pixel:?} gpu {gpu_pixel:?}"
-                );
+            if width == 6 {
+                pixels[2 * width as usize + 1] = [0.; 4];
             }
+            let grade = FindEdgesGrade::new(blend, invert).expect("grade");
+            let mut cpu = pixels.clone();
+            assert!(find_edges_frame_f32(
+                &mut cpu,
+                width as usize,
+                height as usize,
+                grade
+            ));
+            let source = upload(&context, &pixels, width, height);
+            let destination = scratch(&context, width, height, 1);
+            let mut encoder =
+                context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("mondrian.effect-spatial.find-edges-encoder"),
+                });
+            let pass = EffectGpuSpatialPass::FindEdges { grade };
+            assert_eq!(EffectSpatialGpu::texture_pass_count(&pass).unwrap(), 0);
+            let output = executor
+                .record(
+                    &context.device,
+                    &mut encoder,
+                    &pass,
+                    &source,
+                    &destination,
+                    width,
+                    height,
+                )
+                .expect("recorded find edges");
+            assert_eq!(output, destination[0]);
+            context.queue.submit(Some(encoder.finish()));
+            let gpu = readback(&context, &output, width, height);
+            assert_eq!(gpu.len(), cpu.len());
+            let mut peak = 0.0_f32;
+            for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
+                for channel in 0..4 {
+                    let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();
+                    peak = peak.max(difference);
+                    assert!(
+                        difference <= 1.0e-4,
+                        "pixel {index} channel {channel}: cpu {cpu_pixel:?} gpu {gpu_pixel:?}"
+                    );
+                }
+            }
+            eprintln!("find_edges raw {grade:?} {width}x{height}: {peak:e}");
         }
     }
 
