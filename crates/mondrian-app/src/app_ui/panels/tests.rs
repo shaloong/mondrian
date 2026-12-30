@@ -19702,18 +19702,18 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
                 "使用色相",
                 "使用饱和度",
                 "使用亮度",
-                "预处理滤波器",
+                "选色前平滑",
                 "黑场裁切",
                 "白场裁切",
                 "内/外比例",
                 "形态学操作",
-                "变形形状",
-                "形态学算法半径",
-                "变形迭代",
+                "结构元素形状",
+                "形态学半径",
+                "半径倍数",
                 "阴影",
                 "中间调",
                 "高光",
-                "后处理滤波器",
+                "蒙版保边平滑",
                 "蒙版形状",
                 "边缘柔化",
                 "反向",
@@ -19788,7 +19788,7 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
         assert_eq!(effect.properties[19].value, PropertyValue::Bool(true));
         assert_eq!(effect.properties[21].value, PropertyValue::Bool(true));
         assert_eq!(effect.properties[22].value, PropertyValue::Float(0.0));
-        assert_eq!(effect.properties[22].label, "预处理滤波器");
+        assert_eq!(effect.properties[22].label, "选色前平滑");
         assert_eq!(effect.properties[22].hard_min, Some(0.0));
         assert_eq!(effect.properties[22].hard_max, Some(1.0));
         assert_eq!(effect.properties[22].step, Some(0.01));
@@ -19808,7 +19808,7 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
         assert_eq!(effect.properties[30].value, PropertyValue::Float(1.0));
         assert_eq!(effect.properties[32].value, PropertyValue::Float(1.0));
         assert_eq!(effect.properties[33].value, PropertyValue::Float(0.0));
-        assert_eq!(effect.properties[33].label, "后处理滤波器");
+        assert_eq!(effect.properties[33].label, "蒙版保边平滑");
         assert_eq!(effect.properties[33].hard_min, Some(0.0));
         assert_eq!(effect.properties[33].hard_max, Some(1.0));
         assert_eq!(effect.properties[33].step, Some(0.01));
@@ -19844,8 +19844,8 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
         assert_eq!(morph_operation.enum_labels.len(), 4);
         assert_eq!(morph_operation.enum_labels["shrink"], "收缩");
         assert_eq!(morph_operation.enum_labels["grow"], "扩展");
-        assert_eq!(morph_operation.enum_labels["opening"], "开放");
-        assert_eq!(morph_operation.enum_labels["closing"], "闭合");
+        assert_eq!(morph_operation.enum_labels["opening"], "开运算");
+        assert_eq!(morph_operation.enum_labels["closing"], "闭运算");
         let morph_shape = &effect.properties[27];
         assert_eq!(morph_shape.enum_labels.len(), 3);
         assert_eq!(morph_shape.enum_labels["circle"], "圆形");
@@ -20008,9 +20008,9 @@ fn inspector_key14_stage_a_39_bag_and_partial_filter_bag_never_synthesize_stage_
             "白场裁切",
             "内/外比例",
             "形态学操作",
-            "变形形状",
-            "形态学算法半径",
-            "变形迭代",
+            "结构元素形状",
+            "形态学半径",
+            "半径倍数",
             "阴影",
             "中间调",
             "高光",
@@ -20027,7 +20027,7 @@ fn inspector_key14_stage_a_39_bag_and_partial_filter_bag_never_synthesize_stage_
     assert!(
         stage_a_labels
             .iter()
-            .all(|label| *label != "预处理滤波器" && *label != "后处理滤波器"),
+            .all(|label| *label != "选色前平滑" && *label != "蒙版保边平滑"),
         "Stage-B filter rows must not be synthesized for a 39-key bag"
     );
     assert_eq!(effect.properties[22].label, "黑场裁切");
@@ -20066,9 +20066,9 @@ fn inspector_key14_stage_a_39_bag_and_partial_filter_bag_never_synthesize_stage_
         .map(|property| property.label.as_str())
         .collect::<Vec<_>>();
     assert_eq!(partial_labels.len(), 40);
-    assert!(partial_labels.contains(&"预处理滤波器"));
+    assert!(partial_labels.contains(&"选色前平滑"));
     assert!(
-        !partial_labels.contains(&"后处理滤波器"),
+        !partial_labels.contains(&"蒙版保边平滑"),
         "a partial filter bag must not gain a synthesized post_filter row"
     );
     let partial_node =

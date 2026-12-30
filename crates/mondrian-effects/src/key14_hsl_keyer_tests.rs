@@ -3,7 +3,7 @@
 //! The clean-room kernel oracles live in `qualifier_keyer.rs`; these tests pin
 //! the public authoring boundary, the additive 41-key fresh schema (with the
 //! frozen 39-key Stage-A bag accepted), the frozen 19-key legacy dialect and
-//! the CPU-only / GPU-refusal execution contract.
+//! the typed Float32 contract on both backends.
 
 use std::hash::Hasher;
 use std::sync::Arc;
@@ -716,7 +716,7 @@ fn fresh_schema_has_exactly_the_41_ordered_rows_defaults_ranges_steps_units_and_
 }
 
 #[test]
-fn fresh_default_builds_cpu_only_qualifier_keyer_graph_with_tag_202_cost8_and_preview() {
+fn fresh_default_builds_typed_qualifier_keyer_graph_with_tag_202_cost8_and_preview() {
     let effect = fresh(&[]);
     let graph = built_graph(&effect);
     let keyers = built_keyers(&graph);
@@ -761,7 +761,7 @@ fn fresh_default_builds_cpu_only_qualifier_keyer_graph_with_tag_202_cost8_and_pr
     }
     assert!(matches!(
         crate::gpu_plan::lower_point_op(crate::EffectGraphNodeId(0), op)
-            .expect_err("fresh HSL Keyer has no GPU lowering"),
+            .expect_err("HSL selection cannot be a point operation"),
         crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "qualifier_keyer", .. }
     ));
     let node = graph
@@ -795,26 +795,32 @@ fn fresh_default_builds_cpu_only_qualifier_keyer_graph_with_tag_202_cost8_and_pr
             EffectWorkingPrecision::Float32
         )
         .is_ok());
-    match compiled
+    compiled
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32,
         )
-        .expect_err("fresh HSL Keyer is CPU-only")
-    {
-        crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted { backend, .. } => {
-            assert_eq!(backend, EffectProcessingBackend::Gpu);
-        }
-        other => panic!("unexpected GPU admission error: {other:?}"),
-    }
+        .expect("fresh typed keyer admits the device");
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    assert!(matches!(pipeline.stages(),[crate::EffectGpuStage::Spatial{
+        pass:crate::EffectGpuSpatialPass::KeyMatte{
+            producer:crate::GpuMatteSelection::QualifierKeyer(k),
+            feather:None, invert:false
+        }, ..
+    }] if !k.matte_preview() && k.gpu_pass_count()==1));
+    assert!(crate::GpuMatteSelection::for_graph_op(
+        op,
+        crate::EffectColorDomainContract::SCENE_LINEAR
+    )
+    .is_none());
     assert!(
         crate::lower_effect_graph_to_gpu_plan(&compiled).is_err(),
-        "CPU-only keyer graph cannot lower to a GPU plan"
+        "the point-only plan cannot lower a typed selection branch"
     );
     assert!(
         crate::apply_compiled_effect_graph(&[0u8; 4], 1, 1, &compiled, 0).is_err(),
-        "compiled U8 route refuses the CPU-only Float32 op"
+        "compiled U8 route refuses the Float32 op"
     );
     // Raw RGBA8 op arm refuses with the op name and requires_float32, without
     // touching the destination.
@@ -830,10 +836,12 @@ fn fresh_default_builds_cpu_only_qualifier_keyer_graph_with_tag_202_cost8_and_pr
     }
     assert_eq!(u8_buffer, vec![37_u8; 4]);
 
-    // Per-node requirements narrow the definition envelope to CPU-only and
-    // FullFrame while the definition keeps the CPU|GPU union for legacy bags.
+    // The fresh branch keeps full-frame support while the old one expands by its halo.
     let contract = compiled.stage_bindings()[0].contract();
-    assert_eq!(contract.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        contract.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
     assert_eq!(contract.determinism, EffectDeterminism::Deterministic);
     assert_eq!(
@@ -1886,7 +1894,7 @@ fn cpu_graph_kernel_parity_honours_alpha_nonfinite_edges_and_checkpoint_cancella
 }
 
 #[test]
-fn fresh_heterogeneous_work_routes_the_complete_graph_to_its_cpu_prefix() {
+fn fresh_heterogeneous_work_keeps_the_typed_selection_and_mask_on_device() {
     use crate::{
         EffectExecutionEnvironment, EffectExecutionLane, EffectExecutionLaneId,
         EffectExecutionTransfer, EffectGraphExecutionBudget, EffectGraphExecutionRequest,
@@ -1945,21 +1953,29 @@ fn fresh_heterogeneous_work_routes_the_complete_graph_to_its_cpu_prefix() {
             256,
         ),
     );
-    let node = fresh(&[]);
-    let compiled =
-        compile_clip_effect_graph(std::slice::from_ref(&node), &[], tt(0), TEST_WORKING_SPACE)
-            .expect("compile fresh keyer");
+    let nodes = [
+        EffectNode::with_defaults(EffectType::GaussianBlur),
+        fresh(&[]),
+    ];
+    let compiled = compile_clip_effect_graph(&nodes, &[], tt(0), TEST_WORKING_SPACE)
+        .expect("compile fresh keyer");
     let work = PreparedHeterogeneousEffectWork::prepare(compiled, &environment, request)
         .expect("fresh keyer graph prepares for the heterogeneous runtime");
-    assert!(
-        !work.cpu_nodes().is_empty(),
-        "the keyer and mask must be CPU prefix nodes"
+    assert_eq!(
+        work.cpu_nodes().len(),
+        1,
+        "only the prefix blur runs on CPU"
     );
-    assert!(
-        work.gpu_suffix().node_ids().is_empty(),
-        "a fresh HSL Keyer graph has no GPU suffix; it routes by CPU fallback"
-    );
-    assert!(work.gpu_suffix().steps().is_empty());
+    assert_eq!(work.gpu_suffix().node_ids().len(), 2);
+    assert!(work.gpu_suffix().steps().iter().any(|step| matches!(
+        step,
+        crate::PreparedHeterogeneousGpuStep::Dispatch(
+            crate::PreparedHeterogeneousGpuDispatch::KeyMatte {
+                producer: crate::GpuMatteSelection::QualifierKeyer(_),
+                ..
+            }
+        )
+    )));
 }
 
 #[test]
@@ -2009,7 +2025,7 @@ fn stage_a_39_bag_is_inert_filters_with_same_tag_202_while_stage_b_41_bags_are_e
                 .expect("compile filters-off fresh keyer");
         assert_eq!(
             compiled.stage_bindings()[0].contract().execution_modes,
-            EffectExecutionModes::CPU_F32
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
         );
         assert_eq!(
             compiled.stage_bindings()[0].contract().roi_propagation,

@@ -3689,9 +3689,8 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             },
             ..cpu_float
         },
-        // KEY-14 Stage-A/B fresh HSL Keyer is CPU Float32 only, full-frame,
-        // deterministic, stateless and current-frame. It has no GPU lowering,
-        // point kind or spatial pass; legacy Qualifier keeps the arm above.
+        // Like other matte producers, only the explicit color-domain
+        // contract admits a GPU implementation (domain_render_op_requirements).
         EffectRenderOp::QualifierKeyer { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32,
             roi_from_effect_input: EffectRoiPropagation::FullFrame,

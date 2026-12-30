@@ -34,7 +34,7 @@ use crate::{BoxBlurDirection, EffectExecutionModes};
 /// and CPU paths evaluate the same math for the same graph.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectGpuSpatialPass {
-    /// A scene-linear selection, optional AlphaMask feather and same-source Add.
+    /// A scene-linear selection, optional AlphaMask feather and same-source Add or preview.
     KeyMatte {
         /// Predicate with the original validated key parameters.
         producer: crate::GpuMatteSelection,
@@ -1552,7 +1552,7 @@ impl CompiledEffectGpuPipeline {
 }
 
 /// The image chain may consume a short, closed branch whose only observable
-/// value is a Mask Add on the same input. All other DAGs keep the ordinary
+/// value is a Mask Add on the same input or an opaque matte preview. All other DAGs keep the ordinary
 /// topology checks, including any later consumer of an intermediate matte.
 struct InlineKeyMatte {
     output: EffectGraphNodeId,
@@ -1584,14 +1584,26 @@ fn inline_key_matte(
         _ => None,
     };
     let mask_index = 1 + usize::from(feather.is_some());
-    let Some(EffectGraphNodeKind::Mask { input, mask, invert, mask_op: crate::MaskOp::Add }) =
-        kind(mask_index)
-    else {
-        return Err(unsupported());
+    let invert = match kind(mask_index) {
+        Some(EffectGraphNodeKind::Mask { input, mask, invert, mask_op: crate::MaskOp::Add })
+            if !producer.previews_matte() && *input == source && *mask == nodes[mask_index - 1] =>
+        {
+            *invert
+        }
+        Some(EffectGraphNodeKind::DomainEffect {
+            input,
+            op: EffectRenderOp::MattePreview { invert },
+            domain_contract,
+        }) if producer.previews_matte()
+            && *input == selection
+            && feather.is_none()
+            && domain_contract.input == EffectColorDomain::AlphaMask
+            && domain_contract.output == EffectColorDomain::SceneLinearRgb =>
+        {
+            *invert
+        }
+        _ => return Err(unsupported()),
     };
-    if *input != source || *mask != nodes[mask_index - 1] {
-        return Err(unsupported());
-    }
     for &node_id in &nodes[..=mask_index] {
         let admitted = compiled.node_execution_modes(node_id).unwrap_or(EffectExecutionModes::NONE);
         if !admitted.contains(
@@ -1604,7 +1616,7 @@ fn inline_key_matte(
     Ok(InlineKeyMatte {
         output: nodes[mask_index],
         consumed: mask_index + 1,
-        pass: EffectGpuSpatialPass::KeyMatte { producer, feather, invert: *invert },
+        pass: EffectGpuSpatialPass::KeyMatte { producer, feather, invert },
     })
 }
 

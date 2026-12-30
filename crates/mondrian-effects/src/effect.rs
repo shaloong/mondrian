@@ -930,11 +930,11 @@ pub enum EffectRenderOp {
         qualifier: Arc<crate::PreparedQualifier>,
     },
     /// KEY-14 Stage-A/B HSL Keyer additive v2 dialect for `builtin.qualifier`:
-    /// a validated clean-room CPU Float32 keyer, full-frame only.
+    /// a validated CPU/GPU Float32 keyer, full-frame only.
     ///
     /// The legacy `Qualifier { qualifier }` op above keeps hash tag 14, shape
     /// tag 15, its old kernel, old pixels and the old GPU lane. This op takes
-    /// hash/shape tag 202 (next free 203/203), cost 8 and one RGBA-f32 scratch
+    /// hash/shape tag 202, cost 8 and one RGBA-f32 scratch
     /// frame. Its 41 fresh controls (39 stored by the frozen Stage-A bag), the
     /// two Stage-B filter blends and working-space luminance coefficients are
     /// exactly the validated keyer.
@@ -7085,7 +7085,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         },
         // Qualifier is an additive dialect family: legacy 19-key nodes keep a
         // CPU+GPU Expand{input_halo} contract, while fresh 41/39-key HSL Keyer
-        // nodes emit `QualifierKeyer` (CPU_F32 only, FullFrame). The definition
+        // nodes emit `QualifierKeyer` (CPU+GPU Float32, FullFrame). The definition
         // envelope is the union, and per-node dialect narrowing in the compiled
         // stage binding preserves the old legacy contract and GPU admission.
         EffectType::Qualifier => EffectExecutionContract {

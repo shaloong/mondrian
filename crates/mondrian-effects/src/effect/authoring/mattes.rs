@@ -125,7 +125,7 @@ pub(super) static QUALIFIER: Builtin = Builtin {
             effect_type,
             "pre_filter",
             "HSL Keyer · Finesse",
-            "预处理滤波器",
+            "选色前平滑",
             PropertyValue::Float(0.0),
             Some(0.0),
             Some(1.0),
@@ -148,6 +148,8 @@ pub(super) static QUALIFIER: Builtin = Builtin {
                 Some(step),
             );
         }
+        // Option captions are part of the stored 39/41-key schema. Keep their
+        // frozen values here and localize the operation names in the catalogs.
         define_builtin_enum_property(
             properties,
             effect_type,
@@ -179,7 +181,7 @@ pub(super) static QUALIFIER: Builtin = Builtin {
             effect_type,
             "morph_shape",
             "HSL Keyer · Finesse",
-            "变形形状",
+            "结构元素形状",
             "circle",
             vec![
                 ParameterEnumOption::new("circle", "圆形", "builtin.qualifier.morph_shape.circle"),
@@ -196,7 +198,7 @@ pub(super) static QUALIFIER: Builtin = Builtin {
             effect_type,
             "morph_radius",
             "HSL Keyer · Finesse",
-            "形态学算法半径",
+            "形态学半径",
             PropertyValue::Float(0.0),
             Some(0.0),
             Some(f64::from(
@@ -209,7 +211,7 @@ pub(super) static QUALIFIER: Builtin = Builtin {
             effect_type,
             "morph_iterations",
             "HSL Keyer · Finesse",
-            "变形迭代",
+            "半径倍数",
             PropertyValue::Int(1),
             Some(1.0),
             Some(f64::from(
@@ -240,7 +242,7 @@ pub(super) static QUALIFIER: Builtin = Builtin {
             effect_type,
             "post_filter",
             "HSL Keyer · Finesse",
-            "后处理滤波器",
+            "蒙版保边平滑",
             PropertyValue::Float(0.0),
             Some(0.0),
             Some(1.0),

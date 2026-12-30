@@ -1,9 +1,6 @@
 //! KEY-14 HSL Keyer: additive v2 dialect on `builtin.qualifier`.
 //!
-//! This module is a clean-room product contract. The workbook, local effects
-//! database and public manual supply control names, intent, defaults and some
-//! ranges only; every pixel formula below is Mondrian's own arithmetic and is
-//! not a claim of DaVinci Resolve pixel parity.
+//! Both Float32 backends share the selection, kernel geometry and matte contract.
 //!
 //! # Dialect boundary
 //!
@@ -16,7 +13,7 @@
 //! fails closed. Classification is by stable parameter identity only, never by
 //! values or defaults.
 //!
-//! # Pixel contract (Stage A, CPU Float32, full frame)
+//! # Pixel contract (Float32, full frame)
 //!
 //! Input is straight scene-linear working RGBA `[r,g,b,a]`; output is the
 //! canonical AlphaMask matte `[0,0,0,matte]`, or the preview carrier
@@ -48,9 +45,8 @@
 //! Both windows are the in-bounds part of the 3x3 neighbourhood (no repeat
 //! edge): a centre pixel has at most nine neighbours and frame edges have
 //! fewer. Ineligible pixels never contribute to a mean or a bilateral weight,
-//! and an ineligible centre is left at its forced `1.0` matte. All arithmetic
-//! is f32 in fixed row-major neighbourhood order. These filters are not a
-//! claim of Resolve guided-filter mathematics or hair recovery.
+//! and an ineligible centre is left at its forced matte. Both filters
+//! accumulate in row-major order.
 //!
 //! Selection is the legacy HSL formula with each disabled axis replaced by
 //! `1.0` (all three disabled selects nothing), or the legacy 3D sampled-volume
@@ -85,6 +81,10 @@
 //! conservatively charges one RGBA-f32 scratch frame (16 bytes/pixel). The
 //! kernel is deterministic, stateless and checkpointed at entry, per row band
 //! and per 4096-pixel output chunk.
+
+mod device;
+mod morph;
+pub use device::{KeyerGpuControls, KeyerGpuStage};
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -1337,19 +1337,8 @@ pub fn apply_qualifier_keyer_rgba_f32_controlled<E>(
             }
         }
     }
-    let morph_radius =
-        (keyer.morph_radius.round() as usize).saturating_mul(keyer.morph_iterations as usize);
-    if morph_radius > 0 {
-        morph_matte(
-            matte,
-            scratch,
-            width,
-            height,
-            keyer.morph_operation,
-            keyer.morph_shape,
-            morph_radius,
-            checkpoint,
-        )?;
+    if keyer.effective_morph_radius() != 0 {
+        morph_matte(matte, scratch, width, height, keyer, checkpoint)?;
     }
     if keyer.denoise_radius > 0 {
         box_denoise(
@@ -1573,107 +1562,31 @@ fn box_average_axis<E>(
     checkpoint().map_err(QualifierKeyerExecutionError::Checkpoint)
 }
 
-fn structuring_element_contains(
-    shape: QualifierMorphShape,
-    dx: isize,
-    dy: isize,
-    radius: isize,
-) -> bool {
-    match shape {
-        QualifierMorphShape::Square => dx.abs() <= radius && dy.abs() <= radius,
-        QualifierMorphShape::Diamond => dx.abs() + dy.abs() <= radius,
-        QualifierMorphShape::Circle => {
-            let dx = dx as i64;
-            let dy = dy as i64;
-            let radius = radius as i64;
-            dx * dx + dy * dy <= radius * radius
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn morph_extreme<E>(
-    source: &[f32],
-    destination: &mut [f32],
-    width: usize,
-    height: usize,
-    shape: QualifierMorphShape,
-    radius: usize,
-    dilate: bool,
-    checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), QualifierKeyerExecutionError<E>> {
-    let radius = radius as isize;
-    let last_x = (width - 1) as isize;
-    let last_y = (height - 1) as isize;
-    for row in 0..height {
-        checkpoint().map_err(QualifierKeyerExecutionError::Checkpoint)?;
-        for column in 0..width {
-            let mut extreme = source[row * width + column];
-            for dy in -radius..=radius {
-                let source_y = (row as isize + dy).clamp(0, last_y) as usize;
-                for dx in -radius..=radius {
-                    if !structuring_element_contains(shape, dx, dy, radius) {
-                        continue;
-                    }
-                    let source_x = (column as isize + dx).clamp(0, last_x) as usize;
-                    let value = source[source_y * width + source_x];
-                    if dilate {
-                        if value > extreme {
-                            extreme = value;
-                        }
-                    } else if value < extreme {
-                        extreme = value;
-                    }
-                }
-            }
-            destination[row * width + column] = extreme;
-        }
-    }
-    checkpoint().map_err(QualifierKeyerExecutionError::Checkpoint)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn morph_matte<E>(
     matte: &mut [f32],
     scratch: &mut [f32],
     width: usize,
     height: usize,
-    operation: QualifierMorphOperation,
-    shape: QualifierMorphShape,
-    radius: usize,
+    keyer: &PreparedQualifierKeyer,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<(), QualifierKeyerExecutionError<E>> {
-    match operation {
-        QualifierMorphOperation::Grow => {
-            morph_extreme(
-                matte, scratch, width, height, shape, radius, true, checkpoint,
-            )?;
-            matte.copy_from_slice(scratch);
+    let profile = morph::profile(keyer.morph_shape, keyer.effective_morph_radius());
+    let mut swapped = false;
+    for &grow in keyer.morph_operation.operations() {
+        let (source, destination) = if swapped {
+            (&*scratch, &mut *matte)
+        } else {
+            (&*matte, &mut *scratch)
+        };
+        if grow {
+            morph::extreme::<true, E>(source, destination, width, height, &profile, checkpoint)?;
+        } else {
+            morph::extreme::<false, E>(source, destination, width, height, &profile, checkpoint)?;
         }
-        QualifierMorphOperation::Shrink => {
-            morph_extreme(
-                matte, scratch, width, height, shape, radius, false, checkpoint,
-            )?;
-            matte.copy_from_slice(scratch);
-        }
-        QualifierMorphOperation::Opening => {
-            // Erode then dilate.
-            morph_extreme(
-                matte, scratch, width, height, shape, radius, false, checkpoint,
-            )?;
-            morph_extreme(
-                scratch, matte, width, height, shape, radius, true, checkpoint,
-            )?;
-        }
-        QualifierMorphOperation::Closing => {
-            // Dilate then erode.
-            morph_extreme(
-                matte, scratch, width, height, shape, radius, true, checkpoint,
-            )?;
-            morph_extreme(
-                scratch, matte, width, height, shape, radius, false, checkpoint,
-            )?;
-        }
+        swapped = !swapped;
+    }
+    if swapped {
+        matte.copy_from_slice(scratch);
     }
     Ok(())
 }

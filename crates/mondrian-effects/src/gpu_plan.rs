@@ -1216,10 +1216,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ChromaKeyWorkbook { .. } => "chroma_key_workbook",
         EffectRenderOp::LumaKeyMatte { .. } => "luma_key_matte",
         EffectRenderOp::Qualifier { .. } => "qualifier",
-        // KEY-14 Stage-A/B HSL Keyer is CPU-only: there is no
-        // `EffectGpuPointOp::QualifierKeyer` variant and no spatial pass.
-        // Lowering reaches the typed `UnsupportedOperation` blocker below.
-        // Legacy `Qualifier` keeps its GPU lane.
+        // Selection is domain-typed. Only the matte and DAG paths may lower it.
         EffectRenderOp::QualifierKeyer { .. } => "qualifier_keyer",
         // The dedicated three-way stage may read a neighbourhood. Only
         // legacy primaries belong to the fused point lane.

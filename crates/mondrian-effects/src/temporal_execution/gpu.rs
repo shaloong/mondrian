@@ -1129,6 +1129,63 @@ mod tests {
     }
 
     #[test]
+    fn qualifier_keyer_retains_its_typed_consumer_in_each_temporal_context() {
+        for preview in [false, true] {
+            let mut effect = crate::instantiate_effect_node(EffectType::Qualifier).unwrap();
+            for (name, value) in [
+                ("matte_preview", PropertyValue::Bool(preview)),
+                ("blur_radius", PropertyValue::Float(2000.)),
+            ] {
+                effect
+                    .set_static_value_by_parameter(
+                        &EffectType::Qualifier.parameter_id(name).unwrap(),
+                        value,
+                    )
+                    .unwrap();
+            }
+            let program = PreparedEffectProgram::prepare(
+                &[effect, authored_echo()],
+                &[],
+                WorkingColorSpace::LinearRec709,
+            )
+            .unwrap();
+            let plan = frozen(
+                &program,
+                TimelineTime::new(1, 2).unwrap(),
+                extent().full_frame_roi(),
+            )
+            .plan_gpu_execution()
+            .unwrap();
+            assert_eq!(plan.contexts().len(), 2);
+            let mut branches = 0;
+            for stage in plan.steps() {
+                let TemporalGpuStepOperation::KeyMatte {
+                    input: source,
+                    producer: crate::GpuMatteSelection::QualifierKeyer(keyer),
+                } = stage.operation()
+                else {
+                    continue;
+                };
+                assert_eq!(keyer.matte_preview(), preview);
+                assert_eq!(keyer.gpu_pass_count(), 8);
+                assert!(plan.steps().iter().any(|s| match s.operation() {
+                    TemporalGpuStepOperation::Mask {
+                        input,
+                        mask,
+                        invert: false,
+                        mask_op: crate::MaskOp::Add,
+                    } => !preview && input == source && *mask == stage.value(),
+                    TemporalGpuStepOperation::MattePreview { input, invert: false } =>
+                        preview && *input == stage.value(),
+                    _ => false,
+                }));
+                branches += 1;
+            }
+            assert_eq!(branches, 2);
+        }
+    }
+
+    #[test]
     fn echo_with_set_matte_lowers_to_one_ordered_device_schedule() {
         let program = echo_program(true);
         let now = TimelineTime::new(1, 2).unwrap();
