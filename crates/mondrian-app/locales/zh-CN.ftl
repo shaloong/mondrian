@@ -2497,8 +2497,8 @@ parameter-mondrian-effect-builtin-emboss-relief-label = 凸出
 ## Spherize 球面化
 effect-spherize = 球面化
 parameter-group-spherize = 球面化
-parameter-mondrian-effect-builtin-spherize-centre-x-label = 中心 X
-parameter-mondrian-effect-builtin-spherize-centre-y-label = 中心 Y
+parameter-mondrian-effect-builtin-spherize-centre-x-label = 球面中心 X
+parameter-mondrian-effect-builtin-spherize-centre-y-label = 球面中心 Y
 parameter-mondrian-effect-builtin-spherize-radius-label = 半径
 
 ## Magnify 放大

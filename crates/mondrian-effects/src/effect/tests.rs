@@ -5906,6 +5906,58 @@ fn spherize_authored_state_reaches_the_operation() {
 }
 
 #[test]
+fn spherize_projects_the_authored_circle_and_budgets_the_source_snapshot() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let node =
+        instantiate_effect_node_with_project_geometry(EffectType::Spherize, geometry).unwrap();
+    let mut node = author_spherize_more(node, "radius", PropertyValue::Float(480.));
+    let restored: EffectNode =
+        serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compile =
+        |node| compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let graph = compile(restored);
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::Spherize { grade },
+        node_id,
+    }] = pipeline.stages()
+    else {
+        panic!("expected a single spherical projection")
+    };
+    assert_eq!(
+        graph.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    assert_eq!(grade.centre(), [959.5, 539.5]);
+    let preview = grade.projection(480, 135);
+    assert_eq!(preview.centre, [239.5, 67.]);
+    assert_eq!(preview.radii, [120., 60.]);
+    assert_eq!(
+        crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Spherize {
+            grade: *grade
+        }),
+        1
+    );
+    let mut legacy = node.clone();
+    legacy.params = serde_json::json!({});
+    let literal = compile(legacy);
+    assert_ne!(literal.semantic_fingerprint(), graph.semantic_fingerprint());
+    assert_eq!(
+        spherize_op(literal.graph()).unwrap().projection(480, 135).radii,
+        [480., 480.]
+    );
+    node.params["spherize_reference_grid_v1"] = serde_json::json!([0, 1080]);
+    assert!(matches!(
+        build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+}
+
+#[test]
 fn spherize_zero_radius_compiles_to_identity() {
     let effect = author_spherize("radius", PropertyValue::Float(0.0));
     let effect = author_spherize_more(effect, "centre_x", PropertyValue::Float(4.0));

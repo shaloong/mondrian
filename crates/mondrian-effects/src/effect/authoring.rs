@@ -273,6 +273,7 @@ pub(super) fn properties(kind: &EffectType) -> PropertyBag {
 const FLIP_GRID: &str = "flip_reference_grid_v1";
 const LENS_GRID: &str = "lens_reference_grid_v1";
 const RADIAL_GRID: &str = "radial_reference_grid_v1";
+const SPHERIZE_GRID: &str = "spherize_reference_grid_v1";
 
 /// Bind authored pixel centres once. Templates and legacy effects without
 /// a reference retain their literal coordinates, including (128,128).
@@ -283,6 +284,7 @@ pub(super) fn initialize_instance(
     let (key, limit) = match effect.effect_type {
         EffectType::Flip => (FLIP_GRID, crate::flip::FLIP_MAX_CENTRE_PIXELS),
         EffectType::RadialBlur => (RADIAL_GRID, f32::MAX),
+        EffectType::Spherize => (SPHERIZE_GRID, f32::MAX),
         EffectType::LensDistortion => (
             LENS_GRID,
             crate::lens_distortion::LENS_DISTORTION_MAX_CENTRE_PIXELS,

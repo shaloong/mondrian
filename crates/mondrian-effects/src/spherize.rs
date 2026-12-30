@@ -14,17 +14,16 @@
 //! ```
 //!
 //! which is monotone, fixes `d = 0` (the pole stays the pole) and fixes
-//! `d = r` (the rim stays the rim), so the bulge joins the untouched image
-//! without a seam. `asin` grows faster than the identity close to the centre,
-//! which is exactly the magnification the effect describes, while the
-//! derivative blows up at the rim, which is the compression.
+//! `d = r` (the rim stays the rim). The inverse scale starts at 2/π;
+//! its derivative grows without bound at the rim.
 //!
 //! The kernel works on premultiplied colour in the working scene-linear space
 //! and never clamps colour; coverage is capped at one by the shared
 //! unpremultiply helper.
 
-use crate::resample::sample_bilinear_clamped;
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
+use crate::coverage::straight_rgba_from_premultiplied;
+
+mod profile;
 
 /// Largest authored radius, in frame pixels.
 pub const SPHERIZE_MAX_RADIUS_PIXELS: f32 = 2_500.0;
@@ -60,6 +59,7 @@ impl std::error::Error for SpherizeError {}
 pub struct SpherizeGrade {
     radius_pixels: f32,
     centre: [f32; 2],
+    reference_grid: Option<[u32; 2]>,
 }
 
 impl SpherizeGrade {
@@ -73,7 +73,19 @@ impl SpherizeGrade {
         if !centre[0].is_finite() || !centre[1].is_finite() {
             return Err(SpherizeError::Centre);
         }
-        Ok(Self { radius_pixels, centre })
+        Ok(Self { radius_pixels, centre, reference_grid: None })
+    }
+
+    pub(crate) fn with_reference_grid(mut self, grid: [u32; 2]) -> Result<Self, SpherizeError> {
+        if grid.contains(&0) {
+            return Err(SpherizeError::Centre);
+        }
+        self.reference_grid = Some(grid);
+        Ok(self)
+    }
+
+    pub(crate) fn reference_grid(self) -> Option<[u32; 2]> {
+        self.reference_grid
     }
 
     /// Radius of the sphere in frame pixels.
@@ -87,13 +99,50 @@ impl SpherizeGrade {
     }
 
     /// `true` when the effect cannot change any pixel.
-    pub fn is_identity(&self) -> bool {
+    pub const fn is_identity(&self) -> bool {
         self.radius_pixels <= 1.0e-6
     }
 
-    /// Uniform packing for the GPU pass: `[centre_x, centre_y, radius, 0]`.
+    /// Authored scalar controls for signatures and tooling. The GPU
+    /// receives the projected axis terms from [`Self::gpu_words`].
     pub fn gpu_controls(&self) -> [f32; 4] {
         [self.centre[0], self.centre[1], self.radius_pixels, 0.0]
+    }
+}
+
+struct Snapshot {
+    width: usize,
+    height: usize,
+    pixels: Vec<[f32; 4]>,
+}
+
+impl Snapshot {
+    fn coordinate(p: usize, delta: f32, len: usize) -> (usize, usize, f32) {
+        let end = len - 1;
+        let base = p.saturating_add_signed(delta as isize).min(end);
+        let q = if delta < 0. {
+            base.saturating_sub(1)
+        } else {
+            (base + 1).min(end)
+        };
+        (base, q, delta.abs().fract())
+    }
+
+    fn sample(&self, x: usize, y: usize, delta: [f32; 2]) -> [f32; 4] {
+        let (left, right, fx) = Self::coordinate(x, delta[0], self.width);
+        let (top, bottom, fy) = Self::coordinate(y, delta[1], self.height);
+        let [a, b, c, d] = [
+            top * self.width + left,
+            top * self.width + right,
+            bottom * self.width + left,
+            bottom * self.width + right,
+        ]
+        .map(|i| self.pixels[i]);
+        straight_rgba_from_premultiplied(std::array::from_fn(|i| {
+            let upper = (1. - fx) * a[i] + fx * b[i];
+            let lower = (1. - fx) * c[i] + fx * d[i];
+            (1. - fy) * upper + fy * lower
+        }))
     }
 }
 
@@ -127,40 +176,57 @@ pub(crate) fn apply_spherize_f32_controlled<E>(
         return Ok(true);
     }
 
-    let frame = &mut working[..pixel_count];
-    premultiply_rgba_controlled(frame, checkpoint)?;
-
-    let source = frame.to_vec();
-    let centre_x = f64::from(grade.centre[0]);
-    let centre_y = f64::from(grade.centre[1]);
-    let radius = f64::from(grade.radius_pixels);
-    let half_pi = std::f64::consts::FRAC_PI_2;
-
     checkpoint()?;
-    let rows = frame.len() / width;
-    crate::parallel::for_each_row_band(frame, width, 0..rows, |row_start, band| {
-        for (offset, chunk) in band.chunks_mut(width).enumerate() {
-            let row = row_start + offset;
-            for (column, pixel) in chunk.iter_mut().enumerate() {
-                let delta_x = column as f64 - centre_x;
-                let delta_y = row as f64 - centre_y;
-                let distance = delta_x.hypot(delta_y);
-                if radius <= 0.0 || distance >= radius {
-                    continue;
-                }
-                if distance <= f64::EPSILON {
-                    continue;
-                }
-                let sample_distance = radius * (distance / radius).asin() / half_pi;
-                let scale = sample_distance / distance;
-                let sample_x = centre_x + delta_x * scale;
-                let sample_y = centre_y + delta_y * scale;
-                *pixel = sample_bilinear_clamped(&source, width, height, sample_x, sample_y);
-            }
-        }
-    });
+    let geometry = grade.projection(width, height);
+    let columns = geometry.span(0, width);
+    let rows = geometry.span(1, height);
+    if columns.is_empty() || rows.is_empty() {
+        return Ok(true);
+    }
 
-    unpremultiply_rgba_controlled(frame, checkpoint)?;
+    // The inverse projection only moves towards the pole. Its interpolation
+    // taps are confined to the enclosing integer rectangle, even when the
+    // centre is outside the image. Keep the destination straight throughout.
+    let mut source = Snapshot {
+        width: columns.len(),
+        height: rows.len(),
+        pixels: Vec::new(),
+    };
+    if source.pixels.try_reserve_exact(source.width * source.height).is_err() {
+        return Ok(false);
+    }
+    let frame = &mut working[rows.start * width..rows.end * width];
+    let band_height = (8192 / source.width).max(1).min(source.height);
+    for (j, row) in frame.chunks_exact(width).enumerate() {
+        if j % band_height == 0 {
+            checkpoint()?;
+        }
+        source.pixels.extend(row[columns.clone()].iter().map(|&[r, g, b, a]| {
+            let a = a.clamp(0., 1.);
+            [r * a, g * a, b * a, a]
+        }));
+    }
+    checkpoint()?;
+    crate::parallel::render_strides_controlled(
+        frame,
+        width * band_height,
+        crate::parallel::worker_count(source.height),
+        |first, band| {
+            for (i, row) in band.chunks_exact_mut(width).enumerate() {
+                let y = first / width + i;
+                let v = geometry.axis(1, rows.start + y);
+                for (x, dst) in row[columns.clone()].iter_mut().enumerate() {
+                    let u = geometry.axis(0, columns.start + x);
+                    if let Some(delta) = profile::displacement(u, v) {
+                        *dst = source.sample(x, y, delta);
+                    }
+                }
+            }
+            Ok::<(), std::convert::Infallible>(())
+        },
+        |never| match never {},
+        &mut *checkpoint,
+    )?;
     checkpoint()?;
     Ok(true)
 }
@@ -168,6 +234,97 @@ pub(crate) fn apply_spherize_f32_controlled<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rim_pole_and_outside_keep_hidden_rgb_and_low_coverage_is_filtered_once() {
+        let hidden = [12., -7., 6., 0.];
+        let mut pixels = vec![hidden; 13 * 11];
+        let centre = 5 * 13 + 6;
+        pixels[centre + 2] = [2., -0.5, 1., 1e-21];
+        assert!(spherize_frame_f32(&mut pixels, 13, 11, grade(5., [6., 5.])));
+        for (i, p) in pixels.iter().enumerate() {
+            let x = (i % 13).abs_diff(6);
+            let y = (i / 13).abs_diff(5);
+            if i == centre || x * x + y * y >= 25 {
+                assert_eq!(*p, hidden);
+            }
+        }
+        let p = pixels[centre + 3];
+        assert!(p[3] > 0. && p[3] <= 1e-21);
+        for (a, b) in p[..3].iter().zip([2., -0.5, 1.]) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn maximum_radius_matches_analytic_coordinates_up_to_the_rim() {
+        for centre in [[4096.75, 2159.5], [-2000.125, 32.625], [2500., 2500.]] {
+            let sphere = grade(2500., centre);
+            let projection = sphere.projection(8192, 4320);
+            let [cx, cy] = centre.map(f64::from);
+            for x in (0..8192).step_by(7) {
+                let dx = x as f64 - cx;
+                if dx.abs() > 2500. {
+                    continue;
+                }
+                let rim = (cy + (2500f64.powi(2) - dx * dx).sqrt()) as usize;
+                for y in (0..4320).step_by(71).chain(rim.saturating_sub(1)..=rim + 1) {
+                    let dy = y as f64 - cy;
+                    let d = dx.hypot(dy);
+                    let gain = if d > 0. && d < 2500. {
+                        (d / 2500.).asin() * 2500. * std::f64::consts::FRAC_2_PI / d - 1.
+                    } else {
+                        0.
+                    };
+                    let offset =
+                        profile::displacement(projection.axis(0, x), projection.axis(1, y))
+                            .unwrap_or([0.; 2]);
+                    for (actual, expected) in offset.into_iter().zip([dx * gain, dy * gain]) {
+                        assert!(
+                            (f64::from(actual) - expected).abs() <= 1e-4,
+                            "{x},{y} {actual} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_during_snapshot_keeps_the_destination_straight() {
+        let mut pixels = vec![[2., -1., 1., 0.125]; 257 * 193];
+        let mut calls = 0;
+        let result = apply_spherize_f32_controlled(
+            &mut pixels,
+            257,
+            193,
+            grade(2500., [0., 0.]),
+            &mut || {
+                calls += 1;
+                if calls == 3 {
+                    Err("stop")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err("stop"));
+        assert!(pixels.iter().all(|p| *p == [2., -1., 1., 0.125]));
+    }
+
+    #[test]
+    fn profile_packets_cover_both_axes_and_ignore_out_of_view_lenses() {
+        let outside = grade(2500., [f32::MAX, -f32::MAX]);
+        let mut pixels = vec![[1., 0., 2., 0.]; 100];
+        assert!(spherize_frame_f32(&mut pixels, 10, 10, outside));
+        assert!(pixels.iter().all(|p| *p == [1., 0., 2., 0.]));
+        for (width, height) in [(1, 1), (4096, 2160), (1, 8192)] {
+            assert_eq!(
+                (outside.gpu_words(width, height).len() * 4) as u64,
+                SpherizeGrade::gpu_upload_bytes(width, height)
+            );
+        }
+    }
 
     fn grade(radius: f32, centre: [f32; 2]) -> SpherizeGrade {
         SpherizeGrade::new(radius, centre).expect("valid spherize grade")
