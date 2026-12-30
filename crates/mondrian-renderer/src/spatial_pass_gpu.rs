@@ -87,6 +87,7 @@ pub(crate) struct EffectSpatialGpu {
     brush_strokes: crate::storage_remap::StorageRemap,
     bulge: crate::storage_remap::StorageRemap,
     spherize: crate::storage_remap::StorageRemap,
+    polar_coordinates: crate::storage_remap::StorageRemap,
     twirl: crate::storage_remap::StorageRemap,
     mirror: crate::storage_remap::StorageRemap,
     plasma: crate::storage_remap::StorageRemap,
@@ -129,6 +130,7 @@ impl EffectSpatialGpu {
             brush_strokes: crate::storage_remap::StorageRemap::brush_strokes(),
             bulge: crate::storage_remap::StorageRemap::bulge(),
             spherize: crate::storage_remap::StorageRemap::spherize(),
+            polar_coordinates: crate::storage_remap::StorageRemap::polar_coordinates(),
             twirl: crate::storage_remap::StorageRemap::twirl(),
             mirror: crate::storage_remap::StorageRemap::mirror(),
             plasma: crate::storage_remap::StorageRemap::plasma(),
@@ -1869,8 +1871,8 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::Warp { .. }
             | EffectGpuSpatialPass::GridWarp { .. }
             | EffectGpuSpatialPass::WireRemoval { .. }
-            | EffectGpuSpatialPass::RoughenEdges { .. }
-            | EffectGpuSpatialPass::PolarCoordinates { .. } => Ok(1),
+            | EffectGpuSpatialPass::RoughenEdges { .. } => Ok(1),
+            EffectGpuSpatialPass::PolarCoordinates { .. } => Ok(0),
             EffectGpuSpatialPass::Offset { .. } => Ok(0),
             EffectGpuSpatialPass::Convolution { .. } | EffectGpuSpatialPass::Flip { .. } => Ok(0),
             EffectGpuSpatialPass::Ripple { .. } => Ok(1),
@@ -2667,15 +2669,9 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::PolarCoordinates { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                return self.record_polar_coordinates(
-                    device,
-                    encoder,
-                    grade.gpu_controls(),
-                    source,
-                    destination,
-                    width,
-                    height,
-                );
+                let words = grade.gpu_words(source.width());
+                self.polar_coordinates.record(device, encoder, source, destination, &words)?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Plasma { controls } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -3649,44 +3645,6 @@ impl EffectSpatialGpu {
             device,
             encoder,
             Kernel::RoughenEdges,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
-    }
-    /// Records the polar coordinate conversion.
-    ///
-    /// `params` carries `[conversion, interpolation, 0, 0]`: one converts
-    /// rectangular to polar coordinates, two the inverse, and an interpolation
-    /// below one half selects the nearest texel instead of a bilinear mix.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_polar_coordinates(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra: [0.0; 4],
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::PolarCoordinates,
             &input_view,
             &output_view,
             &uniform,
@@ -5548,6 +5506,7 @@ mod tests {
     mod lens_distortion;
     mod mirror;
     mod plasma;
+    mod polar_coordinates;
     mod radial_blur;
     mod remap_parity;
     mod sharpen;
@@ -9797,10 +9756,8 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
 
     #[test]
     fn gpu_polar_coordinates_match_the_cpu_kernel() {
-        let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU polar coordinates parity test: no GPU adapter available");
-            return;
-        };
+        let context =
+            block_on(crate::GpuContext::new()).expect("GPU required for polar coordinates");
         let width = 13_u32;
         let height = 11_u32;
         let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
@@ -9846,18 +9803,19 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     label: Some("mondrian.effect-spatial.polar-encoder"),
                 });
             let output = executor
-                .record_polar_coordinates(
+                .record(
                     &context.device,
                     &mut encoder,
-                    grade.gpu_controls(),
+                    &EffectGpuSpatialPass::PolarCoordinates { grade },
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )
                 .expect("recorded polar coordinates");
             context.queue.submit(Some(encoder.finish()));
             let gpu = readback(&context, &output, width, height);
+            assert_eq!(cpu.len(), gpu.len());
             for (index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
                 for channel in 0..4 {
                     let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();

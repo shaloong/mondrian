@@ -169,6 +169,23 @@ impl StorageRemap {
         }
     }
 
+    pub(crate) fn polar_coordinates() -> Self {
+        Self {
+            label: "mondrian.polar_coordinates",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("associated_sample.wgsl"),
+                "\n",
+                include_str!("polar_coordinates.wgsl")
+            ),
+            payload: Payload::Variable { minimum: 12 },
+            format_error: "polar_coordinates_texture_format",
+            budget_error: "polar_coordinates_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn twirl() -> Self {
         Self {
             label: "mondrian.twirl",

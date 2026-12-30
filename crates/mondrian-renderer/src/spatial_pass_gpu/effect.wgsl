@@ -1187,11 +1187,6 @@ fn fs_grid_warp(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     let q = position.xy + disp;
     return unpremultiply(sample_bilinear_premultiplied(q.x - 0.5, q.y - 0.5));
 }
-fn sample_nearest_premultiplied(x: f32, y: f32) -> vec4<f32> {
-    let limit = uniforms.size.xy - vec2<f32>(1.0);
-    let rounded = clamp(vec2<f32>(floor(x + 0.5), floor(y + 0.5)), vec2<f32>(0.0), limit);
-    return premultiply(load_clamped(vec2<i32>(rounded)));
-}
 
 /// Normalised chromaticity `(r, g) / (r + g + b)` with the same fallback as the CPU key.
 fn linear_key_chromaticity(rgb: vec3<f32>) -> vec2<f32> {
@@ -2735,31 +2730,6 @@ fn fs_lens_flare(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f3
     // glow and coverage is never invented; the texture carries straight alpha.
     let emission = flare_emission(position.xy) * uniforms.params.z * (1.0 - uniforms.params.w);
     return vec4<f32>(sample.rgb + emission / coverage, coverage);
-}
-@fragment
-fn fs_polar(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
-    let size = uniforms.size.xy;
-    let centre = size * 0.5;
-    let position_f = vec2<f32>(f32(pixel.x), f32(pixel.y));
-    var source_position = vec2<f32>(0.0);
-    if (uniforms.params.x < 1.5) {
-        let angle = position_f.x / size.x * 6.283185307179586;
-        let radius = position_f.y;
-        source_position = centre + vec2<f32>(radius * cos(angle), radius * sin(angle));
-    } else {
-        let delta = position_f - centre;
-        let radius = length(delta);
-        var fraction = atan2(delta.y, delta.x) / 6.283185307179586;
-        if (fraction < 0.0) {
-            fraction = fraction + 1.0;
-        }
-        source_position = vec2<f32>(fraction * size.x, radius);
-    }
-    if (uniforms.params.y < 0.5) {
-        return unpremultiply(sample_nearest_premultiplied(source_position.x, source_position.y));
-    }
-    return unpremultiply(sample_bilinear_premultiplied(source_position.x, source_position.y));
 }
 // Tap rejection happens before filtering so discarded colors cannot bleed
 // across a fractional crop boundary.

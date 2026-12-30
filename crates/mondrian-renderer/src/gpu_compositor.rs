@@ -6062,6 +6062,7 @@ mod tests {
     mod offset;
     mod plasma;
     mod point_color;
+    mod polar_coordinates;
     mod radial_blur;
     mod scatter;
     mod sharpen;

@@ -359,6 +359,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             output.height(),
                         ))?
                     }
+                    EffectGpuSpatialPass::PolarCoordinates { grade } => {
+                        storage_payload(grade.gpu_upload_bytes(output.width()))?
+                    }
                     EffectGpuSpatialPass::Twirl { .. } => {
                         storage_payload(mondrian_effects::TwirlGrade::gpu_upload_bytes(
                             output.width(),

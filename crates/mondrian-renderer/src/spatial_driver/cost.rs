@@ -443,6 +443,18 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // Four radial profiles and a colour oscillator, without source loads.
         return 2.5 + 0.125 * f64::from(controls.echo_taps());
     }
+    if let EffectGpuSpatialPass::PolarCoordinates { grade } = pass {
+        let projection = match grade.conversion() {
+            mondrian_effects::PolarConversion::RectToPolar => 1.,
+            mondrian_effects::PolarConversion::PolarToRect => 2.5,
+        };
+        return projection
+            + if grade.interpolation() == mondrian_effects::PolarInterpolation::Bilinear {
+                1.
+            } else {
+                0.
+            };
+    }
     if let EffectGpuSpatialPass::Flip { grade } = pass {
         return if grade.is_frame_permutation() {
             0.5
@@ -679,6 +691,18 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     if let EffectGpuSpatialPass::Mirror { grade } = pass {
         return if grade.is_axis_aligned() { 1.5 } else { 6. };
     }
+    if let EffectGpuSpatialPass::PolarCoordinates { grade } = pass {
+        let projection = match grade.conversion() {
+            mondrian_effects::PolarConversion::RectToPolar => 2.,
+            mondrian_effects::PolarConversion::PolarToRect => 4.,
+        };
+        return projection
+            + if grade.interpolation() == mondrian_effects::PolarInterpolation::Bilinear {
+                5.
+            } else {
+                0.
+            };
+    }
     if let EffectGpuSpatialPass::Plasma { controls } = pass {
         return 5.0 + 0.6 * f64::from(controls.echo_taps());
     }
@@ -708,7 +732,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "convolution" | "glow" | "fractal_noise" | "deband" => 3.0,
         "spherize" => 8.,
         "twirl" => 10.,
-        "dent" | "polar_coordinates" | "lens_distortion" => 2.0,
+        "dent" | "lens_distortion" => 2.0,
         "crop_zoom" => 2.0,
         "chromatic_aberration_removal" => 2.6,
         "deinterlace" => 2.4,
