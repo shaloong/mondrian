@@ -284,6 +284,13 @@ pub enum EffectGpuSpatialPass {
         /// Authored flare parameters.
         grade: crate::LensFlareGrade,
     },
+    /// Frame-seeded lattice with one or three independent noise fields.
+    FilmGrain {
+        /// Frozen time, stock and grain controls.
+        grade: Arc<crate::FilmGrainGrade>,
+        /// Integer origin of the input allocation, resolved by the chain driver.
+        origin: [i32; 2],
+    },
     ColorOffset {
         /// Authored channel phases and overflow mode.
         grade: crate::ColorOffsetGrade,
@@ -762,6 +769,7 @@ impl EffectGpuSpatialPass {
             Self::Choker { .. } => "choker",
             Self::Minimax { .. } => "minimax",
             Self::LensFlare { .. } => "lens_flare",
+            Self::FilmGrain { .. } => "film_grain",
             Self::Bulge { .. } => "bulge",
             Self::Plasma { .. } => "plasma",
             Self::Split { .. } => "split",
@@ -907,6 +915,7 @@ impl EffectGpuSpatialPass {
             Self::Choker { .. } => u32::MAX,
             Self::Minimax { .. } => u32::MAX,
             Self::LensFlare { .. } => 0,
+            Self::FilmGrain { .. } => 0,
             Self::Bulge { .. } => u32::MAX,
             Self::Plasma { .. } => 0,
             Self::Split { .. } => u32::MAX,
@@ -1068,6 +1077,7 @@ impl EffectGpuSpatialPass {
             Self::Choker { .. } => u32::MAX,
             Self::Minimax { .. } => u32::MAX,
             Self::LensFlare { .. } => 0,
+            Self::FilmGrain { .. } => 0,
             Self::Bulge { .. } => u32::MAX,
             Self::Plasma { .. } => 0,
             Self::Split { .. } => u32::MAX,
@@ -1960,6 +1970,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::Minimax { grade } => Some(EffectGpuSpatialPass::Minimax { grade: *grade }),
         EffectRenderOp::LensFlare { grade } => {
             Some(EffectGpuSpatialPass::LensFlare { grade: *grade })
+        }
+        EffectRenderOp::FilmGrain { grade } => {
+            Some(EffectGpuSpatialPass::FilmGrain { grade: Arc::new(*grade), origin: [0, 0] })
         }
         EffectRenderOp::Split { grade } => Some(EffectGpuSpatialPass::Split { grade: *grade }),
         EffectRenderOp::EyedropperFill { grade } => {

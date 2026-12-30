@@ -9,11 +9,9 @@
 //! tonal-balance block. Stage C matte/mask schema/legacy compatibility and its
 //! graph and pixel contracts are exercised in `flm01_film_grain_stage_c_tests`;
 //! the Stage D preset menu and viewer-only preview-region contracts live in
-//! `flm01_film_grain_stage_d_tests`. This is not an Adobe/Resolve pixel-parity
-//! claim: Stage D implements all 46 workbook rows (43 output-affecting rows +
-//! 3 viewer-only preview rows), the preset is clean-room and the kernel is
-//! CPU-only. FLM-01 remains P1 partial because true Match Grain source matching
-//! is still uncovered.
+//! `flm01_film_grain_stage_d_tests`. Stage D implements all 46 workbook
+//! rows (43 output rows and three viewer controls). Reference matching
+//! requires a separate source analysis stage.
 
 use std::hash::Hasher;
 
@@ -459,7 +457,7 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
     ];
     let labels = [
         ("intensity", "强度"),
-        ("grain_size", "大小"),
+        ("grain_size", "颗粒大小"),
         ("softness", "柔和度"),
         ("aspect_ratio", "长宽比"),
         ("red_strength", "红色强度"),
@@ -487,8 +485,8 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
         ("blue_midtones", "蓝色中间调"),
         ("blue_highlights", "蓝色高光"),
         ("animation_speed", "动画速度"),
-        ("animation_smoothly", "动画流畅"),
-        ("random_seed", "随机植入"),
+        ("animation_smoothly", "帧间平滑度"),
+        ("random_seed", "随机种子"),
         ("blend_amount", "数量"),
         ("matte_combination", "结合匹配和蒙版使用"),
         ("matte_blur", "模糊遮罩"),
@@ -507,7 +505,7 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
     for (parameter, label, group) in [
         ("preset", "预设", "颗粒"),
         ("view", "查看模式", "颗粒预览区域"),
-        ("preview_center", "中心", "颗粒预览区域"),
+        ("preview_center", "预览中心", "颗粒预览区域"),
         ("preview_width", "宽度", "颗粒预览区域"),
         ("preview_height", "高度", "颗粒预览区域"),
         ("preview_border", "显示方框", "颗粒预览区域"),
@@ -1204,7 +1202,7 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
     assert_eq!(
         definition.execution_contract().execution_modes,
         EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-        "definition contract keeps legacy GPU admission; fresh stage is narrowed in prepared.rs"
+        "legacy and fresh dialects both support CPU and GPU Float32"
     );
 
     // The fresh default is non-identity and compiles to the new op.
@@ -2779,11 +2777,11 @@ fn hash_includes_all_31_controls_and_compiled_time_and_ignores_inert_legacy_rows
 }
 
 // ---------------------------------------------------------------------------
-// Tags, cost, scratch, requirements, names and GPU refusal
+// Tags, cost, scratch, requirements, names and GPU spatial admission
 // ---------------------------------------------------------------------------
 
 #[test]
-fn film_grain_tags_cost_scratch_requirements_names_and_gpu_refusal() {
+fn film_grain_tags_cost_scratch_requirements_names_and_gpu_spatial_admission() {
     let default_grade = FilmGrainGrade::default();
     let op = EffectRenderOp::FilmGrain { grade: default_grade };
     assert_eq!(
@@ -2823,10 +2821,13 @@ fn film_grain_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         );
     }
 
-    // Requirements: CPU Float32 only, PixelLocal, deterministic from the frame
+    // Requirements: CPU/GPU Float32, PixelLocal, deterministic from the frame
     // coordinate (FrameSeeded), stateless, current-frame, no halo/temporal read.
     let requirements = crate::graph::render_op_requirements(&op);
-    assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirements.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirements.roi_from_effect_input,
         EffectRoiPropagation::PixelLocal
@@ -2840,7 +2841,13 @@ fn film_grain_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         requirements.resource_lifetime,
         crate::EffectResourceLifetime::Frame
     );
-    assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
+    let pass = crate::gpu_pipeline::spatial_pass_for(&op).expect("dedicated grain pass");
+    assert_eq!(
+        pass,
+        crate::EffectGpuSpatialPass::FilmGrain { grade: default_grade.into(), origin: [0, 0] }
+    );
+    assert_eq!(pass.name(), "film_grain");
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (0, 0));
     assert_eq!(op.cache_policy(), crate::EffectCachePolicy::FrameDependent);
 
     // Operation names for diagnostics and the temporal/heterogeneous registries.
@@ -2854,8 +2861,7 @@ fn film_grain_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         "grain"
     );
 
-    // GPU lowering reaches the typed unsupported blocker: no fused point op
-    // and no spatial pass exists for this CPU-only operation.
+    // The dedicated pass must never lower to the legacy fused point kind.
     let lowered = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
         .expect_err("Film Grain must not lower to a GPU point op");
     assert!(matches!(
@@ -2863,32 +2869,29 @@ fn film_grain_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "film_grain", .. }
     ));
 
-    // A fresh default graph is CPU Float32 only and refuses GPU admission and
-    // whole-graph GPU lowering; the CPU fallback executes correctly.
+    // A fresh authored graph lowers to one independent lattice pass.
     let fresh = fresh_node(&[]);
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&fresh), &[], tt(0), WS)
         .expect("compile default Film Grain");
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
-    match compiled
+    compiled
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32,
         )
-        .expect_err("fresh Film Grain is CPU-only")
-    {
-        crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted { backend, .. } => {
-            assert_eq!(backend, EffectProcessingBackend::Gpu);
-        }
-        other => panic!("unexpected GPU admission error: {other:?}"),
-    }
+        .unwrap();
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    assert!(
+        matches!(pipeline.stages(), [crate::EffectGpuStage::Spatial { pass: actual, .. }] if *actual == pass)
+    );
     assert!(
         lower_effect_graph_to_gpu_plan(&compiled).is_err(),
-        "CPU-only Film Grain cannot lower to a whole-graph GPU point plan"
+        "a lattice pass cannot lower to a whole-graph GPU point plan"
     );
     assert!(
         apply_compiled_effect_graph(&[0u8; 4], 1, 1, &compiled, 0).is_err(),
-        "compiled U8 route refuses the CPU-only Float32 op"
+        "compiled U8 route refuses the Float32 op"
     );
 
     // The raw RGBA8 op arm refuses explicitly with op name/requires_float32 and

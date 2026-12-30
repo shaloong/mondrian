@@ -1005,7 +1005,7 @@ pub enum EffectRenderOp {
         amount: f32,
     },
     /// FLM-01 Film Grain Stage A additive dialect for `builtin.grain`: a
-    /// validated clean-room lattice grain grade, CPU Float32 only.
+    /// validated Float32 lattice grain grade with a dedicated device pass.
     ///
     /// The legacy `Grain { amount }` op above keeps its hash tag 5, shape tag
     /// 6, point kind 4, raw/CPU/GPU paths and pixels. This op takes hash/shape

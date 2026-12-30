@@ -1237,9 +1237,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ChromaticAberration { .. } => "chromatic_aberration",
         EffectRenderOp::PrismBlur { .. } => "prism_blur",
         EffectRenderOp::Grain { .. } => "grain",
-        // FLM-01 Stage A Film Grain v2 is CPU-only: there is no
-        // `EffectGpuPointOp::FilmGrain` variant and no spatial pass. Lowering
-        // reaches the typed `UnsupportedOperation` blocker below.
+        // Film Grain v2 uses a spatial pass with frame-absolute lattice tables.
         EffectRenderOp::FilmGrain { .. } => "film_grain",
         EffectRenderOp::Invert { .. } => "invert",
         EffectRenderOp::BoxBlur { .. } => "box_blur",

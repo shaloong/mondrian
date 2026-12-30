@@ -8652,7 +8652,7 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
 
     let stage_ab_labels = [
         "强度",
-        "大小",
+        "颗粒大小",
         "柔和度",
         "长宽比",
         "红色强度",
@@ -8680,8 +8680,8 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
         "蓝色中间调",
         "蓝色高光",
         "动画速度",
-        "动画流畅",
-        "随机植入",
+        "帧间平滑度",
+        "随机种子",
     ];
     let stage_c_labels = [
         "数量",
@@ -8699,7 +8699,7 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
     let stage_d_labels = [
         "预设",
         "查看模式",
-        "中心",
+        "预览中心",
         "宽度",
         "高度",
         "显示方框",
@@ -8866,7 +8866,7 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
     assert_eq!(fresh.properties[43].enum_labels.len(), 2);
     assert_eq!(fresh.properties[43].enum_labels["final"], "最终输出");
     assert_eq!(fresh.properties[43].enum_labels["preview"], "预览");
-    assert_eq!(fresh.properties[44].label, "中心");
+    assert_eq!(fresh.properties[44].label, "预览中心");
     assert_eq!(
         fresh.properties[44].value,
         PropertyValue::Vec2(glam::Vec2::new(128.0, 128.0))

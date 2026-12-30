@@ -54,12 +54,11 @@
 //! Legacy bags keep [`crate::adjustment`]'s old `Grain { amount }` op (hash 5,
 //! shape 6), its raw RGBA8/CPU/GPU pixels and the legacy point kind 4. Fresh
 //! bags emit [`crate::EffectRenderOp::FilmGrain`] (hash/shape tag 197) which is
-//! CPU Float32 only, PixelLocal, cost 2, zero frame-owned scratch and has no
+//! CPU/GPU Float32, PixelLocal, cost 2, zero frame-owned scratch and has no
 //! temporal reads. Fresh default nodes are non-identity.
 //!
-//! This is a **Mondrian clean-room formula**, not an Adobe/Resolve pixel-parity
-//! claim. Every formula, range, default and the fixed `FILM_GRAIN_DEPTH` is a
-//! self-chosen bounded product contract. The grain is a deterministic hash
+//! This deterministic formula uses a fixed depth and bounded authoring ranges.
+//! The grain is a deterministic hash
 //! lattice sampled in frame-absolute pixel-centre coordinates. The workbook
 //! defaults are retained even where a host UI differs (seed capped at 10000,
 //! animation speed capped at 1). With the defaults, `intensity = 1`, unit
@@ -86,16 +85,14 @@
 //! branches combine by Multiply/Screen then optionally feather through the
 //! existing AlphaMask-only box blur; finally MatteMix restores the original
 //! RGB through `clamp01(matte) * blend_amount/100`. Alpha is never changed by
-//! the matte path. No new render op, hash/shape tag, temporal op, GPU lane or
-//! renderer/WGSL change is introduced.
+//! the matte path. CPU and GPU share the compiled matte graph.
 //!
 //! FLM-01 remains **P1 partial**: Stage D reaches **46/46 workbook rows
 //! implemented = 43/43 output-affecting rows + 3/3 viewer-only preview rows**
 //! (if "effective" counts output rows only: 43/46 effective, 43/43 output
 //! rows). True Match Grain source matching is outside the 46 rows and still
 //! uncovered: it needs a new analysis/source primitive (see the design).
-//! The preset is clean-room and `FilmGrain` remains CPU Float32 only; there is
-//! no AE/Resolve pixel-parity or GPU claim.
+//! The preset selects the same lattice scale, gain and salt on both backends.
 
 use std::hash::{Hash, Hasher};
 
@@ -2127,173 +2124,21 @@ pub(crate) fn append_film_grain_matte(
     Ok(Some(feathered))
 }
 
-/// Per-channel lattice scales and effective salts for one compiled grade:
-/// `(sx, sy)` for each coloured field, or the shared luma field when monochrome
-/// (all three scale entries are identical). `salt` already includes the preset
-/// `pattern_salt`; for `none` it is exactly the base R/G/B or luminance salt.
-struct FilmGrainLattice {
-    scale_x: [f32; 3],
-    scale_y: [f32; 3],
-    salt: [u32; 3],
-    monochrome: bool,
-}
+mod lattice;
+#[cfg(test)]
+use lattice::lattice_phase;
+use lattice::FilmGrainLattice;
 
-impl FilmGrainLattice {
-    /// `base = (1 + grain_size) * size_gain`; `a = 0.25 + 0.75 * aspect_ratio`;
-    /// `f_c = monochrome ? 1 : 0.5 + 0.5 * ch_size[c]`;
-    /// `sx_c = base * a * f_c`; `sy_c = base * f_c / a`;
-    /// `salt_eff[c] = base_salt[c].wrapping_add(pattern_salt)`.
-    /// `none` takes the exact neutral fast path: `size_gain == 1` is not
-    /// multiplied and `pattern_salt == 0` is not added.
-    fn for_grade(grade: &FilmGrainGrade) -> Self {
-        let p = &grade.parameters;
-        let preset = grade.preset;
-        let profile = preset.profile();
-        let base = if preset == FilmGrainPreset::None {
-            1.0 + p.grain_size
-        } else {
-            (1.0 + p.grain_size) * profile.size_gain
-        };
-        let aspect = 0.25 + 0.75 * p.aspect_ratio;
-        let channel_sizes = if p.monochrome {
-            [1.0_f32; 3]
-        } else {
-            [
-                0.5 + 0.5 * p.red_size,
-                0.5 + 0.5 * p.green_size,
-                0.5 + 0.5 * p.blue_size,
-            ]
-        };
-        let mut scale_x = [0.0_f32; 3];
-        let mut scale_y = [0.0_f32; 3];
-        for channel in 0..3 {
-            let factor = channel_sizes[channel];
-            scale_x[channel] = base * aspect * factor;
-            scale_y[channel] = base * factor / aspect;
-        }
-        let base_salts = if p.monochrome {
-            [NOISE_SALT_LUMINANCE; 3]
-        } else {
-            [NOISE_SALT_RED, NOISE_SALT_GREEN, NOISE_SALT_BLUE]
-        };
-        let salt = if preset == FilmGrainPreset::None {
-            base_salts
-        } else {
-            base_salts.map(|salt| salt.wrapping_add(profile.pattern_salt))
-        };
-        Self { scale_x, scale_y, salt, monochrome: p.monochrome }
-    }
-}
-
-/// Interpolation phase `phi(t)`; `s = softness / 10` ranges from linear (`0`)
-/// to quintic smootherstep (`10`), always keeping one lattice cell of support.
-fn lattice_phase(t: f32, softness: f32) -> f32 {
-    let s = softness / 10.0;
-    let quintic = t * t * t * (t * (6.0 * t - 15.0) + 10.0);
-    (1.0 - s) * t + s * quintic
-}
-
-/// Bilinear hash-lattice sample with `phi` interpolation at a frame-absolute
-/// pixel centre `(x, y)`. `salt` already includes seed and sample index.
-fn lattice_sample(scale_x: f32, scale_y: f32, softness: f32, salt: u32, x: f32, y: f32) -> f32 {
-    let qx = x / scale_x;
-    let qy = y / scale_y;
-    let ix_floor = qx.floor();
-    let iy_floor = qy.floor();
-    let fx = lattice_phase(qx - ix_floor, softness);
-    let fy = lattice_phase(qy - iy_floor, softness);
-    // Frame-absolute pixel centres are positive, so the lattice index is
-    // non-negative; the two's-complement i64->u32 cast keeps negative sample
-    // indices (negative frame coordinates) deterministic as well.
-    let ix = (ix_floor as i64) as u32;
-    let iy = (iy_floor as i64) as u32;
-    let ix_next = ix.wrapping_add(1);
-    let iy_next = iy.wrapping_add(1);
-    let v00 = noise_sample(ix, iy, salt);
-    let v10 = noise_sample(ix_next, iy, salt);
-    let v01 = noise_sample(ix, iy_next, salt);
-    let v11 = noise_sample(ix_next, iy_next, salt);
-    let top = v00 + (v10 - v00) * fx;
-    let bottom = v01 + (v11 - v01) * fx;
-    top + (bottom - top) * fy
-}
-
-/// One field value at one lattice sample index `k`, using the existing
-/// two's-complement-safe noise hash with the field's salt.
-fn field_sample(
-    grade: &FilmGrainGrade,
-    scale_x: f32,
-    scale_y: f32,
-    salt: u32,
-    k: i64,
-    x: f32,
-    y: f32,
-) -> f32 {
-    let salt = noise_hash(grade.seed, k as u32, salt);
-    lattice_sample(scale_x, scale_y, grade.parameters.softness, salt, x, y)
-}
-
-/// Deterministic animation: fade between the compiled samples `k` and `k + 1`
-/// with RMS-normalised weight, exactly `n(k)` when `w == 0`.
-fn animated_field(
-    grade: &FilmGrainGrade,
-    scale_x: f32,
-    scale_y: f32,
-    salt: u32,
-    x: f32,
-    y: f32,
-) -> f32 {
-    let current = field_sample(grade, scale_x, scale_y, salt, grade.sample_index, x, y);
-    let w = grade.blend_weight;
-    if w == 0.0 {
-        return current;
-    }
-    let next = field_sample(grade, scale_x, scale_y, salt, grade.next_sample_index, x, y);
-    let inverse = 1.0 - w;
-    // RMS normalisation keeps the perturbation energy constant through a fade.
-    let norm = (inverse * inverse + w * w).sqrt();
-    (inverse * current + w * next) / norm
-}
-
-/// The three channel field values `n_r, n_g, n_b` at one pixel. Monochrome
-/// evaluates the single luma lattice once and repeats the value.
-fn channel_fields(grade: &FilmGrainGrade, lattice: &FilmGrainLattice, x: f32, y: f32) -> [f32; 3] {
-    if lattice.monochrome {
-        let n = animated_field(
-            grade,
-            lattice.scale_x[0],
-            lattice.scale_y[0],
-            lattice.salt[0],
-            x,
-            y,
-        );
-        [n, n, n]
-    } else {
+impl FilmGrainParameters {
+    fn channel_balances(&self) -> [[f32; 3]; 3] {
         [
-            animated_field(
-                grade,
-                lattice.scale_x[0],
-                lattice.scale_y[0],
-                lattice.salt[0],
-                x,
-                y,
-            ),
-            animated_field(
-                grade,
-                lattice.scale_x[1],
-                lattice.scale_y[1],
-                lattice.salt[1],
-                x,
-                y,
-            ),
-            animated_field(
-                grade,
-                lattice.scale_x[2],
-                lattice.scale_y[2],
-                lattice.salt[2],
-                x,
-                y,
-            ),
+            [self.red_shadows, self.red_midtones, self.red_highlights],
+            [
+                self.green_shadows,
+                self.green_midtones,
+                self.green_highlights,
+            ],
+            [self.blue_shadows, self.blue_midtones, self.blue_highlights],
         ]
     }
 }
@@ -2341,23 +2186,7 @@ fn channel_tone_weights(parameters: &FilmGrainParameters, luma: f32) -> [f32; 3]
         return [weight; 3];
     }
     let bases = tone_bases(parameters.midpoint, luma);
-    let balances = [
-        [
-            parameters.red_shadows,
-            parameters.red_midtones,
-            parameters.red_highlights,
-        ],
-        [
-            parameters.green_shadows,
-            parameters.green_midtones,
-            parameters.green_highlights,
-        ],
-        [
-            parameters.blue_shadows,
-            parameters.blue_midtones,
-            parameters.blue_highlights,
-        ],
-    ];
+    let balances = parameters.channel_balances();
     let mut weights = [weight; 3];
     for (channel, [shadows, midtones, highlights]) in balances.into_iter().enumerate() {
         // The default unit weights sum to the partition of unity exactly; keep
@@ -2382,7 +2211,7 @@ fn apply_grain_pixel(
     lattice: &FilmGrainLattice,
     pixel: [f32; 4],
     x: f32,
-    y: f32,
+    row: [lattice::Axis; 3],
 ) -> [f32; 4] {
     if !pixel[0].is_finite()
         || !pixel[1].is_finite()
@@ -2393,7 +2222,7 @@ fn apply_grain_pixel(
         return pixel;
     }
     let parameters = &grade.parameters;
-    let fields = channel_fields(grade, lattice, x, y);
+    let fields = lattice.fields(x, row);
     // In monochrome all three fields equal the single luma lattice value, so
     // the weighted luma is exactly that value (no 1-ulp weight round-trip);
     // saturation then sees `n_c - L == 0` and is ignored exactly as specified.
@@ -2405,23 +2234,6 @@ fn apply_grain_pixel(
     // Tone weighting uses only the clamped source luma; output is never clamped.
     let source_luma = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).clamp(0.0, 1.0);
     let weights = channel_tone_weights(parameters, source_luma);
-    let tint_mean =
-        (parameters.tint_color[0] + parameters.tint_color[1] + parameters.tint_color[2]) / 3.0;
-    let tint_amount = parameters.tint_amount / 100.0;
-    let strengths = [
-        parameters.red_strength,
-        parameters.green_strength,
-        parameters.blue_strength,
-    ];
-    let preset = grade.preset;
-    let profile = preset.profile();
-    // Neutral fast path: `none` does not multiply by 1.0, so every Stage-C
-    // operation and its rounding order is reproduced bit-for-bit.
-    let intensity = if preset == FilmGrainPreset::None {
-        parameters.intensity
-    } else {
-        parameters.intensity * profile.intensity_gain
-    };
     let mut output = [0.0_f32; 3];
     for channel in 0..3 {
         let n = fields[channel];
@@ -2438,16 +2250,8 @@ fn apply_grain_pixel(
         } else {
             n + (1.0 - parameters.saturation) * (field_luma - n)
         };
-        let tint = 3.0 * (parameters.tint_color[channel] - tint_mean);
-        let g = chroma + tint_amount * tint * field_luma;
-        let gain = if parameters.monochrome {
-            1.0
-        } else if preset == FilmGrainPreset::None {
-            strengths[channel]
-        } else {
-            strengths[channel] * profile.strength_gain[channel]
-        };
-        let delta = FILM_GRAIN_DEPTH * intensity * gain * weights[channel] * g;
+        let g = chroma + lattice.tint[channel] * field_luma;
+        let delta = lattice.amplitude[channel] * weights[channel] * g;
         let source = pixel[channel];
         // Blend weights use the clamped source component only.
         let s = source.clamp(0.0, 1.0);
@@ -2487,10 +2291,11 @@ pub fn film_grain_frame_f32(
         return Ok(());
     }
     let lattice = FilmGrainLattice::for_grade(grade);
-    for (index, pixel) in pixels.iter_mut().enumerate() {
-        let x = (index % width) as f32 + 0.5;
-        let y = (index / width) as f32 + 0.5;
-        *pixel = apply_grain_pixel(grade, &lattice, *pixel, x, y);
+    for (y, scanline) in pixels.chunks_exact_mut(width).enumerate() {
+        let row = lattice.row(y as f32 + 0.5);
+        for (x, pixel) in scanline.iter_mut().enumerate() {
+            *pixel = apply_grain_pixel(grade, &lattice, *pixel, x as f32 + 0.5, row);
+        }
     }
     Ok(())
 }
@@ -2529,14 +2334,23 @@ pub(crate) fn apply_film_grain_f32_region_controlled<E>(
     let y_origin = region.y() as f32;
     for (chunk_index, chunk) in working.chunks_mut(4_096).enumerate() {
         checkpoint()?;
-        let start = chunk_index * 4_096;
-        for (offset, pixel) in chunk.iter_mut().enumerate() {
-            let index = start + offset;
-            let local_x = index % width;
-            let local_y = index / width;
-            let x = x_origin + local_x as f32 + 0.5;
-            let y = y_origin + local_y as f32 + 0.5;
-            *pixel = apply_grain_pixel(&grade, &lattice, *pixel, x, y);
+        let mut index = chunk_index * 4_096;
+        let mut remaining = chunk;
+        while !remaining.is_empty() {
+            let x = index % width;
+            let row = lattice.row(y_origin + (index / width) as f32 + 0.5);
+            let (scanline, rest) = remaining.split_at_mut((width - x).min(remaining.len()));
+            for (offset, pixel) in scanline.iter_mut().enumerate() {
+                *pixel = apply_grain_pixel(
+                    &grade,
+                    &lattice,
+                    *pixel,
+                    x_origin + (x + offset) as f32 + 0.5,
+                    row,
+                );
+            }
+            index += scanline.len();
+            remaining = rest;
         }
     }
     checkpoint()?;
@@ -3134,7 +2948,7 @@ mod tests {
         let x = 3.5_f32;
         let y = 2.5_f32;
         let lattice = FilmGrainLattice::for_grade(&grade);
-        let actual = apply_grain_pixel(&grade, &lattice, source, x, y);
+        let actual = apply_grain_pixel(&grade, &lattice, source, x, lattice.row(y));
 
         // Independent f64 reference transcribed from the design text.
         let f = |t: f64| {
@@ -3235,7 +3049,7 @@ mod tests {
             for column in 0..16 {
                 let x = column as f32 + 0.5;
                 let y = row as f32 + 0.5;
-                let added = apply_grain_pixel(&add, &lattice, source, x, y);
+                let added = apply_grain_pixel(&add, &lattice, source, x, lattice.row(y));
                 if (added[0] - source[0]).abs() > 0.01 {
                     chosen = Some((x, y, added));
                     break;
@@ -3251,7 +3065,7 @@ mod tests {
         let mut outputs = Vec::new();
         for mode in FilmGrainBlendMode::ALL {
             let grade = compiled(FilmGrainParameters { blend_mode: mode, ..base }, 3.0);
-            let output = apply_grain_pixel(&grade, &lattice, source, x, y);
+            let output = apply_grain_pixel(&grade, &lattice, source, x, lattice.row(y));
             let expected = match mode {
                 FilmGrainBlendMode::Film => source[0] + (1.0 - s) * (1.0 - s) * delta,
                 FilmGrainBlendMode::Multiply => source[0] * (1.0 + delta),
@@ -3289,19 +3103,19 @@ mod tests {
             3.0,
         );
         let film_delta = |s: f32| {
-            let out = apply_grain_pixel(&film, &lattice, [s, s, s, 1.0], x, y);
+            let out = apply_grain_pixel(&film, &lattice, [s, s, s, 1.0], x, lattice.row(y));
             (out[0] - s).abs()
         };
         let screen_delta = |s: f32| {
-            let out = apply_grain_pixel(&screen, &lattice, [s, s, s, 1.0], x, y);
+            let out = apply_grain_pixel(&screen, &lattice, [s, s, s, 1.0], x, lattice.row(y));
             (out[0] - s).abs()
         };
         let overlay_delta = |s: f32| {
-            let out = apply_grain_pixel(&overlay, &lattice, [s, s, s, 1.0], x, y);
+            let out = apply_grain_pixel(&overlay, &lattice, [s, s, s, 1.0], x, lattice.row(y));
             (out[0] - s).abs()
         };
         let multiply_delta = |s: f32| {
-            let out = apply_grain_pixel(&multiply, &lattice, [s, s, s, 1.0], x, y);
+            let out = apply_grain_pixel(&multiply, &lattice, [s, s, s, 1.0], x, lattice.row(y));
             (out[0] - s).abs()
         };
         assert!(film_delta(0.1) > film_delta(0.9));

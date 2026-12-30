@@ -2253,7 +2253,7 @@ fn specialize_builtin_definition(
         crate::EffectType::Grain => {
             // Stage C and Stage D bags build a matte/mask DAG and/or the
             // existing PreviewWindow observation node around the unchanged
-            // CPU-only FilmGrain op, so they alone opt into GeneralDag. A
+            // lattice FilmGrain op, so they alone opt into GeneralDag. A
             // retimed bound mask source raises the declared temporal input to
             // its exact authored offset when the amount can activate the
             // matte; the Stage D preview window is current-frame only and adds

@@ -3,7 +3,7 @@
 //! `preview_width`, `preview_height`, `preview_border`,
 //! `preview_border_color`).
 //!
-//! Stage D is additive on the existing CPU-only `FilmGrain` op:
+//! Stage D is additive on the existing Float32 `FilmGrain` op:
 //!
 //! * the complete fresh bag is 51 descriptors (legacy 2 + Stage A/B 31 + Stage
 //!   C 11 + Stage D 7); preserved 33-property Stage-A/B and 44-property
@@ -18,11 +18,8 @@
 //!   `PreviewWindow` node (after any Stage C `MatteMix`), so Final Output
 //!   pixels and graph identity are untouched by the viewer-only controls.
 //!
-//! These tests pin the disclosed Mondrian product contract; they are **not**
-//! an Adobe/Resolve pixel-parity claim (the stock profile table is
-//! Mondrian-authored, not Adobe `.grain` data) and add no GPU claim.
-//! `FilmGrain` stays CPU Float32 / tag 197. True Match Grain source matching
-//! remains outside the 46 rows and is still uncovered.
+//! Both Float32 paths share tag 197. Matching an external grain sample
+//! remains outside these 46 controls.
 
 use std::collections::BTreeSet;
 use std::hash::Hasher;
@@ -2513,7 +2510,7 @@ fn assert_pixels_bits_differ(left: &[[f32; 4]], right: &[[f32; 4]], label: &str)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
+fn stage_d_graph_is_general_dag_cpu_and_gpu_and_keeps_film_grain_tag_197() {
     let fresh = fresh_node(&[]);
     let default_compiled = plain_compiled(&fresh, tt(0));
     let default_stage = &default_compiled.stage_bindings()[0];
@@ -2523,7 +2520,7 @@ fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
     );
     assert_eq!(
         default_stage.contract().execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     assert_eq!(
         default_stage.contract().temporal_input,
@@ -2537,8 +2534,7 @@ fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
     assert!(!default_compiled.requires_primary_temporal_execution());
     assert!(!default_compiled.uses_source_grid_observation());
     assert_eq!(default_compiled.graph().nodes.len(), 2);
-    // view = final is the ordinary full-frame CPU result; it must not be
-    // admitted to GPU, lowered to a GPU plan or execute through the U8 route.
+    // Final output is a single Float32 spatial pass.
     assert!(
         default_compiled
             .execution_envelope()
@@ -2546,8 +2542,8 @@ fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
                 EffectProcessingBackend::Gpu,
                 EffectWorkingPrecision::Float32,
             )
-            .is_err(),
-        "Film Grain remains CPU-only"
+            .is_ok(),
+        "Film Grain admits GPU Float32"
     );
     assert!(lower_effect_graph_to_gpu_plan(&default_compiled).is_err());
     assert!(
@@ -2555,8 +2551,7 @@ fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
         "Float32-only Stage D"
     );
 
-    // view = preview keeps GeneralDag + CPU_F32 and adds only the generic
-    // PreviewWindow node; the stage must not become GPU-admitted or temporal.
+    // Preview adds an observation node on both backends without temporal reads.
     let preview = fresh_node(&[("view", menu("preview"))]);
     let preview_compiled = plain_compiled(&preview, tt(0));
     let preview_stage = &preview_compiled.stage_bindings()[0];
@@ -2566,7 +2561,7 @@ fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
     );
     assert_eq!(
         preview_stage.contract().execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     assert_eq!(
         preview_stage.contract().temporal_input,
@@ -2580,13 +2575,12 @@ fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32,
         )
-        .is_err());
+        .is_ok());
     assert!(lower_effect_graph_to_gpu_plan(&preview_compiled).is_err());
     assert_eq!(preview_compiled.graph().nodes.len(), 3);
     assert!(preview_compiled.auxiliary_inputs().is_empty());
 
-    // The unchanged FilmGrain op keeps its frozen hash/shape pair, cost, zero
-    // scratch, requirements and CPU Float32 blocker under every preset.
+    // Keep the frozen hash/shape, cost, scratch and Float32 contracts.
     for grade in [
         FilmGrainGrade::default(),
         FilmGrainGrade::new_with_preset(
@@ -2606,7 +2600,10 @@ fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
             0
         );
         let requirements = crate::graph::render_op_requirements(&op);
-        assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+        assert_eq!(
+            requirements.execution_modes,
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+        );
         assert_eq!(
             requirements.roi_from_effect_input,
             EffectRoiPropagation::PixelLocal
@@ -2616,7 +2613,10 @@ fn stage_d_graph_is_general_dag_cpu_only_and_keeps_film_grain_tag_197() {
             EffectTemporalInputExtent::CURRENT_FRAME
         );
         assert_eq!(requirements.determinism, EffectDeterminism::FrameSeeded);
-        assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
+        assert_eq!(
+            crate::gpu_pipeline::spatial_pass_for(&op),
+            Some(crate::EffectGpuSpatialPass::FilmGrain { grade: grade.into(), origin: [0, 0] })
+        );
         assert_eq!(op.cache_policy(), crate::EffectCachePolicy::FrameDependent);
         assert_eq!(crate::execution::effect_render_op_name(&op), "film_grain");
         assert_eq!(crate::gpu_plan::operation_name(&op), "film_grain");
@@ -2724,7 +2724,7 @@ fn stage_d_preview_adds_no_history_and_retimed_matte_extent_is_unchanged() {
         assert_eq!(stage.contract().topology, EffectGraphTopology::GeneralDag);
         assert_eq!(
             stage.contract().execution_modes,
-            EffectExecutionModes::CPU_F32
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
         );
         assert_eq!(stage.contract().temporal_input, expected_extent);
         assert!(!stage.primary_history_is_explicit());

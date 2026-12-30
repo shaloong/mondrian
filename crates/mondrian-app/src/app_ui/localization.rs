@@ -4120,7 +4120,7 @@ mod tests {
 
         let labels = [
             ("intensity", "强度", "Intensity"),
-            ("grain_size", "大小", "Size"),
+            ("grain_size", "颗粒大小", "Grain size"),
             ("softness", "柔和度", "Softness"),
             ("aspect_ratio", "长宽比", "Aspect Ratio"),
             ("red_strength", "红色强度", "Red Intensity"),
@@ -4148,8 +4148,8 @@ mod tests {
             ("blue_midtones", "蓝色中间调", "Blue Midtones"),
             ("blue_highlights", "蓝色高光", "Blue Highlights"),
             ("animation_speed", "动画速度", "Animation Speed"),
-            ("animation_smoothly", "动画流畅", "Animation Smoothly"),
-            ("random_seed", "随机植入", "Random Seed"),
+            ("animation_smoothly", "帧间平滑度", "Frame interpolation"),
+            ("random_seed", "随机种子", "Random seed"),
             ("blend_amount", "数量", "Amount"),
             (
                 "matte_combination",
@@ -4214,7 +4214,12 @@ mod tests {
         let stage_d_labels = [
             ("preset", "预设", "Preset", "颗粒"),
             ("view", "查看模式", "Viewing Mode", "颗粒预览区域"),
-            ("preview_center", "中心", "Center", "颗粒预览区域"),
+            (
+                "preview_center",
+                "预览中心",
+                "Preview center",
+                "颗粒预览区域",
+            ),
             ("preview_width", "宽度", "Width", "颗粒预览区域"),
             ("preview_height", "高度", "Height", "颗粒预览区域"),
             ("preview_border", "显示方框", "Show Box", "颗粒预览区域"),

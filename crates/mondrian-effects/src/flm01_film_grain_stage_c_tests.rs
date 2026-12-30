@@ -1,7 +1,7 @@
 //! FLM-01 Film Grain Stage C: matte/mask graph wiring, clean-room pixel
 //! contracts, contract/routing behavior and host auxiliary seams.
 //!
-//! Stage C is additive on the existing CPU-only `FilmGrain` op: these tests pin
+//! Stage C is additive on the existing Float32 `FilmGrain` op: these tests pin
 //! the unchanged Stage-A/B default/legacy graph, the 11 new controls and the
 //! disclosed Mondrian matte semantics (not an Adobe/Resolve pixel-parity claim).
 
@@ -555,7 +555,7 @@ fn stretch_layer_weights(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn stage_c_graph_contracts_are_general_dag_cpu_only_and_preserve_stage_ab_linear_chain() {
+fn stage_c_graph_contracts_are_general_dag_cpu_and_gpu_and_preserve_stage_ab_linear_chain() {
     let fresh = fresh_node(&[]);
     let stage_ab = strip_stage_c(&fresh);
     assert_eq!(film_grain_dialect(&stage_ab), Ok(FilmGrainDialect::StageAb));
@@ -570,7 +570,7 @@ fn stage_c_graph_contracts_are_general_dag_cpu_only_and_preserve_stage_ab_linear
     );
     assert_eq!(
         ab_stage.contract().execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     assert_eq!(
         ab_stage.contract().temporal_input,
@@ -591,8 +591,8 @@ fn stage_c_graph_contracts_are_general_dag_cpu_only_and_preserve_stage_ab_linear
     );
     assert_eq!(
         sc_stage.contract().execution_modes,
-        EffectExecutionModes::CPU_F32,
-        "the CPU-only FilmGrain op narrows the Stage C stage to CPU_F32"
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+        "a Stage C bag retains both Float32 execution modes"
     );
     assert_eq!(sc_graph.graph().nodes.len(), 2);
     assert_eq!(
@@ -618,7 +618,7 @@ fn stage_c_graph_contracts_are_general_dag_cpu_only_and_preserve_stage_ab_linear
     );
     assert_eq!(
         active_stage.contract().execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     assert_ne!(
         active_stage.contract().roi_propagation,
@@ -627,7 +627,7 @@ fn stage_c_graph_contracts_are_general_dag_cpu_only_and_preserve_stage_ab_linear
     );
     assert_eq!(
         active_graph.execution_envelope().aggregate().execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     assert!(
         active_graph
@@ -636,12 +636,12 @@ fn stage_c_graph_contracts_are_general_dag_cpu_only_and_preserve_stage_ab_linear
                 EffectProcessingBackend::Gpu,
                 EffectWorkingPrecision::Float32
             )
-            .is_err(),
-        "active Stage C matte nodes must not reopen GPU admission"
+            .is_ok(),
+        "active Stage C matte nodes admit GPU Float32"
     );
     assert!(
         lower_effect_graph_to_gpu_plan(&active_graph).is_err(),
-        "the CPU-only Film Grain stage blocks whole-graph GPU lowering"
+        "the complete matte graph cannot be flattened to one point chain"
     );
     assert!(
         apply_compiled_effect_graph(&[0u8; 4], 1, 1, &active_graph, 0).is_err(),
@@ -2068,7 +2068,7 @@ fn stage_c_retimed_mask_declares_finite_temporal_extent_and_handles_animated_amo
         assert_eq!(stage.contract().topology, EffectGraphTopology::GeneralDag);
         assert_eq!(
             stage.contract().execution_modes,
-            EffectExecutionModes::CPU_F32
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
         );
         assert_eq!(
             stage.contract().temporal_input,

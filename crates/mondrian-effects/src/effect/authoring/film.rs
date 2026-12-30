@@ -267,7 +267,7 @@ pub(super) static GRAIN: Builtin = Builtin {
             ),
             (
                 "grain_size",
-                "大小",
+                "颗粒大小",
                 defaults.grain_size,
                 crate::FILM_GRAIN_MAX_GRAIN_SIZE,
                 0.05,
@@ -552,14 +552,14 @@ pub(super) static GRAIN: Builtin = Builtin {
             ),
             (
                 "animation_smoothly",
-                "动画流畅",
+                "帧间平滑度",
                 defaults.animation_smoothly,
                 crate::FILM_GRAIN_MAX_ANIMATION_SMOOTHLY,
                 0.01,
             ),
             (
                 "random_seed",
-                "随机植入",
+                "随机种子",
                 defaults.random_seed,
                 crate::FILM_GRAIN_MAX_RANDOM_SEED,
                 1.0,
@@ -797,7 +797,7 @@ pub(super) static GRAIN: Builtin = Builtin {
             effect_type,
             "preview_center",
             PREVIEW_GROUP,
-            "中心",
+            "预览中心",
             PropertyValue::Vec2(glam::Vec2::new(
                 crate::FILM_GRAIN_DEFAULT_PREVIEW_CENTER[0],
                 crate::FILM_GRAIN_DEFAULT_PREVIEW_CENTER[1],
@@ -869,7 +869,7 @@ pub(super) static GRAIN: Builtin = Builtin {
                 context.frame_context,
             ) {
                 Ok(Some(grade)) => {
-                    // Fresh additive v2: emit the CPU-only lattice grain op
+                    // Fresh additive v2: emit the Float32 lattice grain op
                     // unless the exact validated grade is the identity.
                     // Never fall back to the legacy amount path; the old
                     // amount/size are inert here.
