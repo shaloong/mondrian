@@ -475,6 +475,17 @@ fn three_way_color_taps(grade: &mondrian_effects::ThreeWayColorGrade) -> f64 {
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::PaintBucket { grade } = pass {
+        // The dispatch grid already accounts for each tile and seam level.
+        // Weight the full-raster shaping passes by their axis footprint.
+        let selection = if grade.has_global_selection() {
+            0.5
+        } else {
+            0.9
+        };
+        let tap = if grade.stroke() == 2 { 0.055 } else { 0.01 };
+        return selection + tap * f64::from(grade.stroke_radius());
+    }
     if let EffectGpuSpatialPass::ThreeWayColor { grade } = pass {
         // The output draw evaluates the four wheels. Account for selection
         // and each mask tap once across the complete pass schedule.
@@ -837,6 +848,21 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::PaintBucket { grade } = pass {
+        // CPU morphology uses sliding counts. Only Gaussian work grows
+        // proportionally with radius.
+        let grow = if grade.has_global_selection() {
+            4.
+        } else {
+            24.
+        };
+        let shape = if grade.stroke() == 2 {
+            2. * f64::from(grade.stroke_radius())
+        } else {
+            8.
+        };
+        return grow + shape + 6.;
+    }
     if let EffectGpuSpatialPass::ThreeWayColor { grade } = pass {
         let selection = if grade.parameters().stage_b_is_neutral() {
             0.

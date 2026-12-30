@@ -392,6 +392,16 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         );
                         Some(budget.bytes)
                     }
+                    EffectGpuSpatialPass::PaintBucket { grade } => {
+                        let plan = crate::spatial_pass_gpu::PaintBucketPlan::new(*grade, output)
+                            .ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: "paint bucket component address space exceeded".into(),
+                            })?;
+                        minimum_draw_passes = plan.dispatches();
+                        exact_draw_pixels = Some(plan.draw_pixels());
+                        Some(plan.scratch_bytes())
+                    }
                     EffectGpuSpatialPass::Equalize { grade } => {
                         let plan = crate::equalize_gpu::EqualizePlan::new(*grade, output)
                             .ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {

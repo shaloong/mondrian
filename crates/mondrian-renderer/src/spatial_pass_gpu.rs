@@ -22,8 +22,10 @@
 
 mod box_filter;
 mod compute;
+mod paint_bucket;
 pub(crate) use box_filter::BoxBlurPlan;
 pub(crate) use compute::ScratchImageCompute;
+pub(crate) use paint_bucket::PaintBucketPlan;
 mod eyedropper_fill;
 mod integrated_color;
 pub(crate) use integrated_color::IntegratedColorGpu;
@@ -96,6 +98,7 @@ pub(crate) struct EffectSpatialGpu {
     histogram: crate::histogram_gpu::HistogramGpu,
     auto_correct: crate::auto_correct_gpu::AutoCorrectGpu,
     shadow_highlight: crate::shadow_highlight_gpu::ShadowHighlightGpu,
+    paint_bucket: paint_bucket::PaintBucketGpu,
     three_way_color: three_way_color::ThreeWayColorGpu,
     pub(crate) mosaic: crate::mosaic_gpu::MosaicGpu,
     pub(crate) drop_shadow: crate::drop_shadow_gpu::DropShadowGpu,
@@ -155,6 +158,7 @@ impl EffectSpatialGpu {
             auto_correct: Default::default(),
             shadow_highlight: Default::default(),
             equalize: Default::default(),
+            paint_bucket: Default::default(),
             three_way_color: Default::default(),
             mosaic: Default::default(),
             drop_shadow: Default::default(),
@@ -1830,6 +1834,7 @@ impl EffectSpatialGpu {
                 | EffectGpuSpatialPass::Equalize { .. }
                 | EffectGpuSpatialPass::AutoCorrect { .. }
                 | EffectGpuSpatialPass::ShadowHighlight { .. }
+                | EffectGpuSpatialPass::PaintBucket { .. }
                 | EffectGpuSpatialPass::EyedropperFill { .. }
                 | EffectGpuSpatialPass::KeyMatte { feather: None, .. }
         )
@@ -1986,7 +1991,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Highlight { .. } => Ok(1),
             // Intermediate grids and coverage planes are budgeted by their plans.
             EffectGpuSpatialPass::Mosaic { .. } => Ok(0),
-            EffectGpuSpatialPass::Equalize { .. } => Ok(0),
+            EffectGpuSpatialPass::PaintBucket { .. } | EffectGpuSpatialPass::Equalize { .. } => Ok(0),
             EffectGpuSpatialPass::DropShadow { .. } => Ok(0),
             // The projection, the tap average and the composite all happen in
             // one full-screen draw over the source.
@@ -2136,6 +2141,16 @@ impl EffectSpatialGpu {
                     pass,
                 )?;
                 return Ok(output.clone());
+            }
+            EffectGpuSpatialPass::PaintBucket { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                if source.width() != width || source.height() != height {
+                    return Err(EffectSpatialGpuError::UnsupportedPass(
+                        "paint_bucket_extent",
+                    ));
+                }
+                self.paint_bucket.record(device, encoder, *grade, source, destination)?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Equalize { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -5560,7 +5575,11 @@ fn spatial_composite_shader_source() -> String {
 /// The blur passes leave the auxiliary texture premultiplied, so `fs_deband`
 /// premultiplies the original before the merge and unpremultiplies once at the
 /// end.
-const SPATIAL_COMPOSITE_SHADER: &str = include_str!("spatial_pass_gpu/composite.wgsl");
+const SPATIAL_COMPOSITE_SHADER: &str = concat!(
+    include_str!("blend_rgb.wgsl"),
+    "\n",
+    include_str!("spatial_pass_gpu/composite.wgsl")
+);
 
 // The fractal noise generator needs twenty-six scalars, more than the shared
 // `Uniforms` payload carries, so it gets its own shader module, bind group
@@ -5569,10 +5588,12 @@ const SPATIAL_COMPOSITE_SHADER: &str = include_str!("spatial_pass_gpu/composite.
 // Every helper below is a transcription of
 // `crates/mondrian-effects/src/fractal_noise.rs`, the CPU kernel that the parity
 // test compares against. `fractal_hash`/`fractal_sample` restate `noise_hash`/
-// `noise_sample` from `crates/mondrian-effects/src/noise.rs`, and the blend
-// helpers restate the ones in `SPATIAL_COMPOSITE_SHADER`; WGSL has no imports,
-// so all three copies have to be kept in sync by hand.
-const SPATIAL_FRACTAL_NOISE_SHADER: &str = include_str!("spatial_pass_gpu/fractal_noise.wgsl");
+// `noise_sample` from `crates/mondrian-effects/src/noise.rs`.
+const SPATIAL_FRACTAL_NOISE_SHADER: &str = concat!(
+    include_str!("blend_rgb.wgsl"),
+    "\n",
+    include_str!("spatial_pass_gpu/fractal_noise.wgsl")
+);
 
 /// The selective colour pass.
 ///
@@ -5613,6 +5634,7 @@ mod tests {
     mod lens_flare;
     mod luma_key;
     mod mirror;
+    mod paint_bucket;
     mod plasma;
     mod polar_coordinates;
     mod qualifier_keyer_device;

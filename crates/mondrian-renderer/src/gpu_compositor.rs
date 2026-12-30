@@ -50,10 +50,14 @@ const GPU_COMPOSITOR_UNIFORM_PAGE_SLOTS: usize = 128;
 // Keep plain source composition free of the fused effect interpreter.
 // Both variants use the exact same entry points, projection and blend code.
 const GPU_PLAIN_SHADER: &str = concat!(
+    include_str!("blend_rgb.wgsl"),
+    "\n",
     include_str!("gpu_compositor/composite.wgsl"),
     "\nfn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> { return input; }\n"
 );
 const GPU_COMPOSITOR_SHADER: &str = concat!(
+    include_str!("blend_rgb.wgsl"),
+    "\n",
     include_str!("gpu_compositor/composite.wgsl"),
     include_str!("gpu_compositor/point.wgsl"),
     include_str!("channel_combiner.wgsl"),
@@ -4671,7 +4675,7 @@ fn gpu_pass_policy_id(policy: mondrian_effects::EffectPassBlendPolicy) -> u32 {
     }
 }
 
-fn gpu_blend_mode_id(mode: BlendMode) -> u32 {
+pub(crate) fn gpu_blend_mode_id(mode: BlendMode) -> u32 {
     match mode {
         BlendMode::Normal => 0,
         BlendMode::Dissolve => 1,
@@ -6362,6 +6366,7 @@ mod tests {
     mod mosaic;
     mod motion_tile;
     mod offset;
+    mod paint_bucket;
     mod plasma;
     mod point_color;
     mod point_parity;
