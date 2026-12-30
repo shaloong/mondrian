@@ -23,6 +23,8 @@
 mod box_filter;
 mod compute;
 pub(crate) use box_filter::BoxBlurPlan;
+mod eyedropper_fill;
+pub(crate) use eyedropper_fill::EyedropperPlan;
 mod pipelines;
 use pipelines::{Kernel, Pipelines};
 
@@ -66,6 +68,7 @@ pub(crate) enum EffectSpatialGpuError {
 pub(crate) struct EffectSpatialGpu {
     wide_box: std::sync::OnceLock<box_filter::WideBox>,
     sharpen: std::sync::OnceLock<compute::Sharpen>,
+    eyedropper_fill: std::sync::OnceLock<eyedropper_fill::EyedropperGpu>,
     bilateral: std::sync::OnceLock<crate::bilateral_gpu::BilateralGpu>,
     mask_deformation: std::sync::OnceLock<crate::mask_deformation_gpu::MaskDeformationGpu>,
     mask_path_stroke: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
@@ -114,6 +117,7 @@ impl EffectSpatialGpu {
             pipelines: Pipelines::new(device),
             wide_box: std::sync::OnceLock::new(),
             sharpen: std::sync::OnceLock::new(),
+            eyedropper_fill: std::sync::OnceLock::new(),
             bilateral: std::sync::OnceLock::new(),
             mask_deformation: std::sync::OnceLock::new(),
             mask_path_stroke: std::sync::OnceLock::new(),
@@ -1752,7 +1756,9 @@ impl EffectSpatialGpu {
     pub(crate) fn requires_storage_output(pass: &EffectGpuSpatialPass) -> bool {
         matches!(
             pass,
-            EffectGpuSpatialPass::Sharpen { .. } | EffectGpuSpatialPass::Equalize { .. }
+            EffectGpuSpatialPass::Sharpen { .. }
+                | EffectGpuSpatialPass::Equalize { .. }
+                | EffectGpuSpatialPass::EyedropperFill { .. }
         )
     }
 
@@ -1763,6 +1769,7 @@ impl EffectSpatialGpu {
     ) -> Result<u32, EffectSpatialGpuError> {
         match pass {
             EffectGpuSpatialPass::Sharpen { .. } => Ok(0),
+            EffectGpuSpatialPass::EyedropperFill { .. } => Ok(0),
             EffectGpuSpatialPass::UnsharpMask { gain, .. } => {
                 Ok(if *gain == 0.0 { 1 } else { 2 })
             }
@@ -2025,6 +2032,26 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Equalize { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 self.equalize.record(device, encoder, *grade, source, destination)?;
+                return Ok(destination.clone());
+            }
+            EffectGpuSpatialPass::EyedropperFill { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                if destination == source
+                    || source.width() != width
+                    || source.height() != height
+                    || destination.size() != source.size()
+                    || destination.format() != wgpu::TextureFormat::Rgba32Float
+                    || !destination.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
+                {
+                    return Err(EffectSpatialGpuError::UnsupportedPass(
+                        "eyedropper_fill_output",
+                    ));
+                }
+                let plan = EyedropperPlan::new(*grade, width, height, &device.limits())?;
+                let kernel = self
+                    .eyedropper_fill
+                    .get_or_init(|| eyedropper_fill::EyedropperGpu::new(device));
+                kernel.record(device, encoder, source, destination, plan);
                 return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Sharpen { grade } => {
@@ -5406,6 +5433,7 @@ mod tests {
     mod box_blur_tests;
     mod directional_blur;
     mod equalize;
+    mod eyedropper_fill;
     mod lens_distortion;
     mod lens_flare;
     mod mirror;

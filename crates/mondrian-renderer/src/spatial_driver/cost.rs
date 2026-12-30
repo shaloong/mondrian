@@ -331,6 +331,23 @@ fn estimate_ns(
                 ..
             } => {
                 pixels = f64::from(output_extent.width()) * f64::from(output_extent.height());
+                // The statistic is paid once per cropped window. Extra merging
+                // dispatches visit only that window, never the full raster.
+                if let EffectGpuSpatialPass::EyedropperFill { grade } = pass {
+                    let samples = grade
+                        .sample_window(output_extent.width(), output_extent.height())
+                        .map_or(0., |[_, _, w, h]| f64::from(w) * f64::from(h));
+                    let (gpu_sample, cpu_sample) = match grade.mode() {
+                        mondrian_effects::AverageMode::Mean
+                        | mondrian_effects::AverageMode::Luminance => (3., 5.),
+                        mondrian_effects::AverageMode::Median => (24., 28.),
+                        mondrian_effects::AverageMode::Mode => {
+                            (42. + f64::from(draw_passes.saturating_sub(3)) * 6., 52.)
+                        }
+                    };
+                    gpu += samples * gpu_sample;
+                    cpu += samples * cpu_sample;
+                }
                 if let Some(layout) = plan.mask_path_strokes.get(&stage_index) {
                     if layout.is_empty() {
                         continue;
@@ -401,6 +418,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     // Scale the previous four-texel estimate by the contracted footprint.
     if let EffectGpuSpatialPass::Magnify { grade } = pass {
         return 0.2 * f64::from(grade.scaling().texel_bound());
+    }
+    if matches!(pass, EffectGpuSpatialPass::EyedropperFill { .. }) {
+        return 0.5;
     }
     if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {
         return 2.5;
@@ -676,6 +696,9 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     }
     if let EffectGpuSpatialPass::Magnify { grade } = pass {
         return 0.75 * f64::from(grade.scaling().texel_bound());
+    }
+    if matches!(pass, EffectGpuSpatialPass::EyedropperFill { .. }) {
+        return 3.;
     }
     if matches!(pass, EffectGpuSpatialPass::Sharpen { .. }) {
         return 8.;

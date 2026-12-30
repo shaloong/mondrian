@@ -6052,6 +6052,7 @@ mod tests {
     mod drop_shadow;
     mod emboss;
     mod equalize;
+    mod eyedropper_fill;
     mod find_edges;
     mod flip;
     mod kaleidoscope;

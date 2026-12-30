@@ -333,6 +333,23 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         exact_draw_pixels = Some(plan.draw_pixels());
                         Some(crate::equalize_gpu::EqualizePlan::SCRATCH_BYTES)
                     }
+                    EffectGpuSpatialPass::EyedropperFill { grade } => {
+                        let plan = crate::spatial_pass_gpu::EyedropperPlan::new(
+                            *grade,
+                            output.width(),
+                            output.height(),
+                            &wgpu::Limits::default(),
+                        )
+                        .map_err(|error| {
+                            GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            }
+                        })?;
+                        minimum_draw_passes = plan.draws();
+                        exact_draw_pixels = Some(plan.draw_pixels());
+                        Some(plan.scratch_bytes())
+                    }
                     EffectGpuSpatialPass::Sharpen { grade } => {
                         Some(std::mem::size_of_val(&grade.gpu_controls()) as u64)
                     }
