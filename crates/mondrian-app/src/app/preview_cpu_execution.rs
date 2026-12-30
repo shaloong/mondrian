@@ -240,6 +240,15 @@ fn float_execution_is_blocked(mut error: &EffectFloatExecutionError) -> bool {
                         | MaskPathStrokeError::RegionOutsideExtent
                 )
             }
+            EffectFloatExecutionError::MotionWarp(reason) => {
+                use mondrian_effects::MotionWarpError;
+                return matches!(
+                    reason,
+                    MotionWarpError::Coordinates
+                        | MotionWarpError::Grid
+                        | MotionWarpError::Degenerate
+                );
+            }
             EffectFloatExecutionError::PointTrails(reason) => {
                 use mondrian_effects::PointTrailsError;
                 return matches!(

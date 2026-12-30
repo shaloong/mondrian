@@ -830,6 +830,7 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
         EffectRenderOp::Qualifier { qualifier } => qualifier.retained_bytes_estimate(),
         EffectRenderOp::QualifierKeyer { keyer } => keyer.retained_bytes_estimate(),
         EffectRenderOp::HdrGrading { grade } => grade.retained_bytes_estimate(),
+        EffectRenderOp::MotionWarp { grade } => grade.retained_bytes(),
         EffectRenderOp::PointTrails { grade } => grade.retained_bytes(),
         EffectRenderOp::Glass { lighting: Some(lighting), .. } => lighting.retained_bytes(),
         EffectRenderOp::ParticleSystem { particles, .. } => std::mem::size_of::<EffectRenderOp>()
@@ -1272,6 +1273,7 @@ impl CompiledEffectGraph {
     /// Original media used by measured point tracks and stabilization warps.
     pub fn analysis_sources(&self) -> impl Iterator<Item = crate::tracking::AnalysisSource> + '_ {
         self.reachable_unary_operations().filter_map(|op| match op {
+            EffectRenderOp::MotionWarp { grade } => grade.source(),
             EffectRenderOp::PointTrails { grade } => grade.source(),
             EffectRenderOp::StabilizationWarp { warp } => warp.source(),
             _ => None,
@@ -3986,13 +3988,13 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        EffectRenderOp::PointTrails { .. } | EffectRenderOp::StabilizationWarp { .. } => {
-            EffectImplementationRequirements {
-                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-                roi_from_effect_input: EffectRoiPropagation::FullFrame,
-                ..cpu_float
-            }
-        }
+        EffectRenderOp::MotionWarp { .. }
+        | EffectRenderOp::PointTrails { .. }
+        | EffectRenderOp::StabilizationWarp { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
+            ..cpu_float
+        },
         EffectRenderOp::CornerPin { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,

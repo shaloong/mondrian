@@ -5,7 +5,9 @@
 //! media decoding, job scheduling, caching, and author transactions belong to
 //! the application adapter.
 
+mod bounds;
 mod points;
+pub mod rolling;
 pub mod trajectories;
 
 pub use points::{

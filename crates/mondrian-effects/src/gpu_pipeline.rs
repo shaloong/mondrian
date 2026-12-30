@@ -578,6 +578,11 @@ pub enum EffectGpuSpatialPass {
         /// Enabled native paths in author order, prior to flattening.
         masks: Arc<[crate::MaskShape]>,
     },
+    /// One inverse map applied to an associated working-space snapshot.
+    MotionWarp {
+        /// Validated source window, rolling motion or surface mesh.
+        grade: Arc<crate::MotionWarpGrade>,
+    },
     /// Draw the measured points and their continuous histories.
     PointTrails {
         /// Source-normalized marker segments, frozen at this instant.
@@ -891,6 +896,7 @@ impl EffectGpuSpatialPass {
             Self::GrowBounds { .. } => "grow_bounds",
             Self::PixelPolly { .. } => "pixel_polly",
             Self::ParticleSystem { .. } => "particle_system",
+            Self::MotionWarp { .. } => "motion_warp",
             Self::PointTrails { .. } => "point_trails",
             Self::MaskPathStroke { .. } => "mask_path_stroke",
             Self::VegasPath { .. } => "vegas_path",
@@ -978,7 +984,9 @@ impl EffectGpuSpatialPass {
             Self::Ripple { .. } => u32::MAX,
             Self::WaveWarp { .. } => u32::MAX,
             Self::Transform { .. } => u32::MAX,
-            Self::StabilizationWarp { .. } | Self::CornerPin { .. } => u32::MAX,
+            Self::MotionWarp { .. } | Self::StabilizationWarp { .. } | Self::CornerPin { .. } => {
+                u32::MAX
+            }
             Self::TurbulentDisplace { .. } => u32::MAX,
             Self::Deband { .. } => u32::MAX,
             Self::Glow { .. } => u32::MAX,
@@ -1152,7 +1160,9 @@ impl EffectGpuSpatialPass {
             Self::Ripple { .. } => u32::MAX,
             Self::WaveWarp { .. } => u32::MAX,
             Self::Transform { .. } => u32::MAX,
-            Self::StabilizationWarp { .. } | Self::CornerPin { .. } => u32::MAX,
+            Self::MotionWarp { .. } | Self::StabilizationWarp { .. } | Self::CornerPin { .. } => {
+                u32::MAX
+            }
             Self::TurbulentDisplace { .. } => u32::MAX,
             Self::Deband { .. } => u32::MAX,
             Self::Glow { .. } => u32::MAX,
@@ -2121,6 +2131,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             if grade.stroke() == crate::VegasStrokeSource::MaskPaths =>
         {
             Some(EffectGpuSpatialPass::VegasPath { grade: Arc::new(*grade), masks: masks.clone() })
+        }
+        EffectRenderOp::MotionWarp { grade } => {
+            Some(EffectGpuSpatialPass::MotionWarp { grade: Arc::clone(grade) })
         }
         EffectRenderOp::PointTrails { grade } => {
             Some(EffectGpuSpatialPass::PointTrails { grade: Arc::clone(grade), sampling: None })

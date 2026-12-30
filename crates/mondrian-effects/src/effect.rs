@@ -1868,6 +1868,10 @@ pub enum EffectRenderOp {
     CardDance {
         grade: Arc<crate::CardDanceGrade>,
     },
+    /// Reconstruct a frame from the measured inverse motion field.
+    MotionWarp {
+        grade: Arc<crate::MotionWarpGrade>,
+    },
     /// Draw measured source-space trajectories at the current author time.
     PointTrails {
         grade: Arc<crate::PointTrailsGrade>,
@@ -2563,6 +2567,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 .finish(),
             Self::Caustics { grade } => {
                 formatter.debug_struct("Caustics").field("grade", grade).finish()
+            }
+            Self::MotionWarp { grade } => {
+                formatter.debug_struct("MotionWarp").field("grade", grade).finish()
             }
             Self::PointTrails { grade } => {
                 formatter.debug_struct("PointTrails").field("grade", grade).finish()
@@ -3343,6 +3350,7 @@ impl EffectRenderOp {
             EffectRenderOp::Caustics { grade } => grade.estimated_cost(),
             EffectRenderOp::CardDance { grade } => grade.estimated_cost(),
             EffectRenderOp::PointTrails { grade } => grade.estimated_cost(),
+            EffectRenderOp::MotionWarp { grade } => grade.estimated_cost(),
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.

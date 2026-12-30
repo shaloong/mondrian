@@ -2863,6 +2863,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// The point overlay did not fit the raster or its execution budget.
     #[error(transparent)]
     PointTrails(crate::point_trails::PointTrailsError),
+    /// A bounded motion resampling map could not be applied.
+    #[error(transparent)]
+    MotionWarp(crate::motion_warp::MotionWarpError),
     /// A frozen named OCIO processor failed.
     #[error(transparent)]
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
@@ -6400,6 +6403,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::MaskPathStroke { .. }
             | crate::EffectRenderOp::ParticleSystem { .. }
             | crate::EffectRenderOp::PointTrails { .. }
+            | crate::EffectRenderOp::MotionWarp { .. }
             | crate::EffectRenderOp::Stroke { .. }
             | crate::EffectRenderOp::Fill { .. }
             | crate::EffectRenderOp::ColorBalance { .. }

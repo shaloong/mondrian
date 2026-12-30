@@ -2466,6 +2466,46 @@ fn aligned_mask_and_matte_kernels_match_narrow_inputs_on_signed_rasters() {
     }
 }
 
+#[test]
+fn motion_warp_uses_the_actual_complete_image_and_charges_one_snapshot() {
+    let extent = EffectFrameExtent::new(32, 16);
+    let nominal = EffectFrameExtent::new(65, 49);
+    let grade = MotionWarpGrade::reframe([0., 0., 1., 1.], [0.25, 0., 0.75, 1.]).unwrap();
+    let op = EffectRenderOp::MotionWarp { grade: Arc::new(grade) };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(&op, 32, 16),
+        0
+    );
+    let graph = linear(vec![op]);
+    let input = image(
+        [-5, 4],
+        extent,
+        vec![[2., -0.3, 0.12, 0.5]; 512],
+        ColorFrameAlpha::StraightCoverage,
+    );
+    let run = |bytes| {
+        execute(
+            &mut session(bytes),
+            Some(&input),
+            &graph,
+            nominal,
+            &mut EffectProcessorControl::uncancelled(),
+        )
+    };
+    let bytes = input.retained_bytes() * 3;
+    assert!(
+        matches!(run(bytes-1),Err(EffectFloatExecutionError::WorkingSetBudgetExceeded{required_bytes,budget_bytes})
+         if required_bytes==budget_bytes+1)
+    );
+    let frame = run(bytes).unwrap();
+    assert_eq!(frame.layout().raster(), Some((extent, [-5, 4])));
+    let pixels = frame.image().unwrap().0.pixels();
+    assert_eq!(pixels[0], [0.; 4]);
+    assert_eq!(pixels[8], [2., -0.3, 0.12, 0.5]);
+    assert_eq!(pixels[24], [0.; 4]);
+}
+
 fn point_trails_op() -> EffectRenderOp {
     use crate::tracking::{
         trajectories::{PointSample, PointSeeds, PointTracks, TrackRequest},

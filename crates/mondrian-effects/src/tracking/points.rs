@@ -5,7 +5,10 @@ mod search;
 #[cfg(test)]
 mod tests;
 
-use super::TrackingError;
+use super::{
+    bounds::{MAX_POINTS, MIN_EDGE},
+    TrackingError,
+};
 pub(super) use detect::select_for_motion;
 pub use detect::select_tracking_points;
 use glam::{IVec2, Vec2, Vec4};
@@ -13,8 +16,6 @@ use mondrian_core::{ColorFrameAlpha, WorkingColorSpace, WorkingRgbaF32Frame};
 use serde::{Deserialize, Serialize};
 
 const PATCH: i32 = 6;
-const MIN_EDGE: u32 = 16;
-const MAX_POINTS: usize = 10;
 
 /// A complete analysis raster. The working-space label describes the
 /// supplied samples, it does not apply an additional transfer or conversion.

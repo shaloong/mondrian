@@ -332,6 +332,8 @@ pub enum EffectFloatExecutionError {
     ParticleSystem(crate::particle_system::ParticleError),
     /// The point overlay did not fit the raster or its execution budget.
     PointTrails(crate::point_trails::PointTrailsError),
+    /// A bounded motion resampling map could not be applied.
+    MotionWarp(crate::motion_warp::MotionWarpError),
     /// A frozen named OCIO processor failed.
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     /// Auto Correct admission or Float32 frame execution failed.
@@ -4732,6 +4734,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::SelectiveColor { .. } => "selective_color",
         EffectRenderOp::ParticleSystem { .. } => "particle_system",
         EffectRenderOp::PointTrails { .. } => "point_trails",
+        EffectRenderOp::MotionWarp { .. } => "motion_warp",
         EffectRenderOp::MaskPathStroke { .. } => "mask_path_stroke",
         EffectRenderOp::Stroke { .. } => "stroke",
         EffectRenderOp::TemporalFrameBlend { .. } => "temporal_frame_blend",

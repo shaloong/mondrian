@@ -1515,6 +1515,9 @@ pub enum EffectTemporalExecutionError {
     /// The point overlay did not fit the raster or its execution budget.
     #[error(transparent)]
     PointTrails(crate::point_trails::PointTrailsError),
+    /// A bounded motion resampling map could not be applied.
+    #[error(transparent)]
+    MotionWarp(crate::motion_warp::MotionWarpError),
     /// A frozen named OCIO processor failed.
     #[error(transparent)]
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),

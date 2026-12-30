@@ -2,17 +2,16 @@
 //! Normalized image positions are converted to physical pixels only for fitting.
 
 mod storage;
-pub use storage::{effect_tracks, PointTrackAnalysis, MAX_TRACK_RASTER_DIMENSION};
+pub use super::bounds::{MAX_TRACK_FRAMES, MAX_TRACK_RASTER_DIMENSION};
+pub use storage::{effect_tracks, PointTrackAnalysis};
 
 use super::{
-    points::select_for_motion, track_points, PointMatch, PointTrackingFrame, PointTrackingSettings,
-    TrackingError,
+    bounds::{self, MAX_POINTS},
+    points::select_for_motion,
+    track_points, PointMatch, PointTrackingFrame, PointTrackingSettings, TrackingError,
 };
 use mondrian_core::TimelineTime;
 use serde::{Deserialize, Serialize};
-
-/// Limit the retained history independently of the host decode budget.
-pub const MAX_TRACK_FRAMES: usize = 10_000;
 
 /// Initialization at the reference image. The array order is the stable point identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,7 +19,7 @@ pub enum PointSeeds {
     /// Select spatially separated features in the chosen matching channels.
     Automatic(u8),
     /// Normalized pixel-center positions, in the original picture's orientation.
-    Positions(Box<[[f32; 2]]>),
+    Positions(#[serde(deserialize_with = "bounds::points")] Box<[[f32; 2]]>),
 }
 
 /// Controls that affect measured observations. Presentation and smoothing are independent.
@@ -54,8 +53,12 @@ impl TrackRequest {
         }
         self.matching.validate()?;
         match &self.seeds {
-            PointSeeds::Automatic(1..=10) => Ok(()),
-            PointSeeds::Positions(p) if (1..=10).contains(&p.len()) && positions_valid(p) => Ok(()),
+            PointSeeds::Automatic(n) if (1..=MAX_POINTS).contains(&usize::from(*n)) => Ok(()),
+            PointSeeds::Positions(p)
+                if (1..=MAX_POINTS).contains(&p.len()) && positions_valid(p) =>
+            {
+                Ok(())
+            }
             _ => Err(invalid("expected one to ten distinct, normalized seeds")),
         }
     }
@@ -68,6 +71,7 @@ pub struct PointSample {
     /// Exact clip-local author time.
     pub time: TimelineTime,
     /// Original point order. Lost points stay lost in this direction.
+    #[serde(deserialize_with = "bounds::points")]
     pub observations: Box<[PointMatch]>,
 }
 
@@ -113,6 +117,7 @@ pub struct PointTracks {
 struct TrackWire {
     request: TrackRequest,
     raster: [u32; 2],
+    #[serde(deserialize_with = "bounds::frames")]
     samples: Box<[PointSample]>,
 }
 
@@ -121,8 +126,7 @@ impl TryFrom<TrackWire> for PointTracks {
     fn try_from(wire: TrackWire) -> Result<Self, Self::Error> {
         let TrackWire { request, raster, samples } = wire;
         request.validate(samples.len())?;
-        if raster.iter().any(|&dim| dim < 16) || samples.windows(2).any(|s| s[0].time >= s[1].time)
-        {
+        if !bounds::valid_raster(raster) || samples.windows(2).any(|s| s[0].time >= s[1].time) {
             return Err(invalid("invalid tracking raster or sample order"));
         }
         let start = request.reference;
@@ -190,6 +194,9 @@ impl PointTracks {
         let index = request.reference;
         let origin = decode(index)?;
         let raster = [origin.width(), origin.height()];
+        if !bounds::valid_raster(raster) {
+            return Err(TrackingError::InvalidFrameExtent.into());
+        }
         let seeds = match &request.seeds {
             PointSeeds::Automatic(count) => select_for_motion(
                 &origin,

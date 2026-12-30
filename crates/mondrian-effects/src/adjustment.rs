@@ -638,6 +638,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::MaskPathStroke { .. }
         | EffectRenderOp::ParticleSystem { .. }
         | EffectRenderOp::PointTrails { .. }
+        | EffectRenderOp::MotionWarp { .. }
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
@@ -1873,6 +1874,9 @@ pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
             3
         };
     }
+    if let EffectRenderOp::MotionWarp { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
     if let EffectRenderOp::FilmDamage { grade } = op {
         return 1 + usize::from(grade.has_blur());
     }
@@ -2049,6 +2053,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::SurfaceMap { .. } | EffectRenderOp::LightingEffects { .. } => 1,
         EffectRenderOp::AdvancedLightning { .. } => 1,
         EffectRenderOp::Paint { .. } => 2,
+        EffectRenderOp::MotionWarp { .. } => 1,
         EffectRenderOp::Liquify { .. } => 1,
         EffectRenderOp::DeadPixelFixer { .. } => 1,
         EffectRenderOp::FilmDamage { .. } => 2,
@@ -2360,6 +2365,7 @@ pub(crate) enum ControlledRenderOpF32Error<E> {
     MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
     ParticleSystem(crate::particle_system::ParticleError),
     PointTrails(crate::point_trails::PointTrailsError),
+    MotionWarp(crate::motion_warp::MotionWarpError),
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     AutoCorrect(crate::AutoCorrectError),
     ShadowHighlight(crate::ShadowHighlightError),
@@ -2375,6 +2381,12 @@ pub(crate) enum ControlledRenderOpF32Error<E> {
 impl<E> From<crate::EffectFloatFrameError> for ControlledRenderOpF32Error<E> {
     fn from(error: crate::EffectFloatFrameError) -> Self {
         Self::Frame(error)
+    }
+}
+
+impl<E> From<crate::motion_warp::MotionWarpError> for ControlledRenderOpF32Error<E> {
+    fn from(error: crate::motion_warp::MotionWarpError) -> Self {
+        Self::MotionWarp(error)
     }
 }
 
@@ -2395,6 +2407,7 @@ macro_rules! impl_render_op_error {
                     Kernel::MaskPathStroke(e) => Self::MaskPathStroke(e),
                     Kernel::ParticleSystem(e) => Self::ParticleSystem(e),
                     Kernel::PointTrails(e) => Self::PointTrails(e),
+                    Kernel::MotionWarp(e) => Self::MotionWarp(e),
                     Kernel::OcioColorSpaceTransform(e) => Self::OcioColorSpaceTransform(e),
                     Kernel::AutoCorrect(e) => Self::AutoCorrect(e),
                     Kernel::ShadowHighlight(e) => Self::ShadowHighlight(e),
@@ -2465,6 +2478,18 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 return Ok(false);
             }
             crate::ocio_color_space_transform::apply_controlled(route, working, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::MotionWarp { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::motion_warp::apply_motion_warp_controlled(
+                working,
+                crate::EffectFrameExtent::new(region.width, region.height),
+                grade,
+                &mut || checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint),
+            )?;
             Ok(true)
         }
         EffectRenderOp::PointTrails { grade } => {
@@ -4353,6 +4378,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::Vegas { .. }
         | EffectRenderOp::ParticleSystem { .. }
         | EffectRenderOp::PointTrails { .. }
+        | EffectRenderOp::MotionWarp { .. }
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Paint { .. }

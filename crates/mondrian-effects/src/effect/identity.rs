@@ -239,6 +239,7 @@ operation_tags! {
     Caustics => (209, 207),
     CardDance => (210, 208),
     PointTrails => (211, 209),
+    MotionWarp => (212, 210),
 }
 
 impl SignatureTag {
@@ -1408,6 +1409,7 @@ impl EffectRenderOp {
             EffectRenderOp::Caustics { grade } => grade.hash_state(state),
             EffectRenderOp::CardDance { grade } => grade.hash_state(state),
             EffectRenderOp::PointTrails { grade } => grade.hash_state(state),
+            EffectRenderOp::MotionWarp { grade } => grade.hash_state(state),
             EffectRenderOp::VideoCollage { grade } => {
                 grade.hash_signature(state);
             }
