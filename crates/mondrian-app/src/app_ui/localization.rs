@@ -3911,7 +3911,7 @@ mod tests {
         // Every one of the 36 option keys resolves through the builtin
         // `builtin.gamut_compression.` allowlist, not through its raw key.
         let gamut_options = [
-            ("timeline", "使用时间线", "Use timeline"),
+            ("timeline", "时间线工作色域", "Timeline working gamut"),
             ("rec709", "Rec.709", "Rec.709"),
             ("srgb", "sRGB", "sRGB"),
             ("p3d65", "P3 D65", "P3 D65"),
@@ -3928,7 +3928,7 @@ mod tests {
             ("arri_wide_gamut4", "ARRI Wide Gamut 4", "ARRI Wide Gamut 4"),
         ];
         let gamma_options = [
-            ("timeline", "使用时间线", "Use timeline"),
+            ("timeline", "时间线（线性）", "Timeline (linear)"),
             ("linear", "线性", "Linear"),
             ("srgb", "sRGB", "sRGB"),
             ("rec709", "Rec.709", "Rec.709"),

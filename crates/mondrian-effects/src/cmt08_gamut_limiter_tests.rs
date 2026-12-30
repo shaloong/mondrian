@@ -5,11 +5,8 @@
 //! This is the disclosed Mondrian clean-room contract: decode the chosen
 //! transfer function, rotate current primaries -> working linear -> limiting
 //! primaries, hard clip the target, rotate back and re-encode. The Stage A
-//! menus are the bounded 7 gamut + 6 SDR transfer-function subset plus
-//! `Use timeline`, DaVinci Wide Gamut, the Stage A transfer functions and the
-//! Stage B1 ARRI Wide Gamut 3/4 + LogC3 EI 800/LogC4 camera package; this is
-//! not a Resolve pixel-parity claim, not a full RCM menu and not a GPU
-//! implementation.
+//! and B1 menus retain their stored prefixes. Device admission covers the
+//! same validated options, with a dedicated pass for the ordered matrices.
 
 use std::hash::Hasher;
 
@@ -1310,7 +1307,7 @@ fn gamut_limiter_cpu_graph_matches_numeric_reference_vectors() {
 }
 
 #[test]
-fn gamut_limiter_tags_cost_scratch_requirements_names_and_gpu_refusal() {
+fn gamut_limiter_tags_cost_scratch_requirements_names_and_device_admission() {
     let default_grade = GamutLimiterGrade::new(GamutLimiterParameters::default(), WS);
     let op = EffectRenderOp::GamutLimiter { grade: default_grade };
     assert_eq!(
@@ -1343,10 +1340,12 @@ fn gamut_limiter_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         assert_ne!(shape_tag(&op), consumed);
     }
 
-    // Requirements: CPU Float32 only, PixelLocal, deterministic, stateless,
-    // current-frame. No GPU admission, point lane or spatial pass.
+    // The dedicated pass preserves the per-pixel CPU contract.
     let requirements = crate::graph::render_op_requirements(&op);
-    assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirements.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirements.roi_from_effect_input,
         EffectRoiPropagation::PixelLocal
@@ -1360,7 +1359,9 @@ fn gamut_limiter_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         requirements.resource_lifetime,
         crate::EffectResourceLifetime::Frame
     );
-    assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
+    let pass = crate::gpu_pipeline::spatial_pass_for(&op).expect("dedicated pass");
+    assert_eq!(pass.name(), "gamut_limiter");
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (0, 0));
 
     // Operation names for diagnostics and the temporal/heterogeneous registries.
     assert_eq!(
@@ -1377,8 +1378,7 @@ fn gamut_limiter_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         "gamut_compression"
     );
 
-    // GPU lowering reaches the typed unsupported blocker: there is no new
-    // fused point kind and no spatial pass for this CPU-only op.
+    // A single fused point cannot hold all four row-major transforms.
     let lowered = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
         .expect_err("Gamut Limiter must not lower to a GPU point op");
     assert!(matches!(
@@ -1386,33 +1386,31 @@ fn gamut_limiter_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "gamut_limiter", .. }
     ));
 
-    // A fresh default graph is CPU Float32 only and refuses GPU admission and
-    // whole-graph GPU lowering; the CPU fallback executes correctly.
+    // A fresh graph works on either Float32 backend, including the default clamp.
     let fresh = fresh_node(&[]);
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&fresh), &[], tt(0), WS)
         .expect("compile default Gamut Limiter");
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
-    match compiled
+    compiled
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32,
         )
-        .expect_err("fresh Gamut Limiter is CPU-only")
-    {
-        crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted { backend, .. } => {
-            assert_eq!(backend, EffectProcessingBackend::Gpu);
-        }
-        other => panic!("unexpected GPU admission error: {other:?}"),
-    }
+        .expect("Float32 device admission");
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    assert!(matches!(
+        pipeline.stages(),
+        [crate::EffectGpuStage::Spatial { pass: actual, .. }] if actual == &pass
+    ));
     assert!(
         lower_effect_graph_to_gpu_plan(&compiled).is_err(),
-        "CPU-only Gamut Limiter cannot lower to a whole-graph GPU point plan"
+        "the point-only API must refuse to drop dedicated stages"
     );
     let u8_route = apply_compiled_effect_graph(&[0u8; 4], 1, 1, &compiled, 0);
     assert!(
         u8_route.is_err(),
-        "compiled U8 route refuses CPU-only float32 op"
+        "compiled U8 route refuses the Float32 op"
     );
 
     // The raw RGBA8 op arm refuses explicitly with op name/requires_float32 and
@@ -1449,6 +1447,37 @@ fn gamut_limiter_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         crate::heterogeneous_execution::cpu_node_scratch_frames(node).expect("scratch accounting"),
         0
     );
+}
+
+#[test]
+fn gamut_limiter_authored_pipeline_retains_transfer_and_working_space() {
+    for space in [
+        WorkingColorSpace::LinearRec709,
+        WorkingColorSpace::LinearRec2020,
+        WorkingColorSpace::LinearP3D65,
+        WorkingColorSpace::AcesCg,
+    ] {
+        for gamma in GamutLimiterGamma::ALL {
+            let limiter = fresh_limiter("aces_ap0", gamma.as_key(), "rec709");
+            let nodes = [
+                EffectNode::with_defaults(EffectType::Invert),
+                limiter,
+                EffectNode::with_defaults(EffectType::Invert),
+            ];
+            let compiled = compile_clip_effect_graph(&nodes, &[], tt(0), space).unwrap();
+            let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+            let [crate::EffectGpuStage::PointOps { .. }, crate::EffectGpuStage::Spatial {
+                pass: crate::EffectGpuSpatialPass::GamutLimiter { grade },
+                ..
+            }, crate::EffectGpuStage::PointOps { .. }] = pipeline.stages()
+            else {
+                panic!("limiter lost its stage boundary: {:?}", pipeline.stages());
+            };
+            assert_eq!(**grade, node_grade_in(&nodes[1], space));
+            assert_eq!(grade.working_color_space(), space);
+            assert_eq!(grade.resolved_current_gamma(), gamma.resolve());
+        }
+    }
 }
 
 #[test]

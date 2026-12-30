@@ -7587,7 +7587,10 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
             .collect::<Vec<_>>(),
         [11, 14, 11]
     );
-    assert_eq!(gamut.properties[0].enum_labels["timeline"], "使用时间线");
+    assert_eq!(
+        gamut.properties[0].enum_labels["timeline"],
+        "时间线工作色域"
+    );
     assert_eq!(gamut.properties[0].enum_labels["aces_ap0"], "ACES AP0");
     assert_eq!(
         gamut.properties[0].enum_labels["davinci_wide_gamut"],
@@ -7601,7 +7604,14 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
         gamut.properties[0].enum_labels["arri_wide_gamut4"],
         "ARRI Wide Gamut 4"
     );
-    assert_eq!(gamut.properties[1].enum_labels["timeline"], "使用时间线");
+    assert_eq!(
+        gamut.properties[1].enum_labels["timeline"],
+        "时间线（线性）"
+    );
+    assert_eq!(
+        gamut.properties[2].enum_labels["timeline"],
+        "时间线工作色域"
+    );
     assert_eq!(gamut.properties[1].enum_labels["gamma_2_2"], "Gamma 2.2");
     assert_eq!(gamut.properties[1].enum_labels["gamma_2_5"], "Gamma 2.5");
     assert_eq!(gamut.properties[1].enum_labels["acescct"], "ACEScct");
@@ -7736,6 +7746,10 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
             .collect::<Vec<_>>(),
         [8, 7, 8],
         "v2.0 Inspector keeps its stored 8/7/8 menu options"
+    );
+    assert_eq!(
+        v20_gamut.properties[1].enum_labels["timeline"],
+        "时间线（线性）"
     );
     assert!(
         v20_gamut.properties[0].enum_labels.contains_key("aces_ap0")

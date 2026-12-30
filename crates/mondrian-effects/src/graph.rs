@@ -3589,6 +3589,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         EffectRenderOp::ExposureGrade { .. }
         | EffectRenderOp::WhiteBalanceWorkbook { .. }
         | EffectRenderOp::ColorCompressor { .. }
+        | EffectRenderOp::GamutLimiter { .. }
         | EffectRenderOp::GamutMapping { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_float
@@ -3605,13 +3606,6 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::Vignette { .. }
         | EffectRenderOp::Crop { .. } => EffectImplementationRequirements {
             execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
-            ..cpu_float
-        },
-        // CMT-08 Gamut Limiter v2 is CPU Float32 only. It is a per-pixel RGB
-        // point operator with no neighbourhood, so the input ROI stays
-        // PixelLocal. Legacy Gamut Compression above keeps CPU+GPU admission.
-        EffectRenderOp::GamutLimiter { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
             ..cpu_float
         },
         // Focal falloff uses a center and half-diagonal relative to the full raster.

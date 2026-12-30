@@ -24,7 +24,7 @@
 //! ARRI camera package: ARRI Wide Gamut 3 and ARRI Wide Gamut 4 (eleven
 //! gamuts) plus ARRI LogC3 (EI 800) and ARRI LogC4 (fourteen transfer
 //! functions). The remaining host menus (other camera gamuts/logs, PQ nit
-//! variants, HLG variants, ACEScc, non-RGB models, GPU execution) are still not
+//! variants, HLG variants, ACEScc, non-RGB models) are still not
 //! provided.
 //!
 //! CPU Float32 pipeline, per pixel:
@@ -526,30 +526,29 @@ fn encode_acescct(value: f32) -> f32 {
 
 /// DaVinci Intermediate curve constants, BMD *Wide Gamut Intermediate* v1.1
 /// (2021-07-31) p.4.
-const DAVINCI_INTERMEDIATE_A: f64 = 0.0075;
-const DAVINCI_INTERMEDIATE_B: f64 = 7.0;
-const DAVINCI_INTERMEDIATE_C: f64 = 0.073_292_48;
-const DAVINCI_INTERMEDIATE_M: f64 = 10.444_268_55;
-const DAVINCI_INTERMEDIATE_LINEAR_CUT: f64 = 0.002_624_09;
-const DAVINCI_INTERMEDIATE_LOG_CUT: f64 = 0.027_406_68;
+const INTERMEDIATE_A: f64 = 0.0075;
+const INTERMEDIATE_B: f64 = 7.0;
+const INTERMEDIATE_C: f64 = 0.073_292_48;
+const INTERMEDIATE_M: f64 = 10.444_268_55;
+const INTERMEDIATE_LINEAR_CUT: f64 = 0.002_624_09;
+const INTERMEDIATE_LOG_CUT: f64 = 0.027_406_68;
 
 fn decode_davinci_intermediate(value: f32) -> f32 {
     let value = f64::from(value);
-    let decoded = if value <= DAVINCI_INTERMEDIATE_LOG_CUT {
-        value / DAVINCI_INTERMEDIATE_M
+    let decoded = if value <= INTERMEDIATE_LOG_CUT {
+        value / INTERMEDIATE_M
     } else {
-        2.0_f64.powf(value / DAVINCI_INTERMEDIATE_C - DAVINCI_INTERMEDIATE_B)
-            - DAVINCI_INTERMEDIATE_A
+        2.0_f64.powf(value / INTERMEDIATE_C - INTERMEDIATE_B) - INTERMEDIATE_A
     };
     decoded as f32
 }
 
 fn encode_davinci_intermediate(value: f32) -> f32 {
     let value = f64::from(value);
-    let encoded = if value <= DAVINCI_INTERMEDIATE_LINEAR_CUT {
-        value * DAVINCI_INTERMEDIATE_M
+    let encoded = if value <= INTERMEDIATE_LINEAR_CUT {
+        value * INTERMEDIATE_M
     } else {
-        ((value + DAVINCI_INTERMEDIATE_A).log2() + DAVINCI_INTERMEDIATE_B) * DAVINCI_INTERMEDIATE_C
+        ((value + INTERMEDIATE_A).log2() + INTERMEDIATE_B) * INTERMEDIATE_C
     };
     encoded as f32
 }
@@ -977,6 +976,120 @@ impl GamutLimiterGrade {
         self.encoded_clamp
     }
 
+    /// One header and four optional row-major matrices in CPU evaluation order.
+    /// Absent transforms are skipped, preserving exact same-gamut paths and
+    /// avoiding zero times infinity when an extended code overflows.
+    pub fn gpu_controls(&self) -> [[f32; 4]; 13] {
+        let mut cells = [[0.; 4]; 13];
+        let mut mask = 0_u8;
+        for (index, matrix) in [
+            self.current_to_working,
+            self.working_to_limit,
+            self.limit_to_working,
+            self.working_to_current,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(rows) = matrix {
+                mask |= 1 << index;
+                for (row, coefficients) in rows.into_iter().enumerate() {
+                    cells[1 + 3 * index + row][..3].copy_from_slice(&coefficients);
+                }
+            }
+        }
+        cells[0] = [
+            f32::from(self.parameters.current_gamma.as_u8()),
+            f32::from(mask),
+            self.clip_bounds.0,
+            self.clip_bounds.1,
+        ];
+        // Unused matrix padding carries five split coefficients. Derive them
+        // at grade precision so high-slope transfer branches retain the same
+        // rounding at the subsequent Float32 matrix boundary.
+        if let Some((coefficients, knees)) = self.transfer_coefficients() {
+            for (pair, value) in cells[1..].chunks_exact_mut(2).zip(coefficients) {
+                pair[0][3] = value as f32;
+                pair[1][3] = (value - f64::from(pair[0][3])) as f32;
+            }
+            // Preserve the scalar f64 comparison on each f32 side of a knee.
+            for (cell, cut) in cells[11..].iter_mut().zip(knees) {
+                let nearest = cut as f32;
+                cell[3] = if f64::from(nearest) > cut {
+                    nearest.next_down()
+                } else {
+                    nearest
+                };
+            }
+        }
+        cells
+    }
+
+    // Separable log curves have a linear toe encoded by a*x+b, and decode
+    // above the knee as exp2(c*code+d)+e. HLG instead carries its three
+    // curve coefficients and two independent luma weights.
+    fn transfer_coefficients(&self) -> Option<([f64; 5], [f64; 2])> {
+        match self.parameters.current_gamma.as_u8() {
+            8 => Some((
+                [
+                    ACESCCT_LINEAR_SLOPE,
+                    ACESCCT_LINEAR_OFFSET,
+                    ACESCCT_LOG_SCALE,
+                    -ACESCCT_LOG_OFFSET,
+                    0.,
+                ],
+                [ACESCCT_CODE_CUT, ACESCCT_LINEAR_CUT],
+            )),
+            9 => Some((
+                [
+                    INTERMEDIATE_M,
+                    0.,
+                    1. / INTERMEDIATE_C,
+                    -INTERMEDIATE_B,
+                    -INTERMEDIATE_A,
+                ],
+                [INTERMEDIATE_LOG_CUT, INTERMEDIATE_LINEAR_CUT],
+            )),
+            11 => Some((
+                [
+                    REC2100_HLG_A,
+                    REC2100_HLG_B,
+                    REC2100_HLG_C,
+                    REC2100_HLG_RED,
+                    REC2100_HLG_GREEN,
+                ],
+                [0.; 2],
+            )),
+            12 => {
+                let c = std::f64::consts::LOG2_10 / LOGC3_C;
+                Some((
+                    [
+                        LOGC3_E,
+                        LOGC3_F,
+                        c,
+                        -c * LOGC3_D - LOGC3_A.log2(),
+                        -LOGC3_B / LOGC3_A,
+                    ],
+                    [LOGC3_CODE_CUT, LOGC3_CUT],
+                ))
+            }
+            13 => {
+                let c = 14. / LOGC4_B;
+                Some((
+                    [
+                        1. / LOGC4_S,
+                        -LOGC4_T / LOGC4_S,
+                        c,
+                        6. - LOGC4_A.log2() - c * LOGC4_C,
+                        -64. / LOGC4_A,
+                    ],
+                    [0., LOGC4_T],
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// Planner weight: one decode/clamp/encode pass with up to four matrices.
     pub const fn estimated_cost(&self) -> u32 {
         2
@@ -1334,6 +1447,85 @@ mod tests {
                 actual[channel],
                 expected[channel]
             );
+        }
+    }
+
+    #[test]
+    fn gamut_limiter_uniform_preserves_all_ordered_matrix_rows_and_clamps() {
+        for space in [
+            WorkingColorSpace::LinearRec709,
+            WorkingColorSpace::LinearRec2020,
+            WorkingColorSpace::LinearP3D65,
+            WorkingColorSpace::AcesCg,
+        ] {
+            for current in GamutLimiterGamut::ALL {
+                for limiting in GamutLimiterGamut::ALL {
+                    for (tag, gamma) in GamutLimiterGamma::ALL.into_iter().enumerate() {
+                        let grade =
+                            grade(GamutLimiterParameters::new(current, gamma, limiting), space);
+                        let cells = grade.gpu_controls();
+                        let (low, high) = gamma.resolve().clip_bounds();
+                        assert_eq!(cells[0][0], tag as f32);
+                        assert_eq!(cells[0][2..], [low, high]);
+                        let mask = cells[0][1] as u8;
+                        for (index, matrix) in [
+                            grade.current_to_working,
+                            grade.working_to_limit,
+                            grade.limit_to_working,
+                            grade.working_to_current,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            assert_eq!(mask & (1 << index) != 0, matrix.is_some());
+                            let expected = matrix.unwrap_or([[0.; 3]; 3]);
+                            for (row, values) in expected.iter().enumerate() {
+                                assert_eq!(&cells[1 + index * 3 + row][..3], values);
+                            }
+                        }
+                        assert_eq!(mask == 0, current.resolve(space) == limiting.resolve(space));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gamut_limiter_transfer_padding_reconstructs_scalar_curves_at_the_knee() {
+        for tag in [8, 9, 12, 13] {
+            let gamma = GamutLimiterGamma::ALL[tag];
+            let grade = grade(
+                GamutLimiterParameters::new(
+                    GamutLimiterGamut::Rec709,
+                    gamma,
+                    GamutLimiterGamut::Rec2020,
+                ),
+                WorkingColorSpace::AcesCg,
+            );
+            let cells = grade.gpu_controls();
+            let [a, b, c, d, e] = std::array::from_fn(|i| {
+                f64::from(cells[1 + 2 * i][3]) + f64::from(cells[2 + 2 * i][3])
+            });
+            let cut = cells[11][3];
+            for sample in [
+                -0.125,
+                0.,
+                cut.next_down(),
+                cut,
+                cut.next_up(),
+                0.5,
+                1.,
+                2.5,
+            ] {
+                let v = f64::from(sample);
+                let decoded = if sample <= cut {
+                    (v - b) / a
+                } else {
+                    (v * c + d).exp2() + e
+                };
+                let reference = gamma.resolve().decode_rgb([sample; 3])[0];
+                assert_eq!(decoded as f32, reference, "{gamma:?} at {sample}");
+            }
         }
     }
 

@@ -286,6 +286,11 @@ pub enum EffectGpuSpatialPass {
         /// Authored window radius and the alpha toggle.
         grade: crate::MedianGrade,
     },
+    /// Pixel-local limiter with four ordered primary conversions.
+    GamutLimiter {
+        /// Frozen transfer function, working space and limiting gamut.
+        grade: Arc<crate::GamutLimiterGrade>,
+    },
     SelectiveColor {
         /// Authored colour range, method, and the folded CMYK delta table.
         grade: crate::SelectiveColorGrade,
@@ -753,6 +758,7 @@ impl EffectGpuSpatialPass {
             Self::ColorOffset { .. } => "color_offset",
             Self::ChannelBlur { .. } => "channel_blur",
             Self::Median { .. } => "median",
+            Self::GamutLimiter { .. } => "gamut_limiter",
             Self::SelectiveColor { .. } => "selective_color",
             Self::Stroke { .. } => "stroke",
             Self::DustScratches { .. } => "dust_scratches",
@@ -902,7 +908,7 @@ impl EffectGpuSpatialPass {
             // GPU gate already caps at three pixels.
             Self::Median { .. } => crate::median::MEDIAN_MAX_RADIUS,
             // The kernel is a per-pixel point that reads no neighbour.
-            Self::SelectiveColor { .. } => 0,
+            Self::GamutLimiter { .. } | Self::SelectiveColor { .. } => 0,
             // The band reaches at most half the brush plus the two-pixel
             // sampling overshoot; the GPU gate caps the brush at 200.
             Self::Stroke { grade } => stroke_halo(grade),
@@ -1061,7 +1067,7 @@ impl EffectGpuSpatialPass {
             // Same reach as the horizontal halo.
             Self::Median { .. } => crate::median::MEDIAN_MAX_RADIUS,
             // The kernel is a per-pixel point that reads no neighbour.
-            Self::SelectiveColor { .. } => 0,
+            Self::GamutLimiter { .. } | Self::SelectiveColor { .. } => 0,
             // Same reach as the horizontal halo.
             Self::Stroke { grade } => stroke_halo(grade),
             // Same reach as the horizontal halo: the authored radius, not the
@@ -1951,6 +1957,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         // Admission is deliberately radius-agnostic: the renderer rejects radii
         // above the GPU cap while the chain is still being planned.
         EffectRenderOp::Median { grade } => Some(EffectGpuSpatialPass::Median { grade: *grade }),
+        EffectRenderOp::GamutLimiter { grade } => {
+            Some(EffectGpuSpatialPass::GamutLimiter { grade: Arc::new(*grade) })
+        }
         EffectRenderOp::SelectiveColor { grade } => {
             Some(EffectGpuSpatialPass::SelectiveColor { grade: *grade })
         }

@@ -872,7 +872,7 @@ pub enum EffectRenderOp {
         grade: crate::GamutCompressionGrade,
     },
     /// CMT-08 Gamut Limiter v2 additive dialect for `builtin.gamut_compression`:
-    /// a validated clean-room grade, CPU Float32 only.
+    /// a validated Float32 grade with scalar and dedicated device execution.
     ///
     /// The legacy `GamutCompression { grade }` op above keeps its hash tag 16,
     /// shape tag 17, old kernel and old pixels. This op takes hash/shape tag
