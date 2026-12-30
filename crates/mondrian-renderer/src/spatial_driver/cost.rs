@@ -463,6 +463,15 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             0.5 + 0.05 * f64::from(kernel.whole_radius() + u32::from(kernel.fraction() > 0.))
         };
     }
+    if let EffectGpuSpatialPass::SimpleWireRemoval { grade } = pass {
+        // All pixels read their own texel. Only covered lanes sample two
+        // bilinear footprints and a second scanline record.
+        return if grade.style().uses_mirror_blend() {
+            1.5
+        } else {
+            0.75
+        };
+    }
     if let EffectGpuSpatialPass::LensFlare { grade } = pass {
         return 1.5 + 0.3 * f64::from(grade.lens().ghost_count());
     }
@@ -733,6 +742,14 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     }
     if let EffectGpuSpatialPass::LensFlare { grade } = pass {
         return 4. + 0.5 * f64::from(grade.lens().ghost_count());
+    }
+    if let EffectGpuSpatialPass::SimpleWireRemoval { grade } = pass {
+        // CPU visits only the repair strip, staging the result for displacement.
+        return if grade.style().uses_mirror_blend() {
+            2.5
+        } else {
+            1.
+        };
     }
     if let EffectGpuSpatialPass::LensDistortion { grade } = pass {
         return 2. + 6. * f64::from(grade.samples_per_axis()).powi(2);

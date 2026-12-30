@@ -7,7 +7,13 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 /// A raster-indexed map must describe every row of the bound source.
 /// Variable-size packets are validated by the effect when it builds them.
 enum Payload {
-    Variable { minimum: u64 },
+    Variable {
+        minimum: u64,
+    },
+    /// Two same-grid input textures and a variable-size geometry buffer.
+    Pair {
+        minimum: u64,
+    },
     Fixed(u64),
     Raster(fn(u32, u32) -> u64),
 }
@@ -15,7 +21,7 @@ enum Payload {
 impl Payload {
     fn bytes(&self, width: u32, height: u32) -> Option<u64> {
         match self {
-            Self::Variable { .. } => None,
+            Self::Variable { .. } | Self::Pair { .. } => None,
             Self::Fixed(size) => Some(*size),
             Self::Raster(bytes) => Some(bytes(width, height)),
         }
@@ -23,14 +29,14 @@ impl Payload {
 
     fn min_bytes(&self) -> u64 {
         match self {
-            Self::Variable { minimum } => *minimum,
+            Self::Variable { minimum } | Self::Pair { minimum } => *minimum,
             Self::Fixed(size) => *size,
             Self::Raster(bytes) => bytes(1, 1),
         }
     }
 }
 
-/// One unfiltered float input and a read-only buffer of effect-specific words.
+/// Unfiltered float inputs and a read-only buffer of effect-specific words.
 /// Delay pipeline creation until the actual device admits the payload.
 pub(crate) struct StorageRemap {
     label: &'static str,
@@ -54,6 +60,21 @@ pub(crate) const SPLIT_SHADER: &str = concat!(
 );
 
 impl StorageRemap {
+    pub(crate) fn simple_wire_removal() -> Self {
+        Self {
+            label: "mondrian.simple-wire-removal",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("simple_wire_removal.wgsl")
+            ),
+            payload: Payload::Pair { minimum: 64 },
+            format_error: "simple_wire_removal_texture_format",
+            budget_error: "simple_wire_removal_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn split() -> Self {
         Self {
             label: "mondrian.split",
@@ -369,10 +390,25 @@ impl StorageRemap {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ];
+        let count = if matches!(self.payload, Payload::Pair { .. }) {
+            3
+        } else {
+            2
+        };
         let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(self.label),
-            entries: &entries,
+            entries: &entries[..count],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(self.label),
@@ -419,6 +455,24 @@ impl StorageRemap {
         destination: &wgpu::Texture,
         words: &[u32],
     ) -> Result<(), EffectSpatialGpuError> {
+        self.record_inputs(device, encoder, (source, None), destination, words)
+    }
+
+    pub(crate) fn record_inputs(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn GpuCommandEncoder,
+        (source, second): (&wgpu::Texture, Option<&wgpu::Texture>),
+        destination: &wgpu::Texture,
+        words: &[u32],
+    ) -> Result<(), EffectSpatialGpuError> {
+        if second.is_some() != matches!(self.payload, Payload::Pair { .. })
+            || second.is_some_and(|t| {
+                t.format() != FORMAT || t.size() != source.size() || t == destination
+            })
+        {
+            return Err(EffectSpatialGpuError::UnsupportedPass(self.format_error));
+        }
         if source.format() != FORMAT
             || destination.format() != FORMAT
             || source.size() != destination.size()
@@ -447,17 +501,22 @@ impl StorageRemap {
         });
         let source = source.create_view(&Default::default());
         let destination = destination.create_view(&Default::default());
+        let extra = second.map(|t| t.create_view(&Default::default()));
         let entries = [
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(&source),
             },
             wgpu::BindGroupEntry { binding: 1, resource: storage.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(extra.as_ref().unwrap_or(&source)),
+            },
         ];
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(self.label),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
+            entries: &entries[..if extra.is_some() { 3 } else { 2 }],
         });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(self.label),

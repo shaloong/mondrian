@@ -6190,6 +6190,7 @@ mod tests {
     mod ripple;
     mod scatter;
     mod sharpen;
+    mod simple_wire_removal;
     mod spatial_parity;
     mod spherize;
     mod split;

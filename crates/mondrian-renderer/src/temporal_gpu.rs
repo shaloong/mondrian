@@ -552,6 +552,20 @@ fn temporal_vector_blur_plan(
     })
 }
 
+fn temporal_wire_bytes(
+    extent: EffectFrameExtent,
+    operation: &TemporalGpuStepOperation,
+) -> Option<u64> {
+    let TemporalGpuStepOperation::Auxiliary {
+        pass: mondrian_effects::EffectGpuSpatialPass::SimpleWireRemoval { grade },
+        ..
+    } = operation
+    else {
+        return None;
+    };
+    Some(grade.gpu_upload_bytes(extent.width(), extent.height()))
+}
+
 fn temporal_lens_blur_budget(
     extent: EffectFrameExtent,
     operation: &TemporalGpuStepOperation,
@@ -648,6 +662,16 @@ fn record_temporal_schedule(
             pooled_spatial_scratch = pooled_spatial_scratch.max(pooled_bytes);
             per_stage_spatial_scratch = per_stage_spatial_scratch
                 .saturating_add(chain.scratch_bytes.saturating_sub(pooled_bytes));
+        } else if let Some(bytes) = temporal_wire_bytes(extent, step.operation()) {
+            if !crate::storage_remap::StorageRemap::fits(bytes, &device.limits()) {
+                return Err(TemporalGpuExecutionError::Composite(
+                    GpuCompositeError::SpatialChainFailed {
+                        pass: "simple_wire_removal",
+                        detail: "Wire geometry exceeds device storage limits".into(),
+                    },
+                ));
+            }
+            per_stage_spatial_scratch = per_stage_spatial_scratch.saturating_add(bytes);
         } else if let Some(plan) = temporal_vector_blur_plan(extent, step.operation())? {
             if !plan.fits(&device.limits()) {
                 return Err(TemporalGpuExecutionError::Composite(
@@ -1242,6 +1266,8 @@ pub(crate) fn estimate_temporal_demand(
             )
         } else if let Some(plan) = temporal_vector_blur_plan(extent, step.operation())? {
             (extent, plan.scratch_bytes, u64::from(plan.draws - 1))
+        } else if let Some(bytes) = temporal_wire_bytes(extent, step.operation()) {
+            (extent, bytes, 0)
         } else if let Some(plan) =
             temporal_lens_blur_budget(extent, step.operation(), &wgpu::Limits::default())?
         {
@@ -1381,6 +1407,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const PARITY_TOLERANCE: f32 = 1.0e-4;
+    mod simple_wire_removal;
 
     fn echo_over_set_matte(spatial_prefix: bool) -> PreparedEffectProgram {
         let mut matte = mondrian_effects::instantiate_effect_node(EffectType::SetMatte)

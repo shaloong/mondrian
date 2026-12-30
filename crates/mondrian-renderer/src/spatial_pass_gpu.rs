@@ -105,6 +105,7 @@ pub(crate) struct EffectSpatialGpu {
     radial_blur: crate::storage_remap::StorageRemap,
     lens_distortion: crate::storage_remap::StorageRemap,
     lens_flare: crate::storage_remap::StorageRemap,
+    simple_wire_removal: crate::storage_remap::StorageRemap,
     magnify: crate::storage_remap::StorageRemap,
     split: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
@@ -155,6 +156,7 @@ impl EffectSpatialGpu {
             radial_blur: crate::storage_remap::StorageRemap::radial_blur(),
             lens_distortion: crate::storage_remap::StorageRemap::lens_distortion(),
             lens_flare: crate::storage_remap::StorageRemap::lens_flare(),
+            simple_wire_removal: crate::storage_remap::StorageRemap::simple_wire_removal(),
             magnify: crate::storage_remap::StorageRemap::magnify(),
             split: crate::storage_remap::StorageRemap::split(),
             advanced_lightning: std::sync::OnceLock::new(),
@@ -1467,6 +1469,23 @@ impl EffectSpatialGpu {
         scratch: &[wgpu::Texture],
         transform: [f32; 6],
     ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
+        if let EffectGpuSpatialPass::SimpleWireRemoval { grade } = *pass {
+            if !grade.style().uses_frame_offset() || transform != mondrian_effects::IDENTITY_AFFINE
+            {
+                return Err(EffectSpatialGpuError::UnsupportedPass(
+                    "simple_wire_removal_sample",
+                ));
+            }
+            let words = grade.gpu_words(primary.width(), primary.height());
+            self.simple_wire_removal.record_inputs(
+                device,
+                encoder,
+                (primary, Some(auxiliary)),
+                destination,
+                &words,
+            )?;
+            return Ok(destination.clone());
+        }
         if let EffectGpuSpatialPass::DifferenceMatte { grade, sampling, .. } = *pass {
             return self.record_difference_matte(
                 device,
@@ -1953,6 +1972,7 @@ impl EffectSpatialGpu {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
             }
             EffectGpuSpatialPass::LensFlare { .. } => Ok(0),
+            EffectGpuSpatialPass::SimpleWireRemoval { .. } => Ok(0),
             EffectGpuSpatialPass::Bulge { .. } | EffectGpuSpatialPass::Spherize { .. } => Ok(0),
             EffectGpuSpatialPass::Twirl { .. } => Ok(0),
             EffectGpuSpatialPass::Mirror { .. } => Ok(0),
@@ -2789,6 +2809,25 @@ impl EffectSpatialGpu {
                     EffectSpatialGpuError::UnsupportedPass("lens_distortion_layout"),
                 )?;
                 self.lens_distortion.record(device, encoder, source, destination, &words)?;
+                return Ok(destination.clone());
+            }
+            EffectGpuSpatialPass::SimpleWireRemoval { grade } => {
+                // Only the temporal recorder can provide a stage sample.
+                if !grade.style().is_spatial() {
+                    return Err(EffectSpatialGpuError::UnsupportedPass(
+                        "simple_wire_removal_missing_sample",
+                    ));
+                }
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let words = grade.gpu_words(source.width(), source.height());
+                // The shared shader never reads binding 2 for a spatial style.
+                self.simple_wire_removal.record_inputs(
+                    device,
+                    encoder,
+                    (source, Some(source)),
+                    destination,
+                    &words,
+                )?;
                 return Ok(destination.clone());
             }
             EffectGpuSpatialPass::LensFlare { grade } => {
@@ -5453,6 +5492,7 @@ mod tests {
     mod radial_blur;
     mod remap_parity;
     mod sharpen;
+    mod simple_wire_removal;
     mod spherize;
     mod twirl;
     mod wave_warp;
