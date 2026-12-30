@@ -2008,14 +2008,14 @@ parameter-group-ripple = Ripple
 effect-category-distort = Distort
 parameter-mondrian-effect-builtin-ripple-centre-x-label = Ripple Center X
 parameter-mondrian-effect-builtin-ripple-centre-y-label = Ripple Center Y
-parameter-mondrian-effect-builtin-ripple-phase-label = Ripple Phase
+parameter-mondrian-effect-builtin-ripple-phase-label = Ripple Phase (Turns)
 parameter-mondrian-effect-builtin-ripple-radius-label = Radius
 parameter-mondrian-effect-builtin-ripple-wave-height-label = Wave Height
-parameter-mondrian-effect-builtin-ripple-wave-speed-label = Wave Speed
+parameter-mondrian-effect-builtin-ripple-wave-speed-label = Wave Speed (Turns/s)
 parameter-mondrian-effect-builtin-ripple-wave-type-label = Wave Type
 parameter-mondrian-effect-ripple-wave-type-asymmetric = Asymmetric
 parameter-mondrian-effect-ripple-wave-type-symmetric = Symmetric
-parameter-mondrian-effect-builtin-ripple-wave-width-label = Wave Width
+parameter-mondrian-effect-builtin-ripple-wave-width-label = Wavelength
 
 ## Wave Warp 波形变形
 effect-wave-warp = Wave Warp

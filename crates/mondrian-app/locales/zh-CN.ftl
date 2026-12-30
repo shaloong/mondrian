@@ -1936,14 +1936,14 @@ parameter-group-ripple = 波纹
 effect-category-distort = 变形
 parameter-mondrian-effect-builtin-ripple-centre-x-label = 波纹中心 X
 parameter-mondrian-effect-builtin-ripple-centre-y-label = 波纹中心 Y
-parameter-mondrian-effect-builtin-ripple-phase-label = 波纹相
+parameter-mondrian-effect-builtin-ripple-phase-label = 波纹相位（周）
 parameter-mondrian-effect-builtin-ripple-radius-label = 半径
-parameter-mondrian-effect-builtin-ripple-wave-height-label = 波形高度
-parameter-mondrian-effect-builtin-ripple-wave-speed-label = 波形速度
-parameter-mondrian-effect-builtin-ripple-wave-type-label = 转换类型
+parameter-mondrian-effect-builtin-ripple-wave-height-label = 波高
+parameter-mondrian-effect-builtin-ripple-wave-speed-label = 波速（周/秒）
+parameter-mondrian-effect-builtin-ripple-wave-type-label = 波形类型
 parameter-mondrian-effect-ripple-wave-type-asymmetric = 非对称
 parameter-mondrian-effect-ripple-wave-type-symmetric = 对称
-parameter-mondrian-effect-builtin-ripple-wave-width-label = 波形宽度
+parameter-mondrian-effect-builtin-ripple-wave-width-label = 波长
 
 ## Wave Warp 波形变形
 effect-wave-warp = 波形变形

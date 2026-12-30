@@ -510,7 +510,7 @@ pub(super) static RIPPLE: Builtin = Builtin {
             effect_type,
             "wave_type",
             "波纹",
-            "转换类型",
+            "波形类型",
             crate::RippleType::Asymmetric.as_key(),
             vec![
                 ParameterEnumOption::new(
@@ -530,7 +530,7 @@ pub(super) static RIPPLE: Builtin = Builtin {
             effect_type,
             "wave_speed",
             "波纹",
-            "波形速度",
+            "波速（周/秒）",
             PropertyValue::Float(1.0),
             Some(-(crate::RIPPLE_MAX_WAVE_SPEED as f64)),
             Some(crate::RIPPLE_MAX_WAVE_SPEED as f64),
@@ -541,7 +541,7 @@ pub(super) static RIPPLE: Builtin = Builtin {
             effect_type,
             "wave_width",
             "波纹",
-            "波形宽度",
+            "波长",
             PropertyValue::Float(20.0),
             Some(crate::RIPPLE_MIN_WAVE_WIDTH as f64),
             Some(crate::RIPPLE_MAX_WAVE_WIDTH as f64),
@@ -552,7 +552,7 @@ pub(super) static RIPPLE: Builtin = Builtin {
             effect_type,
             "wave_height",
             "波纹",
-            "波形高度",
+            "波高",
             PropertyValue::Float(20.0),
             Some(0.0),
             Some(crate::RIPPLE_MAX_WAVE_HEIGHT as f64),
@@ -563,7 +563,7 @@ pub(super) static RIPPLE: Builtin = Builtin {
             effect_type,
             "phase",
             "波纹",
-            "波纹相",
+            "波纹相位（周）",
             PropertyValue::Float(0.0),
             None,
             None,
@@ -617,7 +617,7 @@ pub(super) static RIPPLE: Builtin = Builtin {
                 wave_speed,
                 context.time.to_f64(),
             );
-            let grade = crate::RippleGrade::new(
+            let mut grade = crate::RippleGrade::new(
                 effect.evaluate_f32_parameter(&radius_id, context.time, 0.0),
                 [
                     effect.evaluate_f32_parameter(&centre_x_id, context.time, 128.0),
@@ -633,6 +633,15 @@ pub(super) static RIPPLE: Builtin = Builtin {
                 effect_id: effect.id,
                 reason: error.to_string(),
             })?;
+            if let Some(grid) = reference_grid(effect, RIPPLE_GRID)? {
+                grade = grade.with_reference_grid(grid).ok_or_else(|| {
+                    EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: "invalid ripple reference grid".to_owned(),
+                    }
+                })?;
+            }
             if !grade.is_identity() {
                 graph.append_unary(EffectRenderOp::Ripple { grade });
             }

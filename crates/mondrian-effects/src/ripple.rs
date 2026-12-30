@@ -16,8 +16,8 @@
 //!   into the grade, so the kernel itself stays a pure function of one frame.
 //!   A positive speed moves the crests outward, away from the centre.
 //! - The two wave types differ in how the crest and the trough are seated on
-//!   the frame: `Symmetric` moves the sample both inward and outward by half
-//!   the height on either side of the authored position, while `Asymmetric`
+//!   the frame: `Symmetric` moves the sample both inward and outward by the authored
+//!   height on either side of the authored position, while `Asymmetric`
 //!   only ever pushes outward, so the trough becomes a pause instead of a pull.
 //!
 //! The mapping is a pure inverse resampling — destination pixel in, source
@@ -26,8 +26,7 @@
 //! unpremultiplied afterwards, so transparent neighbours cannot tint a visible
 //! pixel, and coverage is capped at one by the shared unpremultiply helper.
 
-use crate::resample::sample_bilinear_clamped;
-use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};
+mod projection;
 
 /// Largest authored radius, as a percentage of the shorter frame side.
 pub const RIPPLE_MAX_RADIUS_PERCENT: f32 = 100.0;
@@ -64,7 +63,7 @@ pub const RIPPLE_TYPE_COUNT: usize = 2;
 pub enum RippleType {
     /// Only pushes outward; the trough becomes a pause instead of a pull.
     Asymmetric,
-    /// Pushes outward and inward by half the height around the authored place.
+    /// Pushes outward and inward by the wave height around the authored place.
     Symmetric,
 }
 
@@ -187,6 +186,7 @@ pub struct RippleGrade {
     wave_width: f32,
     wave_height: f32,
     phase: f32,
+    reference_grid: Option<[u32; 2]>,
 }
 
 impl RippleGrade {
@@ -234,6 +234,7 @@ impl RippleGrade {
             wave_width,
             wave_height,
             phase: phase_turns,
+            reference_grid: None,
         })
     }
 
@@ -341,50 +342,16 @@ pub(crate) fn apply_ripple_f32_controlled<E>(
     grade: RippleGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    let Some(pixel_count) = width.checked_mul(height) else {
-        return Ok(false);
-    };
-    if pixel_count == 0 || working.len() < pixel_count || width == 0 || height == 0 {
-        return Ok(false);
-    }
-    if grade.is_identity() {
-        return Ok(true);
-    }
-
-    let frame = &mut working[..pixel_count];
-    premultiply_rgba_controlled(frame, checkpoint)?;
-
-    let source = frame.to_vec();
-    let centre_x = f64::from(grade.centre[0]);
-    let centre_y = f64::from(grade.centre[1]);
-    let radius = f64::from(grade.radius_pixels(width, height));
-
-    checkpoint()?;
-    let rows = frame.len() / width;
-    crate::parallel::for_each_row_band(frame, width, 0..rows, |row_start, band| {
-        for (offset, chunk) in band.chunks_mut(width).enumerate() {
-            let row = row_start + offset;
-            for (column, pixel) in chunk.iter_mut().enumerate() {
-                let delta_x = column as f64 - centre_x;
-                let delta_y = row as f64 - centre_y;
-                let distance = delta_x.hypot(delta_y);
-                // The exact centre has no direction to displace along, and the
-                // envelope already silences everything at or beyond the rim.
-                if distance <= 0.0 || distance >= radius {
-                    continue;
-                }
-                let displacement = grade.radial_displacement(distance, radius);
-                let scale = (distance + displacement) / distance;
-                let sample_x = centre_x + delta_x * scale;
-                let sample_y = centre_y + delta_y * scale;
-                *pixel = sample_bilinear_clamped(&source, width, height, sample_x, sample_y);
-            }
-        }
-    });
-
-    unpremultiply_rgba_controlled(frame, checkpoint)?;
-    checkpoint()?;
-    Ok(true)
+    let wave = projection::Wave::new(grade, width, height);
+    crate::radial_remap::apply(
+        working,
+        width,
+        height,
+        wave.footprint(),
+        |axis, i| wave.axis(axis, i),
+        |x, y| wave.displacement(x, y),
+        checkpoint,
+    )
 }
 
 #[cfg(test)]

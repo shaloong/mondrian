@@ -1743,6 +1743,7 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::WaveWarp { grade } => grade.column_bytes(width),
         EffectRenderOp::LensDistortion { grade } => grade.projection_bytes(width, height),
         EffectRenderOp::RadialBlur { grade } => grade.projection_bytes(width, height),
+        EffectRenderOp::Ripple { grade } => grade.snapshot_bytes(width, height),
         EffectRenderOp::DirectionalBlur { length, direction_degrees } => {
             crate::DirectionalBlurPlan::new(*length, *direction_degrees)
                 .map_or(0, |plan| plan.scratch_bytes(width, height))

@@ -8,6 +8,16 @@ pub(crate) struct Projection {
 }
 
 impl Projection {
+    pub(crate) fn snapshot_bytes(self, width: u32, height: u32) -> usize {
+        if self.radii.contains(&0.) {
+            return 0;
+        }
+        self.span(0, width as usize)
+            .len()
+            .saturating_mul(self.span(1, height as usize).len())
+            .saturating_mul(std::mem::size_of::<[f32; 4]>())
+    }
+
     fn span(&self, axis: usize, len: usize) -> std::ops::Range<usize> {
         let c = self.centre[axis];
         let r = self.radii[axis];

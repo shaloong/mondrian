@@ -228,6 +228,7 @@ pub use picture_in_picture::{
     PIP_DEFAULT_SHADOW_RED, PIP_DEFAULT_SHADOW_STRENGTH, PIP_DEFAULT_SHADOW_ZOOM,
     PIP_DEFAULT_STYLE, PIP_DEFAULT_WIDTH, PIP_MAX_THICKNESS,
 };
+mod periodic;
 mod project_properties;
 pub mod radial_blur;
 mod radial_remap;

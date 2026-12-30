@@ -8689,6 +8689,66 @@ fn author_ripple(parameter: &str, value: PropertyValue) -> EffectNode {
 }
 
 #[test]
+fn ripple_projects_the_authored_grid_and_accounts_for_expanded_sampling() {
+    let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
+    let mut node =
+        instantiate_effect_node_with_project_geometry(EffectType::Ripple, geometry).unwrap();
+    node.apply_property_mutation(PropertyMutation::SetStaticValue {
+        path: EffectType::Ripple.property_path("radius"),
+        value: PropertyValue::Float(50.),
+    })
+    .unwrap();
+    let restored: EffectNode =
+        serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+    let compile = |n| compile_clip_effect_graph(&[n], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let graph = compile(restored);
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::Ripple { grade },
+        node_id,
+    }] = pipeline.stages()
+    else {
+        panic!("expected a single ripple pass")
+    };
+    assert_eq!(
+        graph.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::FullFrame
+    );
+    assert_eq!(grade.centre(), [959.5, 539.5]);
+    assert_eq!(grade.reference_grid(), Some([1920, 1080]));
+    let op = EffectRenderOp::Ripple { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
+    // 560 reference pixels include the maximum outward displacement.
+    // In a 480 × 135 preview the x range is 99..381, y fills the frame.
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(&op, 480, 135),
+        282 * 135 * 16
+    );
+    let mut legacy = node.clone();
+    legacy.params = serde_json::json!({});
+    let literal = compile(legacy);
+    assert_ne!(literal.semantic_fingerprint(), graph.semantic_fingerprint());
+    assert_eq!(ripple_op(literal.graph()).unwrap().reference_grid(), None);
+    let old = compile(author_ripple("radius", PropertyValue::Float(50.)));
+    assert_eq!(ripple_op(old.graph()).unwrap().centre(), [128., 128.]);
+    for grid in [
+        serde_json::json!([0, 720]),
+        serde_json::json!([1920]),
+        serde_json::json!([u32::MAX, 1]),
+    ] {
+        node.params["ripple_reference_grid_v1"] = grid;
+        assert!(matches!(
+            build_effect_render_graph(std::slice::from_ref(&node), tt(0), TEST_WORKING_SPACE),
+            Err(EffectGraphBuildError::InvalidAuthorState { .. })
+        ));
+    }
+}
+
+#[test]
 fn ripple_defaults_compile_to_identity() {
     let effect =
         instantiate_effect_node(EffectType::Ripple).expect("ripple node should be instantiable");

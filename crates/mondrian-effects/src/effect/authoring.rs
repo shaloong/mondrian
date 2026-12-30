@@ -273,6 +273,7 @@ pub(super) fn properties(kind: &EffectType) -> PropertyBag {
 const FLIP_GRID: &str = "flip_reference_grid_v1";
 const LENS_GRID: &str = "lens_reference_grid_v1";
 const RADIAL_GRID: &str = "radial_reference_grid_v1";
+const RIPPLE_GRID: &str = "ripple_reference_grid_v1";
 const SPHERIZE_GRID: &str = "spherize_reference_grid_v1";
 const TWIRL_GRID: &str = "twirl_reference_grid_v1";
 const MAGNIFY_GRID: &str = "magnify_reference_grid_v1";
@@ -345,6 +346,7 @@ pub(super) fn initialize_instance(
     let (key, limit) = match effect.effect_type {
         EffectType::Flip => (FLIP_GRID, crate::flip::FLIP_MAX_CENTRE_PIXELS),
         EffectType::RadialBlur => (RADIAL_GRID, f32::MAX),
+        EffectType::Ripple => (RIPPLE_GRID, crate::ripple::RIPPLE_MAX_CENTRE_PIXELS),
         EffectType::Spherize => (SPHERIZE_GRID, f32::MAX),
         EffectType::Mirror => (MIRROR_GRID, crate::MIRROR_MAX_CENTRE_PIXELS),
         EffectType::Twirl => (TWIRL_GRID, f32::MAX),

@@ -627,6 +627,9 @@ impl EffectRenderOp {
                 let (params, extra) = grade.gpu_controls();
                 params.map(f32::to_bits).hash(state);
                 extra.map(f32::to_bits).hash(state);
+                if let Some(grid) = grade.reference_grid() {
+                    grid.hash(state);
+                }
             }
             EffectRenderOp::WaveWarp { grade } => grade.hash_signature(state),
             EffectRenderOp::BrightnessContrast { grade } => {
