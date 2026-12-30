@@ -323,6 +323,33 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             storage_payload(plan.gpu_packet_byte_limit())?
                         }
                     }
+                    EffectGpuSpatialPass::AutoCorrect { grade } => {
+                        let budget = crate::auto_correct_gpu::budget(
+                            grade,
+                            output,
+                            1,
+                            &wgpu::Limits::default(),
+                        )
+                        .filter(|_| grade.execution_admission().is_ok())
+                        .ok_or_else(|| {
+                            GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: "histogram limits or unresolved temporal window".into(),
+                            }
+                        })?;
+                        minimum_draw_passes = budget.draws;
+                        // Only acquisition and application cover the raster.
+                        exact_draw_pixels = Some(
+                            2 * u64::from(output.width()) * u64::from(output.height())
+                                + 768
+                                + if grade.neutral_midtones() > 0. {
+                                    2 * 768
+                                } else {
+                                    0
+                                },
+                        );
+                        Some(budget.bytes)
+                    }
                     EffectGpuSpatialPass::Equalize { grade } => {
                         let plan = crate::equalize_gpu::EqualizePlan::new(*grade, output)
                             .ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {

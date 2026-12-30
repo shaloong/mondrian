@@ -390,6 +390,28 @@ impl<'a> KeySelectionInput<'a> {
     }
 }
 
+pub(crate) struct HistogramInput<'a> {
+    frames: &'a [GpuColorFrameHandle],
+    current: usize,
+    pass: &'a EffectGpuSpatialPass,
+}
+
+impl<'a> HistogramInput<'a> {
+    pub(crate) fn new(
+        frames: &'a [GpuColorFrameHandle],
+        current: usize,
+        pass: &'a EffectGpuSpatialPass,
+        space: mondrian_core::WorkingColorSpace,
+    ) -> Result<Self, GpuCompositeError> {
+        let input = frames.get(current).ok_or_else(|| GpuCompositeError::SpatialChainFailed {
+            pass: pass.name(),
+            detail: "missing histogram center".into(),
+        })?;
+        validate_temporal_inputs(input, frames, space, pass.name())?;
+        Ok(Self { frames, current, pass })
+    }
+}
+
 /// A matched pair of straight working rasters with both sampling grids frozen.
 pub(crate) struct DeflickerInput<'a> {
     frames: [&'a GpuColorFrameHandle; 2],
@@ -404,8 +426,7 @@ impl<'a> DeflickerInput<'a> {
         working_color_space: mondrian_core::WorkingColorSpace,
     ) -> Result<Self, GpuCompositeError> {
         let frames = [current, reference];
-        let expected =
-            validate_temporal_inputs(current, &frames, working_color_space, "deflicker")?;
+        let expected = validate_temporal_inputs(current, frames, working_color_space, "deflicker")?;
         let controls = grade.gpu_controls(expected.width, expected.height).ok_or_else(|| {
             GpuCompositeError::SpatialChainFailed {
                 pass: "deflicker",
@@ -416,9 +437,9 @@ impl<'a> DeflickerInput<'a> {
     }
 }
 
-fn validate_temporal_inputs(
+fn validate_temporal_inputs<'frame>(
     input: &GpuColorFrameHandle,
-    frames: &[&GpuColorFrameHandle],
+    frames: impl IntoIterator<Item = &'frame GpuColorFrameHandle>,
     working_color_space: mondrian_core::WorkingColorSpace,
     pass: &'static str,
 ) -> Result<ColorFrameDescriptor, GpuCompositeError> {
@@ -3205,6 +3226,53 @@ impl GpuFrameCompositor {
         Ok(handle)
     }
 
+    pub(crate) fn record_histogram_window(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        ids: &mut GpuColorFrameIdAllocator,
+        table: &mut GpuColorFrameResourceTable<GpuColorFrameWgpuResource>,
+        pool: &GpuColorFrameWgpuResourcePool,
+        input: HistogramInput<'_>,
+    ) -> Result<GpuColorFrameHandle, GpuCompositeError> {
+        let frames = input
+            .frames
+            .iter()
+            .map(|frame| {
+                table
+                    .get(frame)
+                    .map(|r| &r.resource().texture)
+                    .map_err(GpuCompositeError::ResourceTable)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let output = create_working_resource_with_usage(
+            device,
+            ids,
+            input.frames[input.current].descriptor(),
+            "gpu-window-histogram-output",
+            Some(pool),
+            wgpu::TextureUsages::STORAGE_BINDING,
+        )?;
+        self.spatial
+            .record_histogram_window(
+                device,
+                encoder,
+                crate::histogram_gpu::Window {
+                    frames: &frames,
+                    current: input.current,
+                    output: &output.resource().texture,
+                },
+                input.pass,
+            )
+            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                pass: input.pass.name(),
+                detail: error.to_string(),
+            })?;
+        let handle = output.handle().clone();
+        table.insert(output).map_err(GpuCompositeError::ResourceTable)?;
+        Ok(handle)
+    }
+
     pub(crate) fn record_deflicker(
         &self,
         device: &wgpu::Device,
@@ -3256,7 +3324,7 @@ impl GpuFrameCompositor {
     ) -> Result<GpuColorFrameHandle, GpuCompositeError> {
         let frames = [input, previous.unwrap_or(input), following.unwrap_or(input)];
         let expected =
-            validate_temporal_inputs(input, &frames, working_color_space, "temporal_grain")?;
+            validate_temporal_inputs(input, frames, working_color_space, "temporal_grain")?;
         let [current, previous, following] =
             frames.map(|frame| table.get(frame).map_err(GpuCompositeError::ResourceTable));
         let inputs = [
@@ -6265,6 +6333,7 @@ fn clear_working_texture(
 
 #[cfg(test)]
 mod tests {
+    mod auto_correct;
     mod bevel;
     mod box_blur;
     mod brush_strokes;

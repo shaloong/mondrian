@@ -527,6 +527,25 @@ fn temporal_spatial_chain(
         })
 }
 
+fn temporal_histogram_budget(
+    extent: EffectFrameExtent,
+    operation: &TemporalGpuStepOperation,
+    limits: &wgpu::Limits,
+) -> Result<Option<crate::histogram_gpu::Budget>, TemporalGpuExecutionError> {
+    let TemporalGpuStepOperation::Histogram { inputs, pass, current } = operation else {
+        return Ok(None);
+    };
+    crate::histogram_gpu::budget(pass, extent, inputs.len(), limits)
+        .filter(|_| *current < inputs.len())
+        .map(Some)
+        .ok_or_else(|| {
+            TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {
+                pass: pass.name(),
+                detail: "invalid histogram window or device limits".into(),
+            })
+        })
+}
+
 fn temporal_vector_blur_plan(
     extent: EffectFrameExtent,
     operation: &TemporalGpuStepOperation,
@@ -625,6 +644,7 @@ fn record_temporal_schedule(
     if extent_pixels == 0 {
         return Err(TemporalGpuExecutionError::ReadbackCoverage { expected: 0, actual: 0 });
     }
+    let limits = device.limits();
     let mut pooled_spatial_scratch = 0u64;
     let mut per_stage_spatial_scratch = 0u64;
     let mut spatial_chains = Vec::with_capacity(schedule.steps().len());
@@ -638,7 +658,7 @@ fn record_temporal_schedule(
         let chain = temporal_spatial_chain(extent, step.operation())?;
         if let Some(chain) = &chain {
             for layout in chain.particle_systems.values() {
-                layout.check_limits(&device.limits()).map_err(|error| {
+                layout.check_limits(&limits).map_err(|error| {
                     TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {
                         pass: "particle_system",
                         detail: error.to_string(),
@@ -646,16 +666,12 @@ fn record_temporal_schedule(
                 })?;
             }
             for layout in chain.mask_path_strokes.values() {
-                crate::mask_path_stroke_gpu::check_limits(layout, &device.limits()).map_err(
-                    |error| {
-                        TemporalGpuExecutionError::Composite(
-                            GpuCompositeError::SpatialChainFailed {
-                                pass: "mask_path_stroke",
-                                detail: error.to_string(),
-                            },
-                        )
-                    },
-                )?;
+                crate::mask_path_stroke_gpu::check_limits(layout, &limits).map_err(|error| {
+                    TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {
+                        pass: "mask_path_stroke",
+                        detail: error.to_string(),
+                    })
+                })?;
             }
             let pooled_bytes =
                 extent_pixels as u64 * 16 * u64::from(chain.scratch_texture_request());
@@ -663,7 +679,7 @@ fn record_temporal_schedule(
             per_stage_spatial_scratch = per_stage_spatial_scratch
                 .saturating_add(chain.scratch_bytes.saturating_sub(pooled_bytes));
         } else if let Some(bytes) = temporal_wire_bytes(extent, step.operation()) {
-            if !crate::storage_remap::StorageRemap::fits(bytes, &device.limits()) {
+            if !crate::storage_remap::StorageRemap::fits(bytes, &limits) {
                 return Err(TemporalGpuExecutionError::Composite(
                     GpuCompositeError::SpatialChainFailed {
                         pass: "simple_wire_removal",
@@ -677,7 +693,7 @@ fn record_temporal_schedule(
                 && !crate::spatial_pass_gpu::qualifier_keyer::fits(
                     keyer,
                     [extent.width(), extent.height()],
-                    &device.limits(),
+                    &limits,
                 )
             {
                 return Err(TemporalGpuExecutionError::Composite(
@@ -690,7 +706,7 @@ fn record_temporal_schedule(
             per_stage_spatial_scratch = per_stage_spatial_scratch
                 .saturating_add(producer.scratch_bytes(extent_pixels as u64));
         } else if matches!(step.operation(), TemporalGpuStepOperation::Deflicker { .. }) {
-            if !crate::deflicker_gpu::fits(extent, &device.limits()) {
+            if !crate::deflicker_gpu::fits(extent, &limits) {
                 return Err(TemporalGpuExecutionError::Composite(
                     GpuCompositeError::SpatialChainFailed {
                         pass: "deflicker",
@@ -700,8 +716,10 @@ fn record_temporal_schedule(
             }
             per_stage_spatial_scratch =
                 per_stage_spatial_scratch.saturating_add(crate::deflicker_gpu::SCRATCH_BYTES);
+        } else if let Some(plan) = temporal_histogram_budget(extent, step.operation(), &limits)? {
+            per_stage_spatial_scratch = per_stage_spatial_scratch.saturating_add(plan.bytes);
         } else if let Some(plan) = temporal_vector_blur_plan(extent, step.operation())? {
-            if !plan.fits(&device.limits()) {
+            if !plan.fits(&limits) {
                 return Err(TemporalGpuExecutionError::Composite(
                     GpuCompositeError::SpatialChainFailed {
                         pass: "vector_blur",
@@ -711,9 +729,7 @@ fn record_temporal_schedule(
             }
             per_stage_spatial_scratch =
                 per_stage_spatial_scratch.saturating_add(plan.scratch_bytes);
-        } else if let Some(plan) =
-            temporal_lens_blur_budget(extent, step.operation(), &device.limits())?
-        {
+        } else if let Some(plan) = temporal_lens_blur_budget(extent, step.operation(), &limits)? {
             per_stage_spatial_scratch =
                 per_stage_spatial_scratch.saturating_add(plan.scratch_bytes);
         } else {
@@ -932,6 +948,27 @@ fn record_temporal_schedule(
                             &sample,
                             *mix,
                             working_color_space,
+                        )
+                        .map_err(TemporalGpuExecutionError::Composite)?
+                }
+                TemporalGpuStepOperation::Histogram { inputs, current, pass } => {
+                    let frames =
+                        inputs.iter().copied().map(input_handle).collect::<Result<Vec<_>, _>>()?;
+                    let window = crate::gpu_compositor::HistogramInput::new(
+                        &frames,
+                        *current,
+                        pass,
+                        working_color_space,
+                    )
+                    .map_err(TemporalGpuExecutionError::Composite)?;
+                    compositor
+                        .record_histogram_window(
+                            device,
+                            encoder,
+                            ids,
+                            table,
+                            resource_pool.as_ref(),
+                            window,
                         )
                         .map_err(TemporalGpuExecutionError::Composite)?
                 }
@@ -1275,6 +1312,7 @@ pub(crate) fn estimate_temporal_demand(
     is_resident: impl Fn(TemporalGpuValue) -> bool,
 ) -> Result<crate::GpuVisualFrameActiveTextureDemand, TemporalGpuExecutionError> {
     let extent = schedule.frame_extent();
+    let limits = wgpu::Limits::default();
     let mut bytes = 0u64;
     let mut textures = 0u64;
     let texture_bytes = |extent: EffectFrameExtent| {
@@ -1308,11 +1346,11 @@ pub(crate) fn estimate_temporal_demand(
             )
         } else if let Some(plan) = temporal_vector_blur_plan(extent, step.operation())? {
             (extent, plan.scratch_bytes, u64::from(plan.draws - 1))
+        } else if let Some(plan) = temporal_histogram_budget(extent, step.operation(), &limits)? {
+            (extent, plan.bytes, plan.textures)
         } else if let Some(bytes) = temporal_wire_bytes(extent, step.operation()) {
             (extent, bytes, 0)
-        } else if let Some(plan) =
-            temporal_lens_blur_budget(extent, step.operation(), &wgpu::Limits::default())?
-        {
+        } else if let Some(plan) = temporal_lens_blur_budget(extent, step.operation(), &limits)? {
             (extent, plan.scratch_bytes, 1)
         } else if matches!(step.operation(), TemporalGpuStepOperation::Deflicker { .. }) {
             (extent, crate::deflicker_gpu::SCRATCH_BYTES, 0)
@@ -1454,6 +1492,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const PARITY_TOLERANCE: f32 = 1.0e-4;
+    mod auto_correct;
     mod deflicker;
     mod film_grain;
     mod simple_wire_removal;

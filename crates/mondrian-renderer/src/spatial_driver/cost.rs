@@ -705,6 +705,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // Two image traversals plus the small cumulative scan are already
         // charged through draw_pixels. Allow for tile atomics and LUT loads.
         "equalize" => 1.5,
+        "auto_correct" => 2.5,
         // Two shared axis indices and one unfiltered source load.
         "motion_tile" => 1.0,
         // At most six short spans per row and one unfiltered texel.
@@ -981,6 +982,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "radial_shadow" => 4.0,
         "mosaic" => 3.0,
         "equalize" => 5.,
+        "auto_correct" => 12.,
         "motion_tile" => 2.0,
         "kaleidoscope" => 4.0,
         "drop_shadow" => match pass {

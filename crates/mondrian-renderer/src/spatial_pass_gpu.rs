@@ -92,6 +92,8 @@ pub(crate) struct EffectSpatialGpu {
     camera_lens_blur: std::sync::OnceLock<crate::camera_lens_blur_gpu::CameraLensBlurGpu>,
     surfaces: crate::mapped_surface_gpu::SurfacePipelines,
     equalize: crate::equalize_gpu::EqualizeGpu,
+    histogram: crate::histogram_gpu::HistogramGpu,
+    auto_correct: crate::auto_correct_gpu::AutoCorrectGpu,
     three_way_color: three_way_color::ThreeWayColorGpu,
     pub(crate) mosaic: crate::mosaic_gpu::MosaicGpu,
     pub(crate) drop_shadow: crate::drop_shadow_gpu::DropShadowGpu,
@@ -147,6 +149,8 @@ impl EffectSpatialGpu {
             light_rays: std::sync::OnceLock::new(),
             camera_lens_blur: std::sync::OnceLock::new(),
             surfaces: Default::default(),
+            histogram: Default::default(),
+            auto_correct: Default::default(),
             equalize: Default::default(),
             three_way_color: Default::default(),
             mosaic: Default::default(),
@@ -1794,12 +1798,31 @@ impl EffectSpatialGpu {
         Ok(())
     }
 
+    pub(crate) fn record_histogram_window(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        window: crate::histogram_gpu::Window<'_>,
+        pass: &EffectGpuSpatialPass,
+    ) -> Result<(), EffectSpatialGpuError> {
+        if !window.valid() {
+            return Err(EffectSpatialGpuError::UnsupportedPass("histogram_raster"));
+        }
+        match pass {
+            EffectGpuSpatialPass::AutoCorrect { grade } => {
+                self.auto_correct.record(device, encoder, &self.histogram, window, *grade)
+            }
+            _ => Err(EffectSpatialGpuError::UnsupportedPass("histogram_kernel")),
+        }
+    }
+
     /// Select pool usage for kernels that write the final image from compute.
     pub(crate) fn requires_storage_output(pass: &EffectGpuSpatialPass) -> bool {
         matches!(
             pass,
             EffectGpuSpatialPass::Sharpen { .. }
                 | EffectGpuSpatialPass::Equalize { .. }
+                | EffectGpuSpatialPass::AutoCorrect { .. }
                 | EffectGpuSpatialPass::EyedropperFill { .. }
                 | EffectGpuSpatialPass::KeyMatte { feather: None, .. }
         )
@@ -1815,7 +1838,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::PrismBlur { grade } => Ok(PrismPlan::Prism(*grade).scratch_planes()),
             EffectGpuSpatialPass::Sharpen { .. } => Ok(0),
             EffectGpuSpatialPass::EyedropperFill { .. } => Ok(0),
-            EffectGpuSpatialPass::KeyMatte { .. } => Ok(0),
+            EffectGpuSpatialPass::KeyMatte { .. } | EffectGpuSpatialPass::AutoCorrect {..}=> Ok(0),
             EffectGpuSpatialPass::UnsharpMask { gain, .. } => {
                 Ok(if *gain == 0.0 { 1 } else { 2 })
             }
@@ -2088,6 +2111,24 @@ impl EffectSpatialGpu {
                 }
                 self.three_way_color.record(device, encoder, grade, source, destination)?;
                 return Ok(destination.clone());
+            }
+            EffectGpuSpatialPass::AutoCorrect { grade } => {
+                let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                if grade.execution_admission().is_err()
+                    || width != source.width()
+                    || height != source.height()
+                {
+                    return Err(EffectSpatialGpuError::UnsupportedPass(
+                        "auto_correct_static",
+                    ));
+                }
+                self.record_histogram_window(
+                    device,
+                    encoder,
+                    crate::histogram_gpu::Window { frames: &[source], current: 0, output },
+                    pass,
+                )?;
+                return Ok(output.clone());
             }
             EffectGpuSpatialPass::Equalize { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
