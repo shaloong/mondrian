@@ -1720,6 +1720,7 @@ pub(crate) fn apply_render_op_f32(
 pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, height: u32) -> usize {
     match op {
         EffectRenderOp::Emboss { grade } => grade.plan().scratch_bytes(width, height),
+        EffectRenderOp::ColorEmboss { grade } => grade.plan().scratch_bytes(width, height),
         EffectRenderOp::LumaKeyMatte { prepared } if prepared.thin_pixels() != 0.0 => {
             (width as usize).saturating_mul(height as usize)
         }
@@ -2086,8 +2087,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Kaleidoscope { grade } => !grade.is_identity() as usize,
         EffectRenderOp::MotionTile { .. } => 1,
         EffectRenderOp::Posterize { .. } => 0,
-        EffectRenderOp::ColorEmboss { .. } => 1,
-        EffectRenderOp::Emboss { .. } => 0,
+        EffectRenderOp::ColorEmboss { .. } | EffectRenderOp::Emboss { .. } => 0,
         EffectRenderOp::Sharpen { .. } => 1,
         EffectRenderOp::ChromaticAberration { .. } | EffectRenderOp::Custom { .. } => 1,
         // Gamut Limiter v2 is a pure point kernel with no frame-owned scratch.

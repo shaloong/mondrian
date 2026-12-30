@@ -4241,7 +4241,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             ..cpu_float
         },
         EffectRenderOp::ColorEmboss { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::Expand {
                 horizontal_pixels: crate::COLOR_EMBOSS_HALO_PIXELS,
                 vertical_pixels: crate::COLOR_EMBOSS_HALO_PIXELS,

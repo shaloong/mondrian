@@ -2655,8 +2655,8 @@ effect-color-emboss = Color Emboss
 parameter-group-color-emboss = Color Emboss
 parameter-mondrian-effect-builtin-color-emboss-blend-with-original-label = Blend With Original
 parameter-mondrian-effect-builtin-color-emboss-contrast-label = Contrast
-parameter-mondrian-effect-builtin-color-emboss-direction-label = Direction
-parameter-mondrian-effect-builtin-color-emboss-relief-label = Relief
+parameter-mondrian-effect-builtin-color-emboss-direction-label = Light Direction
+parameter-mondrian-effect-builtin-color-emboss-relief-label = Relief Height
 
 ## Hue/Saturation 色相饱和度
 effect-hue-saturation = Hue/Saturation

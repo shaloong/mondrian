@@ -2583,8 +2583,8 @@ effect-color-emboss = 色彩浮雕
 parameter-group-color-emboss = 色彩浮雕
 parameter-mondrian-effect-builtin-color-emboss-blend-with-original-label = 与原始图像混合
 parameter-mondrian-effect-builtin-color-emboss-contrast-label = 对比度
-parameter-mondrian-effect-builtin-color-emboss-direction-label = 方向
-parameter-mondrian-effect-builtin-color-emboss-relief-label = 幅度
+parameter-mondrian-effect-builtin-color-emboss-direction-label = 光照方向
+parameter-mondrian-effect-builtin-color-emboss-relief-label = 起伏
 
 ## Hue/Saturation 色相饱和度
 effect-hue-saturation = 色相饱和度

@@ -5,12 +5,11 @@
 //! instead of collapsing to grey.
 //!
 //! Contract notes:
-//! - the gradient is taken on premultiplied values, so transparent neighbours do
-//!   not pull the relief of visible pixels towards black;
+//! - associated colour suppresses hidden RGB but retains silhouettes;
 //! - every channel is centred on 0.5, i.e. a flat frame embosses to mid grey;
 //! - contrast is a gain around that centre and is never clamped, so HDR and
 //!   negative reliefs stay representable;
-//! - pixels with zero coverage stay fully transparent and are not written.
+//! - a non-identity operation clears hidden colour at zero coverage.
 
 /// Halo needed to evaluate the 3x3 Sobel stencil.
 pub const COLOR_EMBOSS_HALO_PIXELS: u32 = 1;
@@ -18,8 +17,6 @@ pub const COLOR_EMBOSS_HALO_PIXELS: u32 = 1;
 pub const COLOR_EMBOSS_MAX_RELIEF: f32 = 1_000.0;
 /// Largest authored contrast percentage.
 pub const COLOR_EMBOSS_MAX_CONTRAST_PERCENT: f32 = 32_767.0;
-/// Smallest blend fraction that still counts as fully original.
-const IDENTITY_BLEND: f32 = 1.0 - 1.0e-6;
 
 /// Validation failure for [`ColorEmbossGrade`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -104,56 +101,27 @@ impl ColorEmbossGrade {
 
     /// Whether the grade leaves the frame untouched.
     pub fn is_identity(self) -> bool {
-        self.blend_with_original >= IDENTITY_BLEND
+        self.plan().is_identity()
     }
 
-    /// Unit light vector projected onto the image plane.
-    fn light(self) -> (f32, f32) {
-        let radians = self.direction_degrees.to_radians();
-        (radians.cos(), radians.sin())
+    pub(crate) fn plan(self) -> crate::relief::Relief<3> {
+        crate::relief::Relief::new(
+            self.direction_degrees,
+            self.relief,
+            self.contrast_percent,
+            self.blend_with_original,
+        )
     }
 
-    /// Applies the relief to one straight-alpha working-space colour.
-    fn apply(self, original: [f32; 4], derivative: [f32; 3]) -> [f32; 4] {
-        let gain = self.relief * 0.25 * self.contrast_percent / 100.0;
-        let blend = self.blend_with_original.clamp(0.0, 1.0);
-        let mut output = [0.0_f32; 4];
-        for channel in 0..3 {
-            let value = 0.5 + derivative[channel] * gain;
-            output[channel] = value * (1.0 - blend) + original[channel] * blend;
-        }
-        output[3] = original[3];
-        output
-    }
-
-    /// Packs the values the GPU pass needs: light vector, gain and blend.
+    /// Light vector, folded gain and blend.
     pub fn gpu_controls(self) -> [f32; 4] {
-        let (cosine, sine) = self.light();
-        [
-            cosine,
-            sine,
-            self.relief * 0.25 * self.contrast_percent / 100.0,
-            self.blend_with_original.clamp(0.0, 1.0),
-        ]
+        self.plan().folded_controls()
     }
-}
 
-fn premultiplied(pixel: &[f32; 4], channel: usize) -> f32 {
-    let alpha = pixel[3].clamp(0.0, 1.0);
-    pixel[channel] * alpha
-}
-
-fn sample(
-    pixels: &[[f32; 4]],
-    width: usize,
-    height: usize,
-    x: isize,
-    y: isize,
-    channel: usize,
-) -> f32 {
-    let clamped_x = x.clamp(0, width as isize - 1) as usize;
-    let clamped_y = y.clamp(0, height as isize - 1) as usize;
-    premultiplied(&pixels[clamped_y * width + clamped_x], channel)
+    /// The colour projection keeps all three channels independent.
+    pub fn spatial_uniforms(self) -> [[f32; 4]; 2] {
+        self.plan().uniforms([0.; 3])
+    }
 }
 
 /// Applies the colour emboss kernel to one frame region in place.
@@ -164,50 +132,16 @@ pub(crate) fn apply_color_emboss_f32_controlled<E>(
     grade: ColorEmbossGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    if width == 0 || height == 0 || pixels.len() < width * height {
-        return Ok(false);
-    }
-    let (cosine, sine) = grade.light();
-    // The stencil reads eight neighbours, so it must not observe values this
-    // pass already wrote: read from a snapshot and write into the frame.
-    let source = pixels.to_vec();
-    let mut band_start = 0;
-    while band_start < height {
-        checkpoint()?;
-        let band_end = (band_start + 4_096 / width.max(1)).min(height);
-        for y in band_start..band_end {
-            for x in 0..width {
-                let index = y * width + x;
-                let original = pixels[index];
-                if original[3].clamp(0.0, 1.0) <= 0.0 {
-                    continue;
-                }
-                let column = x as isize;
-                let row = y as isize;
-                let mut derivative = [0.0_f32; 3];
-                for (channel, value) in derivative.iter_mut().enumerate() {
-                    let top_left = sample(&source, width, height, column - 1, row - 1, channel);
-                    let top = sample(&source, width, height, column, row - 1, channel);
-                    let top_right = sample(&source, width, height, column + 1, row - 1, channel);
-                    let middle_left = sample(&source, width, height, column - 1, row, channel);
-                    let middle_right = sample(&source, width, height, column + 1, row, channel);
-                    let bottom_left = sample(&source, width, height, column - 1, row + 1, channel);
-                    let bottom = sample(&source, width, height, column, row + 1, channel);
-                    let bottom_right = sample(&source, width, height, column + 1, row + 1, channel);
-                    let horizontal = (top_right + 2.0 * middle_right + bottom_right)
-                        - (top_left + 2.0 * middle_left + bottom_left);
-                    let vertical = (bottom_left + 2.0 * bottom + bottom_right)
-                        - (top_left + 2.0 * top + top_right);
-                    // Screen rows grow downwards while the authored angle grows
-                    // counter-clockwise, hence the negated vertical term.
-                    *value = horizontal * cosine - vertical * sine;
-                }
-                pixels[index] = grade.apply(original, derivative);
-            }
-        }
-        band_start = band_end;
-    }
-    Ok(true)
+    grade.plan().render(
+        pixels,
+        width,
+        height,
+        |&[r, g, b, a]| {
+            let alpha = a.clamp(0., 1.);
+            [r * alpha, g * alpha, b * alpha]
+        },
+        checkpoint,
+    )
 }
 
 /// Applies the colour emboss kernel to a whole frame.
@@ -328,6 +262,94 @@ mod tests {
         let grade = ColorEmbossGrade::new(0.0, 4.0, 100.0, 0.0).expect("grade");
         assert!(color_emboss_frame_f32(&mut pixels, 3, 1, grade));
         assert!(pixels[1][0] > 1.0);
+    }
+
+    #[test]
+    fn color_emboss_projects_signed_channels_and_mixes_straight_colour() {
+        let grade = ColorEmbossGrade::new(0., 1., 100., 0.25).unwrap();
+        for alpha in [1e-12, 1. / 65535., 0.25, 1.] {
+            let mut pixels = [
+                [45., -17., 99., 0.],
+                [1., 2., 3., alpha],
+                [1., 0., -2., 0.5],
+            ];
+            assert!(color_emboss_frame_f32(&mut pixels, 3, 1, grade));
+            // Right associated RGB is (0.5,0,-1). The horizontal derivative
+            // is four times this vector; the 1/4 gain cancels that factor.
+            assert_eq!(pixels[1], [1., 0.875, 0.375, alpha]);
+            assert_eq!(pixels[0], [0.; 4]);
+        }
+        let mut vertical = [[0., 0., 0., 1.], [0., 0., 0., 0.25], [1., 0., -2., 1.]];
+        let from_below = ColorEmbossGrade::new(90., 1., 100., 0.).unwrap();
+        assert!(color_emboss_frame_f32(&mut vertical, 1, 3, from_below));
+        assert_eq!(vertical[1], [-0.5, 0.5, 2.5, 0.25]);
+    }
+
+    #[test]
+    fn color_emboss_wide_frame_advances_and_matches_a_padded_region() {
+        let width = 8193;
+        let mut pixels: Vec<_> = (0..width * 5)
+            .map(|i| [(i % 17) as f32 / 7., (i % 11) as f32 / 5., -0.2, 0.75])
+            .collect();
+        let mut region: Vec<_> = pixels
+            .chunks_exact(width)
+            .skip(1)
+            .take(3)
+            .flat_map(|row| row[4095..4098].iter().copied())
+            .collect();
+        let grade = ColorEmbossGrade::new(31., 2., 200., 0.25).unwrap();
+        assert!(color_emboss_frame_f32(&mut region, 3, 3, grade));
+        let mut calls = 0;
+        let status = apply_color_emboss_f32_controlled(&mut pixels, width, 5, grade, &mut || {
+            calls += 1;
+            if calls > 32 {
+                Err("row loop did not advance")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(status, Ok(true));
+        assert_eq!(region[4], pixels[2 * width + 4096]);
+        assert!(pixels.iter().all(|p| p[3] == 0.75));
+    }
+
+    #[test]
+    fn color_emboss_cancellation_and_invalid_extents_preserve_input() {
+        let source = vec![[0.25, 0.75, 2., 0.5]; 8193];
+        let mut pixels = source.clone();
+        let active = ColorEmbossGrade::new(90., 1., 100., 0.).unwrap();
+        for (w, h) in [(0, 1), (1, 0), (4097, 2), (usize::MAX, 2)] {
+            assert!(!color_emboss_frame_f32(&mut pixels, w, h, active));
+        }
+        let mut calls = 0;
+        let status = apply_color_emboss_f32_controlled(&mut pixels, 8193, 1, active, &mut || {
+            calls += 1;
+            if calls == 2 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(status, Err("cancelled"));
+        assert_eq!(pixels, source);
+        assert_eq!(active.plan().scratch_bytes(u32::MAX, u32::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn color_emboss_zero_gain_and_identity_require_no_snapshot() {
+        for (height, contrast) in [(0., 100.), (1000., 0.)] {
+            let flat = ColorEmbossGrade::new(45., height, contrast, 0.25).unwrap();
+            assert_eq!(flat.plan().scratch_bytes(1920, 1080), 0);
+            let mut pixels = [[1.5, -0.5, 0., 0.25], [3., 4., 5., 0.]];
+            assert!(color_emboss_frame_f32(&mut pixels, 1, 1, flat));
+            assert_eq!(pixels, [[0.75, 0.25, 0.375, 0.25], [3., 4., 5., 0.]]);
+        }
+        let bypass = ColorEmbossGrade::new(45., 1000., 32767., 1. - 5e-7).unwrap();
+        assert_eq!(bypass.plan().scratch_bytes(1920, 1080), 0);
+        assert_eq!(bypass.spatial_uniforms()[0][3], 1.);
+        let mut hidden = [[2., 3., 4., 0.]];
+        assert!(color_emboss_frame_f32(&mut hidden, 1, 1, bypass));
+        assert_eq!(hidden, [[2., 3., 4., 0.]]);
     }
 
     #[test]

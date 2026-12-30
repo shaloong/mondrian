@@ -4437,6 +4437,34 @@ fn color_emboss_op(graph: &EffectRenderGraph) -> Option<crate::ColorEmbossGrade>
 }
 
 #[test]
+fn color_emboss_compiled_graph_admits_gpu_and_charges_rgb() {
+    let effect = instantiate_effect_node(EffectType::ColorEmboss).unwrap();
+    let graph = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+        panic!("expected a single spatial stage")
+    };
+    let crate::EffectGpuSpatialPass::ColorEmboss { grade } = pass else {
+        panic!("expected channel-wise relief")
+    };
+    assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (1, 1));
+    assert_eq!(
+        graph.execution_envelope().aggregate().roi_propagation,
+        crate::EffectRoiPropagation::Expand { horizontal_pixels: 1, vertical_pixels: 1 }
+    );
+    assert_eq!(
+        graph.node_execution_modes(*node_id),
+        Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+    );
+    let op = EffectRenderOp::ColorEmboss { grade: *grade };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(&op, 4096, 2160),
+        106_168_320
+    );
+}
+
+#[test]
 fn color_emboss_defaults_compile_to_a_visible_relief() {
     let effect = instantiate_effect_node(EffectType::ColorEmboss)
         .expect("registered color emboss definition");
