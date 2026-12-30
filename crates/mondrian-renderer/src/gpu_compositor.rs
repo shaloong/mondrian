@@ -1750,35 +1750,6 @@ impl GpuFrameCompositor {
                                 pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
-                    } else if matches!(
-                        pass,
-                        EffectGpuSpatialPass::MotionTile { .. }
-                            | EffectGpuSpatialPass::Kaleidoscope { .. }
-                            | EffectGpuSpatialPass::Scatter { .. }
-                            | EffectGpuSpatialPass::BrushStrokes { .. }
-                            | EffectGpuSpatialPass::Bulge { .. }
-                            | EffectGpuSpatialPass::Plasma { .. }
-                            | EffectGpuSpatialPass::WaveWarp { .. }
-                            | EffectGpuSpatialPass::LensDistortion { .. }
-                            | EffectGpuSpatialPass::DirectionalBlur { .. }
-                            | EffectGpuSpatialPass::Flip { .. }
-                            | EffectGpuSpatialPass::Bevel { .. }
-                            | EffectGpuSpatialPass::CropZoom { .. }
-                    ) {
-                        self.spatial
-                            .record(
-                                device,
-                                encoder,
-                                pass,
-                                &current_texture,
-                                std::slice::from_ref(&output.resource().texture),
-                                width,
-                                height,
-                            )
-                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
-                                pass: pass.name(),
-                                detail: error.to_string(),
-                            })?;
                     } else if let EffectGpuSpatialPass::Mosaic { grade } = pass {
                         self.spatial.mosaic.record(
                             device,
@@ -2133,6 +2104,31 @@ impl GpuFrameCompositor {
                             )
                             .map_err(|error| GpuCompositeError::SpatialChainFailed {
                                 pass: spatial_failure_pass(&error),
+                                detail: error.to_string(),
+                            })?;
+                    } else if *scratch_textures == 0 {
+                        // Dedicated encoders have already handled their own targets.
+                        // The remaining direct kernels use the destination as their
+                        // only plane, even if another stage reserves a scratch pool.
+                        if pass.auxiliary_slot().is_some() {
+                            return Err(GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: "auxiliary pass requires an explicit destination binding"
+                                    .into(),
+                            });
+                        }
+                        self.spatial
+                            .record(
+                                device,
+                                encoder,
+                                pass,
+                                &current_texture,
+                                std::slice::from_ref(&output.resource().texture),
+                                width,
+                                height,
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
                     } else {
@@ -6056,6 +6052,7 @@ mod tests {
     mod motion_tile;
     mod plasma;
     mod point_color;
+    mod radial_blur;
     mod scatter;
     mod spatial_parity;
     mod surface_map;

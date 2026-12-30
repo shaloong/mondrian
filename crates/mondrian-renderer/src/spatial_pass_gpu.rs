@@ -87,6 +87,7 @@ pub(crate) struct EffectSpatialGpu {
     plasma: crate::storage_remap::StorageRemap,
     wave_warp: crate::storage_remap::StorageRemap,
     directional_blur: crate::storage_remap::StorageRemap,
+    radial_blur: crate::storage_remap::StorageRemap,
     lens_distortion: crate::storage_remap::StorageRemap,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
@@ -123,6 +124,7 @@ impl EffectSpatialGpu {
             plasma: crate::storage_remap::StorageRemap::plasma(),
             wave_warp: crate::storage_remap::StorageRemap::wave_warp(),
             directional_blur: crate::storage_remap::StorageRemap::directional_blur(),
+            radial_blur: crate::storage_remap::StorageRemap::radial_blur(),
             lens_distortion: crate::storage_remap::StorageRemap::lens_distortion(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
@@ -1885,7 +1887,6 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::FindEdges { .. }
             | EffectGpuSpatialPass::Emboss { .. }
             | EffectGpuSpatialPass::ColorEmboss { .. }
-            | EffectGpuSpatialPass::RadialBlur { .. }
             | EffectGpuSpatialPass::Offset { .. }
             | EffectGpuSpatialPass::Twirl { .. }
             | EffectGpuSpatialPass::Spherize { .. }
@@ -1903,7 +1904,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::PolarCoordinates { .. } => Ok(1),
             EffectGpuSpatialPass::Flip { .. } => Ok(0),
             EffectGpuSpatialPass::Ripple { .. } => Ok(1),
-            EffectGpuSpatialPass::WaveWarp { .. } => Ok(0),
+            EffectGpuSpatialPass::RadialBlur { .. } | EffectGpuSpatialPass::WaveWarp { .. } => Ok(0),
             EffectGpuSpatialPass::Transform { .. } => Ok(1),
             EffectGpuSpatialPass::StabilizationWarp { .. } | EffectGpuSpatialPass::CornerPin { .. } => Ok(1),
             EffectGpuSpatialPass::TurbulentDisplace { .. } => Ok(1),
@@ -2466,17 +2467,17 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::RadialBlur { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                let (params, extra) = grade.gpu_controls();
-                return self.record_radial_blur(
+                let packet = grade
+                    .projection_packet(source.width(), source.height())
+                    .ok_or(EffectSpatialGpuError::UnsupportedPass("radial_blur_layout"))?;
+                self.radial_blur.record(
                     device,
                     encoder,
-                    params,
-                    extra,
                     source,
                     destination,
-                    width,
-                    height,
-                );
+                    bytemuck::cast_slice(&packet),
+                )?;
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::Offset { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
@@ -4031,40 +4032,6 @@ impl EffectSpatialGpu {
             device,
             encoder,
             Kernel::Offset,
-            &input_view,
-            &output_view,
-            &uniform,
-        );
-        Ok(destination.clone())
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_radial_blur(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        params: [f32; 4],
-        extra: [f32; 4],
-        source: &wgpu::Texture,
-        destination: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if width == 0 || height == 0 {
-            return Err(EffectSpatialGpuError::EmptyFrame);
-        }
-        let uniform = SpatialPassUniform {
-            size: [width as f32, height as f32, 0.0, 0.0],
-            params,
-            extra,
-            aces: [0.0; 4],
-            extra1: [0.0; 4],
-        };
-        let input_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        self.record_pass(
-            device,
-            encoder,
-            Kernel::RadialBlur,
             &input_view,
             &output_view,
             &uniform,
@@ -5967,6 +5934,7 @@ mod tests {
     mod directional_blur;
     mod lens_distortion;
     mod plasma;
+    mod radial_blur;
     mod wave_warp;
 
     use super::*;
@@ -12920,18 +12888,12 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     label: Some("mondrian.effect-spatial.radial-blur-encoder"),
                 });
             let output = executor
-                .record_radial_blur(
+                .record(
                     &context.device,
                     &mut encoder,
-                    [
-                        grade.centre()[0],
-                        grade.centre()[1],
-                        grade.taps() as f32,
-                        f32::from(grade.mode().as_u8()),
-                    ],
-                    [grade.amount(), grade.seed() as f32, 0.0, 0.0],
+                    &EffectGpuSpatialPass::RadialBlur { grade },
                     &source,
-                    &destination[0],
+                    &destination,
                     width,
                     height,
                 )

@@ -68,6 +68,23 @@ impl StorageRemap {
         }
     }
 
+    pub(crate) fn radial_blur() -> Self {
+        Self {
+            label: "mondrian.radial-blur",
+            shader: concat!(
+                include_str!("raster_pattern.wgsl"),
+                "\n",
+                include_str!("associated_sample.wgsl"),
+                "\n",
+                include_str!("radial_blur.wgsl")
+            ),
+            payload: Payload::Variable { minimum: 48 },
+            format_error: "radial_blur_texture_format",
+            budget_error: "radial_blur_device_budget",
+            pipeline: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn lens_distortion() -> Self {
         Self {
             label: "mondrian.lens-distortion",

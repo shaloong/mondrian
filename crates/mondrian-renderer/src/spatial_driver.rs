@@ -322,6 +322,9 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             storage_payload(plan.gpu_packet_byte_limit())?
                         }
                     }
+                    EffectGpuSpatialPass::RadialBlur { grade } => storage_payload(
+                        grade.projection_bytes(output.width(), output.height()).max(48) as u64,
+                    )?,
                     EffectGpuSpatialPass::LensDistortion { grade } => {
                         storage_payload(grade.gpu_upload_bytes(output.width(), output.height()))?
                     }

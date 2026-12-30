@@ -75,7 +75,6 @@ kernels! {
     Emboss => (Spatial, Primary, "emboss", "fs_emboss"),
     ColorEmboss => (Spatial, Primary, "color-emboss", "fs_color_emboss"),
     Convolution => (Spatial, Primary, "convolution", "fs_convolution"),
-    RadialBlur => (Spatial, Primary, "radial-blur", "fs_radial_blur"),
     Offset => (Spatial, Primary, "offset", "fs_offset"),
     Twirl => (Spatial, Primary, "twirl", "fs_twirl"),
     Spherize => (Spatial, Primary, "spherize", "fs_spherize"),

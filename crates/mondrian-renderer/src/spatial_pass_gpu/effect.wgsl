@@ -703,15 +703,6 @@ fn fs_color_emboss(@builtin(position) position: vec4<f32>) -> @location(0) vec4<
     return unpremultiply(vec4<f32>(mixed, center.a));
 }
 
-
-fn radial_hash_jitter(seed: u32, x: u32, y: u32) -> f32 {
-    var hash = seed + x * 0x9E3779B9u + y * 0x85EBCA6Bu;
-    hash = hash ^ (hash >> 16u);
-    hash = hash * 0x7FEB352Du;
-    hash = hash ^ (hash >> 15u);
-    return f32((hash >> 8u) & 0xFFFFu) / 65535.0 - 0.5;
-}
-
 fn sample_bilinear_premultiplied(x: f32, y: f32) -> vec4<f32> {
     let limit = frame_dims() - vec2<i32>(1);
     let limit_f = vec2<f32>(f32(limit.x), f32(limit.y));
@@ -2887,40 +2878,6 @@ fn fs_offset(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let shifted = sample_bilinear_wrapped(fragment);
     let blend = clamp(uniforms.params.z, 0.0, 1.0);
     return unpremultiply(shifted * (1.0 - blend) + centre * blend);
-}
-@fragment
-fn fs_radial_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(floor(position.xy));
-    let centre = uniforms.params.xy;
-    let mode = uniforms.params.w;
-    let amount = uniforms.extra.x;
-    let seed = u32(max(uniforms.extra.y, 0.0));
-    let taps = max(i32(uniforms.params.z), 1);
-    let weight = 1.0 / f32(taps);
-    let tap_step = 2.0 / f32(taps);
-    // Half of the authored sweep, in the same units as the CPU kernel:
-    // 0.36 degrees per amount unit for spin, ln(1 + 0.002 * amount) for zoom.
-    let half_span = amount * 0.003141592653589793;
-    let log_span = log(1.0 + amount * 0.002) * 0.5;
-    let delta = vec2<f32>(f32(pixel.x), f32(pixel.y)) - centre;
-    let jitter = radial_hash_jitter(seed, u32(pixel.x), u32(pixel.y));
-    var sum = vec4<f32>(0.0);
-    for (var tap = 0; tap < taps; tap = tap + 1) {
-        let base = (f32(tap) + 0.5) * tap_step - 1.0;
-        let along = clamp(base + jitter * tap_step, -1.0, 1.0);
-        var sample_at = vec2<f32>(0.0);
-        if (mode < 1.5) {
-            let angle = along * half_span;
-            let c = cos(angle);
-            let s = sin(angle);
-            sample_at = centre + vec2<f32>(delta.x * c - delta.y * s, delta.x * s + delta.y * c);
-        } else {
-            let scale = exp(along * log_span);
-            sample_at = centre + delta * scale;
-        }
-        sum = sum + sample_bilinear_premultiplied(sample_at.x, sample_at.y);
-    }
-    return unpremultiply(sum * weight);
 }
 
 // The blend helpers below mirror the compositor's WGSL helpers in

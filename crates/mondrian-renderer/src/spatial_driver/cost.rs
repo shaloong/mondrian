@@ -387,6 +387,9 @@ fn estimate_ns(
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::RadialBlur { grade } = pass {
+        return 1. + 0.38 * f64::from(grade.taps());
+    }
     if let EffectGpuSpatialPass::DirectionalBlur { length, direction_degrees } = pass {
         // The two axial cases use a single window pass. An oblique
         // exposure touches approximately 2–3 texels per unit length.
@@ -602,6 +605,13 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::RadialBlur { grade } = pass {
+        let tap = match grade.mode() {
+            mondrian_effects::RadialBlurMode::Spin => 4.5,
+            mondrian_effects::RadialBlurMode::Zoom => 2.2,
+        };
+        return 6. + tap * f64::from(grade.taps());
+    }
     if let EffectGpuSpatialPass::DirectionalBlur { length, direction_degrees } = pass {
         return if *direction_degrees % 90. == 0. {
             7.5
@@ -748,7 +758,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // One more matrix and the feather band per pixel than the sphere
         // projection, so the f64 chain is slightly above it.
         "vr_project_2d" => 7.0,
-        "radial_blur" | "turbulent_displace" | "keylight" | "matte_refine" => 4.0,
+        "turbulent_displace" | "keylight" | "matte_refine" => 4.0,
         "minimax" | "choker" | "find_edges" | "bevel" | "emboss" | "color_emboss" => 2.5,
         // Two separable minimum filters plus the softening and the composite,
         // all over a single alpha plane.
