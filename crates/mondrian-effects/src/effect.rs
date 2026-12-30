@@ -1432,9 +1432,8 @@ pub enum EffectRenderOp {
     },
     /// First-frame colour stabilisation driven by current and reference samples.
     ///
-    /// CPU Float32 only. A temporal executor supplies the reference frame at
-    /// the exact offset frozen in the grade; single-frame executors must
-    /// refuse this operation rather than fabricating a no-reference run.
+    /// Both Float32 backends require the stage-entering value at the
+    /// exact offset frozen in the grade. Single-frame execution is invalid.
     Deflicker {
         /// Frozen sampling controls, temporal anchor and luminance coefficients.
         grade: crate::DeflickerGrade,
@@ -8027,7 +8026,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             // reference offset and owner history span. The static Definition
             // contract keeps the same unbounded floor as Echo so a sampled
             // evaluation can preserve identical stage contracts.
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             temporal_input: EffectTemporalInputExtent::UNBOUNDED,
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

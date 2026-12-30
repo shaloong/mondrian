@@ -4478,12 +4478,10 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             temporal_input: grade.temporal_extent(),
             ..cpu_float
         },
-        // Deflicker is CPU Float32 only. Its reference is an exact past instant
-        // inside the owner's history span, so the declared temporal extent is
-        // finite, closed and past-only; the full-frame statistics need the
-        // complete raster rather than a spatial ROI.
+        // A single frozen reference uses the complete stage-entering raster
+        // on both Float32 backends, even for a small requested output.
         EffectRenderOp::Deflicker { grade } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             temporal_input: EffectTemporalInputExtent {
                 past: crate::EffectTemporalSpan::Finite(grade.history_span()),
                 future: crate::EffectTemporalSpan::None,

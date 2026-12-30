@@ -1,4 +1,4 @@
-//! CPU Float32 first-frame colour stabilisation (`builtin.deflicker`).
+//! First-frame colour stabilisation and shared device sampling controls.
 //!
 //! The operator holds a frame's coverage-weighted colour samples at up to three
 //! points (black, midpoint and white) steady against one reference frame. It is
@@ -252,6 +252,56 @@ impl DeflickerGrade {
         })
     }
 
+    /// Freeze the two sets of exact sampling rectangles for the device.
+    /// Each frame stores black, white, midpoint in required-anchor order.
+    /// Control boundaries are split for the compensated comparison paths.
+    pub fn gpu_controls(self, width: u32, height: u32) -> Option<[[f32; 4]; 10]> {
+        if width.max(height) > (1 << f32::MANTISSA_DIGITS) {
+            return None;
+        }
+        let mut cells = [[0.; 4]; 10];
+        for (frame, sampling) in [self.current, self.reference].into_iter().enumerate() {
+            for (index, point) in [
+                sampling.black_point(),
+                sampling.white_point(),
+                sampling.midpoint(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let [x0, y0, x1, y1] = sample_window(
+                    width as usize,
+                    height as usize,
+                    point,
+                    sampling.sample_size(),
+                )?;
+                cells[3 * frame + index] = [
+                    x0 as f32,
+                    y0 as f32,
+                    (x1 - x0 + 1) as f32,
+                    (y1 - y0 + 1) as f32,
+                ];
+            }
+        }
+        let [r, g, b] = self.luminance_coefficients;
+        let anchors = match self.stabilize {
+            DeflickerStabilize::Brightness => 1.,
+            DeflickerStabilize::Levels => 2.,
+            DeflickerStabilize::Curves => 3.,
+        };
+        cells[6] = [r, g, b, anchors];
+        let split = |v: f64| [v as f32, (v - f64::from(v as f32)) as f32];
+        let [a, b] = split(MIN_BRIGHTNESS_LUMA);
+        let [c, d] = split(MIN_ANCHOR_SPAN);
+        cells[7] = [a, b, c, d];
+        let [a, b] = split(MIN_CURVE_POSITION);
+        let [c, d] = split(1. - MIN_CURVE_POSITION);
+        cells[8] = [a, b, c, d];
+        let [a, b] = split(IDENTITY_EPSILON);
+        cells[9] = [a, b, MIN_GAIN as f32, MAX_GAIN as f32];
+        Some(cells)
+    }
+
     /// Participating anchor mode.
     #[must_use]
     pub const fn stabilize(self) -> DeflickerStabilize {
@@ -393,19 +443,7 @@ pub fn sample_statistic(
     {
         return None;
     }
-    let max_x = (width - 1) as f64;
-    let max_y = (height - 1) as f64;
-    let centre_x = f64::from(point[0]).clamp(0.0, max_x);
-    let centre_y = f64::from(point[1]).clamp(0.0, max_y);
-    let radius = f64::from(radius);
-    let x0 = (centre_x - radius).ceil().clamp(0.0, max_x) as usize;
-    let x1 = (centre_x + radius).floor().clamp(0.0, max_x) as usize;
-    let y0 = (centre_y - radius).ceil().clamp(0.0, max_y) as usize;
-    let y1 = (centre_y + radius).floor().clamp(0.0, max_y) as usize;
-    if x0 > x1 || y0 > y1 {
-        return None;
-    }
-
+    let [x0, y0, x1, y1] = sample_window(width, height, point, radius)?;
     let mut weighted_sum = [0.0_f64; 3];
     let mut total_weight = 0.0_f64;
     for row in y0..=y1 {
@@ -430,6 +468,28 @@ pub fn sample_statistic(
     }
     let mean = weighted_sum.map(|sum| (sum / total_weight).clamp(0.0, 1.0) as f32);
     mean.iter().all(|value| value.is_finite()).then_some(mean)
+}
+
+// One inclusive integer rectangle for both executors. The additions happen
+// in f64 before ceil/floor so fractional points agree at exact cell edges.
+fn sample_window(width: usize, height: usize, point: [f32; 2], radius: f32) -> Option<[usize; 4]> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let max_x = (width - 1) as f64;
+    let max_y = (height - 1) as f64;
+    let centre_x = f64::from(point[0]).clamp(0.0, max_x);
+    let centre_y = f64::from(point[1]).clamp(0.0, max_y);
+    let radius = f64::from(radius);
+    let x0 = (centre_x - radius).ceil().clamp(0.0, max_x) as usize;
+    let x1 = (centre_x + radius).floor().clamp(0.0, max_x) as usize;
+    let y0 = (centre_y - radius).ceil().clamp(0.0, max_y) as usize;
+    let y1 = (centre_y + radius).floor().clamp(0.0, max_y) as usize;
+    if x0 > x1 || y0 > y1 {
+        return None;
+    }
+
+    Some([x0, y0, x1, y1])
 }
 
 /// Apply Deflicker to a complete frame using an optional reference frame.
@@ -1374,6 +1434,27 @@ mod tests {
             }
         }
         sum.map(|value| (value / count) as f32)
+    }
+
+    #[test]
+    fn deflicker_device_windows_freeze_both_anchor_sets_in_required_order() {
+        let current = make_sampling([-2.0, 2.5], [4.75, 2.25], [7.5, 99.], 1.25);
+        let reference = make_sampling([1., 1.], [51., 59.], [200., 200.], 50.);
+        for (index, mode) in DeflickerStabilize::ALL.into_iter().enumerate() {
+            let grade = make_grade(mode, current, reference, TimelineTime::new(-1, 25).unwrap());
+            let controls = grade.gpu_controls(128, 128).unwrap();
+            assert_eq!(controls[0], [0., 2., 2., 2.]);
+            assert_eq!(controls[1], [7., 98., 2., 3.]);
+            assert_eq!(controls[2], [4., 1., 3., 3.]);
+            assert_eq!(controls[3], [0., 0., 52., 52.]);
+            assert_eq!(controls[4], [77., 77., 51., 51.]);
+            assert_eq!(controls[5], [1., 9., 101., 101.]);
+            assert_eq!(controls[6][..3], BT709);
+            assert_eq!(controls[6][3], (index + 1) as f32);
+            assert!(grade.gpu_controls(0, 1).is_none());
+            assert!(grade.gpu_controls(1, 0).is_none());
+            assert!(grade.gpu_controls(1, u32::MAX).is_none());
+        }
     }
 
     #[test]

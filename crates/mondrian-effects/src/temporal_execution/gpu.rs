@@ -135,6 +135,15 @@ pub enum TemporalGpuStepOperation {
         /// Value at the held instant.
         input: TemporalGpuValue,
     },
+    /// Correct against a frozen stage input at the owner's exact start.
+    Deflicker {
+        /// Current stage input.
+        input: TemporalGpuValue,
+        /// The same entering edge evaluated at the reference instant.
+        reference: TemporalGpuValue,
+        /// Both sets of authored anchors and the working-space luma weights.
+        grade: crate::DeflickerGrade,
+    },
     /// Motion-gated grain reduction using the same two samples as scalar execution.
     TemporalGrain {
         /// Value at the output instant.
@@ -668,6 +677,42 @@ impl PreparedEffectTemporalExecution {
                                         },
                                     }
                                 }
+                            } else if let crate::EffectRenderOp::Deflicker { grade } = op {
+                                if let EffectGraphNodeKind::DomainEffect { domain_contract, .. } =
+                                    &node.kind
+                                    && (domain_contract.input != EffectColorDomain::SceneLinearRgb
+                                        || domain_contract.output
+                                            != EffectColorDomain::SceneLinearRgb)
+                                {
+                                    return Err(EffectTemporalGpuPlanBlocker::NodeNotAdmitted {
+                                        node_id,
+                                        reason: "deflicker requires working RGB on both edges"
+                                            .into(),
+                                    });
+                                }
+                                match program.temporal_reads(*address) {
+                                    Some(super::program::TemporalReads::Reference(None))
+                                        if grade.reference_offset().is_zero() =>
+                                    {
+                                        TemporalGpuStepOperation::TemporalHold { input }
+                                    }
+                                    Some(super::program::TemporalReads::Reference(Some(
+                                        reference,
+                                    ))) if grade.reference_offset().is_negative() => {
+                                        TemporalGpuStepOperation::Deflicker {
+                                            input,
+                                            reference: gpu_value(program, reference)?,
+                                            grade: *grade,
+                                        }
+                                    }
+                                    _ => {
+                                        return Err(
+                                            EffectTemporalGpuPlanBlocker::MissingSampleEdge {
+                                                node_id,
+                                            },
+                                        )
+                                    }
+                                }
                             } else if let crate::EffectRenderOp::TemporalGrain { grade } = op {
                                 let Some(super::program::TemporalReads::Neighbors(samples)) =
                                     program.temporal_reads(*address)
@@ -1007,6 +1052,9 @@ mod tests {
             | TemporalGpuStepOperation::GrainSampleBoxes { input, .. }
             | TemporalGpuStepOperation::MatteFeather { input, .. }
             | TemporalGpuStepOperation::MattePreview { input, .. } => vec![*input],
+            TemporalGpuStepOperation::Deflicker { input, reference, .. } => {
+                vec![*input, *reference]
+            }
             TemporalGpuStepOperation::TemporalBlend { input, sample, .. } => {
                 vec![*input, *sample]
             }

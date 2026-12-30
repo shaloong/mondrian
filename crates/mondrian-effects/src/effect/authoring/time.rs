@@ -241,7 +241,7 @@ pub(super) static DEFLICKER: Builtin = Builtin {
             effect_type,
             "sample_size",
             "去闪烁",
-            "样本大小",
+            "采样半径",
             PropertyValue::Float(crate::DEFLICKER_DEFAULT_SAMPLE_SIZE),
             Some(f64::from(crate::DEFLICKER_MIN_SAMPLE_SIZE)),
             Some(f64::from(crate::DEFLICKER_MAX_SAMPLE_SIZE)),

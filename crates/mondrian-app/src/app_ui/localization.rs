@@ -524,7 +524,7 @@ fn res05_deflicker_localization_covers_workbook_controls_and_options() {
         ("black-point", "黑场", "Black Point"),
         ("midpoint", "中点", "Midpoint"),
         ("white-point", "白场", "White Point"),
-        ("sample-size", "样本大小", "Sample Size"),
+        ("sample-size", "采样半径", "Sample Radius"),
     ] {
         let id = format!("parameter-mondrian-effect-builtin-deflicker-{key}-label");
         assert_eq!(zh.text(&id), zh_value, "zh-CN {id}");

@@ -279,7 +279,7 @@ fn deflicker_schema_exposes_workbook_controls_ranges_units_and_static_menu() {
         }
     }
     let sample_size = &properties["sample_size"];
-    assert_eq!(sample_size.display_name, "样本大小");
+    assert_eq!(sample_size.display_name, "采样半径");
     assert_eq!(sample_size.schema.value_type, PropertyValueType::Float);
     assert_eq!(
         sample_size.schema.default_value,
@@ -376,11 +376,11 @@ fn default_deflicker_requires_frame_context_and_declares_a_finite_closed_contrac
 
     assert_eq!(
         graph.node_execution_modes(node_id),
-        Some(EffectExecutionModes::CPU_F32)
+        Some(EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32))
     );
     assert_eq!(
         graph.execution_envelope().aggregate().execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     assert_eq!(
         graph.execution_envelope().aggregate().roi_propagation,
@@ -401,7 +401,7 @@ fn default_deflicker_requires_frame_context_and_declares_a_finite_closed_contrac
         .expect("deflicker stage");
     assert_eq!(
         stage.contract().execution_modes,
-        EffectExecutionModes::CPU_F32
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
     );
     assert_eq!(
         stage.contract().roi_propagation,
@@ -923,6 +923,15 @@ fn deflicker_first_frame_reads_current_only_and_later_frames_read_exact_start() 
         ExecutionCancellationToken::new(),
     );
     let first_execution = prepare_execution(&program, &first_request).expect("first execution");
+    let schedule = first_execution.plan_gpu_execution().unwrap();
+    assert_eq!(schedule.leaves().len(), 1);
+    assert_eq!(schedule.steps().len(), 1);
+    assert!(matches!(
+        schedule.steps()[0].operation(),
+        crate::TemporalGpuStepOperation::TemporalHold {
+            input: crate::TemporalGpuValue::Source(time)
+        } if time.is_zero()
+    ));
     let first_grades = deflicker_nodes(first_execution.graph());
     assert_eq!(first_grades.len(), 1);
     assert_eq!(first_grades[0].1.reference_offset(), TimelineTime::ZERO);
@@ -1124,6 +1133,17 @@ fn deflicker_reference_uses_the_upstream_keyframed_effect_at_start() {
         ExecutionCancellationToken::new(),
     );
     let execution = prepare_execution(&program, &request).expect("prefixed execution");
+    let schedule = execution.plan_gpu_execution().unwrap();
+    let crate::TemporalGpuStepOperation::Deflicker {
+        input: crate::TemporalGpuValue::Graph { context: current, .. },
+        reference: crate::TemporalGpuValue::Graph { context: reference, .. },
+        ..
+    } = schedule.steps().last().unwrap().operation()
+    else {
+        panic!("both entering edges must include the upstream grade");
+    };
+    assert_eq!(schedule.contexts()[*current].time(), now);
+    assert_eq!(schedule.contexts()[*reference].time(), prefix_start);
     assert_eq!(deflicker_nodes(execution.graph()).len(), 1);
     let grade = deflicker_nodes(execution.graph())[0].1;
     let (output, requests) = run_execution(
@@ -1290,6 +1310,10 @@ fn deflicker_partial_output_roi_still_samples_full_frame_and_returns_requested_r
     let request = temporal_request(later, 8, roi, ExecutionCancellationToken::new());
     let execution = prepare_execution(&program, &request).expect("partial output execution");
     assert_eq!(execution.request().output_roi(), roi);
+    assert!(matches!(
+        execution.plan_gpu_execution(),
+        Err(EffectTemporalGpuPlanBlocker::PartialRoi)
+    ));
     let grade = deflicker_nodes(execution.graph())[0].1;
     let (output, requests) = run_execution(
         &execution,
@@ -1318,7 +1342,7 @@ fn deflicker_partial_output_roi_still_samples_full_frame_and_returns_requested_r
 }
 
 #[test]
-fn deflicker_gpu_plan_is_refused_without_schedule_and_cancel_or_missing_reference_is_typed() {
+fn deflicker_device_schedule_uses_exact_reference_and_rejects_missing_input_or_cancellation() {
     let effect = deflicker_effect("levels");
     let program = prepare_program(
         std::slice::from_ref(&effect),
@@ -1333,18 +1357,23 @@ fn deflicker_gpu_plan_is_refused_without_schedule_and_cancel_or_missing_referenc
         extent().full_frame_roi(),
         ExecutionCancellationToken::new(),
     );
-    let execution = prepare_execution(&program, &request).expect("gpu refusal execution");
-    let node_id = deflicker_nodes(execution.graph())[0].0;
-    let error = execution
-        .plan_gpu_execution()
-        .expect_err("CPU-only Deflicker must not receive a temporal device schedule");
-    match error {
-        EffectTemporalGpuPlanBlocker::NodeNotAdmitted { node_id: refused, reason } => {
-            assert_eq!(refused, node_id);
-            assert!(reason.contains("GPU"), "{reason}");
-        }
-        other => panic!("expected NodeNotAdmitted, got {other:?}"),
-    }
+    let execution = prepare_execution(&program, &request).expect("frozen execution");
+    let schedule = execution.plan_gpu_execution().unwrap();
+    let (node_id, grade) = deflicker_nodes(execution.graph())[0];
+    assert_eq!(schedule.leaves().len(), 2);
+    assert_eq!(schedule.steps().len(), 1);
+    assert!(matches!(
+        schedule.steps()[0].value(),
+        crate::TemporalGpuValue::Graph { node_id: id, .. } if id == node_id
+    ));
+    assert!(matches!(
+        schedule.steps()[0].operation(),
+        crate::TemporalGpuStepOperation::Deflicker {
+            input: crate::TemporalGpuValue::Source(current),
+            reference: crate::TemporalGpuValue::Source(start),
+            grade: frozen,
+        } if *current == later && start.is_zero() && *frozen == grade
+    ));
 
     let cancellation = ExecutionCancellationToken::new();
     cancellation.cancel();
