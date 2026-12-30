@@ -1201,9 +1201,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         // The four ordered matrices use a dedicated spatial pass.
         EffectRenderOp::GamutLimiter { .. } => "gamut_limiter",
         EffectRenderOp::HighlightRecovery { .. } => "highlight_recovery",
-        // COL-14 Shadow/Highlight Stage A v2 is CPU-only: there is no
-        // `EffectGpuPointOp::ShadowHighlight` variant and no spatial pass.
-        // Lowering reaches the typed `UnsupportedOperation` blocker below.
+        // The static and temporal grades both need whole-frame histograms.
         EffectRenderOp::ShadowHighlight { .. } => "shadow_highlight",
         EffectRenderOp::ShadowHighlightTemporal { .. } => "shadow_highlight_temporal",
         EffectRenderOp::ColorCompressor { .. } => "color_compressor",

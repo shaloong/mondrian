@@ -7665,8 +7665,8 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
             "修剪黑色",
             "修剪白色",
             "与原始图像混合",
-            "瞬时平滑（秒）",
-            "场景检测",
+            "时域平滑（秒）",
+            "场景切换阈值",
         ]
     );
     assert_eq!(
@@ -7954,8 +7954,8 @@ fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_kee
         "修剪黑色",
         "修剪白色",
         "与原始图像混合",
-        "瞬时平滑（秒）",
-        "场景检测",
+        "时域平滑（秒）",
+        "场景切换阈值",
     ];
 
     // Fresh additive v2: 12 Stage-A and 2 Stage-B rows under the 阴影/高光

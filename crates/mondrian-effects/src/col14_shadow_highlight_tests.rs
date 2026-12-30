@@ -6,9 +6,7 @@
 //! and stretch, repeat-edge clamped box means, linear tonal masks, a
 //! frame-local histogram auto-amount heuristic, multiplicative shadow/
 //! highlight gain, saturation of changed pixels, a midtone luma curve and a
-//! final blend. It is not an Adobe/Resolve pixel-parity claim and intentionally
-//! covers all 14 workbook controls: 12 Stage-A controls plus the two bounded
-//! temporal Stage-B controls (Temporal Smoothing seconds and Scene Detection).
+//! final blend. All 14 controls are covered, including the two temporal controls.
 //! Stage-A-compatible 15-descriptor bags remain valid as temporal-off; the
 //! temporal semantics live in `col14b_shadow_highlight_temporal_tests.rs`.
 
@@ -462,8 +460,8 @@ fn fresh_shadow_highlight_schema_has_legacy_rows_plus_14_workbook_rows_in_order(
         ("black_clip", "修剪黑色"),
         ("white_clip", "修剪白色"),
         ("blend_with_original", "与原始图像混合"),
-        ("temporal_smoothing", "瞬时平滑（秒）"),
-        ("scene_detection", "场景检测"),
+        ("temporal_smoothing", "时域平滑（秒）"),
+        ("scene_detection", "场景切换阈值"),
     ] {
         expected_order.push((
             parameter.to_owned(),
@@ -686,13 +684,12 @@ fn fresh_shadow_highlight_schema_has_legacy_rows_plus_14_workbook_rows_in_order(
         assert!(legacy.property(&path(parameter)).is_none());
     }
 
-    // The definition keeps the legacy CPU+GPU admission envelope; prepared
-    // validation narrows the fresh dialect to CPU Float32 + FullFrame.
+    // Fresh graphs retain GPU admission and require a full input raster.
     let definition = effect_definition(&EffectType::HighlightRecovery).expect("definition");
     assert_eq!(
         definition.execution_contract().execution_modes,
         EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-        "definition contract keeps legacy GPU admission; fresh v2 is narrowed per instance"
+        "both legacy and fresh graphs support Float32 GPU execution"
     );
 
     assert!(!node_grade(&fresh).is_identity());
@@ -1795,11 +1792,77 @@ fn hash_includes_all_12_controls_and_working_space_and_ignores_legacy_rows() {
 }
 
 // ---------------------------------------------------------------------------
-// Tags, cost, scratch, requirements, names and GPU typed refusal
+// Tags, cost, scratch, requirements, names and device admission
 // ---------------------------------------------------------------------------
 
 #[test]
-fn shadow_highlight_tags_cost_scratch_requirements_names_and_gpu_refusal() {
+fn shadow_highlight_rejects_explicit_display_histograms_for_both_dialects() {
+    let domain =
+        crate::EffectColorDomainContract::preserving(EffectColorDomain::DisplayEncodedRgb {
+            color_space: mondrian_core::ColorSpace::Rec709,
+        });
+    let grade = ShadowHighlightGrade::default();
+    let plan = crate::AutoCorrectTemporalPlan::new([TimelineTime::ZERO; 5], 1).unwrap();
+    for op in [
+        EffectRenderOp::ShadowHighlight { grade },
+        EffectRenderOp::ShadowHighlightTemporal { grade, plan },
+    ] {
+        let mut builder = crate::EffectGraphBuilderState::new();
+        let id = builder.append_unary_in_domain(op, domain);
+        let graph = crate::compile_reference_render_graph(builder.finish()).unwrap();
+        assert_eq!(
+            graph.node_execution_modes(id),
+            Some(EffectExecutionModes::CPU_F32)
+        );
+        assert!(crate::lower_effect_graph_to_gpu_pipeline(&graph).is_err());
+    }
+}
+
+#[test]
+fn shadow_highlight_previous_captions_preserve_animated_values() {
+    for mut node in [fresh_node(&[]), stage_a_bag(&[])] {
+        let has_temporal = node.properties.property(&path("scene_detection")).is_some();
+        let parameter = if has_temporal {
+            "scene_detection"
+        } else {
+            "shadow_amount"
+        };
+        for (t, value) in [(0, 0.25), (10, 0.75)] {
+            node.properties
+                .set_keyframe(&path(parameter), Keyframe::linear(tt(t), float(value)))
+                .unwrap();
+        }
+        let mut saved = serde_json::to_value(&node).unwrap();
+        if has_temporal {
+            for (name, caption) in [
+                ("temporal_smoothing", "瞬时平滑（秒）"),
+                ("scene_detection", "场景检测"),
+            ] {
+                saved["properties"]["properties"][path(name)]["descriptor"]["display_name"] =
+                    caption.into();
+            }
+        }
+        let previous: EffectNode = serde_json::from_value(saved).unwrap();
+        if has_temporal {
+            assert_eq!(
+                previous.properties.property(&path(parameter)).unwrap().descriptor.display_name,
+                "场景检测"
+            );
+        }
+        for frame in [0, 5, 10] {
+            let graph =
+                compile_clip_effect_graph(std::slice::from_ref(&previous), &[], tt(frame), WS)
+                    .unwrap();
+            let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            assert!(matches!(pipeline.stages(),[crate::EffectGpuStage::Spatial {
+                pass: crate::EffectGpuSpatialPass::ShadowHighlight {grade}, ..
+            }] if *grade==node_grade_at(&node,tt(frame))));
+        }
+    }
+}
+
+#[test]
+fn shadow_highlight_tags_cost_scratch_requirements_names_and_gpu_admission() {
     let default_grade = ShadowHighlightGrade::default();
     let op = EffectRenderOp::ShadowHighlight { grade: default_grade };
     assert_eq!(
@@ -1835,10 +1898,12 @@ fn shadow_highlight_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         );
     }
 
-    // Requirements: CPU Float32 only, full-frame, deterministic, stateless,
-    // current-frame and frame-lifetime. No halo, temporal read or GPU admission.
+    // Shared full-frame Float32 requirements on both backends.
     let requirements = crate::graph::render_op_requirements(&op);
-    assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirements.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirements.roi_from_effect_input,
         EffectRoiPropagation::FullFrame
@@ -1852,7 +1917,16 @@ fn shadow_highlight_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         requirements.resource_lifetime,
         crate::EffectResourceLifetime::Frame
     );
-    assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
+    let pass = crate::gpu_pipeline::spatial_pass_for(&op).unwrap();
+    assert_eq!(
+        pass,
+        crate::EffectGpuSpatialPass::ShadowHighlight { grade: default_grade }
+    );
+    assert_eq!(pass.name(), "shadow_highlight");
+    assert_eq!(
+        (pass.horizontal_halo(), pass.vertical_halo()),
+        (u32::MAX, u32::MAX)
+    );
     assert_eq!(op.cache_policy(), crate::EffectCachePolicy::Deterministic);
 
     // Operation names for diagnostics and the temporal/heterogeneous registries.
@@ -1878,8 +1952,7 @@ fn shadow_highlight_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         "highlight_recovery"
     );
 
-    // GPU point lowering reaches the typed unsupported blocker: no fused point
-    // kind, spatial pass, pipeline or renderer edit exists for this CPU-only op.
+    // Spatial statistics cannot be lowered into the fused point shader.
     let lowered = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
         .expect_err("Shadow/Highlight must not lower to a GPU point op");
     assert!(matches!(
@@ -1887,32 +1960,29 @@ fn shadow_highlight_tags_cost_scratch_requirements_names_and_gpu_refusal() {
         crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "shadow_highlight", .. }
     ));
 
-    // A fresh default graph is CPU Float32 only and refuses GPU admission and
-    // whole-graph GPU lowering; the CPU fallback executes correctly.
+    // Device execution requires the spatial pipeline.
     let fresh = fresh_node(&[]);
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&fresh), &[], tt(0), WS)
         .expect("compile default Shadow/Highlight");
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
-    match compiled
+    compiled
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32,
         )
-        .expect_err("fresh Shadow/Highlight is CPU-only")
-    {
-        crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted { backend, .. } => {
-            assert_eq!(backend, EffectProcessingBackend::Gpu);
-        }
-        other => panic!("unexpected GPU admission error: {other:?}"),
-    }
+        .unwrap();
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    assert!(
+        matches!(pipeline.stages(),[crate::EffectGpuStage::Spatial{pass: actual,..}] if actual==&pass)
+    );
     assert!(
         lower_effect_graph_to_gpu_plan(&compiled).is_err(),
-        "CPU-only Shadow/Highlight cannot lower to a whole-graph GPU point plan"
+        "Shadow/Highlight cannot lower to a whole-graph GPU point plan"
     );
     assert!(
         apply_compiled_effect_graph(&[0u8; 4], 1, 1, &compiled, 0).is_err(),
-        "compiled U8 route refuses the CPU-only Float32 op"
+        "compiled U8 route refuses the Float32 op"
     );
 
     // Raw RGBA8 op arm refuses explicitly with op name / requires_float32 and

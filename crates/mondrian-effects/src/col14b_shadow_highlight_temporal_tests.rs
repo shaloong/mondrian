@@ -640,7 +640,10 @@ fn b01_schema_counts_tags_cost_scratch_requirements_and_single_frame_refusals() 
     );
 
     let requirements = crate::graph::render_op_requirements(&temporal_op);
-    assert_eq!(requirements.execution_modes, EffectExecutionModes::CPU_F32);
+    assert_eq!(
+        requirements.execution_modes,
+        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+    );
     assert_eq!(
         requirements.roi_from_effect_input,
         EffectRoiPropagation::FullFrame
@@ -874,7 +877,10 @@ fn b02_dialect_builder_node_presence_and_prepared_temporal_contract() {
         assert_eq!(nodes[0].1.parameters().shadow_amount, 60.0);
         let contract = stage_contract(&graph);
         assert_eq!(contract.temporal_input, expected_finite);
-        assert_eq!(contract.execution_modes, EffectExecutionModes::CPU_F32);
+        assert_eq!(
+            contract.execution_modes,
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+        );
         assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
         assert!(graph.requires_primary_temporal_execution());
         assert_eq!(
@@ -2779,11 +2785,11 @@ fn b11_working_set_budget_is_exact_and_refuses_one_byte_short_before_pixel_work(
 }
 
 // ---------------------------------------------------------------------------
-// Partial output ROI, typed GPU refusal and cancellation / missing frames
+// Partial output ROI, temporal GPU schedule and cancellation / missing frames
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b12_partial_roi_full_frame_reads_gpu_refusal_cancel_and_missing_frames() {
+fn b12_partial_roi_full_frame_reads_gpu_schedule_cancel_and_missing_frames() {
     let duration = tt(1, 1);
     let effect = temporal_effect(
         0.1,
@@ -2828,10 +2834,11 @@ fn b12_partial_roi_full_frame_reads_gpu_refusal_cancel_and_missing_frames() {
         "partial output ROI is an exact prefix crop of the full-frame result"
     );
 
-    // Temporal GPU planner rejects CPU-only Shadow/Highlight typed; no device
-    // schedule is published. Single-frame GPU lowering also refuses typed.
-    // (The partial-ROI request above is refused even earlier as PartialRoi;
-    // this full-frame request reaches node admission.)
+    assert!(matches!(
+        execution.plan_gpu_execution(),
+        Err(EffectTemporalGpuPlanBlocker::PartialRoi)
+    ));
+    // A full-frame request reads exactly the same chronological window.
     let gpu_execution = prepare_temporal(
         &program,
         &temporal_request(
@@ -2841,34 +2848,23 @@ fn b12_partial_roi_full_frame_reads_gpu_refusal_cancel_and_missing_frames() {
             ExecutionCancellationToken::new(),
         ),
     )
-    .expect("full-frame GPU-refusal execution");
-    let node_id = temporal_nodes(gpu_execution.graph())[0].0;
-    let error = gpu_execution
-        .plan_gpu_execution()
-        .expect_err("CPU-only temporal Shadow/Highlight must not get a device schedule");
-    match error {
-        EffectTemporalGpuPlanBlocker::NodeNotAdmitted { node_id: refused, reason } => {
-            assert_eq!(refused, node_id);
-            assert!(reason.contains("GPU"), "{reason}");
-        }
-        other => panic!("expected NodeNotAdmitted, got {other:?}"),
-    }
+    .expect("full-frame device execution");
+    let schedule = gpu_execution.plan_gpu_execution().unwrap();
+    assert_eq!(schedule.leaves().len(), 3);
+    assert_eq!(schedule.steps().len(), 1);
+    let crate::TemporalGpuStepOperation::Histogram { inputs, current, pass } =
+        schedule.steps()[0].operation()
+    else {
+        panic!("expected explicit histogram window")
+    };
+    assert_eq!(*current, 1);
+    assert_eq!(inputs.len(), 3);
+    assert!(
+        matches!(pass,crate::EffectGpuSpatialPass::ShadowHighlight{grade} if *grade==nodes[0].1)
+    );
     let error = crate::lower_effect_graph_to_gpu_plan(gpu_execution.graph())
         .expect_err("temporal Shadow/Highlight must not enter the single-frame GPU plan");
-    let admitted_refusal = match error {
-        crate::EffectGpuPlanBlocker::ExecutionContract(
-            crate::EffectExecutionAdmissionError::ExecutionModeNotAdmitted {
-                backend,
-                precision,
-                admitted,
-                ..
-            },
-        ) => {
-            assert_eq!(backend, crate::EffectProcessingBackend::Gpu);
-            assert_eq!(precision, EffectWorkingPrecision::Float32);
-            assert_eq!(admitted, EffectExecutionModes::CPU_F32);
-            true
-        }
+    match error {
         crate::EffectGpuPlanBlocker::ExecutionContract(
             crate::EffectExecutionAdmissionError::TemporalInputRequired { extent },
         ) => {
@@ -2879,15 +2875,9 @@ fn b12_partial_roi_full_frame_reads_gpu_refusal_cancel_and_missing_frames() {
                     future: EffectTemporalSpan::Finite(tt(1, 1)),
                 }
             );
-            true
-        }
-        crate::EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { admitted, .. } => {
-            assert_eq!(admitted, EffectExecutionModes::CPU_F32);
-            true
         }
         other => panic!("unexpected typed GPU refusal: {other:?}"),
     };
-    assert!(admitted_refusal);
 
     // A pre-canceled request fails before expansion or provider work.
     let canceled = ExecutionCancellationToken::new();

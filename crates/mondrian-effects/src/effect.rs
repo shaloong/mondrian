@@ -880,11 +880,11 @@ pub enum EffectRenderOp {
         grade: crate::HighlightRecoveryGrade,
     },
     /// COL-14 Stage-A Shadow/Highlight additive v2 on
-    /// `builtin.highlight_recovery`: a validated clean-room CPU Float32 grade.
+    /// `builtin.highlight_recovery`: a validated clean-room Float32 grade.
     ///
     /// The legacy `HighlightRecovery` op above keeps hash tag 17, shape tag 18,
     /// its cost/CPU+GPU admission and its pixels. This op takes hash/shape tag
-    /// 198 (next free 199/199). Its twelve effective controls plus the
+    /// 198. Its twelve effective controls plus the
     /// working-space luma coefficients are exactly the validated grade; the
     /// legacy `threshold`/`rolloff`/`strength` are inert.
     ShadowHighlight {
@@ -894,8 +894,8 @@ pub enum EffectRenderOp {
     /// COL-14 Stage-B Shadow/Highlight: bounded temporal auto-amount smoothing
     /// plus scene detection over an exact current/past/future sample window.
     ///
-    /// CPU Float32 only, FullFrame, deterministic. Takes hash/shape tag 200
-    /// (next free 201/201). `grade` carries the fourteen validated workbook
+    /// CPU and GPU Float32, FullFrame, deterministic. Hash/shape tag 200.
+    /// `grade` carries the fourteen validated workbook
     /// controls (the full bag is seventeen descriptors including the three
     /// inert legacy rows); `plan` is the resolved COL-18 bounded symmetric
     /// window. The temporal-off Stage-A bag keeps the separate `ShadowHighlight`

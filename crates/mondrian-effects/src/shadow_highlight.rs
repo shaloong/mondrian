@@ -29,17 +29,14 @@
 //! Legacy bags keep the old `HighlightRecovery { grade }` op (hash 17, shape
 //! 18), its scene-linear chroma-reconstruction pixels and its CPU+GPU point
 //! admission. Temporal-off fresh bags emit [`crate::EffectRenderOp::ShadowHighlight`]
-//! (hash/shape tag 198), CPU Float32 only, FullFrame, cost 8, two frame-owned
+//! (hash/shape tag 198), CPU and GPU Float32, FullFrame, cost 8, two frame-owned
 //! scratch equivalents and no temporal reads. Temporal-capable bags emit
-//! [`crate::EffectRenderOp::ShadowHighlightTemporal`] (hash/shape tag 200,
-//! next free 201), CPU Float32 only, FullFrame, cost `8 + (N - 1)` for an
-//! `N`-sample plan and the same two-scratch-frame upper bound. No GPU point
-//! kind, spatial pass or renderer edit is added.
+//! [`crate::EffectRenderOp::ShadowHighlightTemporal`] (hash/shape tag 200),
+//! CPU and GPU Float32, FullFrame, cost `8 + (N - 1)` for an `N`-sample plan.
+//! Both routes share the spatial kernel and retain all statistics on device.
 //!
-//! **Clean-room disclosure.** Every formula, constant, range, default and
-//! threshold below is a self-chosen Mondrian contract, not an Adobe or
-//! Resolve algorithm or pixel-parity claim. The workbook supplies the
-//! fourteen labels, defaults and ranges; the math is invented:
+//! The workbook supplies the fourteen labels, defaults and ranges. The
+//! following formulae and thresholds define the rendering contract:
 //!
 //! 1. Eligibility: a pixel participates iff all four channels are finite,
 //!    `alpha > 0`, and its working-space luminance `Y = dot(rgb, coeffs)` is
@@ -537,6 +534,61 @@ impl ShadowHighlightGrade {
     #[must_use]
     pub const fn parameters(&self) -> &ShadowHighlightParameters {
         &self.parameters
+    }
+
+    /// Integer repeat-edge box radii. Unused manual masks share the active
+    /// mask's neighbourhood, so both backends can avoid the second sum.
+    #[must_use]
+    pub fn local_radii(&self) -> [u32; 2] {
+        let p = self.parameters;
+        let shadow = kernel_half_width(p.shadow_radius) as u32;
+        let highlight = kernel_half_width(p.highlight_radius) as u32;
+        if !p.auto_amounts {
+            if p.highlight_amount == 0.0 {
+                return [shadow; 2];
+            }
+            if p.shadow_amount == 0.0 {
+                return [highlight; 2];
+            }
+        }
+        [shadow, highlight]
+    }
+
+    /// Device uniform for a selected frame in chronological order.
+    /// The caller bounds the slot to the resolved one-to-five frame window.
+    #[must_use]
+    pub fn gpu_controls(&self, slot: usize) -> [[f32; 4]; 5] {
+        let p = self.parameters;
+        let [r, g, b] = self.luminance_coefficients;
+        let [shadow, highlight] = self.local_radii();
+        let fraction = |width: f32| (width / 100.).max(SHADOW_HIGHLIGHT_MIN_TONAL_WIDTH_FRACTION);
+        [
+            [r, g, b, slot as f32],
+            [
+                shadow as f32,
+                highlight as f32,
+                fraction(p.shadow_tonal_width),
+                fraction(p.highlight_tonal_width),
+            ],
+            [
+                p.shadow_amount / 100.,
+                p.highlight_amount / 100.,
+                f32::from(p.auto_amounts),
+                AUTO_MASS_NORMALIZATION,
+            ],
+            [
+                SHADOW_MAX_GAIN,
+                HIGHLIGHT_MAX_ATTENUATION,
+                MIDTONE_CONTRAST_SCALE,
+                p.color_correction / 100.,
+            ],
+            [
+                p.midtone_contrast / 100.,
+                p.blend_with_original / 100.,
+                SHADOW_MASS_TONE,
+                HIGHLIGHT_MASS_TONE,
+            ],
+        ]
     }
 
     /// Exact working-space CIE Y coefficients.
@@ -1122,9 +1174,29 @@ fn box_mean_vertical<E>(
     out: &mut [f32],
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
+    // A single scanline repeats the same horizontal sums for every row.
+    // Cancel that exact integer factor to avoid two width-sized f64 planes
+    // exceeding the declared two-frame allowance on 1-row rasters.
+    if height == 1 {
+        checkpoint()?;
+        for column in 0..width {
+            out[column] = if denominator[column] > 0.0 {
+                (f64::from(numerator[column]) / f64::from(denominator[column])) as f32
+            } else {
+                tone[column]
+            };
+        }
+        return Ok(());
+    }
     let mut sums = vec![0.0_f64; width];
     let mut weights = vec![0.0_f64; width];
     for offset in 0..=2 * k {
+        if offset > 0
+            && offset.saturating_mul(width) / TONE_PREP_CHUNK
+                != (offset - 1).saturating_mul(width) / TONE_PREP_CHUNK
+        {
+            checkpoint()?;
+        }
         let row = clamp_window_index(offset as isize - k as isize, height);
         let row_start = row * width;
         for column in 0..width {
@@ -1196,11 +1268,10 @@ pub fn shadow_highlight_frame_f32(
 /// Applies the temporal-off Stage-A pipeline in place to one full-frame CPU
 /// Float32 buffer with cooperative cancellation.
 ///
-/// Scratch discipline: five full-frame f32 planes at peak (tone, weight,
-/// horizontal numerator, denominator/mean scratch and output mean) = 20
-/// bytes/px, below two RGBA-f32 frame equivalents. The weight plane is reused
-/// as the highlight output mean after its horizontal pass; equal radii share
-/// one mean plane. There is no temporal input, history or GPU lowering.
+/// horizontal numerator, denominator and output mean) = 20 bytes/px, plus
+/// two f64 scanlines for rasters with at least two rows (at most 8 bytes/px).
+/// The weight plane is reused as the highlight output mean after its
+/// horizontal pass. Equal effective radii share one mean plane.
 ///
 /// Checkpoints fire once at entry, once per 4096-pixel tone/histogram prep
 /// chunk (twice: `Yc` histogram then stretched-tone histogram), once per row
@@ -1224,23 +1295,39 @@ pub(crate) fn apply_shadow_highlight_f32_controlled<E>(
     apply_shadow_highlight_with_amounts_controlled(pixels, width, height, grade, None, checkpoint)
 }
 
-/// Shared Stage-A mapping core with an optional externally resolved
-/// `(shadow_amount, highlight_amount)` pair.
-///
-/// The static entry point passes `None` and derives amounts exactly as Stage A
-/// did (frame-local auto histogram or manual pair). The temporal kernel passes
-/// `Some((As, Ah))`: the run-averaged auto amounts that replace only the
-/// amount-selection step, while every current-frame stage below (eligibility,
-/// clip anchors/stretch, local box means, masks, gain, colour correction,
-/// midtone contrast, blend) is the unchanged current-frame pipeline. Passing
-/// `None` with `auto_amounts=false` makes the temporal kernel byte-identical
-/// to Stage A.
+/// Insert the current amounts once their post-clip histogram is available.
+/// The chronological f64 sum preserves the prior reduction order exactly.
+#[derive(Default)]
+struct AmountWindow {
+    current: usize,
+    samples: [Option<(f32, f32)>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+}
+
+impl AmountWindow {
+    fn resolve(mut self, current: (f32, f32)) -> (f32, f32) {
+        self.samples[self.current] = Some(current);
+        let mut shadow = 0.0_f64;
+        let mut highlight = 0.0_f64;
+        let mut count = 0_u32;
+        for (s, h) in self.samples.into_iter().flatten() {
+            shadow += f64::from(s);
+            highlight += f64::from(h);
+            count += 1;
+        }
+        (
+            (shadow / f64::from(count)) as f32,
+            (highlight / f64::from(count)) as f32,
+        )
+    }
+}
+
+/// Shared current-frame pipeline. Neighbours supply amounts only.
 fn apply_shadow_highlight_with_amounts_controlled<E>(
     pixels: &mut [[f32; 4]],
     width: usize,
     height: usize,
     grade: ShadowHighlightGrade,
-    forced_amounts: Option<(f32, f32)>,
+    neighbours: Option<AmountWindow>,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
     checkpoint()?;
@@ -1307,16 +1394,15 @@ fn apply_shadow_highlight_with_amounts_controlled<E>(
                 yc
             };
             tone[index] = stretched;
-            tone_histogram[usize::from(quantize_tone(stretched))] += 1;
+            if parameters.auto_amounts {
+                tone_histogram[usize::from(quantize_tone(stretched))] += 1;
+            }
         }
     }
 
-    // Amounts: an externally resolved temporal pair, else the frame-local auto
-    // heuristic, else the authored manual amounts.
-    let (shadow_amount, highlight_amount) = if let Some(forced) = forced_amounts {
-        forced
-    } else if parameters.auto_amounts {
-        auto_amounts(&tone_histogram, count)
+    let (shadow_amount, highlight_amount) = if parameters.auto_amounts {
+        let current = auto_amounts(&tone_histogram, count);
+        neighbours.map_or(current, |window| window.resolve(current))
     } else {
         (parameters.shadow_amount, parameters.highlight_amount)
     };
@@ -1324,8 +1410,8 @@ fn apply_shadow_highlight_with_amounts_controlled<E>(
     // Local radius means. Five planes: tone, weight (weights, then the
     // highlight mean when radii differ), horizontal numerator, horizontal
     // denominator (also shadow-mean scratch), and the shadow mean plane.
-    let shadow_half_width = kernel_half_width(parameters.shadow_radius);
-    let highlight_half_width = kernel_half_width(parameters.highlight_radius);
+    let [shadow_half_width, highlight_half_width] =
+        grade.local_radii().map(|radius| radius as usize);
     let equal_radius = shadow_half_width == highlight_half_width;
     let mut horizontal_numerator = vec![0.0_f32; pixel_count];
     let mut horizontal_denominator = vec![0.0_f32; pixel_count];
@@ -1733,60 +1819,44 @@ pub(crate) fn apply_shadow_highlight_temporal_f32_controlled<E>(
 
     let parameters = grade.parameters;
     let coefficients = grade.luminance_coefficients;
-    let forced_amounts = if parameters.auto_amounts {
-        let len = window.len();
-        let mut scene_histograms = [crate::auto_correct::FrameHistogram::default();
-            crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
-        for (index, histogram) in scene_histograms.iter_mut().enumerate().take(len) {
-            let pixels = temporal_window_pixels(window, index, current);
-            *histogram = scan_shadow_scene_histogram(pixels, coefficients, checkpoint)?;
-        }
-        // The current frame always contributes to its own run; an empty current
-        // frame is returned bit-unchanged, exactly like the static kernel.
-        if scene_histograms[current_index].eligible == 0 {
-            return Ok(false);
-        }
-        let (start, end) = crate::auto_correct::contributing_run(
-            &scene_histograms,
-            len,
-            current_index,
-            parameters.scene_detection,
-        );
-        let mut shadow_sum = 0.0_f64;
-        let mut highlight_sum = 0.0_f64;
-        let mut samples = 0_u64;
-        for index in start..=end {
-            let pixels = temporal_window_pixels(window, index, current);
-            if let Some((shadow, highlight)) = frame_shadow_auto_amounts(
-                pixels,
-                coefficients,
-                parameters.black_clip,
-                parameters.white_clip,
-                checkpoint,
-            )? {
-                shadow_sum += f64::from(shadow);
-                highlight_sum += f64::from(highlight);
-                samples += 1;
+    let neighbours = if parameters.auto_amounts && window.len() > 1 {
+        let (start, end) = if parameters.scene_detection == 0.0 {
+            (0, window.len() - 1)
+        } else {
+            let mut scenes = [crate::auto_correct::FrameHistogram::default();
+                crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+            for (index, histogram) in scenes.iter_mut().enumerate().take(window.len()) {
+                let pixels = temporal_window_pixels(window, index, current);
+                *histogram = scan_shadow_scene_histogram(pixels, coefficients, checkpoint)?;
+            }
+            if scenes[current_index].eligible == 0 {
+                return Ok(false);
+            }
+            crate::auto_correct::contributing_run(
+                &scenes,
+                window.len(),
+                current_index,
+                parameters.scene_detection,
+            )
+        };
+        let mut amounts = AmountWindow { current: current_index, ..Default::default() };
+        for (index, sample) in window.iter().enumerate().take(end + 1).skip(start) {
+            if let Some(pixels) = sample {
+                amounts.samples[index] = frame_shadow_auto_amounts(
+                    pixels,
+                    coefficients,
+                    parameters.black_clip,
+                    parameters.white_clip,
+                    checkpoint,
+                )?;
             }
         }
-        if samples == 0 {
-            return Ok(false);
-        }
-        let sample_count = samples as f64;
-        Some((
-            (shadow_sum / sample_count) as f32,
-            (highlight_sum / sample_count) as f32,
-        ))
+        Some(amounts)
     } else {
         None
     };
     apply_shadow_highlight_with_amounts_controlled(
-        current,
-        width,
-        height,
-        *grade,
-        forced_amounts,
-        checkpoint,
+        current, width, height, *grade, neighbours, checkpoint,
     )
     .map_err(ShadowHighlightTemporalControlledError::Checkpoint)
 }

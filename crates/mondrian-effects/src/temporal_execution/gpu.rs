@@ -984,6 +984,10 @@ fn histogram_grade(
         crate::EffectRenderOp::AutoCorrectTemporal { grade, plan } => {
             Some((EffectGpuSpatialPass::AutoCorrect { grade: *grade }, *plan))
         }
+        crate::EffectRenderOp::ShadowHighlightTemporal { grade, plan } => Some((
+            EffectGpuSpatialPass::ShadowHighlight { grade: *grade },
+            *plan,
+        )),
         _ => None,
     }
 }

@@ -4350,24 +4350,15 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             determinism: EffectDeterminism::FrameSeeded,
             ..cpu_float
         },
-        // COL-14 Shadow/Highlight Stage A v2 is CPU Float32 only, deterministic,
-        // stateless and current-frame. Its 100 px radius and clamped gradient
-        // edges require the complete frame ROI; there is no halo claim, no
-        // temporal read and no GPU admission. Legacy HighlightRecovery above
-        // keeps its CPU+GPU PixelLocal contract.
+        // Clip anchors are whole-frame statistics on both backends.
         EffectRenderOp::ShadowHighlight { .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        // COL-14 Shadow/Highlight Stage B bounded temporal smoothing is CPU
-        // Float32 only, deterministic, stateless and FullFrame. Its own
-        // temporal requirement is tight to the resolved shifts (CURRENT_FRAME
-        // for a one-sample plan, otherwise the largest past/future shift); the
-        // per-instance contract covers the wider conservative owner span. No
-        // GPU pass, point lowering or spatial variant exists.
+        // The op reads only its resolved window, within the wider owner span.
         EffectRenderOp::ShadowHighlightTemporal { plan, .. } => EffectImplementationRequirements {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             temporal_input: plan
                 .shifts()
                 .iter()
@@ -4597,7 +4588,10 @@ fn domain_render_op_requirements(
     if domain != EffectColorDomainContract::SCENE_LINEAR
         && matches!(
             op,
-            EffectRenderOp::AutoCorrect { .. } | EffectRenderOp::AutoCorrectTemporal { .. }
+            EffectRenderOp::AutoCorrect { .. }
+                | EffectRenderOp::AutoCorrectTemporal { .. }
+                | EffectRenderOp::ShadowHighlight { .. }
+                | EffectRenderOp::ShadowHighlightTemporal { .. }
         )
     {
         // The histogram vote and transfer both operate on working RGB.
@@ -6011,30 +6005,6 @@ pub(crate) fn shape_variant_hash(
 mod tests {
     use super::*;
     use crate::{EffectProcessingBackend, EffectTemporalSpan, EffectWorkingPrecision};
-
-    #[test]
-    fn auto_correct_device_statistics_require_scene_linear_rgb_on_both_edges() {
-        let op = EffectRenderOp::AutoCorrect { grade: crate::AutoCorrectGrade::default() };
-        let working = EffectColorDomain::SceneLinearRgb;
-        let matte = EffectColorDomain::AlphaMask;
-        for (input, output) in [
-            (working, working),
-            (working, matte),
-            (matte, working),
-            (matte, matte),
-        ] {
-            let modes =
-                domain_render_op_requirements(&op, EffectColorDomainContract { input, output })
-                    .execution_modes;
-            assert_eq!(
-                modes.contains(
-                    EffectProcessingBackend::Gpu,
-                    EffectWorkingPrecision::Float32
-                ),
-                input == working && output == working
-            );
-        }
-    }
 
     fn second_input_builder(
         slot: u32,

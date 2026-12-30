@@ -113,8 +113,8 @@ pub(super) static HIGHLIGHT_RECOVERY: Builtin = Builtin {
         // COL-14 additive v2 Stage A + Stage B: the frozen legacy rows stay
         // first and inert; the twelve workbook Shadow/Highlight controls
         // follow in workbook order under 阴影/高光, then the two Stage-B
-        // temporal controls (`瞬时平滑（秒）` TimelineTime seconds 0..10 and
-        // `场景检测` Unitless 0..1). A fresh bag carries all seventeen
+        // temporal controls (`时域平滑（秒）` TimelineTime seconds 0..10 and
+        // `场景切换阈值` Unitless 0..1). A fresh bag carries all seventeen
         // descriptors; Stage-A bags carrying exactly fifteen (no temporal
         // key) remain valid as temporal-off and are never backfilled.
         *properties = legacy_highlight_recovery_properties();
@@ -222,7 +222,7 @@ pub(super) static HIGHLIGHT_RECOVERY: Builtin = Builtin {
             ),
             (
                 "temporal_smoothing",
-                "瞬时平滑（秒）",
+                "时域平滑（秒）",
                 defaults.temporal_smoothing,
                 crate::SHADOW_HIGHLIGHT_MIN_TEMPORAL_SMOOTHING,
                 crate::SHADOW_HIGHLIGHT_MAX_TEMPORAL_SMOOTHING,
@@ -230,7 +230,7 @@ pub(super) static HIGHLIGHT_RECOVERY: Builtin = Builtin {
             ),
             (
                 "scene_detection",
-                "场景检测",
+                "场景切换阈值",
                 defaults.scene_detection,
                 crate::SHADOW_HIGHLIGHT_MIN_SCENE_DETECTION,
                 crate::SHADOW_HIGHLIGHT_MAX_SCENE_DETECTION,

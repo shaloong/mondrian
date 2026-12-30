@@ -4866,10 +4866,10 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
         ),
         (
             "temporal_smoothing",
-            "瞬时平滑（秒）",
-            "Temporal Smoothing (seconds)",
+            "时域平滑（秒）",
+            "Temporal Smoothing (s)",
         ),
-        ("scene_detection", "场景检测", "Scene Detection"),
+        ("scene_detection", "场景切换阈值", "Scene Cut Threshold"),
     ];
     assert_eq!(labels.len(), 14);
     assert_eq!(
