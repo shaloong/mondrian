@@ -1,5 +1,6 @@
 //! Project a source grid as independently animated, two-sided planar cards.
-mod camera;
+use crate::surface_scene::{head_count, BASE_SHIFT};
+pub use crate::surface_scene::{CardCamera, CardLight, CardLighting, CardOrder, CardProjection};
 mod project;
 mod raster;
 #[cfg(test)]
@@ -55,105 +56,6 @@ pub struct CardAxis {
 impl CardAxis {
     const fn fixed(multiplier: f32, offset: f32) -> Self {
         Self { driver: CardDriver::None, multiplier, offset }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u32)]
-pub enum CardProjection {
-    Perspective,
-    Orthographic,
-    CornerPin,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u32)]
-pub enum CardLight {
-    Parallel,
-    Point,
-    Unlit,
-}
-/// Permutations over XYZ axes or the operations scale, rotate and translate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CardOrder {
-    Abc,
-    Acb,
-    Bac,
-    Bca,
-    Cab,
-    Cba,
-}
-impl CardOrder {
-    fn indices(self) -> [u32; 3] {
-        match self {
-            Self::Abc => [0, 1, 2],
-            Self::Acb => [0, 2, 1],
-            Self::Bac => [1, 0, 2],
-            Self::Bca => [1, 2, 0],
-            Self::Cab => [2, 0, 1],
-            Self::Cba => [2, 1, 0],
-        }
-    }
-    fn code(self) -> u32 {
-        let [a, b, c] = self.indices();
-        a | (b << 2) | (c << 4)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CardCamera {
-    pub projection: CardProjection,
-    pub rotation: [f32; 3],
-    pub position: [f32; 2],
-    pub distance: f32,
-    pub focal_length: f32,
-    pub order: CardOrder,
-    pub translate_first: bool,
-    pub corners: [[f32; 2]; 4],
-    pub auto_focal: bool,
-    pub corner_focal: f32,
-}
-impl Default for CardCamera {
-    fn default() -> Self {
-        Self {
-            projection: CardProjection::Perspective,
-            rotation: [0.; 3],
-            position: [128.; 2],
-            distance: 2.,
-            focal_length: 70.,
-            order: CardOrder::Abc,
-            translate_first: false,
-            corners: [[0., 0.], [256., 0.], [0., 256.], [256., 256.]],
-            auto_focal: false,
-            corner_focal: 70.,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CardLighting {
-    pub kind: CardLight,
-    pub intensity: f32,
-    pub color: [f32; 4],
-    pub position: [f32; 2],
-    pub depth: f32,
-    pub ambient: f32,
-    pub diffuse: f32,
-    pub specular: f32,
-    pub sharpness: f32,
-}
-impl Default for CardLighting {
-    fn default() -> Self {
-        Self {
-            kind: CardLight::Parallel,
-            intensity: 1.,
-            color: [1.; 4],
-            position: [128.; 2],
-            depth: 1.,
-            ambient: 0.25,
-            diffuse: 0.75,
-            specular: 0.,
-            sharpness: 10.,
-        }
     }
 }
 
@@ -217,26 +119,7 @@ impl CardDanceGrade {
                 return Err(CardDanceError::Parameter);
             }
         }
-        let c = p.camera;
-        let l = p.lighting;
-        if !(-1000.0..=1000.).contains(&c.distance)
-            || ![c.focal_length, c.corner_focal]
-                .into_iter()
-                .all(|v| (10.0..=1000.).contains(&v))
-            || !(0.0..=50.).contains(&l.intensity)
-            || !(-100.0..=100.).contains(&l.depth)
-            || !(0.0..=100.).contains(&l.sharpness)
-            || ![l.ambient, l.diffuse, l.specular].into_iter().all(|v| (0.0..=2.).contains(&v))
-            || !c
-                .position
-                .into_iter()
-                .chain(c.rotation)
-                .chain(c.corners.into_iter().flatten())
-                .chain(l.position)
-                .chain(l.color)
-                .chain(p.luminance)
-                .all(f32::is_finite)
-        {
+        if !crate::surface_scene::valid_scene(p.camera, p.lighting, p.luminance) {
             return Err(CardDanceError::Scene);
         }
         Ok(Self(p))
@@ -336,20 +219,6 @@ impl CardDanceGrade {
 
 /// Four inverse projection rows, shading and four links into the hierarchy.
 pub const CARD_BYTES: u64 = 96;
-const BASE_SHIFT: u32 = 3;
-fn head_count(mut size: [u32; 2]) -> Option<u32> {
-    let mut total = 0u32;
-    size = size.map(|n| n.div_ceil(1 << BASE_SHIFT));
-    while !size.contains(&0) {
-        total = total.checked_add(size[0].checked_mul(size[1])?)?;
-        if size == [1, 1] {
-            break;
-        }
-        size = size.map(|n| n.div_ceil(2));
-    }
-    Some(total)
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct CardDanceControls {
     words: [[u32; 4]; 32],
@@ -402,19 +271,7 @@ impl CardDanceControls {
                 0,
             ];
         }
-        for (slot, row) in words[13..17].iter_mut().zip(camera::matrix(p.camera, aspect)) {
-            *slot = row.map(f32::to_bits);
-        }
-        let l = p.lighting;
-        words[17] = [
-            (l.position[0] / 256. - 0.5) * aspect,
-            l.position[1] / 256. - 0.5,
-            -l.depth,
-            l.intensity * l.color[3],
-        ]
-        .map(f32::to_bits);
-        words[18] = [l.color[0], l.color[1], l.color[2], l.sharpness].map(f32::to_bits);
-        words[19] = [l.ambient, l.diffuse, l.specular, 0.].map(f32::to_bits);
+        crate::surface_scene::pack_scene(&mut words, p.camera, p.lighting, aspect);
         for (i, t) in transforms.into_iter().enumerate() {
             if let Some([a, b, c, d, e, f]) = t {
                 if ![a, b, c, d, e, f].into_iter().all(f32::is_finite) {

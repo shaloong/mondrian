@@ -1559,6 +1559,8 @@ pub enum EffectTemporalExecutionError {
     /// Invalid card grid, projection or index workspace.
     #[error(transparent)]
     CardDance(#[from] crate::CardDanceError),
+    #[error(transparent)]
+    Shatter(#[from] crate::ShatterError),
     /// A time-selected result is absent or on a different grid.
     #[error(transparent)]
     TimeDisplacement(#[from] crate::time_displacement::DisplacementError),

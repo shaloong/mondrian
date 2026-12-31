@@ -644,6 +644,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
         | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::TimeDisplacement { .. }
         | EffectRenderOp::Fog3D { .. }
         | EffectRenderOp::VectorBlur { .. }
@@ -2093,6 +2094,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
         | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::TimeDisplacement { .. }
         | EffectRenderOp::Fog3D { .. } => 0,
         // One intermediate per pass plus the final destination: the design
@@ -3449,6 +3451,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
         | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::TimeDisplacement { .. }
         | EffectRenderOp::VrConverter { .. }
         | EffectRenderOp::Fog3D { .. } => Ok(false),

@@ -1,89 +1,10 @@
 //! Plane equations and acceleration structure. Keep the arithmetic tree
 //! shared with the compute kernel, including angle reduction and ties.
-use super::{CardDanceControls, BASE_SHIFT};
+use super::CardDanceControls;
 use glam::{Vec2, Vec3};
 
-/// Fixed evaluation avoids backend-dependent reciprocal rounding at shared edges.
-pub(super) fn reciprocal(v: f32) -> f32 {
-    let x = v.abs();
-    let mut r = f32::from_bits(0x7ef3_11c3u32.wrapping_sub(x.to_bits()));
-    for _ in 0..4 {
-        r *= 2. - x * r
-    }
-    r.copysign(v)
-}
-fn unit(v: Vec3) -> Vec3 {
-    let square = v.dot(v);
-    if square < 1e-30 {
-        return Vec3::ZERO;
-    }
-    let mut r = f32::from_bits(0x5f37_59df - (square.to_bits() >> 1));
-    for _ in 0..4 {
-        r *= 1.5 - ((0.5 * square) * r) * r
-    }
-    v * r
-}
-
-fn rotation(degrees: f32) -> Vec2 {
-    let q = (degrees * (1. / 90.) + 0.5).floor();
-    let x = (degrees - q * 90.) * (std::f32::consts::PI / 180.);
-    let x2 = x * x;
-    let c = 1.
-        + x2 * (-0.5
-            + x2 * (0.04166664 + x2 * (-0.00138884 + x2 * (0.00002476 - x2 * 0.00000026))));
-    let s = x
-        * (1. + x2 * (-0.16666667 + x2 * (0.008333333 + x2 * (-0.000198408 + x2 * 0.0000027526))));
-    match q as i32 & 3 {
-        0 => Vec2::new(c, s),
-        1 => Vec2::new(-s, c),
-        2 => Vec2::new(-c, -s),
-        _ => Vec2::new(s, -c),
-    }
-}
-fn rotate(mut v: Vec3, axis: usize, r: Vec2) -> Vec3 {
-    let i = (axis + 1) % 3;
-    let j = (axis + 2) % 3;
-    let a = v[i] * r.x - v[j] * r.y;
-    let b = v[j] * r.x + v[i] * r.y;
-    v[i] = a;
-    v[j] = b;
-    v
-}
-
-fn pow_highlight(mut base: f32, p: f32) -> f32 {
-    let original = base;
-    let mut power = p as u32;
-    let mut value = 1.;
-    while power > 0 {
-        if power & 1 != 0 {
-            value *= base
-        }
-        power >>= 1;
-        base *= base;
-    }
-    value * (1. + (original - 1.) * (p - p.floor()))
-}
-
-fn lighting(c: &CardDanceControls, center: Vec3, normal: Vec3) -> [f32; 4] {
-    let kind = c.words[1][3];
-    if kind == 2 {
-        return [1., 1., 1., 0.];
-    }
-    let [x, y, z, intensity] = c.row(17);
-    let [r, g, b, p] = c.row(18);
-    let [ambient, diffuse, specular, _] = c.row(19);
-    let light = unit(Vec3::new(x, y, z) - if kind == 1 { center } else { Vec3::ZERO });
-    let amount = light.dot(normal).clamp(0., 1.);
-    let gloss = if amount > 0. && specular > 0. {
-        let half = unit(light - Vec3::Z);
-        pow_highlight(normal.dot(half).clamp(0., 1.), p) * specular * intensity
-    } else {
-        0.
-    };
-    let color = Vec3::new(r, g, b) * (diffuse * amount * intensity) + Vec3::splat(ambient);
-    [color.x, color.y, color.z, gloss]
-}
-
+pub(super) use crate::surface_scene::reciprocal;
+use crate::surface_scene::{lighting, rotate, rotation, unit};
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub(super) struct Card {
@@ -131,35 +52,6 @@ fn bounds(c: &CardDanceControls, a: Vec3, b: Vec3, p: Vec3) -> Option<[u32; 4]> 
         (hi.x as u32).min(w - 1),
         (hi.y as u32).min(h - 1),
     ])
-}
-
-/// The finest level containing the rectangle touches at most four buckets.
-/// Links encode both an object ID and its independent next pointer index.
-pub(super) fn insert(
-    c: &CardDanceControls,
-    heads: &mut [u32],
-    id: u32,
-    card: &mut Card,
-    bounds: [u32; 4],
-) {
-    let [w, h, ..] = c.words[0];
-    let [x, y, r, b] = bounds;
-    let mut shift = BASE_SHIFT;
-    let mut start = 0;
-    while (r - x).max(b - y) >= 1 << shift {
-        start += w.div_ceil(1 << shift) * h.div_ceil(1 << shift);
-        shift += 1;
-    }
-    let stride = w.div_ceil(1 << shift);
-    let mut k = 0;
-    for j in (y >> shift)..=(b >> shift) {
-        for i in (x >> shift)..=(r >> shift) {
-            let head = &mut heads[(start + j * stride + i) as usize];
-            card.next[k] = *head;
-            *head = 1 + 4 * id + k as u32;
-            k += 1;
-        }
-    }
 }
 
 pub(super) fn project(
@@ -236,7 +128,7 @@ pub(super) fn project(
         + v * distance.dot(plane[1])
         + w * (distance.dot(plane[2]) + depth_row[3]);
     let normal = unit(plane[0].cross(plane[1])) * if determinant > 0. { -1. } else { 1. };
-    let light = lighting(c, plane[2], normal);
+    let light = lighting(&c.words, plane[2], normal);
     let card = Card {
         u: u.extend(uv.x).to_array(),
         v: v.extend(uv.y).to_array(),

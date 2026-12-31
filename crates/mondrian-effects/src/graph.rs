@@ -858,6 +858,7 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
         }
         EffectRenderOp::Caustics { grade } => std::mem::size_of_val(grade.as_ref()),
         EffectRenderOp::CardDance { grade } => std::mem::size_of_val(grade.as_ref()),
+        EffectRenderOp::Shatter { grade } => grade.retained_bytes(),
         EffectRenderOp::Qualifier { qualifier } => qualifier.retained_bytes_estimate(),
         EffectRenderOp::QualifierKeyer { keyer } => keyer.retained_bytes_estimate(),
         EffectRenderOp::HdrGrading { grade } => grade.retained_bytes_estimate(),
@@ -4523,6 +4524,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
         | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::Fog3D { .. }
         | EffectRenderOp::Glass { .. }
         | EffectRenderOp::VectorBlur { .. }
@@ -5636,6 +5638,7 @@ fn auxiliary_slot_declarations(
                     op,
                     EffectRenderOp::Caustics { .. }
                         | EffectRenderOp::CardDance { .. }
+                        | EffectRenderOp::Shatter { .. }
                         | EffectRenderOp::TimeDisplacement { .. }
                         | EffectRenderOp::Fog3D { .. }
                 ) =>

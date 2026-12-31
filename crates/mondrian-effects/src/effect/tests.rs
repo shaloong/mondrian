@@ -1485,6 +1485,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::MultiIdMatte,
         EffectType::Caustics,
         EffectType::CardDance,
+        EffectType::Shatter,
         EffectType::AdvancedLightning,
         EffectType::EnvironmentMap,
         EffectType::SurfaceMap,

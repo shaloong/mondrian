@@ -85,7 +85,7 @@ mod scene_lighting;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 214;
+const EXPECTED_BUILTIN_COUNT: usize = 215;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,
@@ -115,7 +115,10 @@ pub use multi_source::MultiSourceEffect;
 pub mod caustics;
 pub use caustics::{caustics_frame_f32, CausticsError, CausticsGrade, CausticsSource};
 pub mod card_dance;
+pub mod shatter;
+mod surface_scene;
 pub use card_dance::{card_dance_frame_f32, CardDanceError, CardDanceGrade, CardDanceSource};
+pub use shatter::{shatter_frame_f32, ShatterError, ShatterGrade, ShatterSource};
 pub mod video_collage;
 pub use glass::{
     GlassChannel, GlassEffectLight, GlassError, GlassGpuControls, GlassGrade, GlassHeightPlan,

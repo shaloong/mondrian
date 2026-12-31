@@ -20,6 +20,8 @@ pub enum MultiSourceEffect {
     Caustics(Arc<crate::CausticsGrade>),
     /// Back image and two independent gradient fields.
     CardDance(Arc<crate::CardDanceGrade>),
+    /// Fracture labels, release gradient and three independent face materials.
+    Shatter(Arc<crate::ShatterGrade>),
     /// Required authored map followed by its complete stage result.
     TimeDisplacement(crate::time_displacement::TimeDisplacementGrade),
     /// Native depth followed by an optional color gradient.
@@ -32,22 +34,22 @@ pub enum MultiSourceEffect {
 pub(crate) enum MultiSourcePort {
     Visual(crate::AuxiliaryRole),
     Native(crate::data_plane::PlaneKind),
-    TimeMap(crate::AuxiliarySampling),
+    RequiredVisual(crate::AuxiliaryRole, crate::AuxiliarySampling),
     TimeResult,
 }
 
 impl MultiSourcePort {
     pub(crate) fn role(self) -> crate::AuxiliaryRole {
         match self {
-            Self::Visual(role) => role,
-            Self::Native(_) | Self::TimeMap(_) => crate::AuxiliaryRole::Map,
+            Self::Visual(role) | Self::RequiredVisual(role, _) => role,
+            Self::Native(_) => crate::AuxiliaryRole::Map,
             Self::TimeResult => crate::AuxiliaryRole::Layer,
         }
     }
     pub(crate) fn sampling(self) -> crate::AuxiliarySampling {
         match self {
             Self::Visual(_) => crate::AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP,
-            Self::TimeMap(sampling) => sampling,
+            Self::RequiredVisual(_, sampling) => sampling,
             Self::Native(_) | Self::TimeResult => {
                 crate::AuxiliarySampling::PRIMARY_GRID_NEAREST_CLAMP
             }
@@ -63,6 +65,7 @@ impl MultiSourceEffect {
             Self::TimeDisplacement(grade) => EffectRenderOp::TimeDisplacement { grade: *grade },
             Self::Fog3D(grade) => EffectRenderOp::Fog3D { grade: *grade },
             Self::CardDance(grade) => EffectRenderOp::CardDance { grade: Arc::clone(grade) },
+            Self::Shatter(grade) => EffectRenderOp::Shatter { grade: Arc::clone(grade) },
         }
     }
 
@@ -71,6 +74,7 @@ impl MultiSourceEffect {
             Self::VideoCollage(_) => "video_collage",
             Self::Caustics(_) => "caustics",
             Self::CardDance(_) => "card_dance",
+            Self::Shatter(_) => "shatter",
             Self::TimeDisplacement(_) => "time_displacement",
             Self::Fog3D(_) => "fog_3d",
         }
@@ -79,27 +83,27 @@ impl MultiSourceEffect {
     pub(crate) fn primary_raster_requirement(&self) -> &'static str {
         match self {
             Self::VideoCollage(_) => "video_collage_requires_primary_raster",
-            Self::Caustics(_) | Self::CardDance(_) | Self::TimeDisplacement(_) | Self::Fog3D(_) => {
-                "multi_source_requires_primary_raster"
-            }
+            Self::Caustics(_)
+            | Self::CardDance(_)
+            | Self::Shatter(_)
+            | Self::TimeDisplacement(_)
+            | Self::Fog3D(_) => "multi_source_requires_primary_raster",
         }
     }
 
     pub(crate) fn full_grid_requirement(&self) -> &'static str {
         match self {
             Self::VideoCollage(_) => "video collage requires the full input grid",
-            Self::Caustics(_) | Self::CardDance(_) | Self::TimeDisplacement(_) | Self::Fog3D(_) => {
-                "multi-source kernels require the full input grid"
-            }
+            Self::Caustics(_)
+            | Self::CardDance(_)
+            | Self::Shatter(_)
+            | Self::TimeDisplacement(_)
+            | Self::Fog3D(_) => "multi-source kernels require the full input grid",
         }
     }
 
     /// The iterator length is the arity, including ports currently left unbound.
     /// Keep indices inside the descriptor so a graph cannot query a missing role.
-    pub(crate) fn roles(&self) -> impl ExactSizeIterator<Item = crate::AuxiliaryRole> + '_ {
-        self.ports().map(MultiSourcePort::role)
-    }
-
     pub(crate) fn ports(&self) -> impl ExactSizeIterator<Item = MultiSourcePort> + '_ {
         use crate::{card_dance::CardDanceSource, caustics::CausticsSource, AuxiliaryRole};
         use MultiSourcePort::{Native, Visual};
@@ -108,10 +112,11 @@ impl MultiSourceEffect {
             Self::VideoCollage(grade) => grade.tile_count(),
             Self::Caustics(_) => CausticsSource::ALL.len(),
             Self::CardDance(_) => CardDanceSource::ALL.len(),
+            Self::Shatter(_) => crate::ShatterSource::ALL.len(),
         };
         (0..count).map(move |index| match self {
             Self::TimeDisplacement(grade) => [
-                MultiSourcePort::TimeMap(grade.sampling()),
+                MultiSourcePort::RequiredVisual(AuxiliaryRole::Map, grade.sampling()),
                 MultiSourcePort::TimeResult,
             ][index],
             Self::Fog3D(_) => [
@@ -119,6 +124,25 @@ impl MultiSourceEffect {
                 Visual(AuxiliaryRole::Layer),
             ][index],
             Self::VideoCollage(_) => Visual(AuxiliaryRole::Layer),
+            Self::Shatter(grade) => match crate::ShatterSource::ALL[index] {
+                crate::ShatterSource::Custom if grade.custom() => MultiSourcePort::RequiredVisual(
+                    AuxiliaryRole::Map,
+                    crate::AuxiliarySampling {
+                        filter: crate::AuxiliaryFilter::Nearest,
+                        ..crate::AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP
+                    },
+                ),
+                crate::ShatterSource::Custom | crate::ShatterSource::Gradient => {
+                    Visual(AuxiliaryRole::Map)
+                }
+                _ if grade.settings().surfaces[index - 2].uses_layer() => {
+                    MultiSourcePort::RequiredVisual(
+                        AuxiliaryRole::Layer,
+                        crate::AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP,
+                    )
+                }
+                _ => Visual(AuxiliaryRole::Layer),
+            },
             Self::CardDance(_) => match CardDanceSource::ALL[index] {
                 CardDanceSource::Back => Visual(AuxiliaryRole::Layer),
                 CardDanceSource::Gradient1 | CardDanceSource::Gradient2 => {
@@ -134,7 +158,9 @@ impl MultiSourceEffect {
 
     /// Additional CPU workspace while the primary and output rasters are live.
     /// The frame owners separately charge the actual bound source grids.
-    pub(crate) fn scratch_bytes<E: From<crate::CausticsError> + From<crate::CardDanceError>>(
+    pub(crate) fn scratch_bytes<
+        E: From<crate::CausticsError> + From<crate::CardDanceError> + From<crate::ShatterError>,
+    >(
         &self,
         extent: crate::EffectFrameExtent,
         sources: &[Option<EffectGraphNodeId>],
@@ -151,15 +177,20 @@ impl MultiSourceEffect {
             Self::CardDance(grade) => {
                 grade.scratch_bytes(extent).ok_or_else(|| crate::CardDanceError::Budget.into())
             }
+            Self::Shatter(grade) => {
+                grade.scratch_bytes(extent).ok_or_else(|| crate::ShatterError::Budget.into())
+            }
         }
     }
 
     pub(crate) fn invalid_sources(&self, node: EffectGraphNodeId) -> EffectGraphError {
         match self {
             Self::VideoCollage(_) => EffectGraphError::InvalidVideoCollageSources { node },
-            Self::Caustics(_) | Self::CardDance(_) | Self::TimeDisplacement(_) | Self::Fog3D(_) => {
-                EffectGraphError::InvalidMultiSourceInputs { node }
-            }
+            Self::Caustics(_)
+            | Self::CardDance(_)
+            | Self::Shatter(_)
+            | Self::TimeDisplacement(_)
+            | Self::Fog3D(_) => EffectGraphError::InvalidMultiSourceInputs { node },
         }
     }
 
@@ -174,6 +205,7 @@ impl MultiSourceEffect {
         E: From<crate::VideoCollageError>
             + From<crate::CausticsError>
             + From<crate::CardDanceError>
+            + From<crate::ShatterError>
             + From<crate::time_displacement::DisplacementError>
             + From<crate::fog3d::Fog3DError>
             + From<EffectFloatFrameError>,
@@ -203,6 +235,9 @@ impl MultiSourceEffect {
             Self::CardDance(grade) => {
                 crate::card_dance::apply_card_dance_controlled(primary, sources, grade, checkpoint)
             }
+            Self::Shatter(grade) => {
+                crate::shatter::apply_controlled(primary, sources, grade, checkpoint)
+            }
         }
     }
 
@@ -227,6 +262,9 @@ impl MultiSourceEffect {
             }
             Self::CardDance(grade) => {
                 EffectGpuSpatialPass::CardDance { grade: Arc::clone(grade), slots, sampling: None }
+            }
+            Self::Shatter(grade) => {
+                EffectGpuSpatialPass::Shatter { grade: Arc::clone(grade), slots, sampling: None }
             }
         })
     }

@@ -362,6 +362,8 @@ pub enum EffectFloatExecutionError {
     Caustics(crate::CausticsError),
     /// Invalid card grid, projection or index workspace.
     CardDance(crate::CardDanceError),
+    /// Invalid fracture mesh, material or projection.
+    Shatter(crate::ShatterError),
     /// A time-selected result is absent or on a different grid.
     TimeDisplacement(crate::time_displacement::DisplacementError),
     /// Fog depth or color layer is invalid.
@@ -416,6 +418,12 @@ impl From<crate::fog3d::Fog3DError> for EffectFloatExecutionError {
 impl From<crate::CardDanceError> for EffectFloatExecutionError {
     fn from(error: crate::CardDanceError) -> Self {
         Self::CardDance(error)
+    }
+}
+
+impl From<crate::ShatterError> for EffectFloatExecutionError {
+    fn from(error: crate::ShatterError) -> Self {
+        Self::Shatter(error)
     }
 }
 
@@ -4549,6 +4557,7 @@ fn effect_render_op_supports_rgba_f32(op: &EffectRenderOp) -> bool {
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
         | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::TimeDisplacement { .. }
         | EffectRenderOp::Fog3D { .. } => false,
         _ => true,
@@ -4717,6 +4726,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::Caustics { .. } => "caustics",
         EffectRenderOp::CardDance { .. } => "card_dance",
+        EffectRenderOp::Shatter { .. } => "shatter",
         EffectRenderOp::TimeDisplacement { .. } => "time_displacement",
         EffectRenderOp::Fog3D { .. } => "fog_3d",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",

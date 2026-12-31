@@ -6,37 +6,7 @@ use super::{
 };
 use glam::{Vec2, Vec3, Vec4};
 
-fn sample(frame: EffectFloatFrameView<'_>, uv: Vec2, associated: bool) -> Vec4 {
-    let width = frame.extent().width();
-    let height = frame.extent().height();
-    if width == 0 || height == 0 {
-        return Vec4::ZERO;
-    }
-    let size = Vec2::new(width as f32, height as f32);
-    let p = (uv * size - Vec2::splat(0.5)).clamp(Vec2::ZERO, size - Vec2::ONE);
-    let f = p - p.floor();
-    let tap = |x: u32, y: u32| {
-        let px = Vec4::from_array(frame.pixels()[(y * width + x) as usize]);
-        if !px.is_finite() {
-            return Vec4::ZERO;
-        }
-        if !associated {
-            return px;
-        }
-        let a = px.w.clamp(0., 1.);
-        (px.truncate() * a).extend(a)
-    };
-    let x = p.x as u32;
-    let y = p.y as u32;
-    let line = |j| tap(x, j) * (1. - f.x) + tap((x + 1).min(width - 1), j) * f.x;
-    line(y) * (1. - f.y) + line((y + 1).min(height - 1)) * f.y
-}
-
-fn affine(t: [f32; 6], p: Vec2) -> Vec2 {
-    let [a, b, c, d, e, f] = t;
-    Vec2::new((a * p.x + b * p.y) + c, (d * p.x + e * p.y) + f)
-}
-
+use crate::surface_scene::{affine, insert, reserve, sample};
 struct Scene<'a> {
     primary: EffectFloatFrameView<'a>,
     back: Option<AuxiliaryFloatFrame<'a>>,
@@ -151,16 +121,6 @@ impl Scene<'_> {
     }
 }
 
-fn reserve<T>(n: usize) -> Result<Vec<T>, EffectFloatFrameError> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(n)
-        .map_err(|_| EffectFloatFrameError::AllocationUnavailable {
-            required_bytes: n.saturating_mul(size_of::<T>()),
-        })?;
-    Ok(values)
-}
-
 pub(super) fn render<E: From<EffectFloatFrameError>>(
     primary: EffectFloatFrameView<'_>,
     sources: [Option<AuxiliaryFloatFrame<'_>>; 3],
@@ -197,7 +157,7 @@ pub(super) fn render<E: From<EffectFloatFrameError>>(
                 })
             });
             let card = if let Some((mut card, bounds)) = project::project(&controls, uv, inputs) {
-                project::insert(&controls, &mut heads, id, &mut card, bounds);
+                insert([width, height], &mut heads, id, &mut card.next, bounds);
                 card
             } else {
                 Card::default()

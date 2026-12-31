@@ -19,6 +19,8 @@ mod liquify;
 mod object_removal;
 mod paint;
 mod radio_waves;
+mod shatter;
+mod surface_scene;
 pub(crate) use caustics::legacy_caustics_properties;
 pub(crate) use radio_waves::legacy_radio_waves_properties;
 mod clip_motion;
@@ -1918,6 +1920,10 @@ pub enum EffectRenderOp {
     CardDance {
         grade: Arc<crate::CardDanceGrade>,
     },
+    /// Project the independently released faces of a fractured sheet.
+    Shatter {
+        grade: Arc<crate::ShatterGrade>,
+    },
     /// Reconstruct a frame from the measured inverse motion field.
     MotionWarp {
         grade: Arc<crate::MotionWarpGrade>,
@@ -2655,6 +2661,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::CardDance { grade } => {
                 formatter.debug_struct("CardDance").field("grade", grade).finish()
+            }
+            Self::Shatter { grade } => {
+                formatter.debug_struct("Shatter").field("grade", grade).finish()
             }
             Self::VideoCollage { grade } => {
                 formatter.debug_struct("VideoCollage").field("grade", grade).finish()
@@ -3437,6 +3446,7 @@ impl EffectRenderOp {
             EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
             EffectRenderOp::Caustics { grade } => grade.estimated_cost(),
             EffectRenderOp::CardDance { grade } => grade.estimated_cost(),
+            EffectRenderOp::Shatter { grade } => 48 + grade.tiles().len().div_ceil(128) as u32,
             EffectRenderOp::PointTrails { grade } => grade.estimated_cost(),
             EffectRenderOp::MotionWarp { grade } => grade.estimated_cost(),
             EffectRenderOp::VideoCollage { .. } => 8,
@@ -5104,7 +5114,7 @@ fn define_video_collage_properties(properties: &mut PropertyBag, effect_type: &E
 }
 
 /// Bind same-frame picture ports in declaration order. Sharing is local to the
-/// consumer and compares both the role and reference (including retime). Missing
+/// consumer and compares the sampling, role and reference (including retime). Missing
 /// ports retain their positions so the kernel can apply each role's default.
 fn visual_source_ports<const N: usize>(
     graph: &mut EffectGraphBuilderState,
@@ -5112,12 +5122,12 @@ fn visual_source_ports<const N: usize>(
     op: &crate::MultiSourceEffect,
     ids: [&ParameterId; N],
 ) -> Result<[Option<crate::EffectGraphNodeId>; N], EffectGraphBuildError> {
-    let roles = op.roles();
-    if roles.len() != N {
+    let specs = op.ports();
+    if specs.len() != N {
         return Err(EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
             effect_id: effect.id,
-            reason: format!("expected {} picture ports, got {N}", roles.len()),
+            reason: format!("expected {} picture ports, got {N}", specs.len()),
         });
     }
     let references = ids.map(|id| effect.evaluate_visual_source_parameter(id));
@@ -5127,7 +5137,7 @@ fn visual_source_ports<const N: usize>(
         EffectColorDomain::SceneLinearRgb,
         mondrian_core::ColorFrameAlpha::StraightCoverage,
     );
-    for (index, (id, role)) in ids.into_iter().zip(roles).enumerate() {
+    for (index, (id, spec)) in ids.into_iter().zip(specs).enumerate() {
         let reference =
             references[index].ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
@@ -5137,19 +5147,20 @@ fn visual_source_ports<const N: usize>(
         if reference == mondrian_core::VisualSourceReference::Unbound {
             continue;
         }
-        ports[index] = match references[..index]
-            .iter()
-            .zip(op.roles())
-            .position(|(other, prior_role)| prior_role == role && *other == Some(reference))
-        {
-            Some(previous) => ports[previous],
-            None => Some(graph.append_visual_source_input(
-                effect,
-                id,
-                format,
-                EffectColorDomainContract::SCENE_LINEAR,
-            )?),
-        };
+        ports[index] =
+            match references[..index].iter().zip(op.ports()).position(|(other, prior)| {
+                prior.role() == spec.role()
+                    && prior.sampling() == spec.sampling()
+                    && *other == Some(reference)
+            }) {
+                Some(previous) => ports[previous],
+                None => Some(graph.append_visual_source_input(
+                    effect,
+                    id,
+                    format,
+                    EffectColorDomainContract::SCENE_LINEAR,
+                )?),
+            };
     }
     Ok(ports)
 }
@@ -6770,6 +6781,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         ) => ParameterUnit::Percent,
         (EffectType::Caustics, key) => caustics::parameter_unit(key),
         (EffectType::CardDance, key) => card_dance::parameter_unit(key),
+        (EffectType::Shatter, key) => shatter::parameter_unit(key),
         (EffectType::Fog3D, "opacity" | "scattering" | "layer_contribution") => {
             ParameterUnit::Percent
         }
@@ -7707,6 +7719,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::Glass
         | EffectType::Caustics
         | EffectType::CardDance
+        | EffectType::Shatter
         | EffectType::VideoCollage => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,

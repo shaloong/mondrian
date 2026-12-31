@@ -762,6 +762,12 @@ pub enum EffectGpuSpatialPass {
         slots: Arc<[Option<u32>]>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Fractured solid with two maps and three face materials.
+    Shatter {
+        grade: Arc<crate::ShatterGrade>,
+        slots: Arc<[Option<u32>]>,
+        sampling: Option<mondrian_core::ImageSampling>,
+    },
 }
 
 impl EffectGpuSpatialPass {
@@ -852,6 +858,7 @@ impl EffectGpuSpatialPass {
             Self::VideoCollage { slots, .. }
             | Self::Caustics { slots, .. }
             | Self::CardDance { slots, .. }
+            | Self::Shatter { slots, .. }
             | Self::TimeDisplacement { slots, .. }
             | Self::Fog3D { slots, .. } => Some(slots),
             _ => None,
@@ -1006,6 +1013,7 @@ impl EffectGpuSpatialPass {
             Self::VideoCollage { .. } => "video_collage",
             Self::Caustics { .. } => "caustics",
             Self::CardDance { .. } => "card_dance",
+            Self::Shatter { .. } => "shatter",
             Self::TimeDisplacement { .. } => "time_displacement",
             Self::Fog3D { .. } => "fog_3d",
         }
@@ -1189,6 +1197,7 @@ impl EffectGpuSpatialPass {
             | Self::VideoCollage { .. }
             | Self::Caustics { .. }
             | Self::CardDance { .. }
+            | Self::Shatter { .. }
             | Self::TimeDisplacement { .. }
             | Self::Fog3D { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
@@ -1362,6 +1371,7 @@ impl EffectGpuSpatialPass {
             | Self::VideoCollage { .. }
             | Self::Caustics { .. }
             | Self::CardDance { .. }
+            | Self::Shatter { .. }
             | Self::TimeDisplacement { .. }
             | Self::Fog3D { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
@@ -1674,6 +1684,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::Caustics { .. }
                         | EffectGpuSpatialPass::TimeDisplacement { .. }
                         | EffectGpuSpatialPass::CardDance { .. }
+                        | EffectGpuSpatialPass::Shatter { .. }
                         | EffectGpuSpatialPass::PointTrails { .. }
                         | EffectGpuSpatialPass::MaskPathStroke { .. }
                         | EffectGpuSpatialPass::ParticleSystem { .. },
@@ -1708,6 +1719,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::Caustics { sampling: value, .. }
                     | EffectGpuSpatialPass::TimeDisplacement { sampling: value, .. }
                     | EffectGpuSpatialPass::CardDance { sampling: value, .. }
+                    | EffectGpuSpatialPass::Shatter { sampling: value, .. }
                     | EffectGpuSpatialPass::PointTrails { sampling: value, .. }
                     | EffectGpuSpatialPass::MaskPathStroke { sampling: value, .. }
                     | EffectGpuSpatialPass::ParticleSystem { sampling: value, .. },

@@ -259,6 +259,7 @@ builtin_catalog! {
     DepthBlur => ("depth_blur", "深度模糊", ["模糊与锐化"]),
     Caustics => ("caustics", "焦散", ["粒子与模拟"]),
     CardDance => ("card_dance", "卡片动画", ["粒子与模拟"]),
+    Shatter => ("shatter", "碎片", ["粒子与模拟"]),
     PointTracker => ("point_tracker", "点跟踪", ["修复"]),
     PlanarTracker => ("planar_tracker", "平面跟踪", ["修复"]),
     RollingShutterRepair => ("rolling_shutter_repair", "果冻效应修复", ["修复"]),

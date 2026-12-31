@@ -412,6 +412,8 @@ pub enum EffectType {
     VrConverter,
     /// Infinite environment projected by the active sequence camera.
     EnvironmentMap,
+    /// Break a textured sheet into moving three-dimensional fragments.
+    Shatter,
 }
 
 mod catalog;
