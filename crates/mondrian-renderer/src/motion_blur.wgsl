@@ -9,19 +9,34 @@ fn fraction_color(value:vec4f,d:f32)->vec4f{
 @compute @workgroup_size(8,8)
 fn integrate_shutter(@builtin(global_invocation_id) id:vec3u){
     let p=id.xy;
-    if any(p>=dense.header.xy){return;}
+    if any(p>=textureDimensions(center_frame)){return;}
     let center=textureLoad(center_frame,vec2i(p),0);
     let base=associate_pixel(center);
     var delta=vec4f(0.);
     if exposure.flags.z==0u {delta=textureLoad(accumulation,vec2i(p),0);}
     let branch=exposure.flags.y;
     let interpolate=branch==4u;
-    if dense.header.w!=0u {
-        if interpolate {
-            let far=textureLoad(endpoint_frame,vec2i(p),0);
-            textureStore(output_frame,vec2i(p),select(center,far,exposure.phases[0].x>=0.5));
+    let unwarped=branch==8u;
+    let cut=!unwarped && dense.header.w!=0u;
+    if unwarped || (cut && interpolate) {
+        let near=textureLoad(origin_frame,vec2i(p),0);
+        let far=textureLoad(endpoint_frame,vec2i(p),0);
+        if cut && exposure.color.w==1. {
+            textureStore(output_frame,vec2i(p),select(near,far,exposure.phases[0].x>=0.5));
             return;
         }
+        let a=rounded4(associate_pixel(near)-base);
+        let b=rounded4(associate_pixel(far)-base);
+        var weights=exposure.phases[0].xy;
+        if cut {
+            var ends=0.;
+            for(var i=0u;i<exposure.flags.x;i++){
+                ends+=select(0.,1.,exposure.phases[i/4u][i%4u]>=0.5);
+            }
+            weights=vec2f(f32(exposure.flags.x)-ends,ends);
+        }
+        delta=rounded4(delta+rounded4(rounded4(a*weights.x)+rounded4(b*weights.y)));
+    }else if cut {
         if all(p==vec2u(0u)){atomicOr(&stopped,branch);}
     }else if (atomicLoad(&stopped)&branch)==0u && exposure.flags.x!=0u {
         let near=textureLoad(origin_frame,vec2i(p),0);
@@ -50,8 +65,10 @@ fn integrate_shutter(@builtin(global_invocation_id) id:vec3u){
                 weight=rounded(weight+factor);
             }
             if interpolate && weight<0.25 {
-                let factor=rounded((0.25-weight)*t);
-                weighted=rounded4(weighted+rounded4((associate_pixel(far)-base)*factor));
+                let missing=0.25-weight;
+                let low=rounded4((associate_pixel(near)-base)*rounded(missing*(1.-t)));
+                let high=rounded4((associate_pixel(far)-base)*rounded(missing*t));
+                weighted=rounded4(weighted+rounded4(low+high));
             }
             delta=rounded4(delta+fraction_color(weighted,max(weight,0.25)));
         }

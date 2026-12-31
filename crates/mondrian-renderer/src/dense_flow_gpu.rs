@@ -14,6 +14,8 @@ const COUNTERS: u64 = 144;
 const MAX_CANDIDATES: u64 = 33 * 33 + 25;
 const STATS_BYTES: u64 = (COUNTERS + 2 + 2 * MAX_CANDIDATES) * 4;
 const HEADER: u64 = 32;
+// MotionField includes one runtime array element rounded up to struct alignment.
+pub(crate) const MIN_FIELD_BYTES: u64 = HEADER + 16;
 const LANES: u32 = 256;
 type Controls = [[u32; 4]; 6];
 
@@ -28,6 +30,7 @@ pub(crate) struct Budget {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DevicePlan {
+    smoothing: mondrian_effects::dense_flow::FlowSmoothing,
     levels: Vec<FlowLevel>,
     guides: u64,
     coarse: u64,
@@ -66,7 +69,7 @@ impl DevicePlan {
             .map(|level| u64::from(level.grid[0] * level.grid[1]) * 16)
             .sum::<u64>()
             .max(8);
-        let field_bytes = plan.retained_bytes() + HEADER;
+        let field_bytes = (plan.retained_bytes() + HEADER).max(MIN_FIELD_BYTES);
         // Keep histogram comparisons and counters within the same u32
         // arithmetic as the device. Abort admission before any allocation.
         if u64::from(w) * u64::from(h) * 20 > u64::from(u32::MAX)
@@ -84,9 +87,16 @@ impl DevicePlan {
             field_bytes,
             dispatches: 2
                 + 3 * levels.len() as u32
+                + 2 * plan.smoothing().iterations()
                 + levels.iter().filter(|level| level.search.produces_grid()).count() as u32,
         };
-        Some(Self { levels, guides, coarse, budget })
+        Some(Self {
+            smoothing: plan.smoothing(),
+            levels,
+            guides,
+            coarse,
+            budget,
+        })
     }
 
     pub(crate) fn workspace(&self, device: &wgpu::Device, luma: [f32; 3]) -> Option<Workspace> {
@@ -121,8 +131,8 @@ impl DevicePlan {
                         FlowSearch::TranslationRefinement => 1,
                         FlowSearch::Block | FlowSearch::ConsensusOnly => 0,
                     },
-                    0,
-                    0,
+                    self.smoothing.strengths()[0],
+                    self.smoothing.strengths()[1],
                 ],
                 [luma[0].to_bits(), luma[1].to_bits(), luma[2].to_bits(), 0],
             ];
@@ -179,6 +189,7 @@ struct Kernels {
     select: wgpu::ComputePipeline,
     solve: wgpu::ComputePipeline,
     classify: wgpu::ComputePipeline,
+    smooth: [wgpu::ComputePipeline; 2],
 }
 
 impl Kernels {
@@ -215,7 +226,7 @@ impl Kernels {
                 entry(3, storage(4)),
                 entry(4, storage(8)),
                 entry(5, storage(STATS_BYTES)),
-                entry(6, storage(HEADER + 16)),
+                entry(6, storage(MIN_FIELD_BYTES)),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -231,6 +242,7 @@ impl Kernels {
                     include_str!("dense_flow_gpu/shared.wgsl"),
                     include_str!("dense_flow_gpu/pyramid.wgsl"),
                     include_str!("dense_flow_gpu/search.wgsl"),
+                    include_str!("dense_flow_gpu/smoothing.wgsl"),
                 )
                 .into(),
             ),
@@ -253,6 +265,7 @@ impl Kernels {
             select: pipeline("flow_choose"),
             solve: pipeline("flow_solve"),
             classify: pipeline("flow_classify"),
+            smooth: [pipeline("flow_even"), pipeline("flow_odd")],
         }
     }
 }
@@ -267,6 +280,7 @@ impl DenseFlowGpu {
         workspace: &mut Workspace,
         frames: [&wgpu::Texture; 2],
         recycled: Option<Field>,
+        stopped: impl Fn() -> bool,
     ) -> Option<Field> {
         let plan = &workspace.plan;
         if frames.iter().any(|image| {
@@ -344,6 +358,15 @@ impl DenseFlowGpu {
             );
         }
         dispatch(0, &kernels.classify, 1, 1, 1);
+        let [cols, rows] = plan.levels[0].grid;
+        for _ in 0..plan.smoothing.iterations() {
+            if stopped() {
+                return None;
+            }
+            for kernel in &kernels.smooth {
+                dispatch(0, kernel, cols.div_ceil(16), rows.div_ceil(8), 2);
+            }
+        }
         Some(Field { buffer })
     }
 }

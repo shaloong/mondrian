@@ -11,9 +11,13 @@ use wgpu::util::DeviceExt;
 const LABEL: &str = "mondrian.motion-window";
 type Controls = [[u32; 4]; 6];
 const _: () = assert!(SAMPLES_PER_PASS == 16);
+// The common shutter shader still has a MotionField binding for linear
+// segments. It accesses neither the header nor the nodes on those segments.
+const UNUSED_FIELD_BYTES: u64 = crate::dense_flow_gpu::MIN_FIELD_BYTES;
 
 pub(crate) struct Plan {
-    flow: DevicePlan,
+    flow: Option<DevicePlan>,
+    linear: bool,
     passes: usize,
     pub(crate) bytes: u64,
     pub(crate) textures: u64,
@@ -24,8 +28,26 @@ impl Plan {
         grade: MotionFilter<'_>,
         limits: &wgpu::Limits,
     ) -> Option<Self> {
-        let flow = DevicePlan::new(&grade.flow_plan(extent).ok()?, limits)?;
-        if limits.max_bindings_per_bind_group < 8
+        let analysis = grade.flow_plan(extent).ok()?;
+        let flow = if grade.uses_flow() {
+            Some(DevicePlan::new(&analysis, limits)?)
+        } else {
+            None
+        };
+        let linear = grade.pairs().any(|s| !grade.needs_flow(&s));
+        let longest = extent[0].max(extent[1]);
+        if limits.max_bind_groups < 1
+            || limits.max_compute_workgroup_size_x < 8
+            || limits.max_compute_workgroup_size_y < 8
+            || limits.max_compute_invocations_per_workgroup < 64
+            || limits.max_compute_workgroups_per_dimension < longest.div_ceil(8)
+            || limits.max_texture_dimension_2d < longest
+            || limits.max_buffer_size < UNUSED_FIELD_BYTES.max(size_of::<Controls>() as u64)
+            || limits.max_bindings_per_bind_group < 8
+            || limits.max_storage_buffers_per_shader_stage < 2
+            || limits.max_uniform_buffers_per_shader_stage < 1
+            || limits.max_uniform_buffer_binding_size < size_of::<Controls>() as u64
+            || limits.max_storage_buffer_binding_size < UNUSED_FIELD_BYTES
             || limits.max_sampled_textures_per_shader_stage < 4
             || limits.max_storage_textures_per_shader_stage < 1
         {
@@ -33,18 +55,24 @@ impl Plan {
         }
         let passes = grade
             .pairs()
-            .map(|s| s.phases.len().div_ceil(SAMPLES_PER_PASS).max(1))
+            .map(|s| {
+                if grade.needs_flow(&s) {
+                    s.phases.len().div_ceil(SAMPLES_PER_PASS).max(1)
+                } else {
+                    1
+                }
+            })
             .sum::<usize>();
         if passes == 0 {
             return None;
         }
         let textures = u64::from(passes > 1);
-        let bytes = flow.budget.scratch_bytes
-            + flow.budget.field_bytes
+        let bytes = flow.as_ref().map_or(0, |p| p.budget.scratch_bytes + p.budget.field_bytes)
+            + u64::from(linear) * UNUSED_FIELD_BYTES
             + 4
             + size_of::<Controls>() as u64 * passes as u64
             + textures * u64::from(extent[0]) * u64::from(extent[1]) * 16;
-        Some(Self { flow, passes, bytes, textures })
+        Some(Self { flow, linear, passes, bytes, textures })
     }
 }
 
@@ -116,7 +144,25 @@ impl MotionGpu {
             }
         };
         let layout = pipe.get_bind_group_layout(0);
-        let mut ws = plan.flow.workspace(device, grade.luma())?;
+        if frames.iter().any(|f| {
+            f.size() != size
+                || f.format() != output.format()
+                || !f.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        }) {
+            return None;
+        }
+        let mut ws = match &plan.flow {
+            Some(flow) => Some(flow.workspace(device, grade.luma())?),
+            None => None,
+        };
+        let unused = plan.linear.then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(LABEL),
+                size: UNUSED_FIELD_BYTES,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
         let mut field = None;
         let scratch = (plan.passes > 1).then(|| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -146,8 +192,21 @@ impl MotionGpu {
                 return None;
             }
             let pair = [frames[segment.from], frames[segment.to]];
-            let current = self.flow.record(device, encoder, &mut ws, pair, field.take())?;
-            let phases = segment.phases;
+            let motion = grade.needs_flow(&segment);
+            let current = if motion {
+                field = Some(self.flow.record(
+                    device,
+                    encoder,
+                    ws.as_mut()?,
+                    pair,
+                    field.take(),
+                    &stop,
+                )?);
+                &field.as_ref()?.buffer
+            } else {
+                unused.as_ref()?
+            };
+            let phases = if motion { segment.phases } else { &[] };
             for start in (0..phases.len().max(1)).step_by(SAMPLES_PER_PASS) {
                 if stop() {
                     return None;
@@ -168,18 +227,23 @@ impl MotionGpu {
                 ];
                 let [r, g, b] = grade.luma().map(f32::to_bits);
                 match grade {
-                    MotionFilter::Blur(shutter) => {
-                        data[1] = [r, g, b, (shutter.samples() as f32).to_bits()];
+                    MotionFilter::Blur(_) | MotionFilter::Interpolate(_) => {
+                        let samples = match grade {
+                            MotionFilter::Blur(shutter) => shutter.samples(),
+                            MotionFilter::Interpolate(retime) => {
+                                data[0][1] = if motion { 4 } else { 8 };
+                                retime.samples()
+                            }
+                            MotionFilter::Deblur(_) => unreachable!(),
+                        };
+                        data[1] = [r, g, b, (samples as f32).to_bits()];
                         for (i, t) in batch.iter().enumerate() {
                             data[2 + i / 4][i % 4] = t.to_bits();
                         }
-                    }
-                    MotionFilter::Interpolate(interpolation) => {
-                        // 1/2 select shutter direction barriers. Retiming
-                        // uses a single pair, with its own cut behavior.
-                        data[0][1] = 4;
-                        data[1] = [r, g, b, 1f32.to_bits()];
-                        data[2][0] = interpolation.phase().to_bits();
+                        if !motion {
+                            let [a, b] = segment.linear_weights(false);
+                            data[2] = [a.to_bits(), b.to_bits(), 0, 0];
+                        }
                     }
                     MotionFilter::Deblur(d) => {
                         data[0][0] = d.axes();
@@ -209,7 +273,7 @@ impl MotionGpu {
                         entry(2, view(&views[segment.to])),
                         entry(3, view(previous)),
                         entry(4, view(next)),
-                        entry(5, current.buffer.as_entire_binding()),
+                        entry(5, current.as_entire_binding()),
                         entry(6, barrier.as_entire_binding()),
                         entry(7, controls.as_entire_binding()),
                     ],
@@ -224,7 +288,6 @@ impl MotionGpu {
                 previous = next;
                 pass_index += 1;
             }
-            field = Some(current);
         }
         Some(())
     }

@@ -121,6 +121,12 @@ fn dense_flow_preflight_accounts_for_reusable_scratch_and_separate_fields() {
     let p = FlowPlan::new([4096, 2160], 100).unwrap();
     let d = DevicePlan::new(&p, &limits).unwrap();
     assert_eq!(d.budget.dispatches, 26);
+    let regularized =
+        p.with_smoothing(mondrian_effects::dense_flow::FlowSmoothing::new(500., 500., 5).unwrap());
+    let smooth = DevicePlan::new(&regularized, &limits).unwrap();
+    assert_eq!(smooth.budget.dispatches, 36);
+    assert_eq!(smooth.budget.field_bytes, d.budget.field_bytes);
+    assert_eq!(smooth.budget.scratch_bytes, d.budget.scratch_bytes);
     assert_eq!(d.budget.field_bytes, p.retained_bytes() + 32);
     assert_eq!(
         d.budget.scratch_bytes,
@@ -147,12 +153,20 @@ fn hardware_dense_flow_obeys_visibility_and_both_warp_directions() {
     let pipeline = verification_pipeline(device);
     let gpu = DenseFlowGpu::default();
     let [w, h] = [97u32, 71u32];
-    use mondrian_effects::dense_flow::FlowAlgorithm;
-    for algorithm in [
-        FlowAlgorithm::PyramidalBlock,
-        FlowAlgorithm::TranslationLucasKanade,
+    use mondrian_effects::dense_flow::{FlowAlgorithm, FlowSmoothing};
+    let regularized = FlowSmoothing::new(500., 1800., 3).unwrap();
+    for (algorithm, smoothing) in [
+        (FlowAlgorithm::PyramidalBlock, FlowSmoothing::default()),
+        (
+            FlowAlgorithm::TranslationLucasKanade,
+            FlowSmoothing::default(),
+        ),
+        (FlowAlgorithm::PyramidalBlock, regularized),
+        (FlowAlgorithm::TranslationLucasKanade, regularized),
     ] {
-        let plan = FlowPlan::with_algorithm([w, h], 75, algorithm).unwrap();
+        let plan = FlowPlan::with_algorithm([w, h], 75, algorithm)
+            .unwrap()
+            .with_smoothing(smoothing);
         let layout = DevicePlan::new(&plan, &device.limits()).unwrap();
         let mut ws = layout.workspace(device, LUMA).unwrap();
         let make = |f: f32| {
@@ -221,6 +235,7 @@ fn hardware_dense_flow_obeys_visibility_and_both_warp_directions() {
                 &mut ws,
                 [&frames[0], &frames[2]],
                 None,
+                || false,
             )
             .unwrap();
         let valid = gpu
@@ -230,6 +245,7 @@ fn hardware_dense_flow_obeys_visibility_and_both_warp_directions() {
                 &mut ws,
                 [&frames[0], &frames[1]],
                 None,
+                || false,
             )
             .unwrap();
         queue.submit(Some(encoder.finish()));

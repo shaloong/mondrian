@@ -239,6 +239,51 @@ fn device_translation_refinement_reaches_both_motion_consumers() {
 }
 
 #[test]
+fn device_timewarp_shutter_reuses_motion_pairs_and_integrates_exact_and_mixed_taps() {
+    let mut runtime = hardware();
+    for (case, (method, algorithm, samples, angle, phase, count)) in [
+        ("pixel_motion", "pyramidal", 4, 720., 180., 4),
+        ("pixel_motion", "translation_lk", 5, 900., 0., 3),
+        ("frame_mix", "pyramidal", 65, 900., 0., 5),
+        ("whole_frames", "pyramidal", 65, 900., 0., 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let kind = EffectType::Timewarp;
+        let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        for (key, value) in [
+            ("method", PropertyValue::Enum(method.into())),
+            ("speed", PropertyValue::Float(100.)),
+            ("flow_algorithm", PropertyValue::Enum(algorithm.into())),
+            ("vector_detail", PropertyValue::Int(65)),
+            ("global_smoothing", PropertyValue::Float(800.)),
+            ("local_smoothing", PropertyValue::Float(2000.)),
+            ("smoothing_iterations", PropertyValue::Int(3)),
+            ("motion_blur", PropertyValue::Bool(true)),
+            ("shutter_control", PropertyValue::Int(1)),
+            ("shutter_angle", PropertyValue::Float(angle)),
+            ("shutter_phase", PropertyValue::Float(phase)),
+            ("shutter_samples", PropertyValue::Int(samples)),
+        ] {
+            effect
+                .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        Case {
+            name: "motion_interpolate",
+            case,
+            n: 20,
+            count,
+            cut: false,
+            image,
+            program: prepare(effect),
+        }
+        .compare(&mut runtime);
+    }
+}
+
+#[test]
 fn device_timewarp_interpolates_the_selected_pair_for_both_solvers() {
     let mut runtime = hardware();
     for (case, (algorithm, position, cut)) in [
