@@ -445,9 +445,8 @@ pub(super) static HDR_TONE_MAPPING: Builtin = Builtin {
 
 pub(super) static CINEON_CONVERTER: Builtin = Builtin {
     define: |properties, effect_type| {
-        // The seven authored values mirror the specified converter: the
-        // direction, the 10-bit black and white points, the internal range
-        // they map onto, the gamma and the highlight roll-off.
+        use crate::CineonFilmCalibration as Film;
+
         define_builtin_enum_property(
             properties,
             effect_type,
@@ -459,6 +458,8 @@ pub(super) static CINEON_CONVERTER: Builtin = Builtin {
                 ("log_to_linear", "Log to linear"),
                 ("linear_to_log", "Linear to log"),
                 ("linear_to_linear", "Linear to linear"),
+                ("film_log_to_linear", "Calibrated film log to linear"),
+                ("linear_to_film_log", "Linear to calibrated film log"),
             ]
             .into_iter()
             .map(|(key, caption)| {
@@ -536,6 +537,47 @@ pub(super) static CINEON_CONVERTER: Builtin = Builtin {
             Some(crate::CINEON_CONVERTER_MAX_HIGHLIGHT as f64),
             Some(1.0),
         );
+        let film = Film::default();
+        for (keys, labels, values, low, high, step) in [
+            (
+                Film::LAD_KEYS,
+                ["红色 LAD 码值", "绿色 LAD 码值", "蓝色 LAD 码值"],
+                film.lad,
+                0.,
+                crate::CINEON_CONVERTER_MAX_WHITE_POINT,
+                1.,
+            ),
+            (
+                Film::MIDDLE_GRAY_KEYS,
+                ["红色线性中灰", "绿色线性中灰", "蓝色线性中灰"],
+                film.middle_gray,
+                Film::MIN_GRAY,
+                1.,
+                0.001,
+            ),
+            (
+                Film::GAMMA_KEYS,
+                ["红色胶片伽马", "绿色胶片伽马", "蓝色胶片伽马"],
+                film.gamma,
+                Film::MIN_GAMMA,
+                Film::MAX_GAMMA,
+                0.01,
+            ),
+        ] {
+            for channel in 0..3 {
+                define_builtin_property(
+                    properties,
+                    effect_type,
+                    keys[channel],
+                    "胶片标定",
+                    labels[channel],
+                    PropertyValue::Float(values[channel]),
+                    Some(f64::from(low)),
+                    Some(f64::from(high)),
+                    Some(step),
+                );
+            }
+        }
     },
     factory: Factory::Frame(|effect_type| {
         let conversion_id = builtin_parameter_id(effect_type, "conversion");
@@ -558,6 +600,10 @@ pub(super) static CINEON_CONVERTER: Builtin = Builtin {
             else {
                 return Err(invalid("对数转换的转换类型必须是菜单项".to_string()));
             };
+            use crate::CineonFilmCalibration as Film;
+            let rgb = |[r, g, b]: [&str; 3]| -> Result<_, EffectGraphBuildError> {
+                Ok([number(r)?, number(g)?, number(b)?])
+            };
             let parameters = crate::CineonConverterParameters {
                 conversion: crate::CineonConversion::from_key(&key)
                     .ok_or_else(|| invalid(format!("对数转换的转换类型没有对应的菜单项 {key}")))?,
@@ -567,6 +613,11 @@ pub(super) static CINEON_CONVERTER: Builtin = Builtin {
                 internal_white: number("internal_white")?,
                 gamma: number("gamma")?,
                 highlight: number("highlight")?,
+                film: Film {
+                    lad: rgb(Film::LAD_KEYS)?,
+                    middle_gray: rgb(Film::MIDDLE_GRAY_KEYS)?,
+                    gamma: rgb(Film::GAMMA_KEYS)?,
+                },
             };
             let grade = crate::CineonConverterGrade::new(parameters)
                 .map_err(|error| invalid(error.to_string()))?;

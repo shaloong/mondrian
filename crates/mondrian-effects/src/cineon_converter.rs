@@ -9,8 +9,13 @@
 //! into code values, and a third mode maps the two ranges without the log curve
 //! so a scan can be checked for black and white alignment.
 //!
-//! On decode, a soft shoulder starts below the white point and approaches
+//! On range decode, a soft shoulder starts below the white point and approaches
 //! the internal white asymptotically. A zero width clips at white.
+//!
+//! The two calibrated modes instead use a pivoted logarithm. Each channel's
+//! LAD code is the exposure reference, and its film gamma is the slope of
+//! density versus log10 exposure. A clipped shoulder would destroy the
+//! inverse, so these modes only limit the 10-bit code, never linear HDR.
 //!
 //! Every channel is converted on its own and the alpha channel is passed
 //! through, so the effect is pixel local and deterministic: two runs over the
@@ -52,6 +57,59 @@ const CINEON_CONVERTER_CODE_VALUES: f32 = 1023.0;
 /// The smallest gamma that still yields a finite exponent.
 const MINIMUM_GAMMA: f32 = 1.0e-3;
 
+/// RGB calibration of a film scan, in channel order. These settings are used
+/// only by the two calibrated film conversions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CineonFilmCalibration {
+    /// Laboratory aim density reference expressed as a 10-bit code, 0..=1023.
+    pub lad: [f32; 3],
+    /// Scene-linear middle gray at the reference code, 0.001..=1.
+    pub middle_gray: [f32; 3],
+    /// Film characteristic slope, 0.1..=5 density units per decade of exposure.
+    pub gamma: [f32; 3],
+}
+
+impl Default for CineonFilmCalibration {
+    fn default() -> Self {
+        Self {
+            lad: [445.; 3],
+            middle_gray: [0.18; 3],
+            gamma: [0.6; 3],
+        }
+    }
+}
+
+impl CineonFilmCalibration {
+    pub(crate) const LAD_KEYS: [&'static str; 3] = ["red_lad", "green_lad", "blue_lad"];
+    pub(crate) const MIDDLE_GRAY_KEYS: [&'static str; 3] =
+        ["red_middle_gray", "green_middle_gray", "blue_middle_gray"];
+    pub(crate) const GAMMA_KEYS: [&'static str; 3] =
+        ["red_film_gamma", "green_film_gamma", "blue_film_gamma"];
+    pub(crate) const MIN_GRAY: f32 = 0.001;
+    pub(crate) const MIN_GAMMA: f32 = 0.1;
+    pub(crate) const MAX_GAMMA: f32 = 5.;
+}
+
+/// Both backends use the same frame-constant coefficients. At minimum film
+/// gamma even a full 1023-code excursion is below 68 stops in magnitude.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FilmCurve {
+    log_gray: [f32; 3],
+    stops_per_code: [f32; 3],
+}
+
+impl FilmCurve {
+    fn new(film: CineonFilmCalibration) -> Self {
+        const DENSITY_PER_CODE: f32 = 0.002;
+        Self {
+            log_gray: film.middle_gray.map(f32::log2),
+            stops_per_code: film
+                .gamma
+                .map(|gamma| DENSITY_PER_CODE * std::f32::consts::LOG2_10 / gamma),
+        }
+    }
+}
+
 /// The direction the converter runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CineonConversion {
@@ -61,6 +119,10 @@ pub enum CineonConversion {
     LinearToLog,
     /// Map between the two ranges without the log curve.
     LinearToLinear,
+    /// Decode a calibrated film scan to positive scene-linear exposures.
+    FilmLogToLinear,
+    /// Encode exposures to calibrated 10-bit film codes.
+    LinearToFilmLog,
 }
 
 impl CineonConversion {
@@ -68,7 +130,13 @@ impl CineonConversion {
     pub const DEFAULT: Self = Self::LogToLinear;
 
     /// Every direction, in menu order.
-    pub const ALL: [Self; 3] = [Self::LogToLinear, Self::LinearToLog, Self::LinearToLinear];
+    pub const ALL: [Self; 5] = [
+        Self::LogToLinear,
+        Self::LinearToLog,
+        Self::LinearToLinear,
+        Self::FilmLogToLinear,
+        Self::LinearToFilmLog,
+    ];
 
     /// The menu key the schema stores.
     pub const fn as_key(self) -> &'static str {
@@ -76,6 +144,8 @@ impl CineonConversion {
             Self::LogToLinear => "log_to_linear",
             Self::LinearToLog => "linear_to_log",
             Self::LinearToLinear => "linear_to_linear",
+            Self::FilmLogToLinear => "film_log_to_linear",
+            Self::LinearToFilmLog => "linear_to_film_log",
         }
     }
 
@@ -85,6 +155,8 @@ impl CineonConversion {
             Self::LogToLinear => 0,
             Self::LinearToLog => 1,
             Self::LinearToLinear => 2,
+            Self::FilmLogToLinear => 3,
+            Self::LinearToFilmLog => 4,
         }
     }
 
@@ -111,6 +183,8 @@ pub struct CineonConverterParameters {
     pub gamma: f32,
     /// Width of the soft shoulder in 10-bit code values, 0 to 150.
     pub highlight: f32,
+    /// Per-channel reference and slope for calibrated film modes.
+    pub film: CineonFilmCalibration,
 }
 
 impl Default for CineonConverterParameters {
@@ -123,6 +197,7 @@ impl Default for CineonConverterParameters {
             internal_white: CINEON_CONVERTER_DEFAULT_INTERNAL_WHITE,
             gamma: CINEON_CONVERTER_DEFAULT_GAMMA,
             highlight: CINEON_CONVERTER_DEFAULT_HIGHLIGHT,
+            film: CineonFilmCalibration::default(),
         }
     }
 }
@@ -146,6 +221,7 @@ impl CineonConverterError {
 pub struct CineonConverterGrade {
     parameters: CineonConverterParameters,
     soft_width: f32,
+    film_curve: FilmCurve,
 }
 
 impl CineonConverterGrade {
@@ -184,6 +260,27 @@ impl CineonConverterGrade {
             CINEON_CONVERTER_MIN_HIGHLIGHT,
             CINEON_CONVERTER_MAX_HIGHLIGHT,
         )?;
+        let film = parameters.film;
+        for channel in 0..3 {
+            finite(
+                CineonFilmCalibration::LAD_KEYS[channel],
+                film.lad[channel],
+                0.,
+                CINEON_CONVERTER_CODE_VALUES,
+            )?;
+            finite(
+                CineonFilmCalibration::MIDDLE_GRAY_KEYS[channel],
+                film.middle_gray[channel],
+                CineonFilmCalibration::MIN_GRAY,
+                1.,
+            )?;
+            finite(
+                CineonFilmCalibration::GAMMA_KEYS[channel],
+                film.gamma[channel],
+                CineonFilmCalibration::MIN_GAMMA,
+                CineonFilmCalibration::MAX_GAMMA,
+            )?;
+        }
         let span = parameters.white_point - parameters.black_point;
         // The shoulder starts no lower than the black point. A collapsed
         // code range uses the same hard threshold as the range normalizer.
@@ -192,7 +289,11 @@ impl CineonConverterGrade {
         } else {
             0.0
         };
-        Ok(Self { parameters, soft_width })
+        Ok(Self {
+            parameters,
+            soft_width,
+            film_curve: FilmCurve::new(film),
+        })
     }
 
     /// The documented defaults.
@@ -252,6 +353,16 @@ impl CineonConverterGrade {
         )
     }
 
+    /// RGB LAD codes, log2 middle gray and stops per code in extra1..extra3.
+    pub fn gpu_film_controls(&self) -> [[f32; 4]; 3] {
+        [
+            self.parameters.film.lad,
+            self.film_curve.log_gray,
+            self.film_curve.stops_per_code,
+        ]
+        .map(|[r, g, b]| [r, g, b, 0.])
+    }
+
     /// Hashes the full authored identity.
     pub(crate) fn hash_state<H: std::hash::Hasher>(&self, state: &mut H) {
         use std::hash::Hash;
@@ -264,6 +375,10 @@ impl CineonConverterGrade {
             self.parameters.gamma,
             self.parameters.highlight,
         ] {
+            value.to_bits().hash(state);
+        }
+        let film = self.parameters.film;
+        for value in film.lad.into_iter().chain(film.middle_gray).chain(film.gamma) {
             value.to_bits().hash(state);
         }
     }
@@ -303,7 +418,7 @@ fn shoulder(value: f32, width: f32) -> f32 {
 }
 
 /// Converts one channel through the validated grade.
-fn converted(value: f32, grade: &CineonConverterGrade) -> f32 {
+fn converted(value: f32, grade: &CineonConverterGrade, channel: usize) -> f32 {
     let parameters = &grade.parameters;
     let black = parameters.black_point / CINEON_CONVERTER_CODE_VALUES;
     let white = parameters.white_point / CINEON_CONVERTER_CODE_VALUES;
@@ -325,6 +440,20 @@ fn converted(value: f32, grade: &CineonConverterGrade) -> f32 {
         CineonConversion::LinearToLinear => {
             let normalised = normalize_range(value, internal_black, internal_white).clamp(0.0, 1.0);
             black + normalised * (white - black)
+        }
+        CineonConversion::FilmLogToLinear => {
+            let code = value.clamp(0., 1.) * CINEON_CONVERTER_CODE_VALUES;
+            let delta = code - parameters.film.lad[channel];
+            (grade.film_curve.log_gray[channel] + delta * grade.film_curve.stops_per_code[channel])
+                .exp2()
+        }
+        CineonConversion::LinearToFilmLog => {
+            // Below every representable exposure (minimum > 1e-24).
+            // Floor before log2 so zero and negative values land at code 0.
+            let stops = value.max(1e-30).log2() - grade.film_curve.log_gray[channel];
+            let code =
+                parameters.film.lad[channel] + stops / grade.film_curve.stops_per_code[channel];
+            (code / CINEON_CONVERTER_CODE_VALUES).clamp(0., 1.)
         }
     }
 }
@@ -363,8 +492,8 @@ pub(crate) fn apply_cineon_converter_f32_controlled<E>(
         for pixel in chunk {
             // Alpha does not enter the conversion, and a fully transparent
             // pixel still carries a code value worth decoding.
-            for channel in pixel.iter_mut().take(3) {
-                *channel = converted(*channel, grade);
+            for (channel, value) in pixel[..3].iter_mut().enumerate() {
+                *value = converted(*value, grade, channel);
             }
         }
     }
@@ -421,6 +550,115 @@ mod tests {
     }
 
     #[test]
+    fn calibrated_film_decodes_lad_and_one_decade_above_without_clipping() {
+        let decode = grade(CineonConverterParameters {
+            conversion: CineonConversion::FilmLogToLinear,
+            ..Default::default()
+        });
+        let mut pixels = [[445. / 1023., 745. / 1023., 145. / 1023., 0.]];
+        assert!(cineon_converter_frame_f32(&mut pixels, 1, 1, &decode));
+        for (actual, expected) in pixels[0].into_iter().zip([0.18, 1.8, 0.018, 0.]) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        }
+        assert!(converted(0., &decode, 0) > 0.);
+        assert_eq!(converted(-1., &decode, 0), converted(0., &decode, 0));
+        assert_eq!(converted(f32::MAX, &decode, 0), converted(1., &decode, 0));
+    }
+
+    #[test]
+    fn calibrated_film_inverts_every_code_at_extreme_slopes() {
+        let film = CineonFilmCalibration {
+            lad: [0., 1023., 482.5],
+            middle_gray: [1., 0.001, 0.25],
+            gamma: [0.1, 0.1, 5.],
+        };
+        let decode = grade(CineonConverterParameters {
+            conversion: CineonConversion::FilmLogToLinear,
+            film,
+            ..Default::default()
+        });
+        let encode = grade(CineonConverterParameters {
+            conversion: CineonConversion::LinearToFilmLog,
+            film,
+            ..Default::default()
+        });
+        for channel in 0..3 {
+            let mut last = 0.;
+            for code in 0..=1023 {
+                let value = code as f32 / 1023.;
+                let exposure = converted(value, &decode, channel);
+                assert!(exposure.is_finite() && exposure > last);
+                last = exposure;
+                let round_trip = converted(exposure, &encode, channel);
+                assert!(
+                    (value - round_trip).abs() < 1e-6,
+                    "{channel} {code} {round_trip}"
+                );
+            }
+            for value in [-f32::MAX, -0.1, 0., f32::MIN_POSITIVE] {
+                assert_eq!(converted(value, &encode, channel), 0.);
+            }
+            assert_eq!(converted(f32::MAX, &encode, channel), 1.);
+        }
+    }
+
+    #[test]
+    fn film_calibration_rejects_invalid_channels_and_leaves_range_modes_unchanged() {
+        let valid = CineonFilmCalibration::default();
+        for (name, film) in [
+            (
+                "red_lad",
+                CineonFilmCalibration { lad: [1024., 0., 0.], ..valid },
+            ),
+            (
+                "green_middle_gray",
+                CineonFilmCalibration { middle_gray: [0.2, 0., 0.3], ..valid },
+            ),
+            (
+                "blue_film_gamma",
+                CineonFilmCalibration { gamma: [0.6, 0.4, f32::NAN], ..valid },
+            ),
+        ] {
+            assert_eq!(
+                CineonConverterGrade::new(CineonConverterParameters { film, ..Default::default() })
+                    .unwrap_err()
+                    .parameter(),
+                name
+            );
+        }
+        for conversion in [
+            CineonConversion::LogToLinear,
+            CineonConversion::LinearToLog,
+            CineonConversion::LinearToLinear,
+        ] {
+            let original = CineonConverterParameters { conversion, ..Default::default() };
+            let calibrated = CineonConverterParameters {
+                film: CineonFilmCalibration {
+                    lad: [321., 412., 541.],
+                    middle_gray: [0.5; 3],
+                    gamma: [2.; 3],
+                },
+                ..original
+            };
+            let mut before = [[0.38, 0.65, 0.99, 0.4]];
+            let mut after = before;
+            assert!(cineon_converter_frame_f32(
+                &mut before,
+                1,
+                1,
+                &grade(original)
+            ));
+            assert!(cineon_converter_frame_f32(
+                &mut after,
+                1,
+                1,
+                &grade(calibrated)
+            ));
+            assert_eq!(before, after);
+        }
+    }
+
+    #[test]
     fn documented_defaults_are_stable() {
         let grade = CineonConverterGrade::documented_defaults();
         let parameters = grade.parameters();
@@ -437,12 +675,12 @@ mod tests {
 
     #[test]
     fn menu_keys_round_trip() {
-        for conversion in CineonConversion::ALL {
+        for (tag, conversion) in CineonConversion::ALL.into_iter().enumerate() {
             assert_eq!(
                 CineonConversion::from_key(conversion.as_key()),
                 Some(conversion)
             );
-            assert!(conversion.as_u8() <= 2);
+            assert_eq!(usize::from(conversion.as_u8()), tag);
         }
         assert_eq!(CineonConversion::from_key("log"), None);
         assert_eq!(
@@ -461,6 +699,7 @@ mod tests {
             internal_white: 0.75,
             gamma: 2.2,
             highlight: 150.0,
+            ..Default::default()
         });
         let (params, extra) = grade.gpu_controls();
         assert_eq!(params, [0.0, 1.0, 0.25, 0.75]);
@@ -473,11 +712,11 @@ mod tests {
     #[test]
     fn decoding_maps_the_documented_points_to_the_internal_range() {
         let grade = CineonConverterGrade::documented_defaults();
-        assert!((converted(95.0 / 1023.0, &grade) - 0.0).abs() <= 1.0e-6);
-        let white = converted(685.0 / 1023.0, &grade);
+        assert!((converted(95.0 / 1023.0, &grade, 0) - 0.0).abs() <= 1.0e-6);
+        let white = converted(685.0 / 1023.0, &grade, 0);
         let expected = (1.0_f32 - 10.0 / 590.0).powf(1.0 / 1.7);
         assert!((white - expected).abs() <= 1.0e-6, "{white}");
-        let mid = converted(400.0 / 1023.0, &grade);
+        let mid = converted(400.0 / 1023.0, &grade, 0);
         assert!(mid > 0.0 && mid < 1.0, "{mid}");
     }
 
@@ -487,7 +726,7 @@ mod tests {
         let mut previous = f32::NEG_INFINITY;
         for step in 0..=100 {
             let value = step as f32 / 100.0;
-            let decoded = converted(value, &grade);
+            let decoded = converted(value, &grade, 0);
             assert!(decoded >= previous - 1.0e-6, "{value} -> {decoded}");
             previous = decoded;
         }
@@ -500,7 +739,7 @@ mod tests {
             ..CineonConverterParameters::default()
         };
         let grade = grade(parameters);
-        let clipped = converted(1.0, &grade);
+        let clipped = converted(1.0, &grade, 0);
         assert!(clipped <= 1.0);
         assert_eq!(clipped, 1.0);
     }
@@ -516,7 +755,7 @@ mod tests {
         };
         let soft = grade(p);
         assert_eq!(soft.gpu_controls().1[1], 0.25);
-        let decode = |x: f32| converted((100.0 + x * 600.0) / 1023.0, &soft);
+        let decode = |x: f32| converted((100.0 + x * 600.0) / 1023.0, &soft, 0);
         for (x, y) in [
             (-1., 0.),
             (0., 0.),
@@ -531,7 +770,7 @@ mod tests {
                 decode(x)
             );
         }
-        assert_eq!(converted(f32::MAX, &soft), 1.);
+        assert_eq!(converted(f32::MAX, &soft, 0), 1.);
         let delta = 0.0005;
         for direction in [-1., 1.] {
             let slope = (decode(0.75 + direction * delta) - decode(0.75)) / (direction * delta);
@@ -549,10 +788,10 @@ mod tests {
             gamma: 2.,
             ..p
         });
-        let y = converted(700. / 1023., &dimmer);
+        let y = converted(700. / 1023., &dimmer, 0);
         assert!((y - (0.2 + 0.5 * 0.875_f32.sqrt())).abs() < 1e-6);
         let lighter = grade(CineonConverterParameters { highlight: 75., ..p });
-        assert!((converted(700. / 1023., &lighter) - 0.9375).abs() < 1e-6);
+        assert!((converted(700. / 1023., &lighter, 0) - 0.9375).abs() < 1e-6);
     }
 
     #[test]
@@ -566,8 +805,8 @@ mod tests {
         };
         let full = grade(p);
         assert_eq!(full.gpu_controls().1[1], 1.);
-        assert_eq!(converted(600. / 1023., &full), 0.);
-        assert_eq!(converted(650. / 1023., &full), 0.5);
+        assert_eq!(converted(600. / 1023., &full, 0), 0.);
+        assert_eq!(converted(650. / 1023., &full, 0), 0.5);
         assert_eq!(shoulder(1e-15, 1.), 1e-15);
         for inactive in [
             CineonConverterParameters { highlight: 0., ..p },
@@ -595,8 +834,8 @@ mod tests {
         });
         for step in 0..=20 {
             let value = 95.0 / 1023.0 + step as f32 * (590.0 / 1023.0) / 20.0;
-            let linear = converted(value, &decoding);
-            let back = converted(linear, &encoding);
+            let linear = converted(value, &decoding, 0);
+            let back = converted(linear, &encoding, 0);
             assert!(
                 (back - value).abs() <= 2.0e-5,
                 "{value} -> {linear} -> {back}"
@@ -622,8 +861,8 @@ mod tests {
             highlight: 0.0,
             ..CineonConverterParameters::default()
         });
-        assert!((converted(0.25, &linear) - 0.25).abs() <= 1.0e-6);
-        assert!((converted(0.25, &log) - 0.25_f32.powf(2.2)).abs() <= 1.0e-6);
+        assert!((converted(0.25, &linear, 0) - 0.25).abs() <= 1.0e-6);
+        assert!((converted(0.25, &log, 0) - 0.25_f32.powf(2.2)).abs() <= 1.0e-6);
     }
 
     #[test]
@@ -637,8 +876,8 @@ mod tests {
             highlight: 0.0,
             ..CineonConverterParameters::default()
         });
-        assert_eq!(converted(0.4, &grade), 0.0);
-        assert_eq!(converted(0.6, &grade), 1.0);
+        assert_eq!(converted(0.4, &grade, 0), 0.0);
+        assert_eq!(converted(0.6, &grade, 0), 1.0);
     }
 
     #[test]
@@ -716,6 +955,36 @@ mod tests {
                 }
             });
         assert_eq!(outcome, Err("cancelled"));
+    }
+
+    #[test]
+    fn each_film_control_contributes_to_the_grade_hash() {
+        use std::collections::HashSet;
+        use std::hash::{DefaultHasher, Hasher};
+        let mut hashes = HashSet::new();
+        let mut record = |film| {
+            let mut hasher = DefaultHasher::new();
+            grade(CineonConverterParameters {
+                conversion: CineonConversion::FilmLogToLinear,
+                film,
+                ..Default::default()
+            })
+            .hash_state(&mut hasher);
+            assert!(hashes.insert(hasher.finish()));
+        };
+        let base = CineonFilmCalibration::default();
+        record(base);
+        for channel in 0..3 {
+            let mut film = base;
+            film.lad[channel] += 1.;
+            record(film);
+            let mut film = base;
+            film.middle_gray[channel] += 0.01;
+            record(film);
+            let mut film = base;
+            film.gamma[channel] += 0.01;
+            record(film);
+        }
     }
 
     #[test]

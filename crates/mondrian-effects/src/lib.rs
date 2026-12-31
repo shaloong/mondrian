@@ -717,7 +717,7 @@ pub use chromatic_adaptation::{
 };
 pub use cineon_converter::{
     cineon_converter_frame_f32, CineonConversion, CineonConverterError, CineonConverterGrade,
-    CineonConverterParameters, CINEON_CONVERTER_DEFAULT_BLACK_POINT,
+    CineonConverterParameters, CineonFilmCalibration, CINEON_CONVERTER_DEFAULT_BLACK_POINT,
     CINEON_CONVERTER_DEFAULT_GAMMA, CINEON_CONVERTER_DEFAULT_HIGHLIGHT,
     CINEON_CONVERTER_DEFAULT_INTERNAL_BLACK, CINEON_CONVERTER_DEFAULT_INTERNAL_WHITE,
     CINEON_CONVERTER_DEFAULT_WHITE_POINT, CINEON_CONVERTER_MAX_BLACK_POINT,

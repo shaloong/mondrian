@@ -18814,7 +18814,35 @@ fn cineon_converter_defaults_match_the_dump() {
         ("gamma", "灰度系数"),
         ("highlight", "高光滤除"),
     ];
-    assert_eq!(properties.iter().count(), expected.len());
+    let calibration = [
+        ("red_lad", "红色 LAD 码值", 445.),
+        ("green_lad", "绿色 LAD 码值", 445.),
+        ("blue_lad", "蓝色 LAD 码值", 445.),
+        ("red_middle_gray", "红色线性中灰", 0.18),
+        ("green_middle_gray", "绿色线性中灰", 0.18),
+        ("blue_middle_gray", "蓝色线性中灰", 0.18),
+        ("red_film_gamma", "红色胶片伽马", 0.6),
+        ("green_film_gamma", "绿色胶片伽马", 0.6),
+        ("blue_film_gamma", "蓝色胶片伽马", 0.6),
+    ];
+    assert_eq!(
+        properties.iter().count(),
+        expected.len() + calibration.len()
+    );
+    for (index, (key, label, default)) in calibration.into_iter().enumerate() {
+        let property = properties.property(&effect_type.property_path(key)).unwrap();
+        assert_eq!(property.descriptor.display_name, label);
+        assert_eq!(
+            property.descriptor.ui_metadata.group_name.as_deref(),
+            Some("胶片标定")
+        );
+        assert_eq!(
+            property.descriptor.ui_metadata.display_order,
+            Some((index + expected.len()) as u32)
+        );
+        assert!(property.descriptor.schema.is_animatable);
+        assert_eq!(property.evaluate(tt(0)), PropertyValue::Float(default));
+    }
     for (order, (parameter, name)) in expected.iter().enumerate() {
         let path = effect_type.property_path(parameter);
         let property = properties
@@ -18845,10 +18873,12 @@ fn cineon_converter_defaults_match_the_dump() {
         PropertyValue::Enum("log_to_linear".to_owned())
     );
     let options = &conversion.descriptor.schema.enum_options;
-    assert_eq!(options.len(), 3);
+    assert_eq!(options.len(), 5);
     assert_eq!(options[0].key, "log_to_linear");
     assert_eq!(options[1].key, "linear_to_log");
     assert_eq!(options[2].key, "linear_to_linear");
+    assert_eq!(options[3].key, "film_log_to_linear");
+    assert_eq!(options[4].key, "linear_to_film_log");
     assert_eq!(
         options[1].message_id,
         "builtin.cineon_converter.conversion.linear_to_log"
@@ -18871,6 +18901,87 @@ fn cineon_converter_defaults_match_the_dump() {
             other => panic!("{parameter} evaluated to {other:?}"),
         };
         assert!((evaluated - default).abs() < 1.0e-6, "{parameter}");
+    }
+}
+
+#[test]
+fn cineon_converter_calibrated_graph_reopens_animates_and_inverts_rgb_film() {
+    let ty = EffectType::CineonConverter;
+    let mut decode = author_cineon_converter(&[
+        (
+            "conversion",
+            PropertyValue::Enum("film_log_to_linear".into()),
+        ),
+        ("red_lad", PropertyValue::Float(380.)),
+        ("green_lad", PropertyValue::Float(460.)),
+        ("blue_lad", PropertyValue::Float(540.)),
+        ("red_middle_gray", PropertyValue::Float(0.12)),
+        ("green_middle_gray", PropertyValue::Float(0.16)),
+        ("blue_middle_gray", PropertyValue::Float(0.21)),
+        ("green_film_gamma", PropertyValue::Float(0.5)),
+        ("blue_film_gamma", PropertyValue::Float(0.6)),
+    ]);
+    for (frame, gamma) in [(0, 0.4), (10, 0.8)] {
+        decode
+            .properties
+            .set_keyframe(
+                &ty.property_path("red_film_gamma"),
+                Keyframe::linear(tt(frame), PropertyValue::Float(gamma)),
+            )
+            .unwrap();
+    }
+    let reopened: EffectNode =
+        serde_json::from_slice(&serde_json::to_vec(&decode).unwrap()).unwrap();
+    assert_eq!(decode, reopened);
+    let mut encode = reopened.clone();
+    encode
+        .apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: ty.property_path("conversion"),
+            value: PropertyValue::Enum("linear_to_film_log".into()),
+        })
+        .unwrap();
+    let mut signatures = std::collections::HashSet::new();
+    let input = [580. / 1023., 710. / 1023., 840. / 1023., 0.25];
+    for (frame, red) in [(0, 1.2), (10, 0.12 * 10_f32.sqrt())] {
+        let mut render = |node: &EffectNode, pixel: [f32; 4]| {
+            let graph = compile_clip_effect_graph(
+                std::slice::from_ref(node),
+                &[],
+                tt(frame),
+                TEST_WORKING_SPACE,
+            )
+            .unwrap();
+            assert!(signatures.insert(graph.signature_hash()));
+            let plan = crate::lower_effect_graph_to_gpu_plan(&graph).unwrap();
+            assert!(matches!(
+                plan.operations(),
+                [crate::EffectGpuPointOp::CineonConverter { .. }]
+            ));
+            crate::apply_compiled_effect_graph_rgba_f32(
+                crate::EffectFloatFrameView::new(
+                    crate::EffectFrameExtent::new(1, 1),
+                    crate::EffectValueFormat::new(
+                        crate::EffectWorkingPrecision::Float32,
+                        crate::EffectColorDomain::SceneLinearRgb,
+                        mondrian_core::ColorFrameAlpha::StraightCoverage,
+                    ),
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                    &[pixel],
+                ),
+                &graph,
+                0,
+            )
+            .unwrap()
+            .pixels()[0]
+        };
+        let exposure = render(&reopened, input);
+        for (actual, expected) in exposure.into_iter().zip([red, 1.6, 2.1, 0.25]) {
+            assert!((actual - expected).abs() < 2e-6, "{actual} vs {expected}");
+        }
+        let code = render(&encode, exposure);
+        for (actual, expected) in code.into_iter().zip(input) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        }
     }
 }
 
@@ -18990,6 +19101,7 @@ fn cineon_converter_parameters_round_trip() {
         internal_white: 0.9,
         gamma: 2.2,
         highlight: 60.0,
+        ..Default::default()
     };
     assert_eq!(
         cineon_converter_op(&graph),

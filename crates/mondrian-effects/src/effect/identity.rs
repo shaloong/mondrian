@@ -1316,9 +1316,7 @@ impl EffectRenderOp {
                 grade.hash_state(state);
             }
             EffectRenderOp::CineonConverter { grade } => {
-                // The direction, the four points, the gamma and the highlight
-                // roll-off all read the authored values, so the grade hashes
-                // them all.
+                // Hash authored range and film controls, not derived log coefficients.
                 grade.hash_state(state);
             }
             EffectRenderOp::Highlight { grade } => {
