@@ -615,7 +615,7 @@ fn preview_clean_plate_streams_more_title_references_than_the_title_cache_can_ho
     assert!(pixels.iter().any(|pixel| pixel[3] == 0.0));
 }
 
-fn temporal_blend_effect(offset: TimelineTime) -> mondrian_effects::EffectNode {
+pub(super) fn temporal_blend_effect(offset: TimelineTime) -> mondrian_effects::EffectNode {
     temporal_sample_effect(TimelineTime::ZERO.checked_sub(offset).expect("past offset"))
 }
 

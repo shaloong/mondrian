@@ -548,6 +548,19 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     }
                     PreviewAuxiliaryEvidence::Asset(_) => {}
                     PreviewAuxiliaryEvidence::Visual(visual) => {
+                        if matches!(
+                            visual.address,
+                            mondrian_renderer::PreparedVisualAuxiliaryAddress::DataPlane(_)
+                        ) && !source
+                            .frame
+                            .as_ref()
+                            .and_then(|frame| frame.source_key())
+                            .is_some_and(|key| {
+                                super::grain_calibration::grain_source_is_current(snapshot, key)
+                            })
+                        {
+                            return false;
+                        }
                         if !snapshot.authoring().is_some_and(|authoring| {
                             authoring.sequences().iter().any(|sequence| {
                                 sequence.id == visual.sequence_id

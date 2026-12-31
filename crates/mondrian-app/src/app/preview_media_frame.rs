@@ -37,6 +37,7 @@ pub(crate) struct PreviewTemporalPicture {
 pub(crate) struct MediaPreviewFrame {
     payload: MediaPreviewPayload,
     temporal_picture: Option<PreviewTemporalPicture>,
+    native_plane: Option<mondrian_playback::ViewerFrameResourceLease>,
     /// Complete key admitted with this allocation; no later Asset lookup may
     /// replace its file/stream, RAW, picture or input-color interpretation.
     source_key: Option<Arc<super::preview_access_mode::MediaPreviewKey>>,
@@ -77,6 +78,18 @@ impl MediaPreviewFrame {
         self
     }
 
+    pub(super) fn has_native_plane_lease(&self) -> bool {
+        self.native_plane.is_some()
+    }
+
+    pub(super) fn with_native_plane_lease(
+        mut self,
+        lease: mondrian_playback::ViewerFrameResourceLease,
+    ) -> Self {
+        self.native_plane = Some(lease);
+        self
+    }
+
     pub(crate) fn with_source_key(
         mut self,
         key: super::preview_access_mode::MediaPreviewKey,
@@ -100,6 +113,7 @@ impl MediaPreviewFrame {
         Self {
             payload: MediaPreviewPayload::Working(frame),
             temporal_picture: None,
+            native_plane: None,
             source_key: None,
             sampled_resolution: Resolution { width: descriptor.width, height: descriptor.height },
             logical_resolution,
@@ -126,6 +140,7 @@ impl MediaPreviewFrame {
         Self {
             payload: MediaPreviewPayload::Source(Box::new(source)),
             temporal_picture: None,
+            native_plane: None,
             source_key: None,
             sampled_resolution: Resolution { width, height },
             logical_resolution,
@@ -152,6 +167,7 @@ impl MediaPreviewFrame {
         Self {
             payload: MediaPreviewPayload::Native(source),
             temporal_picture: None,
+            native_plane: None,
             source_key: None,
             sampled_resolution,
             logical_resolution,
@@ -178,6 +194,7 @@ impl MediaPreviewFrame {
         Self {
             payload: MediaPreviewPayload::CpuYuv(source),
             temporal_picture: None,
+            native_plane: None,
             source_key: None,
             sampled_resolution,
             logical_resolution,
@@ -386,6 +403,7 @@ impl MediaPreviewFrame {
         self.residency_resource.is_some()
             || self.residency_protection.is_some()
             || self.temporal_picture.is_some()
+            || self.native_plane.is_some()
             || self.decoder_resource_units() != 0
     }
 
@@ -439,14 +457,18 @@ impl MediaPreviewFrame {
         if self.residency_resource.is_none()
             && self.residency_protection.is_none()
             && temporal_lease.is_none()
+            && self.native_plane.is_none()
         {
             return None;
         }
-        Some(PreviewMediaResidencyGuard::from_leases(
-            self.residency_resource.clone(),
-            self.residency_protection.clone(),
-            temporal_lease,
-        ))
+        Some(
+            PreviewMediaResidencyGuard::from_leases(
+                self.residency_resource.clone(),
+                self.residency_protection.clone(),
+                temporal_lease,
+            )
+            .with_native_plane(self.native_plane.clone()),
+        )
     }
 
     pub(crate) fn width(&self) -> u32 {

@@ -1,0 +1,135 @@
+//! Device-side depth / ID matte. No storage readback or host mask staging.
+use crate::gpu_command::GpuCommandEncoder;
+use crate::multi_source_gpu::ResourcePlan;
+use crate::spatial_driver::GPU_SPATIAL_MAX_RASTER_DIMENSION;
+use crate::spatial_pass_gpu::{EffectSpatialGpuError, ImageStages};
+use mondrian_effects::{
+    data_plane::{DataMatteError, DataMatteGrade},
+    EffectFrameExtent,
+};
+
+type Controls = [[u32; 4]; 2];
+const LABEL: &str = "mondrian.data_matte";
+const UNIFORM_BYTES: u64 = size_of::<Controls>() as u64;
+
+/// Only pass-private bytes. Both resident source textures and the main
+/// output belong to the outer chain.
+pub(crate) fn plan(
+    grade: DataMatteGrade,
+    extent: EffectFrameExtent,
+) -> Result<ResourcePlan, EffectSpatialGpuError> {
+    let (w, h) = (extent.width(), extent.height());
+    if w == 0 || h == 0 || w.max(h) > GPU_SPATIAL_MAX_RASTER_DIMENSION {
+        return Err(DataMatteError::InvalidGrid.into());
+    }
+    let filter = grade.required_input_halo_pixels() != 0;
+    let pixels = u64::from(w) * u64::from(h);
+    let plane = if filter { pixels * 4 } else { 4 };
+    Ok(ResourcePlan {
+        draws: if filter { 2 } else { 1 },
+        draw_pixels: pixels * if filter { 2 } else { 1 },
+        scratch_bytes: UNIFORM_BYTES + plane,
+        private_textures: 0,
+        largest_buffer: plane.max(UNIFORM_BYTES),
+        largest_storage_binding: plane,
+    })
+}
+
+pub(crate) struct DataMatteGpu(ImageStages<Controls, 3, 1>);
+
+impl DataMatteGpu {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        Self(ImageStages::new(
+            device,
+            LABEL,
+            concat!(
+                include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
+                "\n",
+                include_str!("data_plane.wgsl")
+            ),
+            ["direct", "horizontal", "vertical"],
+            1,
+        ))
+    }
+
+    pub(crate) fn record(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn GpuCommandEncoder,
+        source: &wgpu::Texture,
+        auxiliary: &wgpu::Texture,
+        destination: &wgpu::Texture,
+        grade: DataMatteGrade,
+    ) -> Result<(), EffectSpatialGpuError> {
+        let (width, height) = (source.width(), source.height());
+        let resources = plan(grade, EffectFrameExtent::new(width, height))?;
+        // The source-center mapping uses integer products, including for
+        // exact midpoint ties. Guard them before accepting an external grid.
+        if source.size() != destination.size()
+            || width.checked_mul(auxiliary.width()).is_none()
+            || height.checked_mul(auxiliary.height()).is_none()
+            || [source, auxiliary, destination].iter().any(|t| {
+                t.format() != wgpu::TextureFormat::Rgba32Float
+                    || t.dimension() != wgpu::TextureDimension::D2
+                    || t.depth_or_array_layers() != 1
+                    || t.sample_count() != 1
+            })
+            || !source.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            || !auxiliary.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            || !destination.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
+        {
+            return Err(DataMatteError::InvalidGrid.into());
+        }
+        let limits = device.limits();
+        if !resources.fits(&limits)
+            || limits.max_storage_buffers_per_shader_stage < 1
+            || limits.max_uniform_buffer_binding_size < UNIFORM_BYTES
+            || limits.max_compute_workgroups_per_dimension < width.max(height).div_ceil(8)
+        {
+            return Err(DataMatteError::StorageLimit.into());
+        }
+
+        let scratch = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(LABEL),
+            size: resources.largest_storage_binding,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let controls = grade.gpu_controls();
+        let group = self.0.bind(
+            device,
+            &source.create_view(&Default::default()),
+            &destination.create_view(&Default::default()),
+            &controls,
+            &[
+                wgpu::BindGroupEntry { binding: 3, resource: scratch.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        &auxiliary.create_view(&Default::default()),
+                    ),
+                },
+            ],
+        );
+        if resources.draws == 1 {
+            self.0.dispatch(encoder, &group, 0, width.div_ceil(8), height.div_ceil(8));
+        } else {
+            let span = controls[1][2];
+            self.0.dispatch(
+                encoder,
+                &group,
+                1,
+                width.div_ceil(span).div_ceil(8),
+                height.div_ceil(8),
+            );
+            self.0.dispatch(
+                encoder,
+                &group,
+                2,
+                width.div_ceil(8),
+                height.div_ceil(span).div_ceil(8),
+            );
+        }
+        Ok(())
+    }
+}

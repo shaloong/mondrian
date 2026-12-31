@@ -143,7 +143,15 @@ pub(crate) fn resolved_preview_media_frames(
 pub(crate) fn resolved_preview_media_residency(
     elements: &[ResolvedPreviewElement],
 ) -> Vec<PreviewMediaResidencyGuard> {
+    let mut bindings = Vec::new();
+    for element in elements {
+        super::preview_auxiliary::collect_auxiliary_bindings(element, &mut bindings);
+    }
+    let auxiliary = bindings
+        .into_iter()
+        .flat_map(|binding| binding.sources.iter().filter_map(|source| source.frame.as_ref()));
     resolved_preview_media_frames(elements)
+        .chain(auxiliary)
         .filter_map(MediaPreviewFrame::residency_guard)
         .collect()
 }

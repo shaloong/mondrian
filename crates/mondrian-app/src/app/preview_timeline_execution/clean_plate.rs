@@ -23,7 +23,6 @@ pub(crate) type FreezeMedia<'a> = dyn FnMut(
         Option<&MediaPreviewKey>,
     ) -> Result<MediaPreviewKey, PreviewUnavailability>
     + 'a;
-pub(super) type ResolvedPlates = HashMap<PreparedVisualAuxiliaryKey, MediaPreviewFrame>;
 
 #[derive(Default)]
 pub(super) struct Plan {
@@ -421,7 +420,7 @@ impl Planner<'_> {
 pub(super) fn reduce_node<MediaFrame, TitleFrame>(
     execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
-) -> Result<ResolvedPlates, PreviewTimelineAbort> {
+) -> Result<ResolvedNodeAuxiliaries, PreviewTimelineAbort> {
     let mut resolved = HashMap::new();
     let node = inputs.node();
     if !node

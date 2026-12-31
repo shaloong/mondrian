@@ -107,6 +107,16 @@ pub(crate) struct AuxiliaryRegistration<'a> {
 
 impl AuxiliaryRegistration<'_> {
     pub(crate) fn working_bytes(&self) -> Result<usize, PreviewCpuExecutionError> {
+        if let AuxiliaryRegistrationSource::Visual(source) = self.key.source
+            && matches!(
+                source.address,
+                mondrian_renderer::PreparedVisualAuxiliaryAddress::DataPlane(_)
+            )
+        {
+            // The native frame carries the full grant through CPU and GPU
+            // submission. Authored-grid registration only borrows its storage.
+            return Ok(0);
+        }
         auxiliary_source_working_bytes(self.source_extent, self.key.extent)
     }
 }
@@ -191,6 +201,18 @@ impl ResolvedPreviewAuxiliaryInputs {
                             .into(),
                     });
                 }
+                let native = matches!(
+                    visual.address,
+                    mondrian_renderer::PreparedVisualAuxiliaryAddress::DataPlane(_)
+                );
+                if native
+                    && (!frame.is_some_and(MediaPreviewFrame::has_native_plane_lease)
+                        || spec.role() != AuxiliaryRole::Map)
+                {
+                    return Err(PreviewCpuExecutionError::AuxiliaryRegistration {
+                        detail: "native data requires a complete original-grid map".into(),
+                    });
+                }
                 let ((extent, sampling), policy) =
                     registration_geometry(spec.role(), primary, visual.domain);
                 Ok(AuxiliaryRegistration {
@@ -201,7 +223,7 @@ impl ResolvedPreviewAuxiliaryInputs {
                         sampling,
                         working_color: visual.working_color_space,
                     },
-                    source_extent: frame.map(|_| visual.domain.0),
+                    source_extent: frame.filter(|_| !native).map(|_| visual.domain.0),
                     policy,
                 })
             }
@@ -257,7 +279,10 @@ pub(crate) fn preflight_auxiliary_composite(
             let registration = binding.registration(source)?;
             extents.push((source.slot, registration.key.extent));
             if registered.insert(registration.key) {
-                let working = registration.working_bytes()?;
+                let working = auxiliary_source_working_bytes(
+                    registration.source_extent,
+                    registration.key.extent,
+                )?;
                 owned = owned
                     .checked_add(u64::try_from(working).map_err(|_| overflow())?)
                     .ok_or_else(overflow)?;

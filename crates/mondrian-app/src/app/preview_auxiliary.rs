@@ -34,7 +34,21 @@ pub(crate) use raster::{
 #[derive(Debug)]
 pub(crate) struct PreviewAuxiliaryWorkReservation {
     bytes: usize,
-    _lease: mondrian_playback::ViewerFrameWorkLease,
+    lease: mondrian_playback::ViewerFrameWorkLease,
+}
+
+impl PreviewAuxiliaryWorkReservation {
+    pub(super) fn finish(
+        self,
+        bytes: usize,
+    ) -> Result<mondrian_playback::ViewerFrameResourceLease, PreviewUnavailability> {
+        self.lease.finish(bytes).map_err(|_| {
+            PreviewUnavailability::blocked(
+                PreviewOutputStage::InputAdaptation,
+                "retained native plane capacity exceeded its original Viewer grant",
+            )
+        })
+    }
 }
 
 pub(crate) fn reserve_auxiliary_working_set(
@@ -50,7 +64,7 @@ pub(crate) fn reserve_auxiliary_working_set(
     })?;
     Ok(Some(PreviewAuxiliaryWorkReservation {
         bytes: required,
-        _lease: lease,
+        lease,
     }))
 }
 

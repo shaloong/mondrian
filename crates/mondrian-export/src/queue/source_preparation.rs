@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn export_cpu_media_limit(
-    node: &PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
+    node: &PreparedVisualFrameNode<PreparedExportNode>,
     element_index: usize,
     decode_limit: Option<Resolution>,
 ) -> Option<Resolution> {
@@ -9,6 +9,7 @@ pub(super) fn export_cpu_media_limit(
     if node
         .evaluation()
         .payload()
+        .heterogeneous
         .iter()
         .any(|route| route.element_index == element_index)
     {
@@ -294,31 +295,18 @@ pub(super) fn prepare_export_picture_decode<'a>(
     } else {
         decode_limit.unwrap_or(source_resolution)
     };
-    let key = ExportDecodeCacheKey::new(
-        source.asset_id,
+    let request = ExportVideoLayerDecodeRequest {
+        asset_id: source.asset_id,
         dependency,
-        source.source_sample,
-        source_contract,
-        preparation_intent.clone(),
-        source.alpha_interpretation,
+        source_sample: source.source_sample,
         decode_resolution,
         source_resolution,
         picture_geometry,
-    )?;
-    Ok((
-        key,
-        ExportVideoLayerDecodeRequest {
-            asset_id: source.asset_id,
-            dependency,
-            source_sample: source.source_sample,
-            decode_resolution,
-            source_resolution,
-            picture_geometry,
-            source_color: source_contract,
-            alpha_interpretation: source.alpha_interpretation,
-            preparation_intent,
-        },
-    ))
+        source_color: source_contract,
+        alpha_interpretation: source.alpha_interpretation,
+        preparation_intent,
+    };
+    Ok((ExportDecodeCacheKey::new(&request, route)?, request))
 }
 
 /// Exact decode and renderer-preparation contract selected for one export source.

@@ -2135,6 +2135,34 @@ impl GpuFrameCompositor {
                                 pass: spatial_failure_pass(&error),
                                 detail: error.to_string(),
                             })?;
+                    } else if let EffectGpuSpatialPass::DataMatte { grade, external_slot } = pass {
+                        let binding = auxiliary_rasters
+                            .iter()
+                            .find(|binding| Some(binding.slot) == *external_slot)
+                            .filter(|binding| {
+                                binding.transform == mondrian_effects::IDENTITY_AFFINE
+                            })
+                            .ok_or_else(|| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: format!(
+                                    "missing or transformed data plane {external_slot:?}"
+                                ),
+                            })?;
+                        let map =
+                            table.get(binding.frame).map_err(GpuCompositeError::ResourceTable)?;
+                        self.spatial
+                            .record_data_matte(
+                                device,
+                                encoder,
+                                &current_texture,
+                                &map.resource().texture,
+                                &output.resource().texture,
+                                *grade,
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
                     } else if let EffectGpuSpatialPass::CameraLensBlur {
                         auxiliary,
                         external_slot,
@@ -2899,6 +2927,7 @@ impl GpuFrameCompositor {
                 pass,
                 EffectGpuSpatialPass::VectorBlur { .. }
                     | EffectGpuSpatialPass::CameraLensBlur { .. }
+                    | EffectGpuSpatialPass::DataMatte { .. }
                     | EffectGpuSpatialPass::SurfaceMap { .. }
                     | EffectGpuSpatialPass::LightingEffects { .. }
             );
@@ -2937,12 +2966,17 @@ impl GpuFrameCompositor {
         } else {
             input.descriptor()
         };
-        let output = create_working_resource(
+        let output = create_working_resource_with_usage(
             device,
             ids,
             output_descriptor,
             "gpu-graph-auxiliary-output",
             resource_pool,
+            if EffectSpatialGpu::requires_storage_output(pass) {
+                wgpu::TextureUsages::STORAGE_BINDING
+            } else {
+                wgpu::TextureUsages::empty()
+            },
         )?;
         let source = &input_resource.resource().texture;
         let map = &auxiliary_resource.resource().texture;
@@ -2983,7 +3017,10 @@ impl GpuFrameCompositor {
             .iter()
             .map(|resource| resource.resource().texture.clone())
             .collect();
-        let result = if let EffectGpuSpatialPass::CameraLensBlur { grade, auxiliary, .. } = pass {
+        let result = if let EffectGpuSpatialPass::DataMatte { grade, .. } = pass {
+            self.spatial
+                .record_data_matte(device, encoder, source, map, destination, *grade)
+        } else if let EffectGpuSpatialPass::CameraLensBlur { grade, auxiliary, .. } = pass {
             let bound = EffectGpuSpatialPass::CameraLensBlur {
                 grade: std::sync::Arc::clone(grade),
                 sampling: Some(sampling),
@@ -6168,6 +6205,7 @@ fn spatial_failure_pass(error: &crate::spatial_pass_gpu::EffectSpatialGpuError) 
             "mask_deformation_preparation"
         }
         crate::spatial_pass_gpu::EffectSpatialGpuError::Glass(_) => "glass",
+        crate::spatial_pass_gpu::EffectSpatialGpuError::DataMatte(_) => "data_matte",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Caustics(_) => "caustics",
         crate::spatial_pass_gpu::EffectSpatialGpuError::CardDance(_) => "card_dance",
         crate::spatial_pass_gpu::EffectSpatialGpuError::VideoCollage(_) => "video_collage",
@@ -6320,6 +6358,7 @@ mod tests {
     mod color_offset;
     mod convolution;
     mod crop_zoom;
+    mod data_plane;
     mod depth_blur;
     mod directional_blur;
     mod drop_shadow;

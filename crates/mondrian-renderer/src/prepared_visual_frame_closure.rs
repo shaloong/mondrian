@@ -90,6 +90,8 @@ pub enum PreparedVisualAuxiliaryAddress {
     CleanPlate,
     /// The owning Clip's original media sample used to measure grain.
     GrainSample(mondrian_effects::grain_calibration::GrainSamplePicture),
+    /// A numeric channel in the consumer's original media.
+    DataPlane(mondrian_effects::data_plane::PlaneKind),
 }
 
 /// Exact consumer of an auxiliary source within one frame node.
@@ -112,6 +114,14 @@ impl PreparedVisualAuxiliaryKey {
         placement: Option<TimelineClipExecutionRef>,
         slot: u32,
     ) -> Option<Self> {
+        if let Some((stage, plane)) = graph.data_plane_binding(slot) {
+            return Some(Self {
+                placement,
+                stage_index: stage.stage_index(),
+                slot,
+                address: PreparedVisualAuxiliaryAddress::DataPlane(plane),
+            });
+        }
         if let Some((stage_index, picture)) = graph.grain_sample_picture(slot) {
             return Some(Self {
                 placement,
@@ -1647,6 +1657,7 @@ where
                         PreparedVisualAuxiliaryAddress::Authored(
                             VisualSourceReference::Asset { .. }
                         ) | PreparedVisualAuxiliaryAddress::GrainSample(_)
+                            | PreparedVisualAuxiliaryAddress::DataPlane(_)
                     ) && temporal_times.insert(key, sample_time).is_none()
                         && !auxiliary_keys.iter().any(|(candidate, _)| *candidate == key)
                     {
@@ -1785,7 +1796,7 @@ where
             }
             for (key, graph) in auxiliary_keys {
                 use PreparedVisualAuxiliaryAddress::{
-                    Authored, CleanPlate, GrainSample, InputHistory,
+                    Authored, CleanPlate, DataPlane, GrainSample, InputHistory,
                 };
                 let source = match key.address {
                     Authored(VisualSourceReference::Sequence { .. }) => self
@@ -1825,6 +1836,7 @@ where
                         PreparedAuxiliaryVisualSource::CleanPlate(Arc::new(demand))
                     }
                     GrainSample(_)
+                    | DataPlane(_)
                     | Authored(
                         VisualSourceReference::Unbound | VisualSourceReference::Asset { .. },
                     ) => {

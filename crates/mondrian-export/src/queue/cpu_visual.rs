@@ -47,7 +47,7 @@ pub(super) fn render_prepared_visual_node_into(
         return Ok(());
     }
     let temporal_batches = node.evaluation().temporal_batches();
-    let heterogeneous = node.evaluation().payload();
+    let heterogeneous = &node.evaluation().payload().heterogeneous;
     let decode_limit = context.visual_session.cpu_media_decode_limit(resolution);
 
     let mut decode_cache = HashMap::<ExportDecodeCacheKey, Arc<DecodedVideoLayer>>::with_capacity(

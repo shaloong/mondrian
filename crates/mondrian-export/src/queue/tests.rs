@@ -4284,15 +4284,18 @@ fn export_decode_cache_does_not_cross_root_and_nested_color_contracts() {
         )
         .into();
         ExportDecodeCacheKey::new(
-            asset_id,
-            &dependency,
-            mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
-            source_contract,
-            preparation_intent,
-            AlphaInterpretation::Straight,
-            decode_resolution,
-            source_resolution,
-            square_picture_geometry(source_resolution),
+            &ExportVideoLayerDecodeRequest {
+                asset_id,
+                dependency: &dependency,
+                source_sample: mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
+                source_color: source_contract,
+                preparation_intent,
+                alpha_interpretation: AlphaInterpretation::Straight,
+                decode_resolution,
+                source_resolution,
+                picture_geometry: square_picture_geometry(source_resolution),
+            },
+            ExportDecodedSourceRoute::CpuWorking,
         )
         .expect("complete cache identity")
     };
@@ -4576,18 +4579,24 @@ fn export_decode_cache_identity_covers_physical_decode_inputs() {
     )
     .into();
     let original = ExportDecodeCacheKey::new(
-        asset_id,
-        &dependency,
-        mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
-        source_contract,
-        preparation_intent,
-        AlphaInterpretation::Straight,
-        Resolution { width: 1_920, height: 1_080 },
-        Resolution { width: 3_840, height: 2_160 },
-        square_picture_geometry(Resolution { width: 3_840, height: 2_160 }),
+        &ExportVideoLayerDecodeRequest {
+            asset_id,
+            dependency: &dependency,
+            source_sample: mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
+            source_color: source_contract,
+            preparation_intent,
+            alpha_interpretation: AlphaInterpretation::Straight,
+            decode_resolution: Resolution { width: 1_920, height: 1_080 },
+            source_resolution: Resolution { width: 3_840, height: 2_160 },
+            picture_geometry: square_picture_geometry(Resolution { width: 3_840, height: 2_160 }),
+        },
+        ExportDecodedSourceRoute::CpuWorking,
     )
     .expect("complete cache identity");
 
+    let mut changed = original.clone();
+    changed.route = ExportDecodedSourceRoute::GpuInput;
+    assert_ne!(original, changed);
     let mut changed = original.clone();
     changed.asset_id = AssetId::new();
     assert_ne!(original, changed);
@@ -4674,15 +4683,18 @@ fn export_picture_dependency_without_physical_stream_fails_closed() {
     .into();
 
     let error = ExportDecodeCacheKey::new(
-        asset_id,
-        &dependency,
-        mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
-        source_contract,
-        preparation_intent,
-        AlphaInterpretation::Straight,
-        Resolution { width: 1, height: 1 },
-        Resolution { width: 1, height: 1 },
-        square_picture_geometry(Resolution { width: 1, height: 1 }),
+        &ExportVideoLayerDecodeRequest {
+            asset_id,
+            dependency: &dependency,
+            source_sample: mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
+            source_color: source_contract,
+            preparation_intent,
+            alpha_interpretation: AlphaInterpretation::Straight,
+            decode_resolution: Resolution { width: 1, height: 1 },
+            source_resolution: Resolution { width: 1, height: 1 },
+            picture_geometry: square_picture_geometry(Resolution { width: 1, height: 1 }),
+        },
+        ExportDecodedSourceRoute::CpuWorking,
     )
     .expect_err("picture dependency without exact stream must be rejected");
     assert!(error.contains("physical video stream"));

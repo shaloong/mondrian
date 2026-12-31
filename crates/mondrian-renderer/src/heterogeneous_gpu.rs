@@ -1580,6 +1580,13 @@ fn record_gpu_suffix(
                         pass,
                         ..
                     }
+                    | PreparedHeterogeneousGpuDispatch::DataPlane {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    }
                     | PreparedHeterogeneousGpuDispatch::SurfaceProjection {
                         input,
                         auxiliary: mask,
@@ -2541,6 +2548,7 @@ fn gpu_recording_device_demand(
             | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
             | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
             | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { .. }
+            | PreparedHeterogeneousGpuDispatch::DataPlane { .. }
             | PreparedHeterogeneousGpuDispatch::SurfaceProjection { .. }
             | PreparedHeterogeneousGpuDispatch::LightingEffectsMap { .. }
             | PreparedHeterogeneousGpuDispatch::MaskCombine { .. }
@@ -2587,6 +2595,22 @@ fn gpu_recording_device_demand(
                 crate::glass_gpu::GlassGpuPlan::recording_bound(plan.frame_extent(), 0);
             bytes = bytes.saturating_add(scratch);
             materializations = materializations.saturating_add(planes);
+        }
+        if let PreparedHeterogeneousGpuDispatch::DataPlane { pass, .. } = dispatch {
+            let mondrian_effects::EffectGpuSpatialPass::DataMatte { grade, .. } = pass else {
+                return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                    reason: "gpu_data_plane_dispatch_pass_mismatch",
+                });
+            };
+            let budget =
+                crate::data_plane_gpu::plan(*grade, plan.frame_extent()).map_err(|error| {
+                    GpuCompositeError::SpatialChainFailed {
+                        pass: pass.name(),
+                        detail: error.to_string(),
+                    }
+                })?;
+            bytes = bytes.saturating_add(budget.scratch_bytes);
+            materializations = materializations.saturating_add(u64::from(budget.private_textures));
         }
         if let PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { pass, .. } = dispatch {
             let mondrian_effects::EffectGpuSpatialPass::CameraLensBlur { grade, .. } = pass else {
@@ -3083,6 +3107,15 @@ fn validate_gpu_suffix_schedule(
                     signal,
                     ..
                 }
+                | PreparedHeterogeneousGpuDispatch::DataPlane {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
                 | PreparedHeterogeneousGpuDispatch::SurfaceProjection {
                     node,
                     input,
@@ -3139,6 +3172,7 @@ fn validate_gpu_suffix_schedule(
                             | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
                             | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
                             | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { .. }
+                            | PreparedHeterogeneousGpuDispatch::DataPlane { .. }
                             | PreparedHeterogeneousGpuDispatch::SurfaceProjection { .. }
                             | PreparedHeterogeneousGpuDispatch::LightingEffectsMap { .. }
                     )

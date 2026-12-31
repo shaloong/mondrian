@@ -15,7 +15,7 @@ pub(super) struct ExportTimelineProcessorSources<'job, 'facts> {
     pub(super) sources: &'job mut ExportProcessorSources<'facts>,
     pub(super) decode: &'job mut PreviewDecodeSessionContext,
     pub(super) titles: &'job mut BasicTitleRasterizer,
-    pub(super) node: &'job PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
+    pub(super) node: &'job PreparedVisualFrameNode<PreparedExportNode>,
     pub(super) cpu: mondrian_renderer::TimelineCpuVisualExecutionLease,
     pub(super) visual: &'job PreparedTimelineVisualSnapshot,
 }

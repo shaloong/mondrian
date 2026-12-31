@@ -237,7 +237,7 @@ fn export_clean_plate_materializes_a_frozen_nested_window_in_the_production_adap
         cpu, untreated_late,
         "the late source picture must be replaced"
     );
-    assert!(session.clean_plate.frames.is_empty());
+    assert!(session.frozen_auxiliary.is_empty());
 
     session.resource_policy.opportunistic_gpu_acceleration = true;
     session

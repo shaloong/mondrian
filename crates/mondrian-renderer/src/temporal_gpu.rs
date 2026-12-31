@@ -594,26 +594,38 @@ fn temporal_wire_bytes(
     Some(grade.gpu_upload_bytes(extent.width(), extent.height()))
 }
 
-fn temporal_lens_blur_budget(
+/// Private bytes and intermediate textures outside the graph's normal images.
+fn temporal_auxiliary_budget(
     extent: EffectFrameExtent,
     operation: &TemporalGpuStepOperation,
     limits: &wgpu::Limits,
-) -> Result<Option<crate::camera_lens_blur_gpu::LensBlurGpuBudget>, TemporalGpuExecutionError> {
-    let TemporalGpuStepOperation::Auxiliary {
-        pass: pass @ mondrian_effects::EffectGpuSpatialPass::CameraLensBlur { .. },
-        ..
-    } = operation
-    else {
+) -> Result<Option<(u64, u64)>, TemporalGpuExecutionError> {
+    use mondrian_effects::EffectGpuSpatialPass;
+    let TemporalGpuStepOperation::Auxiliary { pass, .. } = operation else {
         return Ok(None);
     };
-    crate::camera_lens_blur_gpu::LensBlurGpuBudget::new(pass, extent, limits)
-        .map(Some)
-        .map_err(|error| {
-            TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {
-                pass: pass.name(),
-                detail: error.to_string(),
-            })
+    let failed = |detail: String| {
+        TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {
+            pass: pass.name(),
+            detail,
         })
+    };
+    match pass {
+        EffectGpuSpatialPass::CameraLensBlur { .. } => {
+            let plan = crate::camera_lens_blur_gpu::LensBlurGpuBudget::new(pass, extent, limits)
+                .map_err(|error| failed(error.to_string()))?;
+            Ok(Some((plan.scratch_bytes, 1)))
+        }
+        EffectGpuSpatialPass::DataMatte { grade, .. } => {
+            let plan = crate::data_plane_gpu::plan(*grade, extent)
+                .map_err(|error| failed(error.to_string()))?;
+            if !plan.fits(limits) {
+                return Err(failed("data plane exceeds storage limits".into()));
+            }
+            Ok(Some((plan.scratch_bytes, u64::from(plan.private_textures))))
+        }
+        _ => Ok(None),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -738,9 +750,10 @@ fn record_temporal_schedule(
             }
             per_stage_spatial_scratch =
                 per_stage_spatial_scratch.saturating_add(plan.scratch_bytes);
-        } else if let Some(plan) = temporal_lens_blur_budget(extent, step.operation(), &limits)? {
-            per_stage_spatial_scratch =
-                per_stage_spatial_scratch.saturating_add(plan.scratch_bytes);
+        } else if let Some((bytes, _)) =
+            temporal_auxiliary_budget(extent, step.operation(), &limits)?
+        {
+            per_stage_spatial_scratch = per_stage_spatial_scratch.saturating_add(bytes);
         } else {
             let private_textures = match step.operation() {
                 TemporalGpuStepOperation::Qualifier { qualifier, .. } => {
@@ -1363,8 +1376,10 @@ pub(crate) fn estimate_temporal_demand(
             (extent, plan.bytes, plan.textures)
         } else if let Some(bytes) = temporal_wire_bytes(extent, step.operation()) {
             (extent, bytes, 0)
-        } else if let Some(plan) = temporal_lens_blur_budget(extent, step.operation(), &limits)? {
-            (extent, plan.scratch_bytes, 1)
+        } else if let Some((bytes, planes)) =
+            temporal_auxiliary_budget(extent, step.operation(), &limits)?
+        {
+            (extent, bytes, planes)
         } else if matches!(step.operation(), TemporalGpuStepOperation::Deflicker { .. }) {
             (extent, crate::deflicker_gpu::SCRATCH_BYTES, 0)
         } else if let TemporalGpuStepOperation::KeyMatte { producer, .. } = step.operation() {

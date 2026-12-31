@@ -1,4 +1,4 @@
-//! Strict CPU materialization of frozen second-picture sources.
+//! Strict materialization of frozen second-picture sources for CPU and GPU.
 
 use super::*;
 use mondrian_core::timeline_data::TimelineClipEndpointContext;
@@ -18,11 +18,31 @@ use mondrian_timeline::PictureSourceExtent;
 
 type ImageDomain = (EffectFrameExtent, ImageSampling);
 type Media = HashMap<AssetId, crate::preset::ExportMediaDependency>;
+pub(super) type FrozenFrames = HashMap<PreparedVisualAuxiliaryKey, Arc<CpuColorFrame>>;
+
+/// Reduce the CPU grant while a detached root or its parent runs with other live images.
+pub(super) fn with_cpu_reservation<T>(
+    context: &mut ExportFrameRenderContext<'_>,
+    reserved: u64,
+    run: impl FnOnce(&mut ExportFrameRenderContext<'_>) -> Result<T, ExportPreparedVisualError>,
+) -> Result<T, ExportPreparedVisualError> {
+    let grant = context.visual_session.composite_scratch.cpu_working_set_diagnostics().grant;
+    let remaining = grant
+        .max_active_bytes
+        .checked_sub(reserved)
+        .ok_or_else(|| "Export auxiliary inputs exhausted the CPU working-set grant".to_owned())?;
+    context.visual_session.composite_scratch.reconfigure_cpu_working_set(
+        mondrian_renderer::TimelineCpuWorkingSetGrant { max_active_bytes: remaining, ..grant },
+    );
+    let result = run(context);
+    context.visual_session.composite_scratch.reconfigure_cpu_working_set(grant);
+    result
+}
 
 enum Source<'a> {
     Visual(Option<&'a CpuColorFrame>),
     Asset(Box<(ExportDecodeCacheKey, ExportVideoLayerDecodeRequest<'a>)>),
-    Reduced(Arc<CpuColorFrame>),
+    Frozen(Arc<CpuColorFrame>),
 }
 
 struct RasterPlan<'a> {
@@ -111,12 +131,12 @@ pub(super) fn prepare_gpu_rasters(
     inputs: &ExportNodeInputs<'_>,
     graph: &CompiledEffectGraph,
     placement: TimelineClipExecutionRef,
-    primary: (u32, u32),
+    primary: (EffectFrameExtent, Option<ImageSampling>),
     cache: &mut HashMap<ExportDecodeCacheKey, Arc<DecodedVideoLayer>>,
 ) -> Result<Vec<GpuVisualAuxiliaryInput>, String> {
     graph.auxiliary_inputs().iter().map(|spec| {
         let key = auxiliary_key_for_slot(graph, Some(placement), spec.slot())?;
-        use PreparedVisualAuxiliaryAddress::{Authored, CleanPlate, GrainSample, InputHistory};
+        use PreparedVisualAuxiliaryAddress::{Authored, CleanPlate, DataPlane, GrainSample, InputHistory};
         let (picture, (extent, sampling)) = match key.address {
             Authored(VisualSourceReference::Asset { asset_id, retime }) => {
                 let (source, domain) = plan_asset(inputs.node(), context.media, asset_id, retime, inputs.node().time())?;
@@ -133,7 +153,7 @@ pub(super) fn prepare_gpu_rasters(
                         (GpuVisualAuxiliaryPicture::Cpu(Arc::new(frame.clone())), frame_domain(frame))
                     }
                     Source::Visual(None) => transparent_gpu_picture(domain),
-                    Source::Visual(Some(_)) | Source::Reduced(_) => return Err(format!("required export auxiliary Asset {asset_id} resolved a visual child")),
+                    Source::Visual(Some(_)) | Source::Frozen(_) => return Err(format!("required export auxiliary Asset {asset_id} resolved a visual child")),
                 }
             }
             Authored(VisualSourceReference::Clip { .. } | VisualSourceReference::Sequence { .. }) | InputHistory(_) => {
@@ -167,15 +187,14 @@ pub(super) fn prepare_gpu_rasters(
             }
             Authored(VisualSourceReference::Unbound) => return Err(format!("required export auxiliary slot {} is unbound", key.slot)),
             GrainSample(_) => return Err(format!("fixed grain slot {} requires a source-grid batch", key.slot)),
-            CleanPlate => {
-                let plate = reduced_frame(context, key)?;
-                let domain = frame_domain(&plate);
-                (GpuVisualAuxiliaryPicture::Cpu(plate), domain)
+            CleanPlate | DataPlane(_) => {
+                let (frame, domain) = frozen_frame(context, key, primary)?;
+                (GpuVisualAuxiliaryPicture::Cpu(frame), domain)
             }
         };
         // Coverage-only mattes can reconstruct their alpha directly. Layers
         // keep the authored grid so the kernel reconstructs each channel once.
-        let policy = if spec.role() == AuxiliaryRole::Matte && (extent.width(), extent.height()) == primary {
+        let policy = if spec.role() == AuxiliaryRole::Matte && extent == primary.0 {
             AuxiliaryPolicy::MATCH_PRIMARY
         } else {
             AuxiliaryPolicy::new(AuxiliaryResolution::Authored)
@@ -235,7 +254,7 @@ pub(super) fn prepare_rasters(
             for spec in graph.auxiliary_inputs() {
                 let key = auxiliary_key_for_slot(graph, placement, spec.slot())?;
                 use PreparedVisualAuxiliaryAddress::{
-                    Authored, CleanPlate, GrainSample, InputHistory,
+                    Authored, CleanPlate, DataPlane, GrainSample, InputHistory,
                 };
                 let (source, source_domain) = match key.address {
                     Authored(
@@ -257,10 +276,10 @@ pub(super) fn prepare_rasters(
                             key.slot
                         ))
                     }
-                    CleanPlate => {
-                        let plate = reduced_frame(context, key)?;
-                        let domain = frame_domain(&plate);
-                        (Source::Reduced(plate), domain)
+                    CleanPlate | DataPlane(_) => {
+                        let (frame, domain) =
+                            frozen_frame(context, key, (primary.0, Some(primary.1)))?;
+                        (Source::Frozen(frame), domain)
                     }
                 };
                 let (domain, policy) =
@@ -275,7 +294,7 @@ pub(super) fn prepare_rasters(
                     Source::Visual(Some(frame)) => {
                         source_domain == domain && !frame.rgba_f32().alpha.is_premultiplied()
                     }
-                    Source::Reduced(_) => source_domain == domain,
+                    Source::Frozen(_) => source_domain == domain,
                     Source::Visual(None) | Source::Asset(_) => false,
                 };
                 if !registered_in_place {
@@ -322,12 +341,12 @@ pub(super) fn prepare_rasters(
         for raster in plan.rasters {
             control.check().map_err(|error| error.to_string())?;
             let decoded;
-            let reduced;
+            let frozen;
             let source = match raster.source {
                 Source::Visual(frame) => frame,
-                Source::Reduced(frame) => {
-                    reduced = frame;
-                    Some(reduced.as_ref())
+                Source::Frozen(frame) => {
+                    frozen = frame;
+                    Some(frozen.as_ref())
                 }
                 Source::Asset(request) => {
                     let (key, request) = *request;
@@ -377,16 +396,28 @@ fn frame_bytes(extent: EffectFrameExtent) -> Result<u64, String> {
         .ok_or_else(|| "export auxiliary extent exceeds the CPU byte range".into())
 }
 
-fn reduced_frame(
+fn frozen_frame(
     context: &ExportFrameRenderContext<'_>,
     key: PreparedVisualAuxiliaryKey,
-) -> Result<Arc<CpuColorFrame>, String> {
-    context.visual_session.clean_plate.frames.get(&key).cloned().ok_or_else(|| {
-        format!(
-            "Export Clean Plate slot {} has no admitted reduction",
+    primary: (EffectFrameExtent, Option<ImageSampling>),
+) -> Result<(Arc<CpuColorFrame>, ImageDomain), String> {
+    let frame = context
+        .visual_session
+        .frozen_auxiliary
+        .get(&key)
+        .ok_or_else(|| format!("no admitted export raster for {key:?}"))?;
+    let domain = frame_domain(frame);
+    if matches!(key.address, PreparedVisualAuxiliaryAddress::DataPlane(_))
+        && ((domain.0, Some(domain.1)) != primary
+            || !domain.1.is_unit_scale()
+            || frame.rgba_f32().alpha != ColorFrameAlpha::StraightCoverage)
+    {
+        return Err(format!(
+            "native plane slot {} lost its original source grid",
             key.slot
-        )
-    })
+        ));
+    }
+    Ok((Arc::clone(frame), domain))
 }
 
 fn add_bytes(total: u64, added: u64) -> Result<u64, String> {
@@ -495,7 +526,7 @@ fn auxiliary_key_for_slot(
 }
 
 fn plan_asset<'a>(
-    node: &PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
+    node: &PreparedVisualFrameNode<PreparedExportNode>,
     media: &'a Media,
     asset_id: AssetId,
     retime: VisualSourceRetime,
@@ -565,7 +596,7 @@ fn plan_asset<'a>(
 }
 
 fn temporal_consumer_time(
-    node: &PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
+    node: &PreparedVisualFrameNode<PreparedExportNode>,
     key: PreparedVisualAuxiliaryKey,
 ) -> Result<TimelineTime, String> {
     let placement = key.placement.ok_or("temporal auxiliary has no Clip placement")?;
@@ -664,10 +695,9 @@ pub(super) fn prepare_temporal_rasters(
                     retime,
                     temporal_consumer_time(node, key)?,
                 )?,
-                PreparedVisualAuxiliaryAddress::CleanPlate => {
-                    let plate = reduced_frame(context, key)?;
-                    let domain = frame_domain(&plate);
-                    (Source::Reduced(plate), domain)
+                PreparedVisualAuxiliaryAddress::CleanPlate | PreparedVisualAuxiliaryAddress::DataPlane(_) => {
+                    let (frame,domain) = frozen_frame(context,key,(primary.0,Some(primary.1)))?;
+                    (Source::Frozen(frame),domain)
                 }
                 _ => visual_source(inputs, key)?,
             };
@@ -678,10 +708,13 @@ pub(super) fn prepare_temporal_rasters(
                 .ok_or_else(|| format!("temporal auxiliary lost slot: {key:?}"))?;
             let (registered, _) =
                 timeline_auxiliary_registration_geometry(spec.role(), primary, domain);
-            bytes = add_bytes(
-                bytes,
-                add_bytes(frame_bytes(registered.0)?, frame_bytes(registered.0)?)?,
-            )?;
+            // The immutable frozen frame already has a reservation. Exact
+            // straight-grid registration borrows it, leaving one owned
+            // temporal copy for this request's context and generation.
+            bytes = add_bytes(bytes, frame_bytes(registered.0)?)?;
+            if !matches!(&source, Source::Frozen(frame) if domain == registered && !frame.rgba_f32().alpha.is_premultiplied()) {
+                bytes = add_bytes(bytes, frame_bytes(registered.0)?)?;
+            }
             if matches!(source, Source::Asset(_)) {
                 bytes = add_bytes(bytes, frame_bytes(domain.0)?)?;
             }
@@ -705,12 +738,12 @@ pub(super) fn prepare_temporal_rasters(
     for (demand, source, (extent, sampling), fixed_picture) in planned {
         control.check().map_err(|error| error.to_string())?;
         let decoded;
-        let reduced;
+        let frozen;
         let frame = match source {
             Source::Visual(frame) => frame,
-            Source::Reduced(frame) => {
-                reduced = frame;
-                Some(reduced.as_ref())
+            Source::Frozen(frame) => {
+                frozen = frame;
+                Some(frozen.as_ref())
             }
             Source::Asset(request) => {
                 let (key, request) = *request;
@@ -763,7 +796,7 @@ pub(super) fn prepare_temporal_rasters(
         ));
     }
     mondrian_effects::PreparedTemporalAuxiliarySet::prepare(
-        EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([0; 32]),
+        node.evaluation().payload().planes.temporal_identity(),
         demands.generation(),
         resolved,
     )

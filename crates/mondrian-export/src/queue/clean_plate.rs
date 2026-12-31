@@ -8,11 +8,11 @@ use mondrian_renderer::clean_plate::{
     CleanPlateCaptureGrant, CleanPlateGrid, CleanPlateReductionBackend, CleanPlateReductionRequest,
     CleanPlateTrackingRequest, PreparedCleanPlateDemand, PreparedCleanPlateTrack,
 };
-use mondrian_renderer::{PreparedAuxiliaryVisualSource, PreparedVisualAuxiliaryKey};
+use mondrian_renderer::PreparedAuxiliaryVisualSource;
 
 use super::*;
 
-type Frames = HashMap<PreparedVisualAuxiliaryKey, Arc<CpuColorFrame>>;
+use super::auxiliary::{with_cpu_reservation, FrozenFrames};
 type Stage = (
     SequenceId,
     mondrian_core::ClipId,
@@ -21,7 +21,6 @@ type Stage = (
 
 #[derive(Default)]
 pub(super) struct Session {
-    pub(super) frames: Frames,
     active: Vec<Stage>,
     backing: Arc<AtomicU64>,
     track: Option<(TrackingIdentity, Arc<PreparedCleanPlateTrack>)>,
@@ -37,31 +36,12 @@ struct TrackingIdentity {
     source: EffectTemporalSourceIdentity,
 }
 
-/// Reduce the CPU grant while a detached root or its parent runs with other live images.
-pub(super) fn with_cpu_reservation<T>(
-    context: &mut ExportFrameRenderContext<'_>,
-    reserved: u64,
-    run: impl FnOnce(&mut ExportFrameRenderContext<'_>) -> Result<T, ExportPreparedVisualError>,
-) -> Result<T, ExportPreparedVisualError> {
-    let grant = context.visual_session.composite_scratch.cpu_working_set_diagnostics().grant;
-    let remaining = grant
-        .max_active_bytes
-        .checked_sub(reserved)
-        .ok_or_else(|| "Export Clean Plate exhausted the CPU working-set grant".to_owned())?;
-    context.visual_session.composite_scratch.reconfigure_cpu_working_set(
-        mondrian_renderer::TimelineCpuWorkingSetGrant { max_active_bytes: remaining, ..grant },
-    );
-    let result = run(context);
-    context.visual_session.composite_scratch.reconfigure_cpu_working_set(grant);
-    result
-}
-
 pub(super) fn reduce_node(
     timeline: &TimelineExportSnapshot,
     context: &mut ExportFrameRenderContext<'_>,
     inputs: &ExportNodeInputs<'_>,
     mode: ExportPreparedVisualMode,
-) -> Result<(Frames, u64), ExportPreparedVisualError> {
+) -> Result<(FrozenFrames, u64), ExportPreparedVisualError> {
     let mut frames = HashMap::new();
     let mut plate_bytes = 0;
     let (mut resident_cpu, mut resident_gpu) = (0u64, 0u64);
@@ -133,7 +113,7 @@ pub(super) fn reduce_node(
 fn reduce_one(
     timeline: &TimelineExportSnapshot,
     context: &mut ExportFrameRenderContext<'_>,
-    node: &mondrian_renderer::PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
+    node: &mondrian_renderer::PreparedVisualFrameNode<PreparedExportNode>,
     demand: &PreparedCleanPlateDemand,
     current: &PreparedClipEffectInputSample,
     stage: Stage,

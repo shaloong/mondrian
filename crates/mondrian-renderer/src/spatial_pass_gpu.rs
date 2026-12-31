@@ -51,6 +51,8 @@ use wgpu::util::DeviceExt as _;
 /// One GPU spatial pass could not be executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum EffectSpatialGpuError {
+    #[error(transparent)]
+    DataMatte(#[from] mondrian_effects::data_plane::DataMatteError),
     /// The pass has no GPU mathematics yet.
     #[error("spatial pass `{0}` has no GPU implementation")]
     UnsupportedPass(&'static str),
@@ -98,6 +100,7 @@ pub(crate) struct EffectSpatialGpu {
     mask_path_stroke: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
     particle_system: std::sync::OnceLock<crate::particle_system_gpu::ParticleGpu>,
     point_trails: std::sync::OnceLock<crate::point_trails_gpu::PointTrailsGpu>,
+    data_matte: std::sync::OnceLock<crate::data_plane_gpu::DataMatteGpu>,
     motion_warp: std::sync::OnceLock<crate::motion_warp_gpu::MotionWarpGpu>,
     detail_preserving_upscale:
         std::sync::OnceLock<crate::detail_preserving_upscale_gpu::DetailPreservingUpscaleGpu>,
@@ -168,6 +171,7 @@ impl EffectSpatialGpu {
             detail_preserving_upscale: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
             light_rays: std::sync::OnceLock::new(),
+            data_matte: std::sync::OnceLock::new(),
             camera_lens_blur: std::sync::OnceLock::new(),
             surfaces: Default::default(),
             histogram: Default::default(),
@@ -1850,6 +1854,7 @@ impl EffectSpatialGpu {
             pass,
             EffectGpuSpatialPass::Sharpen { .. }
                 | EffectGpuSpatialPass::Equalize { .. }
+                | EffectGpuSpatialPass::DataMatte { .. }
                 | EffectGpuSpatialPass::PointTrails { .. }
                 | EffectGpuSpatialPass::MotionWarp { .. }
                 | EffectGpuSpatialPass::AutoCorrect { .. }
@@ -2035,6 +2040,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::DetailPreservingUpscale { .. } => Ok(1),
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
+            EffectGpuSpatialPass::DataMatte { .. } => Ok(0),
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
             EffectGpuSpatialPass::CropZoom { .. } => Ok(0),
             EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
@@ -2576,6 +2582,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::Texturize { .. }
             | EffectGpuSpatialPass::Glass { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::VectorBlur { auxiliary: Some(_), .. }
+            | EffectGpuSpatialPass::DataMatte { .. }
             | EffectGpuSpatialPass::CameraLensBlur { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::SurfaceMap { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::LightingEffects { auxiliary: Some(_), .. } => {
@@ -3545,6 +3552,20 @@ impl EffectSpatialGpu {
                 crate::detail_preserving_upscale_gpu::DetailPreservingUpscaleGpu::new(device)
             })
             .record(device, encoder, source, destination, &plan)
+    }
+
+    pub(crate) fn record_data_matte(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        source: &wgpu::Texture,
+        auxiliary: &wgpu::Texture,
+        destination: &wgpu::Texture,
+        grade: mondrian_effects::data_plane::DataMatteGrade,
+    ) -> Result<(), EffectSpatialGpuError> {
+        self.data_matte
+            .get_or_init(|| crate::data_plane_gpu::DataMatteGpu::new(device))
+            .record(device, encoder, source, auxiliary, destination, grade)
     }
 
     pub(crate) fn record_camera_lens_blur(

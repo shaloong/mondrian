@@ -52,6 +52,12 @@ pub(super) fn estimate_prepared_auxiliary_working_set(
                     reference @ VisualSourceReference::Asset { .. },
                 ) = key.address
                 else {
+                    if matches!(key.address, PreparedVisualAuxiliaryAddress::DataPlane(_)) {
+                        // Its worker reserves and commits the actual plane capacity.
+                        // The static CPU/GPU registration only borrows that storage.
+                        native_plane::domain(sources, node, key)?;
+                        continue;
+                    }
                     if key.address == PreparedVisualAuxiliaryAddress::CleanPlate {
                         let bytes =
                             super::super::preview_auxiliary::visual_auxiliary_working_bytes(
@@ -204,6 +210,8 @@ pub(super) fn estimate_prepared_auxiliary_working_set(
                         == PreparedVisualAuxiliaryAddress::CleanPlate
                     {
                         (primary, true)
+                    } else if matches!(key.address, PreparedVisualAuxiliaryAddress::DataPlane(_)) {
+                        (native_plane::domain(sources, node, key)?, true)
                     } else if let Some(frame) = ready_fixed_grain_picture(sources, node, key)? {
                         (
                             frame.cpu_image_domain().ok_or_else(|| {
@@ -247,13 +255,19 @@ pub(super) fn estimate_prepared_auxiliary_working_set(
                         };
                         (domain, child.is_some())
                     };
-                    let charge = super::super::preview_auxiliary::visual_auxiliary_working_bytes(
-                        spec.role(),
-                        primary,
-                        domain,
-                        has_pixels,
-                    )
-                    .map_err(|error| error.unavailability())?;
+                    let charge =
+                        if matches!(key.address, PreparedVisualAuxiliaryAddress::DataPlane(_)) {
+                            // Source is already leased. The temporal copy below is separate.
+                            0
+                        } else {
+                            super::super::preview_auxiliary::visual_auxiliary_working_bytes(
+                                spec.role(),
+                                primary,
+                                domain,
+                                has_pixels,
+                            )
+                            .map_err(|error| error.unavailability())?
+                        };
                     let (registered, _) =
                         mondrian_renderer::timeline_auxiliary_registration_geometry(
                             spec.role(),

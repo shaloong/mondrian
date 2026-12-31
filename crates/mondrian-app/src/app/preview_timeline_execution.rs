@@ -58,6 +58,8 @@ use super::preview_auxiliary::{
 mod auxiliary_budget;
 pub(crate) mod auxiliary_projection;
 mod clean_plate;
+mod native_plane;
+type ResolvedNodeAuxiliaries = HashMap<PreparedVisualAuxiliaryKey, MediaPreviewFrame>;
 use super::preview_cpu_execution::{PreviewCpuExecutionDurations, PreviewCpuExecutionError};
 use super::preview_execution::{
     PreviewDecodeExecutionSummary, PreviewOutputKey, PreviewSemanticIdentity,
@@ -1367,6 +1369,7 @@ impl PreparedPreviewTimelineWork {
             || self.closure.nodes().len() > 1
             || self.closure.nodes().iter().any(|node| {
                 !node.evaluation().temporal_batches().is_empty()
+                    || native_plane::needs_worker(node)
                     || node.evaluation().plan().elements.iter().any(|element| {
                         matches!(element, TimelineRenderPlanElement::RegisteredTransition(_))
                     })
@@ -2073,8 +2076,9 @@ where
             ))
         })?;
         let node = inputs.node();
-        let plates = clean_plate::reduce_node(self, &inputs)?;
-        let resolved = resolve_prepared_visual_node(self, &inputs, &plates)?;
+        let mut node_aux = clean_plate::reduce_node(self, &inputs)?;
+        native_plane::materialize(self, &inputs, &mut node_aux)?;
+        let resolved = resolve_prepared_visual_node(self, &inputs, &node_aux)?;
         let resolved_visual_identity =
             super::preview_render_cache_identity::canonical_resolved_node_materialization(
                 resolved.as_deref().unwrap_or_default(),
@@ -2480,7 +2484,7 @@ fn prepare_preview_temporal_auxiliary<MediaFrame, TitleFrame>(
     execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
     batch: &TimelineTemporalDemandBatch,
-    plates: &clean_plate::ResolvedPlates,
+    node_aux: &ResolvedNodeAuxiliaries,
     history: &mut Vec<mondrian_renderer::temporal_gpu::ViewerTemporalHistory>,
     mut observe_fixed_picture: impl FnMut(&MediaPreviewFrame),
 ) -> Result<Option<mondrian_effects::PreparedTemporalAuxiliarySet>, PreviewTimelineAbort> {
@@ -2504,10 +2508,14 @@ fn prepare_preview_temporal_auxiliary<MediaFrame, TitleFrame>(
     let mut scratch = execution.scratch.borrow_mut();
     batch.visit_auxiliary_demands(
         |key, graph, demand| {
-            let frame = if key.address == PreparedVisualAuxiliaryAddress::CleanPlate {
-                let frame = plates.get(&key).ok_or_else(|| {
+            let frame = if matches!(
+                key.address,
+                PreparedVisualAuxiliaryAddress::CleanPlate
+                    | PreparedVisualAuxiliaryAddress::DataPlane(_)
+            ) {
+                let frame = node_aux.get(&key).ok_or_else(|| {
                     refused(format!(
-                        "temporal Clean Plate has no reduced reference window: {key:?}"
+                        "temporal source has no materialized raster: {key:?}"
                     ))
                 })?;
                 has_plate = true;
@@ -2648,7 +2656,7 @@ fn resolve_preview_temporal_batches<MediaFrame, TitleFrame>(
     execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
     batches: &[TimelineTemporalDemandBatch],
-    plates: &clean_plate::ResolvedPlates,
+    node_aux: &ResolvedNodeAuxiliaries,
 ) -> Result<HashMap<TimelineClipExecutionRef, PreparedPreviewTemporalLayer>, PreviewTimelineAbort>
 where
     MediaFrame: FnMut(PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame,
@@ -2755,7 +2763,7 @@ where
             execution,
             inputs,
             batch,
-            plates,
+            node_aux,
             &mut history,
             |frame| {
                 cross_call_reusable &= frame.permits_cross_call_reuse();
@@ -4106,6 +4114,7 @@ fn collect_prepared_auxiliary_source_demands(
 ) -> Result<(), PreviewUnavailability> {
     let mut seen = HashSet::new();
     for node in closure.nodes() {
+        native_plane::collect_demands(node, demands)?;
         node.evaluation().visit_temporal_auxiliary_demands(
             |key, _, _| {
                 if let Some(request) = fixed_grain_preview_request(node, key)? {
@@ -4297,7 +4306,7 @@ fn project_preview_solid_transform(
 fn resolve_prepared_visual_node<MediaFrame, TitleFrame>(
     execution: &mut PreviewTimelineExecutionAdapter<'_, '_, '_, MediaFrame, TitleFrame>,
     inputs: &PreviewNodeInputs<'_>,
-    plates: &clean_plate::ResolvedPlates,
+    node_aux: &ResolvedNodeAuxiliaries,
 ) -> Result<Option<Vec<ResolvedPreviewElement>>, PreviewTimelineAbort>
 where
     MediaFrame: FnMut(PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame,
@@ -4320,7 +4329,7 @@ where
         return Ok(None);
     }
     let temporal_layers =
-        resolve_preview_temporal_batches(execution, inputs, &temporal_batches, plates)?;
+        resolve_preview_temporal_batches(execution, inputs, &temporal_batches, node_aux)?;
 
     let mut resolved = Vec::with_capacity(elements.len());
     for element in elements {
@@ -4608,7 +4617,7 @@ where
             &owners,
             inputs,
             execution.sources,
-            plates,
+            node_aux,
         )?);
     }
     Ok(Some(resolved))
@@ -4619,7 +4628,7 @@ fn bind_resolved_preview_auxiliary(
     owners: &[(Option<TimelineClipExecutionRef>, Arc<CompiledEffectGraph>)],
     node_inputs: &PreviewNodeInputs<'_>,
     sources: &PreviewSourcePreparation,
-    plates: &clean_plate::ResolvedPlates,
+    node_aux: &ResolvedNodeAuxiliaries,
 ) -> Result<ResolvedPreviewElement, PreviewTimelineAbort> {
     use super::preview_auxiliary::{
         PreviewAuxiliaryEvidence, ResolvedAuxiliaryAssetEvidence, ResolvedPreviewAuxiliaryInputs,
@@ -4692,13 +4701,17 @@ fn bind_resolved_preview_auxiliary(
         for spec in graph.auxiliary_inputs() {
             let key = PreparedVisualAuxiliaryKey::for_slot(graph, *placement, spec.slot())
                 .ok_or_else(|| refused("auxiliary slot lost its frozen source binding"))?;
-            if key.address == PreparedVisualAuxiliaryAddress::CleanPlate {
-                let frame = plates
+            if matches!(
+                key.address,
+                PreparedVisualAuxiliaryAddress::CleanPlate
+                    | PreparedVisualAuxiliaryAddress::DataPlane(_)
+            ) {
+                let frame = node_aux
                     .get(&key)
-                    .ok_or_else(|| refused("Clean Plate lost its completed reference window"))?;
+                    .ok_or_else(|| refused("auxiliary source lost its completed raster"))?;
                 let domain = frame
                     .cpu_image_domain()
-                    .ok_or_else(|| refused("Clean Plate lost its actual image grid"))?;
+                    .ok_or_else(|| refused("auxiliary source lost its actual image grid"))?;
                 bound.push(ResolvedPreviewAuxiliarySource {
                     slot: spec.slot(),
                     evidence: PreviewAuxiliaryEvidence::Visual(Box::new(
@@ -4817,11 +4830,14 @@ fn prepared_auxiliary_visual_evidence(
     let refused = |detail: &str| {
         PreviewUnavailability::blocked(PreviewOutputStage::TimelineEvaluation, detail)
     };
-    use PreparedVisualAuxiliaryAddress::{Authored, CleanPlate, GrainSample, InputHistory};
+    use PreparedVisualAuxiliaryAddress::{
+        Authored, CleanPlate, DataPlane, GrainSample, InputHistory,
+    };
     let sequence_id = match key.address {
         Authored(VisualSourceReference::Sequence { sequence_id, .. }) => sequence_id,
         Authored(VisualSourceReference::Clip { .. }) | InputHistory(_) => node.sequence_id(),
         CleanPlate
+        | DataPlane(_)
         | GrainSample(_)
         | Authored(VisualSourceReference::Asset { .. } | VisualSourceReference::Unbound) => {
             return Err(refused(
@@ -4854,7 +4870,7 @@ fn prepared_auxiliary_visual_evidence(
                                         && target.endpoint == owner.endpoint
                                 })
                         }
-                        CleanPlate | GrainSample(_) => false,
+                        CleanPlate | DataPlane(_) | GrainSample(_) => false,
                         Authored(_) => target.is_none(),
                     }
                 })

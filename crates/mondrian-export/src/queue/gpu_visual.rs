@@ -47,7 +47,9 @@ pub(super) fn render_prepared_visual_node_gpu(
     let Resolution { width, height } = resolution;
     let color_context = node.color_context().clone();
     let render_plan = node.evaluation().plan();
-    if !node.evaluation().payload().is_empty() || !resident_media_temporal_batches(node) {
+    if !node.evaluation().payload().heterogeneous.is_empty()
+        || !resident_media_temporal_batches(node)
+    {
         return Err(
             "heterogeneous or temporal work escaped Export GPU visual preflight"
                 .to_owned()
@@ -575,8 +577,14 @@ fn lower_export_gpu_source_effect(
     let identity = identity_compiled_effect_graph()
         .ok_or_else(|| "renderer could not prepare the identity Effect graph".to_owned())?;
     let point = lower_export_gpu_effect_plan(context.visual_session, &identity)?;
-    let auxiliary =
-        auxiliary::prepare_gpu_rasters(context, inputs, graph, placement, (width, height), cache)?;
+    let auxiliary = auxiliary::prepare_gpu_rasters(
+        context,
+        inputs,
+        graph,
+        placement,
+        (EffectFrameExtent::new(width, height), source_sampling),
+        cache,
+    )?;
     Ok(ExportGpuSourceEffect {
         point,
         spatial: Some(GpuVisualSpatialPlan { pipeline, auxiliary }),
@@ -587,6 +595,11 @@ fn lower_export_gpu_source_effect(
 fn export_gpu_source_decode_route(
     graph: &mondrian_effects::CompiledEffectGraph,
 ) -> ExportDecodedSourceRoute {
+    if data_planes::uses_native(graph) {
+        // The primary and the raw map must share the original encoded grid.
+        // Upload the full working picture, then run the spatial stage on device.
+        return ExportDecodedSourceRoute::CpuWorking;
+    }
     if graph
         .auxiliary_inputs()
         .iter()

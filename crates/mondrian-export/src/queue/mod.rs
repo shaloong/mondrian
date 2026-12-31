@@ -20,6 +20,7 @@ mod transition_inputs;
 use transition_inputs::*;
 mod auxiliary;
 mod clean_plate;
+mod data_planes;
 mod grain_calibration;
 
 mod audio_delivery;
@@ -1196,7 +1197,7 @@ struct DecodedVideoLayer {
     stage_diagnostics: RenderColorStageDiagnostics,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ExportDecodedSourceRoute {
     CpuWorking,
     GpuInput,
@@ -3300,12 +3301,14 @@ fn preflight_timeline_visual_range_at_resolution(
                     ))
                 }
             })?;
-            let materialization_bytes = closure
-                .conservative_cpu_materialization_active_bytes()
-                .map_err(|error| JobExecutionResult::Failed(error.to_string()))?;
+            let materialization_bytes =
+                data_planes::active_bytes(&closure).map_err(JobExecutionResult::Failed)?;
             independent_cpu_peak = independent_cpu_peak
                 .filter(|_| {
-                    closure.nodes().iter().all(|node| node.evaluation().payload().is_empty())
+                    closure
+                        .nodes()
+                        .iter()
+                        .all(|node| node.evaluation().payload().heterogeneous.is_empty())
                         && closure.permits_independent_cpu_owners()
                 })
                 .map(|peak| peak.max(materialization_bytes));
@@ -4250,6 +4253,7 @@ struct ExportVisualRenderSession {
     route_contracts_sealed: bool,
     direct_cpu_range: bool,
     clean_plate: clean_plate::Session,
+    frozen_auxiliary: auxiliary::FrozenFrames,
 }
 
 impl ExportVisualRenderSession {
@@ -4348,6 +4352,7 @@ impl ExportVisualRenderSession {
             route_contracts_sealed: false,
             direct_cpu_range: false,
             clean_plate: clean_plate::Session::default(),
+            frozen_auxiliary: auxiliary::FrozenFrames::new(),
         })
     }
 
@@ -4583,6 +4588,9 @@ struct ExportFrameRenderContext<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ExportDecodeCacheKey {
     asset_id: AssetId,
+    // A data texture can have the same interpretation on the primary GPU
+    // path and as a CPU-resolved input, but the allocations are not interchangeable.
+    route: ExportDecodedSourceRoute,
     source_path: PathBuf,
     source_fingerprint: MediaFileFingerprint,
     video_stream_index: u32,
@@ -4597,18 +4605,12 @@ struct ExportDecodeCacheKey {
 }
 
 impl ExportDecodeCacheKey {
-    #[allow(clippy::too_many_arguments)]
     fn new(
-        asset_id: AssetId,
-        dependency: &crate::preset::ExportMediaDependency,
-        source_sample: mondrian_core::SourceSampleTarget,
-        source_contract: PreviewSourceColorContract,
-        preparation_intent: SourceFramePreparationIntent,
-        alpha_interpretation: AlphaInterpretation,
-        decode_resolution: Resolution,
-        source_resolution: Resolution,
-        picture_geometry: ResolvedPictureGeometry,
+        request: &ExportVideoLayerDecodeRequest<'_>,
+        route: ExportDecodedSourceRoute,
     ) -> Result<Self, String> {
+        let asset_id = request.asset_id;
+        let dependency = request.dependency;
         if !dependency.source_fingerprint.authorizes_reuse() {
             return Err(format!(
                 "asset={} path={} cannot enter the export decode cache because its admitted source revision evidence is incomplete",
@@ -4646,13 +4648,14 @@ impl ExportDecodeCacheKey {
             source_path: dependency.path.clone(),
             source_fingerprint: dependency.source_fingerprint,
             video_stream_index,
-            source_sample,
-            source_contract,
-            alpha_interpretation,
-            preparation_intent,
-            decode_resolution,
-            source_resolution,
-            picture_geometry,
+            route,
+            source_sample: request.source_sample,
+            source_contract: request.source_color,
+            alpha_interpretation: request.alpha_interpretation,
+            preparation_intent: request.preparation_intent.clone(),
+            decode_resolution: request.decode_resolution,
+            source_resolution: request.source_resolution,
+            picture_geometry: request.picture_geometry,
             camera_raw,
         })
     }
@@ -4844,8 +4847,13 @@ fn record_export_media_input_color_count(
     Ok(())
 }
 
-type PreparedExportVisualClosure =
-    PreparedVisualFrameClosure<Vec<PreparedExportHeterogeneousElement>>;
+#[derive(Debug, Default)]
+struct PreparedExportNode {
+    heterogeneous: Vec<PreparedExportHeterogeneousElement>,
+    planes: data_planes::Plan,
+}
+
+type PreparedExportVisualClosure = PreparedVisualFrameClosure<PreparedExportNode>;
 
 enum PreparedExportVisualOutput {
     Root,
@@ -4880,11 +4888,8 @@ impl From<String> for ExportPreparedVisualError {
     }
 }
 
-type ExportNodeInputs<'a> = PreparedVisualExecutionNodeInputs<
-    'a,
-    Vec<PreparedExportHeterogeneousElement>,
-    PreparedExportVisualOutput,
->;
+type ExportNodeInputs<'a> =
+    PreparedVisualExecutionNodeInputs<'a, PreparedExportNode, PreparedExportVisualOutput>;
 
 struct ExportPreparedVisualAdapter<'context, 'resources, 'target> {
     context: &'context mut ExportFrameRenderContext<'resources>,
@@ -4893,7 +4898,7 @@ struct ExportPreparedVisualAdapter<'context, 'resources, 'target> {
     mode: ExportPreparedVisualMode,
 }
 
-impl PreparedVisualExecutionAdapter<Vec<PreparedExportHeterogeneousElement>>
+impl PreparedVisualExecutionAdapter<PreparedExportNode>
     for ExportPreparedVisualAdapter<'_, '_, '_>
 {
     type Output = PreparedExportVisualOutput;
@@ -4903,19 +4908,45 @@ impl PreparedVisualExecutionAdapter<Vec<PreparedExportHeterogeneousElement>>
         &mut self,
         inputs: ExportNodeInputs<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        if !inputs.node().auxiliary_visual_sources().iter().any(|(_, source)| {
+        let planes = &inputs.node().evaluation().payload().planes;
+        let reduce = inputs.node().auxiliary_visual_sources().iter().any(|(_, source)| {
             matches!(
                 source,
                 mondrian_renderer::PreparedAuxiliaryVisualSource::CleanPlate(_)
             )
-        }) {
+        });
+        if !reduce && planes.retained_bytes == 0 {
             return self.render_node(inputs);
         }
-        let (plates, reserved) =
-            clean_plate::reduce_node(self.timeline, self.context, &inputs, self.mode)?;
-        let previous =
-            std::mem::replace(&mut self.context.visual_session.clean_plate.frames, plates);
-        let result = clean_plate::with_cpu_reservation(self.context, reserved, |context| {
+        let (mut frames, plates) = if reduce {
+            clean_plate::reduce_node(self.timeline, self.context, &inputs, self.mode)?
+        } else {
+            (auxiliary::FrozenFrames::new(), 0)
+        };
+        if planes.retained_bytes > 0 {
+            let required = inputs
+                .closure()
+                .conservative_cpu_materialization_active_bytes()
+                .map_err(|error| error.to_string())?
+                .checked_add(plates)
+                .and_then(|bytes| bytes.checked_add(planes.peak_bytes))
+                .ok_or_else(|| "native plane and reduction working set overflow".to_owned())?;
+            self.context
+                .visual_session
+                .composite_scratch
+                .admit_cpu_active_working_set(required, TimelineCpuCompositePrecision::Float32)
+                .map_err(|error| format!("export native plane working set: {error}"))?;
+            planes.materialize(
+                &mut frames,
+                inputs.node().color_context().working_color_space(),
+                self.context.cancellation,
+            )?;
+        }
+        let reserved = plates
+            .checked_add(planes.retained_bytes)
+            .ok_or_else(|| "export frozen auxiliary size overflow".to_owned())?;
+        let previous = std::mem::replace(&mut self.context.visual_session.frozen_auxiliary, frames);
+        let result = auxiliary::with_cpu_reservation(self.context, reserved, |context| {
             let mut adapter = ExportPreparedVisualAdapter {
                 context,
                 timeline: self.timeline,
@@ -4926,7 +4957,7 @@ impl PreparedVisualExecutionAdapter<Vec<PreparedExportHeterogeneousElement>>
             self.root_target = adapter.root_target;
             result
         });
-        self.context.visual_session.clean_plate.frames = previous;
+        self.context.visual_session.frozen_auxiliary = previous;
         result
     }
 }
@@ -5069,7 +5100,7 @@ fn prepared_export_nested_gpu_output(
 fn export_visual_node(
     closure: &PreparedExportVisualClosure,
     node_id: PreparedVisualFrameNodeId,
-) -> Result<&PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>, String> {
+) -> Result<&PreparedVisualFrameNode<PreparedExportNode>, String> {
     closure.node(node_id).ok_or_else(|| {
         format!(
             "prepared export visual closure references missing node {}",
@@ -5209,6 +5240,7 @@ fn prepare_export_visual_frame_closure(
         for batch in prepared_frame.batches() {
             if batch.graph().image_scale_requirement()
                 == mondrian_effects::EffectImageScaleRequirement::Unit
+                && !data_planes::uses_native(batch.graph())
             {
                 return Err(format!(
                     "Unit-scale temporal export source materialization is unsupported for {:?}",
@@ -5276,7 +5308,7 @@ fn prepare_export_visual_frame_closure(
         if prepared_frame.execution_plan().is_empty() {
             return Ok(PreparedVisualFrameEvaluation::new(
                 prepared_frame,
-                Vec::new(),
+                PreparedExportNode::default(),
             ));
         }
         let temporal_source_coverage_bytes = prepared_frame.source_coverage_bytes();
@@ -5326,9 +5358,14 @@ fn prepare_export_visual_frame_closure(
         let prepared_frame = prepared_frame
             .try_with_execution_plan(render_plan)
             .map_err(|error| error.to_string())?;
+        let planes = data_planes::Plan::prepare(
+            prepared_frame.execution_plan(),
+            prepared_frame.batches(),
+            &timeline.media,
+        )?;
         Ok(PreparedVisualFrameEvaluation::new(
             prepared_frame,
-            heterogeneous,
+            PreparedExportNode { heterogeneous, planes },
         ))
     };
     let closure = match clip_input {
@@ -5341,6 +5378,18 @@ fn prepare_export_visual_frame_closure(
     auxiliary::validate_assets(&closure, &timeline.media)?;
     let visual_session = visual_session.into_inner();
     let scratch = &visual_session.composite_scratch;
+    if closure
+        .nodes()
+        .iter()
+        .any(|node| node.evaluation().payload().planes.retained_bytes != 0)
+    {
+        scratch
+            .admit_cpu_active_working_set(
+                data_planes::active_bytes(&closure)?,
+                TimelineCpuCompositePrecision::Float32,
+            )
+            .map_err(|error| format!("export native plane preflight: {error}"))?;
+    }
     for node in closure.nodes() {
         node.admit_cpu_compositing(scratch, sequential.as_deref_mut()).map_err(|error| format!(
             "Sequence {} frame {} cannot enter the current export compositor after explicit Effect route selection: {error}",
@@ -5429,6 +5478,7 @@ fn admit_ordered_export_media(
         let peak = largest
             .checked_mul(3)
             .and_then(|extra| retained.checked_add(extra))
+            .and_then(|media| media.checked_add(node.evaluation().payload().planes.retained_bytes))
             .ok_or("ordered Export source working set overflowed")?;
         source_peak = source_peak.max(peak);
     }
@@ -5518,9 +5568,7 @@ fn execute_export_visual_frame_closure(
     closure: &PreparedExportVisualClosure,
     mut target: SequenceRenderTarget<'_>,
 ) -> Result<(), String> {
-    let materialization_bytes = closure
-        .conservative_cpu_materialization_active_bytes()
-        .map_err(|error| error.to_string())?;
+    let materialization_bytes = data_planes::active_bytes(closure)?;
     context
         .visual_session
         .composite_scratch
@@ -5694,7 +5742,7 @@ fn prepared_export_visual_closure_supports_gpu(
 ) -> bool {
     closure.nodes().iter().all(|node| {
         let evaluation = node.evaluation();
-        if !evaluation.payload().is_empty() {
+        if !evaluation.payload().heterogeneous.is_empty() {
             return false;
         }
         // A history leaf returns the temporal schedule's output directly. Its
@@ -5712,7 +5760,7 @@ fn prepared_export_visual_closure_supports_gpu(
 }
 
 fn resident_historical_temporal_input(
-    node: &PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
+    node: &PreparedVisualFrameNode<PreparedExportNode>,
 ) -> Option<(
     &mondrian_renderer::TimelineMediaPlan,
     &TimelineTemporalDemandBatch,
@@ -5729,9 +5777,7 @@ fn resident_historical_temporal_input(
         .then_some((media, batch))
 }
 
-fn resident_media_temporal_batches(
-    node: &PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
-) -> bool {
+fn resident_media_temporal_batches(node: &PreparedVisualFrameNode<PreparedExportNode>) -> bool {
     node.evaluation().temporal_batches().iter().all(|batch| {
         node.evaluation().plan().elements.iter().any(|element| {
             matches!(element,
@@ -5760,6 +5806,7 @@ fn resident_media_temporal_batch(batch: &TimelineTemporalDemandBatch) -> bool {
                     mondrian_core::VisualSourceReference::Asset { .. },
                 )
                 | PreparedVisualAuxiliaryAddress::GrainSample(_)
+                | PreparedVisualAuxiliaryAddress::DataPlane(_)
                 | PreparedVisualAuxiliaryAddress::InputHistory(_)
                 | PreparedVisualAuxiliaryAddress::CleanPlate => Ok(()),
                 _ => Err(()),

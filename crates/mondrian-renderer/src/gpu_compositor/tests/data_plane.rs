@@ -1,0 +1,221 @@
+//! Actual compiled graph, raw compute output and final visible composition.
+use super::*;
+use crate::data_plane_gpu::{plan, DataMatteGpu};
+use mondrian_core::ImageSampling;
+use mondrian_effects::{
+    compile_reference_render_graph,
+    data_plane::{DataMatteGrade, PlaneKind},
+    lower_effect_graph_to_gpu_pipeline, AuxiliaryFloatFrame, AuxiliaryFloatInput, AuxiliaryRole,
+    EffectColorDomainContract, EffectExecutionSession, EffectFrameExtent, EffectGpuStage,
+    EffectGraphBuilderState, EffectProcessorControl, EffectRenderOp, EffectValueFormat,
+    EffectWorkingPrecision, IDENTITY_AFFINE,
+};
+
+#[test]
+fn data_matte_4k_budget_charges_only_the_filtered_plane_and_uniform() {
+    let extent = EffectFrameExtent::new(4096, 2160);
+    let kind = PlaneKind::ObjectId { coverage: true };
+    for (grade, draws, bytes) in [
+        (DataMatteGrade::depth(2., 100., true).unwrap(), 1, 36),
+        (DataMatteGrade::id(kind, 6, 0., true).unwrap(), 1, 36),
+        (
+            DataMatteGrade::id(kind, 6, 0.125, false).unwrap(),
+            2,
+            35_389_472,
+        ),
+        (
+            DataMatteGrade::id(kind, 6, 32000., true).unwrap(),
+            2,
+            35_389_472,
+        ),
+    ] {
+        let p = plan(grade, extent).unwrap();
+        assert_eq!(p.draws, draws);
+        assert_eq!(p.draw_pixels, 4096 * 2160 * u64::from(draws));
+        assert_eq!(p.private_textures, 0);
+        assert_eq!(p.scratch_bytes, bytes);
+        assert_eq!(p.working_bytes(extent), 283_115_520 + bytes);
+        assert_eq!(p.largest_storage_binding, bytes - 32);
+        assert!(plan(grade, EffectFrameExtent::new(8193, 1)).is_err());
+    }
+}
+
+#[test]
+fn spatial_chain_depth_matte_matches_raw_and_visible_output() {
+    check_data_matte(
+        |i| match i % 8 {
+            0 => [0.; 4],
+            k => [[0., 0., 0.5, 1., 1.25, 1.5, 2., 3.][k as usize], 0., 0., 1.],
+        },
+        &[
+            DataMatteGrade::depth(1., 0., false).unwrap(),
+            DataMatteGrade::depth(1., 0.75, true).unwrap(),
+            DataMatteGrade::depth(0., f32::MAX, true).unwrap(),
+        ],
+    );
+}
+
+fn check_data_matte(sample: impl Fn(u32) -> [f32; 4], grades: &[DataMatteGrade]) {
+    let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+        .expect("hardware required for data matte");
+    assert!(matches!(
+        context.adapter.get_info().device_type,
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+    ));
+    let (width, height) = (137, 71);
+    let (aw, ah) = (86, 43);
+    let space = WorkingColorSpace::LinearRec709;
+    let sampling = ImageSampling::UNIT_SQUARE;
+    let frame = |width, height, data| {
+        CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            color_space: space,
+            data,
+        })
+    };
+    let primary = frame(
+        width,
+        height,
+        (0..width * height)
+            .map(|i| {
+                [
+                    0.15,
+                    -0.7,
+                    2.4,
+                    [0., 1e-5, 0.4, 1., 1., 0.75][(i % 6) as usize],
+                ]
+            })
+            .collect(),
+    );
+    let aux = frame(aw, ah, (0..aw * ah).map(sample).collect());
+    let policy = AuxiliaryPolicy::new(AuxiliaryResolution::Authored);
+    let cpu = AuxiliaryFloatInput {
+        slot: 0,
+        raster: AuxiliaryFloatFrame::new(crate::timeline_auxiliary_frame_view(&aux), policy),
+    };
+    let device = &context.device;
+    let queue = &context.queue;
+    let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
+    let mut table = GpuColorFrameResourceTable::new();
+    let upload = GpuColorFrameUploadPlan::from_cpu_color_frame(
+        ids.allocate().unwrap(),
+        &aux,
+        product_gpu_working_texture_format(),
+        "data-matte-plane",
+    )
+    .unwrap();
+    let resource = GpuColorFrameUploader::upload(device, queue, &upload);
+    let handle = resource.handle().clone();
+    table.insert(resource).unwrap();
+    let compositor = GpuFrameCompositor::new(device).unwrap();
+    let executor = DataMatteGpu::new(device);
+    let source = key_cleaner_upload(&context, &primary.rgba_f32().data, width, height);
+    let data = key_cleaner_upload(&context, &aux.rgba_f32().data, aw, ah);
+    let output = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("data-matte.raw"),
+        size: source.size(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    for &grade in grades {
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let mut builder = EffectGraphBuilderState::new();
+        let aux = builder.append_external_input(0, format, EffectColorDomainContract::SCENE_LINEAR);
+        let selected = builder.add_auxiliary_effect(
+            builder.source(),
+            aux,
+            EffectRenderOp::DataMatte { grade },
+            AuxiliaryRole::Map,
+            grade.sampling(),
+        );
+        builder.set_current_output(selected);
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        assert!(
+            matches!(pipeline.stages(),[EffectGpuStage::Spatial{pass,..}]
+            if pass.auxiliary_slot()==Some(Some(0)))
+        );
+        assert!(matches!(
+            gpu_spatial_chain_plan_with_auxiliary(&pipeline, width, height, &[]),
+            Err(crate::GpuSpatialChainBlocker::MissingAuxiliaryInput { slot: 0 })
+        ));
+        let draws = plan(grade, EffectFrameExtent::new(width, height)).unwrap().draws;
+        let admission =
+            gpu_spatial_chain_plan_with_auxiliary(&pipeline, width, height, &[0]).unwrap();
+        assert_eq!(admission.spatial_passes, draws);
+        let reference = EffectExecutionSession::default()
+            .apply_compiled_rgba_f32_with_auxiliary(
+                crate::timeline_auxiliary_frame_view(&primary),
+                &graph,
+                0,
+                &[cpu],
+                &mut EffectProcessorControl::uncancelled(),
+            )
+            .unwrap();
+        let expected = reference.pixels();
+        assert!(expected.iter().any(|p| p[3] > 0.1));
+        assert!(max_spatial_float_error(expected, &primary.rgba_f32().data) > 0.1);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        executor.record(device, &mut encoder, &source, &data, &output, grade).unwrap();
+        queue.submit(Some(encoder.finish()));
+        let raw = key_cleaner_readback(&context, &output, width, height);
+        assert_eq!(raw.len(), expected.len());
+        assert!(raw.iter().flatten().all(|v| v.is_finite()));
+        let raw_error = max_spatial_float_error(expected, &raw);
+        assert!(raw_error <= 1e-4, "{grade:?} raw {raw_error:e}");
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let layers = [GpuCompositeSpatialLayer {
+            layer: spatial_test_layer(&primary),
+            spatial_plan: Some(&pipeline),
+        }];
+        let binding = GpuSpatialAuxiliaryRaster {
+            slot: 0,
+            frame: &handle,
+            policy,
+            transform: IDENTITY_AFFINE,
+            sampling,
+        };
+        let record = compositor
+            .record_with_auxiliary_spatial_effect_chains(
+                device,
+                queue,
+                &mut encoder,
+                &mut ids,
+                &mut table,
+                None,
+                GpuCompositeSpatialRequest {
+                    width,
+                    height,
+                    working_color_space: space,
+                    layers: &layers,
+                },
+                &[&[binding]],
+            )
+            .unwrap();
+        assert_eq!(record.diagnostics.spatial_effect_passes, u64::from(draws));
+        assert_eq!(record.diagnostics.spatial_effect_layers, 1);
+        assert_eq!(record.diagnostics.spatial_scratch_textures_peak, 0);
+        assert_eq!(record.diagnostics.cpu_fallback_composites, 0);
+        let actual =
+            readback_composite_output(&context, encoder, &mut table, &record.output, width, height);
+        let visible = expected
+            .iter()
+            .map(|&p| if p[3] <= 0. { [0.; 4] } else { p })
+            .collect::<Vec<_>>();
+        assert_eq!(actual.len(), visible.len());
+        assert!(actual.iter().flatten().all(|v| v.is_finite()));
+        let error = max_spatial_float_error(&visible, &actual);
+        assert!(error <= 1e-4, "{grade:?} composite {error:e}");
+    }
+}

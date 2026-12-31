@@ -8,6 +8,7 @@ pub(crate) struct PreviewMediaResidencyGuard {
     _resource: Option<mondrian_playback::MediaFrameResourceLease>,
     _protection: Option<mondrian_playback::MediaFrameProtectionLease>,
     _temporal_inputs: Option<Arc<mondrian_playback::ViewerFrameWorkLease>>,
+    _native_plane: Option<mondrian_playback::ViewerFrameResourceLease>,
 }
 
 impl PreviewMediaResidencyGuard {
@@ -21,6 +22,15 @@ impl PreviewMediaResidencyGuard {
             _resource: resource,
             _protection: protection,
             _temporal_inputs: temporal_inputs,
+            _native_plane: None,
         }
+    }
+
+    pub(crate) fn with_native_plane(
+        mut self,
+        lease: Option<mondrian_playback::ViewerFrameResourceLease>,
+    ) -> Self {
+        self._native_plane = lease;
+        self
     }
 }
