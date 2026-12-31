@@ -10,6 +10,7 @@ use super::{
     planar::{PlanarRequest, PlanarTracks},
     reframe::{ReframeAnalysis, ReframeRequest},
     rolling::RollingMotion,
+    spherical::SphericalMotion,
     trajectories::{PointTracks, MAX_TRACK_FRAMES},
     PointTrackingFrame, TrackingError,
 };
@@ -28,6 +29,8 @@ pub enum MotionRequest {
     Planar(PlanarRequest),
     /// Select the spatial density of rolling shutter evidence.
     Rolling { detailed: bool },
+    /// Camera trajectory in the encoded equirectangular sphere.
+    Spherical,
     /// Follow the subject independently of final crop and output geometry.
     Reframe(ReframeRequest),
 }
@@ -37,8 +40,10 @@ impl MotionRequest {
     pub fn validate(&self, length: usize) -> Result<(), TrackingError> {
         match self {
             Self::Planar(request) => request.validate(length),
-            Self::Rolling { .. } if (1..=MAX_TRACK_FRAMES).contains(&length) => Ok(()),
-            Self::Rolling { .. } => Err(invalid("invalid rolling shutter sample count")),
+            Self::Rolling { .. } | Self::Spherical if (1..=MAX_TRACK_FRAMES).contains(&length) => {
+                Ok(())
+            }
+            Self::Rolling { .. } | Self::Spherical => Err(invalid("invalid motion sample count")),
             Self::Reframe(request) => request.validate(length),
         }
     }
@@ -53,6 +58,8 @@ pub enum MotionAnalysis {
     Planar(PlanarTracks),
     /// Per-interval global and local exposure motion.
     Rolling(RollingMotion),
+    /// Per-shot camera orientation, without replay constraints.
+    Spherical(SphericalMotion),
     /// Encoded-raster subject positions with explicit shot boundaries.
     Reframe(ReframeAnalysis),
 }
@@ -140,6 +147,9 @@ impl MotionPayload for MotionAnalysis {
             MotionRequest::Rolling { detailed } => {
                 RollingMotion::analyze(detailed, times, load, canceled, progress).map(Self::Rolling)
             }
+            MotionRequest::Spherical => {
+                SphericalMotion::analyze(times, load, canceled, progress).map(Self::Spherical)
+            }
             MotionRequest::Reframe(r) => {
                 ReframeAnalysis::analyze(r, times, load, canceled, progress).map(Self::Reframe)
             }
@@ -152,6 +162,7 @@ impl MotionPayload for MotionAnalysis {
             (Self::Rolling(t), MotionRequest::Rolling { detailed }) => {
                 Ok(t.detailed() == *detailed)
             }
+            (Self::Spherical(_), MotionRequest::Spherical) => Ok(true),
             (Self::Reframe(t), MotionRequest::Reframe(r)) => Ok(t.request() == r),
             _ => Err(invalid("motion record does not belong to this effect")),
         }
@@ -171,6 +182,9 @@ impl MotionPayload for MotionAnalysis {
                 value.get("rolling").and_then(|v| v.get("detailed")).and_then(Value::as_bool)
                     == Some(*detailed)
             }
+            MotionRequest::Spherical => {
+                value.get("spherical").and_then(|s| s.get("times")).is_some_and(Value::is_array)
+            }
             MotionRequest::Reframe(r) => {
                 value
                     .get("reframe")
@@ -186,6 +200,7 @@ impl MotionPayload for MotionAnalysis {
         match self {
             Self::Planar(t) => t.samples().len(),
             Self::Rolling(t) => t.times().len(),
+            Self::Spherical(t) => t.times().len(),
             Self::Reframe(t) => t.samples().len(),
         }
     }
@@ -194,6 +209,7 @@ impl MotionPayload for MotionAnalysis {
         match self {
             Self::Planar(t) => t.samples().get(index).map(|row| row.time),
             Self::Rolling(t) => t.times().get(index).copied(),
+            Self::Spherical(t) => t.times().get(index).copied(),
             Self::Reframe(t) => t.samples().get(index).map(|row| row.time),
         }
     }
@@ -202,6 +218,7 @@ impl MotionPayload for MotionAnalysis {
         match self {
             Self::Planar(t) => t.raster(),
             Self::Rolling(t) => t.raster(),
+            Self::Spherical(t) => t.raster(),
             Self::Reframe(t) => t.raster(),
         }
     }
@@ -210,6 +227,7 @@ impl MotionPayload for MotionAnalysis {
         match self {
             Self::Planar(t) => t.retained_bytes_estimate().saturating_sub(std::mem::size_of_val(t)),
             Self::Rolling(t) => t.retained_bytes(),
+            Self::Spherical(t) => t.retained_bytes(),
             Self::Reframe(t) => std::mem::size_of_val(t.samples()),
         }
     }

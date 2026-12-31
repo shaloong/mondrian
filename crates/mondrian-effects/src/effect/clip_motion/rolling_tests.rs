@@ -2,15 +2,14 @@ use super::*;
 use crate::{
     apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph, instantiate_effect_node,
     lower_effect_graph_to_gpu_pipeline, motion_warp_frame_f32,
-    tracking::{motion::MotionRequest, AnalysisSource, PointTrackingFrame, TrackingError},
+    tracking::{motion::MotionRequest, PointTrackingFrame, TrackingError},
     CompiledEffectGraph, EffectColorDomain, EffectFloatFrameView, EffectFrameExtent,
     EffectGpuSpatialPass, EffectGpuStage, EffectValueFormat, EffectWorkingPrecision,
     PreparedEffectProgram,
 };
 use mondrian_core::{
     automation::{Keyframe, PropertyHost, PropertyMutation},
-    AssetId, ColorFrameAlpha, ImageSampling, MediaFileChangeStamp, MediaFileFingerprint,
-    MediaFileObjectIdentity, Resolution, SourceSampleTarget, WorkingColorSpace,
+    ColorFrameAlpha, ImageSampling, WorkingColorSpace,
 };
 
 const SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec709;
@@ -49,32 +48,7 @@ fn authored() -> (EffectNode, MotionRecord) {
         |_, _| {},
     )
     .unwrap();
-    let source = AnalysisSource {
-        asset: AssetId::new(),
-        video_stream: 1,
-        media: MediaFileFingerprint {
-            len: Some(512),
-            modified_secs: Some(12),
-            modified_nanos: Some(40),
-            object_identity: Some(MediaFileObjectIdentity::Unix { device: 2, inode: 4 }),
-            change_stamp: Some(MediaFileChangeStamp::Unix { seconds: 12, nanoseconds: 40 }),
-        },
-    };
-    let record = MotionRecord::new(
-        source,
-        [21; 32],
-        time(3),
-        Box::new(times.map(SourceSampleTarget::covering)),
-        tracks,
-        ResolvedPictureGeometry::resolve(
-            Resolution { width: W, height: H },
-            Default::default(),
-            None,
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let record = test_record::record(tracks, times, time(3));
     let mut effect = instantiate_effect_node(EffectType::RollingShutterRepair).unwrap();
     record.store_in_effect(&mut effect).unwrap();
     (effect, record)

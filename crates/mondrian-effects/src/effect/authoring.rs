@@ -213,6 +213,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::PlanarTracker => &restoration::PLANAR_TRACKER,
         EffectType::AutoReframe => &restoration::AUTO_REFRAME,
         EffectType::RollingShutterRepair => &restoration::ROLLING_SHUTTER_REPAIR,
+        EffectType::SphericalStabilizer => &restoration::SPHERICAL_STABILIZER,
         EffectType::Deinterlace => &restoration::DEINTERLACE,
         EffectType::ObjectRemoval => &restoration::OBJECT_REMOVAL,
         EffectType::DeadPixelFixer => &restoration::DEAD_PIXEL_FIXER,

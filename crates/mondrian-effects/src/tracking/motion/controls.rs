@@ -84,6 +84,7 @@ impl MotionRequest {
             EffectType::RollingShutterRepair => {
                 Self::Rolling { detailed: controls.flag("detailed")? }
             }
+            EffectType::SphericalStabilizer => Self::Spherical,
             EffectType::AutoReframe => Self::Reframe(ReframeRequest {
                 reference: controls.integer("reference_frame")?,
                 preference: match controls.key("preference")? {

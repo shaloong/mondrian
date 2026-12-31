@@ -6186,7 +6186,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             ParameterUnit::Frames
         }
         (
-            EffectType::PlanarTracker | EffectType::AutoReframe | EffectType::RollingShutterRepair,
+            EffectType::PlanarTracker
+            | EffectType::AutoReframe
+            | EffectType::RollingShutterRepair
+            | EffectType::SphericalStabilizer,
             "rate" | "detail" | "smoothing" | "precision" | "expansion" | "sensitivity"
             | "max_zoom",
         ) => ParameterUnit::Percent,
@@ -7597,7 +7600,8 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::PointTracker
         | EffectType::PlanarTracker
         | EffectType::AutoReframe
-        | EffectType::RollingShutterRepair => EffectExecutionContract {
+        | EffectType::RollingShutterRepair
+        | EffectType::SphericalStabilizer => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

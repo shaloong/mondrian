@@ -382,6 +382,8 @@ pub enum EffectType {
     RollingShutterRepair,
     /// Recompose the frame around a measured subject or action.
     AutoReframe,
+    /// Stabilize an equirectangular clip using measured camera rotations.
+    SphericalStabilizer,
 }
 
 mod catalog;

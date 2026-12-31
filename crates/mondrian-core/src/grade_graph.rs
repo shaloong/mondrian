@@ -441,6 +441,7 @@ mod tests {
             EffectType::PlanarTracker,
             EffectType::AutoReframe,
             EffectType::RollingShutterRepair,
+            EffectType::SphericalStabilizer,
         ] {
             let input = GradeGraphNodeId::new();
             let output = GradeGraphNodeId::new();

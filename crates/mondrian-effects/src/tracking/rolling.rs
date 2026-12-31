@@ -7,6 +7,7 @@ mod tests;
 
 use super::{
     bounds::{self, MAX_TRACK_FRAMES},
+    proxy::{check, downsample},
     PointTrackingFrame, TrackingError,
 };
 use mondrian_core::TimelineTime;
@@ -168,14 +169,6 @@ fn validate_raster(raster: [u32; 2]) -> Result<(), TrackingError> {
     Ok(())
 }
 
-fn check(canceled: &mut impl FnMut() -> bool) -> Result<(), TrackingError> {
-    if canceled() {
-        Err(TrackingError::Canceled)
-    } else {
-        Ok(())
-    }
-}
-
 impl Estimate {
     fn valid(&self, detailed: bool, raster: [u32; 2]) -> bool {
         let [nx, ny] = grid(detailed);
@@ -236,7 +229,7 @@ impl RollingMotion {
         let raster = [first.width(), first.height()];
         validate_raster(raster)?;
         let space = first.working_space();
-        let mut previous = analysis::proxy(first, detailed, &mut canceled)?;
+        let mut previous = downsample(first, detailed, &mut canceled)?;
         let mut segments = Vec::with_capacity(times.len() - 1);
         progress(1, times.len());
         for index in 1..times.len() {
@@ -248,7 +241,7 @@ impl RollingMotion {
             if frame.working_space() != space {
                 return Err(invalid("rolling shutter frames changed working space").into());
             }
-            let next = analysis::proxy(frame, detailed, &mut canceled)?;
+            let next = downsample(frame, detailed, &mut canceled)?;
             segments.push(analysis::measure(
                 &previous,
                 &next,

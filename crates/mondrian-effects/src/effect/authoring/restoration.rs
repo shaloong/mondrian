@@ -447,6 +447,7 @@ const CLIP_MOTION: Builtin = Builtin {
 pub(super) static PLANAR_TRACKER: Builtin = CLIP_MOTION;
 pub(super) static AUTO_REFRAME: Builtin = CLIP_MOTION;
 pub(super) static ROLLING_SHUTTER_REPAIR: Builtin = CLIP_MOTION;
+pub(super) static SPHERICAL_STABILIZER: Builtin = CLIP_MOTION;
 
 pub(super) static POINT_TRACKER: Builtin = Builtin {
     define: |properties, _| point_tracker::define_properties(properties),

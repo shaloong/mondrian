@@ -1,5 +1,7 @@
 //! Shared straight-coverage resampler for motion measured in the current
 //! full raster. Pixel centers are (index + 0.5) / size on both axes.
+mod sphere;
+pub use sphere::SphericalCrop;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +32,10 @@ pub enum MotionWarpError {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Map {
+    Sphere {
+        matrix: [[f32; 3]; 3],
+        span: [f32; 2],
+    },
     Offsets {
         size: [u32; 2],
         values: Arc<[[f32; 2]]>,
@@ -192,6 +198,7 @@ impl MotionWarpGrade {
                 Map::Offsets { .. } => 30,
                 Map::Window { .. } => 16,
                 Map::Surface { .. } => 78,
+                Map::Sphere { .. } => 118,
             }
         }
     }
@@ -211,7 +218,7 @@ impl MotionWarpGrade {
     pub fn gpu_points(&self) -> &[[f32; 2]] {
         match &self.map {
             Map::Offsets { values, .. } => values,
-            Map::Window { .. } => &[[0.; 2]],
+            Map::Window { .. } | Map::Sphere { .. } => &[[0.; 2]],
             Map::Surface { points, .. } => points,
         }
     }
@@ -248,6 +255,10 @@ impl MotionWarpGrade {
                 ]
             }
             Map::Surface { orientation, .. } => [[3., 0., 0., orientation], [0.; 4], [0.; 4]],
+            Map::Sphere {
+                matrix: [[a, b, c], [d, e, f], [g, i, j]],
+                span: [w, h],
+            } => [[4., w, h, a], [b, c, d, e], [f, g, i, j]],
         }
     }
 
@@ -267,6 +278,13 @@ impl MotionWarpGrade {
                 2u8.hash(state);
                 source.map(component).hash(state);
                 destination.map(component).hash(state);
+            }
+            Map::Sphere { matrix, span } => {
+                4u8.hash(state);
+                span.map(component).hash(state);
+                for row in matrix {
+                    row.map(component).hash(state);
+                }
             }
             Map::Surface { points, .. } => {
                 3u8.hash(state);
@@ -362,6 +380,13 @@ impl Raster<'_> {
                 }
                 return None;
             }
+            4 => {
+                return Some(sphere::position(
+                    center / self.size,
+                    self.size,
+                    self.controls,
+                ))
+            }
             _ => return Some(p),
         };
         (source.min_element() >= -0.5 && source.cmple(self.size - Vec2::splat(0.5)).all())
@@ -369,13 +394,27 @@ impl Raster<'_> {
     }
 }
 
-fn sample(plane: &[[f32; 4]], size: Vec2, p: Vec2) -> [f32; 4] {
-    let p = p.clamp(Vec2::ZERO, size - Vec2::ONE);
+fn sample(plane: &[[f32; 4]], size: Vec2, p: Vec2, wrap_x: bool) -> [f32; 4] {
+    let p = Vec2::new(
+        if wrap_x {
+            p.x
+        } else {
+            p.x.clamp(0., size.x - 1.)
+        },
+        p.y.clamp(0., size.y - 1.),
+    );
     let origin = p.floor();
     let t = p - origin;
     let (x, y) = (origin.x as usize, origin.y as usize);
     let (width, height) = (size.x as usize, size.y as usize);
-    let next_x = (x + 1).min(width - 1);
+    let x = if origin.x < 0. { width - 1 } else { x };
+    let next_x = if x + 1 < width {
+        x + 1
+    } else if wrap_x {
+        0
+    } else {
+        x
+    };
     let next_y = (y + 1).min(height - 1);
     let row = |j: usize, c: usize| {
         plane[j * width + x][c] * (1. - t.x) + plane[j * width + next_x][c] * t.x
@@ -434,7 +473,12 @@ pub(crate) fn apply_motion_warp_controlled<E: From<MotionWarpError>>(
                 *pixel = [0.; 4];
                 continue;
             };
-            *pixel = sample(&snapshot, raster.size, p);
+            *pixel = sample(
+                &snapshot,
+                raster.size,
+                p,
+                matches!(grade.map, Map::Sphere { .. }),
+            );
         }
     }
     Ok(())

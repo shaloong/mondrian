@@ -10,8 +10,10 @@ mod bounds;
 pub mod motion;
 pub mod planar;
 mod points;
+mod proxy;
 pub mod reframe;
 pub mod rolling;
+pub mod spherical;
 pub mod trajectories;
 
 pub use points::{

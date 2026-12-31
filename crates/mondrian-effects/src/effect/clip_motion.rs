@@ -5,6 +5,10 @@ mod planar_tests;
 mod reframe_tests;
 #[cfg(test)]
 mod rolling_tests;
+#[cfg(test)]
+mod spherical_tests;
+#[cfg(test)]
+mod test_record;
 use super::{
     builtin_parameter_id, define_builtin_enum_property, define_builtin_property, EffectEvalContext,
     EffectGraphBuildError, EffectResourceRecovery, PreparedEffectEvaluator,
@@ -15,6 +19,7 @@ use crate::{
         motion::{effect_motion, MotionAnalysis, MotionPayload, MotionRecord},
         reframe::{ReframeAspect, ReframeLayout},
         rolling::{RollingMethod, RollingSettings, ScanDirection},
+        spherical::{SphericalDirection, SphericalSettings},
     },
     EffectNode, EffectRenderOp, EffectType, MotionWarpGrade,
 };
@@ -28,6 +33,7 @@ pub(super) fn static_control(kind: &EffectType, key: &str) -> bool {
     match kind {
         EffectType::PlanarTracker => key != "smoothing",
         EffectType::RollingShutterRepair => !matches!(key, "rate" | "detail"),
+        EffectType::SphericalStabilizer => key != "smoothing",
         EffectType::AutoReframe => matches!(
             key,
             "reference_frame" | "sensitivity" | "aspect" | "custom_ratio" | "preference"
@@ -104,6 +110,59 @@ pub(super) fn define_properties(properties: &mut PropertyBag, kind: &EffectType)
                 Some(-50.00),
                 Some(50.0),
                 Some(0.1),
+            );
+        }
+        EffectType::SphericalStabilizer => {
+            let group = "球面稳定";
+            define_builtin_enum_property(
+                properties,
+                kind,
+                "direction",
+                group,
+                "稳定方向",
+                "all",
+                options(
+                    "spherical_stabilizer.direction",
+                    &[
+                        ("all", "全向"),
+                        ("horizontal", "仅水平"),
+                        ("vertical", "仅垂直"),
+                    ],
+                ),
+            );
+            define_builtin_property(
+                properties,
+                kind,
+                "smoothing",
+                group,
+                "平滑度",
+                PropertyValue::Float(50.),
+                Some(0.),
+                Some(100.),
+                Some(0.1),
+            );
+            define_builtin_property(
+                properties,
+                kind,
+                "keep_level",
+                group,
+                "保持水平",
+                PropertyValue::Bool(true),
+                None,
+                None,
+                None,
+            );
+            define_builtin_enum_property(
+                properties,
+                kind,
+                "crop",
+                group,
+                "裁切方式",
+                "auto",
+                options(
+                    "spherical_stabilizer.crop",
+                    &[("auto", "自动"), ("none", "不裁切"), ("fixed", "固定比例")],
+                ),
             );
         }
         EffectType::RollingShutterRepair => {
@@ -301,10 +360,10 @@ pub(super) fn prepare(
             effect_id: effect.id,
             parameter_id: builtin_parameter_id(
                 &effect.effect_type,
-                if effect.effect_type == EffectType::AutoReframe {
-                    "reference_frame"
-                } else {
-                    "detailed"
+                match effect.effect_type {
+                    EffectType::AutoReframe => "reference_frame",
+                    EffectType::SphericalStabilizer => "direction",
+                    _ => "detailed",
                 },
             ),
             recovery: EffectResourceRecovery::AuthorEdit,
@@ -402,6 +461,38 @@ fn evaluate(
         )
     };
     match tracks {
+        MotionAnalysis::Spherical(path) => {
+            let direction = match select("direction").as_deref() {
+                Some("all") => SphericalDirection::All,
+                Some("horizontal") => SphericalDirection::Horizontal,
+                Some("vertical") => SphericalDirection::Vertical,
+                _ => return Err(invalid(effect, "invalid stabilization axis")),
+            };
+            let Some(PropertyValue::Bool(keep_level)) = effect.evaluate_parameter(
+                &builtin_parameter_id(&effect.effect_type, "keep_level"),
+                time,
+            ) else {
+                return Err(invalid(effect, "missing horizon constraint"));
+            };
+            let settings = SphericalSettings {
+                direction,
+                smoothing: scalar("smoothing", 50.),
+                keep_level,
+            };
+            let rotation = path
+                .correction_at(sample_time, settings)
+                .map_err(|e| invalid(effect, e))?
+                .unwrap_or([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
+            let crop = match select("crop").as_deref() {
+                Some("auto") => crate::motion_warp::SphericalCrop::Automatic,
+                Some("none") => crate::motion_warp::SphericalCrop::None,
+                Some("fixed") => crate::motion_warp::SphericalCrop::Fixed,
+                _ => return Err(invalid(effect, "invalid spherical crop")),
+            };
+            MotionWarpGrade::sphere(rotation, crop)
+                .map(Some)
+                .map_err(|e| invalid(effect, e))
+        }
         MotionAnalysis::Rolling(rolling) => {
             let settings = RollingSettings {
                 rate: scalar("rate", 50.),

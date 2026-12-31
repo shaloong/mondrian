@@ -257,6 +257,7 @@ builtin_catalog! {
     PlanarTracker => ("planar_tracker", "平面跟踪", ["修复"]),
     RollingShutterRepair => ("rolling_shutter_repair", "果冻效应修复", ["修复"]),
     AutoReframe => ("auto_reframe", "自动改幅", ["变换"]),
+    SphericalStabilizer => ("spherical_stabilizer", "球面稳定", ["修复"]),
 }
 
 impl EffectType {
@@ -269,6 +270,7 @@ impl EffectType {
                 | Self::PointTracker
                 | Self::PlanarTracker
                 | Self::RollingShutterRepair
+                | Self::SphericalStabilizer
                 | Self::AutoReframe
         )
     }

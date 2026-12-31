@@ -1158,6 +1158,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "时间扭曲" => Some("parameter-group-timewarp"),
         "平面跟踪" => Some("parameter-group-planar-tracker"),
         "果冻效应修复" => Some("parameter-group-rolling-shutter-repair"),
+        "球面稳定" => Some("parameter-group-spherical-stabilizer"),
         "自动改幅" => Some("parameter-group-auto-reframe"),
         "点跟踪" => Some("parameter-group-point-tracker"),
         "画面稳定器" => Some("parameter-group-stabilizer"),
@@ -1328,7 +1329,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6309;
+    const EXPECTED_MESSAGE_COUNT: usize = 6321;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2509,7 +2510,13 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 199);
+        let registered = mondrian_effects::EffectType::BUILTINS
+            .iter()
+            .map(mondrian_effects::EffectType::key)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(registered.len(), 200);
+        assert_eq!(universe, registered);
+        assert!(universe.contains("builtin.spherical_stabilizer"));
         assert!(universe.contains("builtin.card_dance"));
         assert!(universe.contains("builtin.caustics"));
         assert!(universe.contains("builtin.depth_blur"));

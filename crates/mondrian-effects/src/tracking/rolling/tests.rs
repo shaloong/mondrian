@@ -264,13 +264,13 @@ fn rolling_proxy_downsamples_coverage_and_honors_cancellation() {
     .unwrap();
     let mut checks = 0;
     assert!(matches!(
-        analysis::proxy(source.clone(), false, &mut || {
+        crate::tracking::proxy::downsample(source.clone(), false, &mut || {
             checks += 1;
             checks == 4
         }),
         Err(TrackingError::Canceled)
     ));
-    let p = analysis::proxy(source, false, &mut || false).unwrap();
+    let p = crate::tracking::proxy::downsample(source, false, &mut || false).unwrap();
     assert_eq!((p.width(), p.height()), (320, 32));
     assert!(p.pixels().iter().all(|v| *v == [4., -1., 0.7, 0.5]));
 }
