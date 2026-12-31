@@ -770,52 +770,42 @@ impl MaskComponent {
         Ok(true)
     }
 
+    /// Resolve shape geometry without evaluating opacity, feather or other
+    /// coverage controls. Held geometry is borrowed so time-dependent consumers
+    /// can reuse derived data for every sample that shares a key.
+    pub fn shape_at(&self, time: TimelineTime) -> std::borrow::Cow<'_, MaskShape> {
+        use std::borrow::Cow;
+        let keys = &self.shape_keyframes;
+        let Some(first) = keys.first() else {
+            return Cow::Owned(MaskShape::default());
+        };
+        if !self.shape_animation_enabled || time <= first.time {
+            return Cow::Borrowed(&first.shape);
+        }
+        // Keys are strictly ordered. An exact key owns its outgoing segment.
+        let end = keys.partition_point(|key| key.time <= time);
+        let left = &keys[end - 1];
+        if left.time == time || left.interpolation == MaskShapeInterpolation::Hold {
+            return Cow::Borrowed(&left.shape);
+        }
+        let Some(right) = keys.get(end) else {
+            return Cow::Borrowed(&left.shape);
+        };
+        let duration = right.time.checked_sub(left.time).map(TimelineTime::to_f64).unwrap_or(0.);
+        let elapsed = time.checked_sub(left.time).map(TimelineTime::to_f64).unwrap_or(0.);
+        let fraction = if duration > 0. {
+            (elapsed / duration) as f32
+        } else {
+            0.
+        };
+        interpolate_shape(&left.shape, &right.shape, fraction)
+            .map(Cow::Owned)
+            .unwrap_or_else(|| Cow::Borrowed(&left.shape))
+    }
+
     /// Evaluate the mask properties at a given time.
     pub fn evaluate_at(&self, time: TimelineTime) -> MaskEvaluation {
-        let shape = if self.shape_keyframes.is_empty() {
-            MaskShape::default()
-        } else if !self.shape_animation_enabled
-            || self.shape_keyframes.len() == 1
-            || time <= self.shape_keyframes[0].time
-        {
-            self.shape_keyframes[0].shape.clone()
-        } else if time
-            >= self.shape_keyframes.last().map(|key| key.time).unwrap_or(TimelineTime::ZERO)
-        {
-            self.shape_keyframes.last().map(|key| key.shape.clone()).unwrap_or_default()
-        } else {
-            let mut result = self.shape_keyframes[0].shape.clone();
-            for pair in self.shape_keyframes.windows(2) {
-                let t0 = pair[0].time;
-                let t1 = pair[1].time;
-                // An authored key owns its exact time, including a topology
-                // change after Hold. Only the outgoing segment owns the key.
-                if time == t0 {
-                    result = pair[0].shape.clone();
-                    break;
-                }
-                if time > t0 && time < t1 {
-                    result = match pair[0].interpolation {
-                        MaskShapeInterpolation::Hold => pair[0].shape.clone(),
-                        MaskShapeInterpolation::Linear => {
-                            let duration =
-                                t1.checked_sub(t0).map(TimelineTime::to_f64).unwrap_or(0.0);
-                            let elapsed =
-                                time.checked_sub(t0).map(TimelineTime::to_f64).unwrap_or(0.0);
-                            let fraction = if duration > 0.0 {
-                                (elapsed / duration) as f32
-                            } else {
-                                0.0
-                            };
-                            interpolate_shape(&pair[0].shape, &pair[1].shape, fraction)
-                                .unwrap_or_else(|| pair[0].shape.clone())
-                        }
-                    };
-                    break;
-                }
-            }
-            result
-        };
+        let shape = self.shape_at(time).into_owned();
 
         let feather = self
             .properties

@@ -7,6 +7,7 @@ use crate::{
     adjustment::blend_rgba_f32_pixel, coverage::has_positive_coverage, EffectFrameExtent,
     EffectPixelRoi,
 };
+mod mask_emitter;
 mod texture;
 pub use texture::TexturedParticles;
 mod wave;
@@ -35,6 +36,7 @@ pub(crate) const PARTICLE_SHAPE_OPTIONS: &[(&str, &str)] = &[
     ("line", "线"),
     ("circle", "圆"),
     ("rectangle", "矩形"),
+    ("mask", "图层蒙版"),
 ];
 pub(crate) const PARTICLE_BLEND_OPTIONS: &[(&str, &str)] = &[
     ("add", "相加"),
@@ -174,15 +176,32 @@ pub(crate) fn graph_builder() -> crate::EffectGraphBuilder {
         let color = property("color")?;
         let seed = property("seed")?;
         let texture_id = property("texture_layer")?.descriptor.parameter_id();
-        let shape = match shape.evaluate(context.time) {
-            PropertyValue::Enum(key) => match key.as_str() {
-                "point" => ParticleEmitterShape::Point,
-                "line" => ParticleEmitterShape::Line,
-                "circle" => ParticleEmitterShape::Circle,
-                "rectangle" => ParticleEmitterShape::Rectangle,
-                _ => return Err(invalid(format!("invalid particle emitter shape {key}"))),
-            },
-            _ => return Err(invalid("particle emitter shape must be an enum".to_owned())),
+        let PropertyValue::Enum(key) = shape.evaluate(context.time) else {
+            return Err(invalid("particle emitter shape must be an enum".to_owned()));
+        };
+        let (shape, mask) = match key.as_str() {
+            "point" => (ParticleEmitterShape::Point, None),
+            "line" => (ParticleEmitterShape::Line, None),
+            "circle" => (ParticleEmitterShape::Circle, None),
+            "rectangle" => (ParticleEmitterShape::Rectangle, None),
+            "mask" => {
+                let id = property("emitter_mask")?.descriptor.parameter_id();
+                let Some(id) = effect.evaluate_mask_reference_parameter(id).ok_or_else(|| {
+                    invalid("particle emitter requires a static clip mask".into())
+                })?
+                else {
+                    // Let the inspector select a mask after selecting its shape.
+                    return Ok(());
+                };
+                let track =
+                    graph.resolve_effect_mask_track(id).map_err(|e| invalid(e.to_string()))?;
+                let emitter =
+                    mask_emitter::MaskEmitter::new(track).map_err(|e| invalid(e.to_string()))?;
+                // The mask selects the anchor itself. No extra physical-pixel
+                // offset distribution is applied around the selected point.
+                (ParticleEmitterShape::Point, Some(emitter))
+            }
+            _ => return Err(invalid(format!("invalid particle emitter shape {key}"))),
         };
         let blend = match property("blend")?.evaluate(context.time) {
             PropertyValue::Enum(key) => match key.as_str() {
@@ -266,14 +285,18 @@ pub(crate) fn graph_builder() -> crate::EffectGraphBuilder {
             }
             Ok(emitter)
         };
-        let particles =
-            simulate_window(context.time, constant_rate, lifetime_window, sample, || {
-                Ok(())
-            })
-            .map_err(|error| match error {
-                ControlledParticleError::Particle(error) => invalid(error.to_string()),
-                ControlledParticleError::Caller(error) => error,
-            })?;
+        let particles = simulate_window(
+            context.time,
+            constant_rate,
+            lifetime_window,
+            mask,
+            sample,
+            || Ok(()),
+        )
+        .map_err(|error| match error {
+            ControlledParticleError::Particle(error) => invalid(error.to_string()),
+            ControlledParticleError::Caller(error) => error,
+        })?;
         if !particles.is_empty() {
             let op = crate::MultiSourceEffect::TexturedParticles(TexturedParticles {
                 particles: particles.into(),
@@ -450,6 +473,9 @@ pub enum ParticleError {
     /// A textured draw exceeds the per-pixel or whole-frame sample ceiling.
     #[error("particle texture exceeds the coverage budget")]
     TextureBudget,
+    /// Too many contour intersections or animated shape revisions for one live window.
+    #[error("particle emitter mask exceeds the geometry budget")]
+    MaskBudget,
     /// The admitted scene payload could not be allocated.
     #[error("could not allocate particle raster storage")]
     Allocation,
@@ -582,13 +608,14 @@ pub fn simulate_particles<E>(
     sample: impl FnMut(TimelineTime) -> Result<ParticleEmitter, E>,
     checkpoint: impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<Particle>, ControlledParticleError<E>> {
-    simulate_window(time, constant_rate, MAX_LIFETIME, sample, checkpoint)
+    simulate_window(time, constant_rate, MAX_LIFETIME, None, sample, checkpoint)
 }
 
 fn simulate_window<E>(
     time: TimelineTime,
     constant_rate: Option<f32>,
     lifetime_window: i128,
+    mut mask: Option<mask_emitter::MaskEmitter<'_>>,
     mut sample: impl FnMut(TimelineTime) -> Result<ParticleEmitter, E>,
     mut checkpoint: impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<Particle>, ControlledParticleError<E>> {
@@ -629,7 +656,17 @@ fn simulate_window<E>(
             let emitter = sample(birth).map_err(ControlledParticleError::Caller)?;
             emitter.validate()?;
             let age = age_numerator as f64 / age_denominator as f64;
-            if let Some(particle) = particle_at(birth, event, emitter, age) {
+            if let Some(mut particle) = particle_at(birth, event, emitter, age) {
+                if let Some(mask) = &mut mask {
+                    let uv = [2, 3].map(|channel| random_unit(event, emitter.seed, channel));
+                    let Some(anchor) = mask.sample(birth, uv)? else {
+                        continue;
+                    };
+                    // Relative to the default center the authored position
+                    // translates the whole mask, without altering its size.
+                    particle.anchor =
+                        std::array::from_fn(|i| anchor[i] + (emitter.position[i] - 0.5));
+                }
                 particles.push(particle);
             }
         }
@@ -656,20 +693,22 @@ fn rate_units(rate: f32) -> Result<i128, ParticleError> {
     Ok((f64::from(rate) * RATE_SCALE as f64).round() as i128)
 }
 
+fn random_unit(event: i128, seed: u32, channel: u64) -> f64 {
+    let mut bits = (event as u64) ^ ((event >> 64) as u64).rotate_left(29);
+    bits ^= u64::from(seed) << 32;
+    bits = bits.wrapping_add(channel.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((bits ^ (bits >> 31)) >> 40) as f64 / 16_777_216.0
+}
+
 fn particle_at(
     birth: TimelineTime,
     event: i128,
     grade: ParticleEmitter,
     age: f64,
 ) -> Option<Particle> {
-    let unit = |channel: u64| {
-        let mut bits = (event as u64) ^ ((event >> 64) as u64).rotate_left(29);
-        bits ^= u64::from(grade.seed) << 32;
-        bits = bits.wrapping_add(channel.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        ((bits ^ (bits >> 31)) >> 40) as f64 / 16_777_216.0
-    };
+    let unit = |channel: u64| random_unit(event, grade.seed, channel);
     let signed = |channel| 2.0 * unit(channel) - 1.0;
     let lifetime = f64::from(grade.lifetime) * (1.0 - f64::from(grade.lifetime_random) * unit(1));
     if age >= lifetime {

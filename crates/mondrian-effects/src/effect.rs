@@ -4592,6 +4592,17 @@ fn define_particle_properties(properties: &mut PropertyBag, kind: &EffectType) {
     define_builtin_property(
         properties,
         kind,
+        "emitter_mask",
+        PARTICLE_GROUP,
+        "发射蒙版",
+        PropertyValue::MaskReference(None),
+        None,
+        None,
+        None,
+    );
+    define_builtin_property(
+        properties,
+        kind,
         "texture_layer",
         PARTICLE_GROUP,
         "贴图图层",

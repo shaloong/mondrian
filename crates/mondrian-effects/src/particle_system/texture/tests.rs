@@ -34,8 +34,8 @@ fn prepare(node: EffectNode) -> PreparedEffectProgram {
 #[test]
 fn particle_texture_requires_a_source_control_and_preserves_unbound_local_rendering() {
     let fresh = node();
-    assert_eq!(fresh.properties.iter().count(), 22);
-    for key in ["texture_layer", "rate"] {
+    assert_eq!(fresh.properties.iter().count(), 23);
+    for key in ["texture_layer", "emitter_mask", "rate"] {
         let mut incomplete = fresh.clone();
         incomplete
             .properties

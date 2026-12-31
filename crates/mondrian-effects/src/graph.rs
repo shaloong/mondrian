@@ -2597,7 +2597,7 @@ pub struct EffectGraphBuilderState {
     current_output: EffectGraphNodeId,
     next_id: u32,
     active_domain_contract: EffectColorDomainContract,
-    auxiliary_masks: Arc<[EvaluatedEffectMask]>,
+    auxiliary_masks: EffectMaskSamples,
     auxiliary_sources: Vec<AuxiliarySourceBinding>,
     input_history: Vec<EffectInputHistoryBinding>,
     unavailable_auxiliary_sources: Arc<[mondrian_core::VisualSourceReference]>,
@@ -2606,10 +2606,21 @@ pub struct EffectGraphBuilderState {
     auxiliary_preview_enabled: bool,
 }
 
-#[derive(Debug)]
-struct EvaluatedEffectMask {
-    id: MaskId,
-    evaluation: Option<crate::MaskEvaluation>,
+#[derive(Clone, Debug, Default)]
+struct EffectMaskSamples {
+    tracks: Arc<[MaskComponent]>,
+    current: Arc<[Option<crate::MaskEvaluation>]>,
+}
+
+impl EffectMaskSamples {
+    fn resolve(&self, id: MaskId) -> Result<usize, EffectMaskReferenceError> {
+        let mut matches = self.tracks.iter().enumerate().filter(|(_, mask)| mask.id == id);
+        let (index, mask) = matches.next().ok_or(EffectMaskReferenceError::Missing(id))?;
+        if matches.next().is_some() {
+            return Err(EffectMaskReferenceError::Ambiguous(id));
+        }
+        mask.enabled.then_some(index).ok_or(EffectMaskReferenceError::Disabled(id))
+    }
 }
 
 /// Why a clip-local mask reference could not be resolved at graph evaluation.
@@ -2980,7 +2991,7 @@ impl Default for EffectGraphBuilderState {
             current_output,
             next_id: current_output.0 + 1,
             active_domain_contract: EffectColorDomainContract::SCENE_LINEAR,
-            auxiliary_masks: Arc::from([]),
+            auxiliary_masks: EffectMaskSamples::default(),
             auxiliary_sources: Vec::new(),
             input_history: Vec::new(),
             unavailable_auxiliary_sources: Arc::from([]),
@@ -3014,18 +3025,14 @@ impl EffectGraphBuilderState {
     ) -> Option<&crate::auxiliary_preview::MissingAuxiliaryPreviewRequest> {
         self.missing_auxiliary_preview_request.as_ref()
     }
-    pub(crate) fn set_auxiliary_masks(&mut self, masks: &[MaskComponent], time: TimelineTime) {
-        self.auxiliary_masks = masks
-            .iter()
-            .map(|mask| EvaluatedEffectMask {
-                id: mask.id,
-                evaluation: mask.enabled.then(|| mask.evaluate_at(time)),
-            })
-            .collect();
+    pub(crate) fn set_auxiliary_masks(&mut self, tracks: Arc<[MaskComponent]>, time: TimelineTime) {
+        let current =
+            tracks.iter().map(|mask| mask.enabled.then(|| mask.evaluate_at(time))).collect();
+        self.auxiliary_masks = EffectMaskSamples { tracks, current };
     }
 
     pub(crate) fn active_auxiliary_masks(&self) -> impl Iterator<Item = &crate::MaskEvaluation> {
-        self.auxiliary_masks.iter().filter_map(|mask| mask.evaluation.as_ref())
+        self.auxiliary_masks.current.iter().flatten()
     }
 
     /// Resolve all enabled clip-local masks in author order with strict ID checks.
@@ -3033,16 +3040,19 @@ impl EffectGraphBuilderState {
     pub(crate) fn resolve_all_enabled_effect_masks(
         &self,
     ) -> Result<Vec<&crate::MaskEvaluation>, EffectMaskReferenceError> {
-        let mut duplicates = HashMap::with_capacity(self.auxiliary_masks.len());
-        for mask in &*self.auxiliary_masks {
+        let masks = &self.auxiliary_masks;
+        let mut duplicates = HashMap::with_capacity(masks.tracks.len());
+        for mask in &*masks.tracks {
             duplicates
                 .entry(mask.id)
                 .and_modify(|duplicate| *duplicate = true)
                 .or_insert(false);
         }
-        self.auxiliary_masks
+        masks
+            .tracks
             .iter()
-            .filter_map(|mask| mask.evaluation.as_ref().map(|evaluation| (mask.id, evaluation)))
+            .zip(&*masks.current)
+            .filter_map(|(mask, current)| current.as_ref().map(|evaluation| (mask.id, evaluation)))
             .map(|(id, evaluation)| {
                 if duplicates[&id] {
                     Err(EffectMaskReferenceError::Ambiguous(id))
@@ -3054,7 +3064,17 @@ impl EffectGraphBuilderState {
     }
 
     pub(crate) fn auxiliary_mask_at(&self, index: usize) -> Option<&crate::MaskEvaluation> {
-        self.auxiliary_masks.get(index)?.evaluation.as_ref()
+        self.auxiliary_masks.current.get(index)?.as_ref()
+    }
+
+    /// The prepared author track is borrowed only during graph construction.
+    /// Consumers freeze the values they need, never a host object or mutable cache.
+    pub(crate) fn resolve_effect_mask_track(
+        &self,
+        id: MaskId,
+    ) -> Result<&MaskComponent, EffectMaskReferenceError> {
+        let index = self.auxiliary_masks.resolve(id)?;
+        Ok(&self.auxiliary_masks.tracks[index])
     }
 
     /// Resolve an enabled clip-local mask at the exact time of this graph.
@@ -3063,12 +3083,8 @@ impl EffectGraphBuilderState {
         &self,
         id: MaskId,
     ) -> Result<&crate::MaskEvaluation, EffectMaskReferenceError> {
-        let mut matches = self.auxiliary_masks.iter().filter(|mask| mask.id == id);
-        let mask = matches.next().ok_or(EffectMaskReferenceError::Missing(id))?;
-        if matches.next().is_some() {
-            return Err(EffectMaskReferenceError::Ambiguous(id));
-        }
-        mask.evaluation.as_ref().ok_or(EffectMaskReferenceError::Disabled(id))
+        let index = self.auxiliary_masks.resolve(id)?;
+        self.auxiliary_mask_at(index).ok_or(EffectMaskReferenceError::Disabled(id))
     }
 
     pub fn new() -> Self {

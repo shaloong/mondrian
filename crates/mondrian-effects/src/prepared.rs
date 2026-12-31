@@ -329,12 +329,13 @@ impl PreparedEffectStack {
         } else {
             &[]
         };
+        let masks: Arc<[MaskComponent]> = masks.into();
         let zero_evaluation = evaluate_instances(
             &instances,
             working_color_space,
             frame_context,
             zero_evaluation_time(frame_context),
-            masks,
+            &masks,
             &AuxiliaryEvaluation { preview: auxiliary_preview, ..Default::default() },
         )?;
         // Preparation proves both acyclicity and the declared topology at one
@@ -372,7 +373,7 @@ impl PreparedEffectStack {
             },
             working_color_space,
             frame_context,
-            masks: masks.to_vec().into(),
+            masks,
             execution_envelope: EffectExecutionEnvelope::new(
                 execution_contract,
                 Arc::<[EffectExecutionContract]>::from(stage_contracts),
@@ -1082,12 +1083,12 @@ fn evaluate_instances(
     working_color_space: WorkingColorSpace,
     frame_context: Option<EffectFrameContext>,
     time: TimelineTime,
-    masks: &[MaskComponent],
+    masks: &Arc<[MaskComponent]>,
     auxiliary: &AuxiliaryEvaluation,
 ) -> Result<EvaluatedEffectGraph, EffectGraphBuildError> {
     let mut builder = EffectGraphBuilderState::new();
     builder.set_auxiliary_preview_sources(auxiliary.preview, Arc::clone(&auxiliary.unavailable));
-    builder.set_auxiliary_masks(masks, time);
+    builder.set_auxiliary_masks(Arc::clone(masks), time);
     let mut stage_bindings = Vec::with_capacity(instances.len());
     for (stage_index, instance) in instances.iter().enumerate() {
         stage_bindings.push(
