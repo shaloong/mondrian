@@ -1,17 +1,16 @@
-//! Device shutter integration. Each pair is consumed before the workspace and
+//! Device motion filters. Each pair is consumed before the workspace and
 //! field are reused. The ping-pong accumulator lives only for this operation.
 use crate::{
     dense_flow_gpu::{DenseFlowGpu, DevicePlan},
     gpu_command::GpuCommandEncoder,
 };
 use mondrian_effects::{
-    dense_flow::FlowPlan,
-    motion_blur::{MotionBlurGrade, SAMPLES_PER_PASS},
+    dense_flow::FlowPlan, motion_blur::SAMPLES_PER_PASS, motion_window::MotionFilter,
 };
 use std::sync::OnceLock;
 use wgpu::util::DeviceExt;
 
-const LABEL: &str = "mondrian.motion-blur";
+const LABEL: &str = "mondrian.motion-window";
 type Controls = [[u32; 4]; 6];
 const _: () = assert!(SAMPLES_PER_PASS == 16);
 
@@ -24,7 +23,7 @@ pub(crate) struct Plan {
 impl Plan {
     pub(crate) fn new(
         extent: [u32; 2],
-        grade: &MotionBlurGrade,
+        grade: MotionFilter<'_>,
         limits: &wgpu::Limits,
     ) -> Option<Self> {
         let flow = DevicePlan::new(&FlowPlan::new(extent, grade.detail()).ok()?, limits)?;
@@ -35,9 +34,8 @@ impl Plan {
             return None;
         }
         let passes = grade
-            .segments()
-            .iter()
-            .map(|s| s.phases().len().div_ceil(SAMPLES_PER_PASS).max(1))
+            .pairs()
+            .map(|s| s.phases.len().div_ceil(SAMPLES_PER_PASS).max(1))
             .sum::<usize>();
         if passes == 0 {
             return None;
@@ -55,16 +53,17 @@ impl Plan {
 pub(crate) struct Window<'a> {
     pub(crate) frames: &'a [&'a wgpu::Texture],
     pub(crate) output: &'a wgpu::Texture,
-    pub(crate) grade: &'a MotionBlurGrade,
+    pub(crate) grade: MotionFilter<'a>,
 }
 
 #[derive(Default)]
-pub(crate) struct MotionBlurGpu {
+pub(crate) struct MotionGpu {
     flow: DenseFlowGpu,
-    pipeline: OnceLock<wgpu::ComputePipeline>,
+    blur: OnceLock<wgpu::ComputePipeline>,
+    deblur: OnceLock<wgpu::ComputePipeline>,
 }
 
-fn pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
+fn pipeline(device: &wgpu::Device, entry: &'static str) -> wgpu::ComputePipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(LABEL),
         source: wgpu::ShaderSource::Wgsl(
@@ -72,7 +71,9 @@ fn pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
                 include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
                 include_str!("dense_flow_gpu/shared.wgsl"),
                 include_str!("dense_flow_gpu/warp.wgsl"),
+                include_str!("motion_window.wgsl"),
                 include_str!("motion_blur.wgsl"),
+                include_str!("motion_deblur.wgsl"),
             )
             .into(),
         ),
@@ -81,13 +82,13 @@ fn pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
         label: Some(LABEL),
         layout: None,
         module: &shader,
-        entry_point: Some("integrate_shutter"),
+        entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,
     })
 }
 
-impl MotionBlurGpu {
+impl MotionGpu {
     pub(crate) fn record(
         &self,
         device: &wgpu::Device,
@@ -108,7 +109,14 @@ impl MotionBlurGpu {
         }
         let size = output.size();
         let plan = Plan::new([size.width, size.height], grade, &device.limits())?;
-        let pipe = self.pipeline.get_or_init(|| pipeline(device));
+        let pipe = match grade {
+            MotionFilter::Blur(_) => {
+                self.blur.get_or_init(|| pipeline(device, "integrate_shutter"))
+            }
+            MotionFilter::Deblur(_) => {
+                self.deblur.get_or_init(|| pipeline(device, "reconstruct_detail"))
+            }
+        };
         let layout = pipe.get_bind_group_layout(0);
         let mut ws = plan.flow.workspace(device, grade.luma())?;
         let mut field = None;
@@ -135,13 +143,13 @@ impl MotionBlurGpu {
         let temp = scratch.map(|s| s.create_view(&Default::default()));
         let mut previous = center;
         let mut pass_index = 0;
-        for segment in grade.segments() {
+        for segment in grade.pairs() {
             if stop() {
                 return None;
             }
-            let pair = [frames[segment.from()], frames[segment.to()]];
+            let pair = [frames[segment.from], frames[segment.to]];
             let current = self.flow.record(device, encoder, &mut ws, pair, field.take())?;
-            let phases = segment.phases();
+            let phases = segment.phases;
             for start in (0..phases.len().max(1)).step_by(SAMPLES_PER_PASS) {
                 if stop() {
                     return None;
@@ -156,14 +164,29 @@ impl MotionBlurGpu {
                 let mut data: Controls = [[0; 4]; 6];
                 data[0] = [
                     batch.len() as u32,
-                    1 << u32::from(segment.from() < segment.to()),
+                    1 << u32::from(segment.from < segment.to),
                     u32::from(pass_index == 0),
                     u32::from(remaining == 1),
                 ];
                 let [r, g, b] = grade.luma().map(f32::to_bits);
-                data[1] = [r, g, b, (grade.samples() as f32).to_bits()];
-                for (i, t) in batch.iter().enumerate() {
-                    data[2 + i / 4][i % 4] = t.to_bits();
+                match grade {
+                    MotionFilter::Blur(shutter) => {
+                        data[1] = [r, g, b, (shutter.samples() as f32).to_bits()];
+                        for (i, t) in batch.iter().enumerate() {
+                            data[2 + i / 4][i % 4] = t.to_bits();
+                        }
+                    }
+                    MotionFilter::Deblur(d) => {
+                        data[0][0] = d.axes();
+                        data[1] = [r, g, b, d.gain().to_bits()];
+                        let [contrast, fit] = d.thresholds();
+                        data[2] = [
+                            contrast.to_bits(),
+                            fit.to_bits(),
+                            segment.decay.to_bits(),
+                            0,
+                        ];
+                    }
                 }
                 let controls = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(LABEL),
@@ -177,8 +200,8 @@ impl MotionBlurGpu {
                     layout: &layout,
                     entries: &[
                         entry(0, view(center)),
-                        entry(1, view(&views[segment.from()])),
-                        entry(2, view(&views[segment.to()])),
+                        entry(1, view(&views[segment.from])),
+                        entry(2, view(&views[segment.to])),
                         entry(3, view(previous)),
                         entry(4, view(next)),
                         entry(5, current.buffer.as_entire_binding()),

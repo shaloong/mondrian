@@ -87,7 +87,7 @@ mod heterogeneous_cpu;
 pub mod heterogeneous_gpu;
 #[cfg(target_os = "macos")]
 pub mod metal_shared_frame;
-mod motion_blur_gpu;
+mod motion_gpu;
 pub mod native_video;
 mod ocio_effect_gpu;
 pub mod ocio_gpu;

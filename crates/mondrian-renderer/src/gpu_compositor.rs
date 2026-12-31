@@ -394,16 +394,16 @@ impl<'a> KeySelectionInput<'a> {
     }
 }
 
-pub(crate) struct MotionBlurInput<'a> {
+pub(crate) struct MotionInput<'a> {
     frames: &'a [GpuColorFrameHandle],
-    grade: &'a mondrian_effects::motion_blur::MotionBlurGrade,
+    grade: mondrian_effects::motion_window::MotionFilter<'a>,
     stop: &'a dyn Fn() -> bool,
 }
 
-impl<'a> MotionBlurInput<'a> {
+impl<'a> MotionInput<'a> {
     pub(crate) fn new(
         frames: &'a [GpuColorFrameHandle],
-        grade: &'a mondrian_effects::motion_blur::MotionBlurGrade,
+        grade: mondrian_effects::motion_window::MotionFilter<'a>,
         space: mondrian_core::WorkingColorSpace,
         stop: &'a dyn Fn() -> bool,
     ) -> Result<Self, GpuCompositeError> {
@@ -411,7 +411,7 @@ impl<'a> MotionBlurInput<'a> {
             || grade.luma() != space.luminance_coefficients()
         {
             return Err(GpuCompositeError::SpatialChainFailed {
-                pass: "motion_blur",
+                pass: grade.name(),
                 detail: "motion window or working space changed".into(),
             });
         }
@@ -419,7 +419,7 @@ impl<'a> MotionBlurInput<'a> {
             &frames[grade.window().current()],
             frames,
             space,
-            "motion_blur",
+            grade.name(),
         )?;
         Ok(Self { frames, grade, stop })
     }
@@ -678,7 +678,7 @@ pub struct GpuFrameCompositor {
     pipeline_layout: wgpu::PipelineLayout,
     adjustment_mix_pipeline: OnceLock<wgpu::RenderPipeline>,
     temporal_grain_pipeline: OnceLock<crate::temporal_grain_gpu::TemporalGrainPipeline>,
-    motion_blur: crate::motion_blur_gpu::MotionBlurGpu,
+    motion_window: crate::motion_gpu::MotionGpu,
     deflicker_pipeline: OnceLock<crate::deflicker_gpu::DeflickerPipeline>,
     matte_mix_pipeline: wgpu::RenderPipeline,
     matte_mix_texture_layout: wgpu::BindGroupLayout,
@@ -974,7 +974,7 @@ impl GpuFrameCompositor {
             pipeline_layout: layout,
             adjustment_mix_pipeline: OnceLock::new(),
             temporal_grain_pipeline: OnceLock::new(),
-            motion_blur: Default::default(),
+            motion_window: Default::default(),
             deflicker_pipeline: OnceLock::new(),
             matte_mix_pipeline,
             matte_mix_texture_layout,
@@ -3259,14 +3259,14 @@ impl GpuFrameCompositor {
         Ok(handle)
     }
 
-    pub(crate) fn record_motion_blur(
+    pub(crate) fn record_motion_window(
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
         ids: &mut GpuColorFrameIdAllocator,
         table: &mut GpuColorFrameResourceTable<GpuColorFrameWgpuResource>,
         pool: &GpuColorFrameWgpuResourcePool,
-        input: MotionBlurInput<'_>,
+        input: MotionInput<'_>,
     ) -> Result<GpuColorFrameHandle, GpuCompositeError> {
         let frames = input
             .frames
@@ -3282,15 +3282,15 @@ impl GpuFrameCompositor {
             device,
             ids,
             input.frames[input.grade.window().current()].descriptor(),
-            "gpu-motion-blur-output",
+            "gpu-motion-window-output",
             Some(pool),
             wgpu::TextureUsages::STORAGE_BINDING,
         )?;
-        self.motion_blur
+        self.motion_window
             .record(
                 device,
                 encoder,
-                crate::motion_blur_gpu::Window {
+                crate::motion_gpu::Window {
                     frames: &frames,
                     output: &output.resource().texture,
                     grade: input.grade,
@@ -3298,7 +3298,7 @@ impl GpuFrameCompositor {
                 input.stop,
             )
             .ok_or_else(|| GpuCompositeError::SpatialChainFailed {
-                pass: "motion_blur",
+                pass: input.grade.name(),
                 detail: "motion integration rejected its inputs or stopped".into(),
             })?;
         let handle = output.handle().clone();

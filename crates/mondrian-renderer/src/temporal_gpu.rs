@@ -540,16 +540,17 @@ fn temporal_motion_budget(
     extent: EffectFrameExtent,
     operation: &TemporalGpuStepOperation,
     limits: &wgpu::Limits,
-) -> Result<Option<crate::motion_blur_gpu::Plan>, TemporalGpuExecutionError> {
-    let TemporalGpuStepOperation::MotionBlur { grade, inputs } = operation else {
+) -> Result<Option<crate::motion_gpu::Plan>, TemporalGpuExecutionError> {
+    let TemporalGpuStepOperation::Motion { grade, inputs } = operation else {
         return Ok(None);
     };
-    crate::motion_blur_gpu::Plan::new([extent.width(), extent.height()], grade, limits)
+    let grade = grade.filter();
+    crate::motion_gpu::Plan::new([extent.width(), extent.height()], grade, limits)
         .filter(|_| inputs.len() == grade.window().shifts().len())
         .map(Some)
         .ok_or_else(|| {
             TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {
-                pass: "motion_blur",
+                pass: grade.name(),
                 detail: "motion window or flow grid exceeds device limits".into(),
             })
         })
@@ -994,19 +995,19 @@ fn record_temporal_schedule(
                         )
                         .map_err(TemporalGpuExecutionError::Composite)?
                 }
-                TemporalGpuStepOperation::MotionBlur { inputs, grade } => {
+                TemporalGpuStepOperation::Motion { inputs, grade } => {
                     let frames =
                         inputs.iter().copied().map(input_handle).collect::<Result<Vec<_>, _>>()?;
                     let stop = || cancellation.is_canceled() || Instant::now() >= deadline;
-                    let input = crate::gpu_compositor::MotionBlurInput::new(
+                    let input = crate::gpu_compositor::MotionInput::new(
                         &frames,
-                        grade,
+                        grade.filter(),
                         working_color_space,
                         &stop,
                     )
                     .map_err(TemporalGpuExecutionError::Composite)?;
                     compositor
-                        .record_motion_blur(
+                        .record_motion_window(
                             device,
                             encoder,
                             ids,
@@ -1576,7 +1577,7 @@ mod tests {
     mod auto_correct;
     mod deflicker;
     mod film_grain;
-    mod motion_blur;
+    mod motion_window;
     mod shadow_highlight;
     mod simple_wire_removal;
 

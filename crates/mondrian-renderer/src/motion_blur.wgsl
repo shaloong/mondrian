@@ -1,21 +1,3 @@
-struct Exposure {
-    flags:vec4u, // phase count, branch bit, initialize, commit
-    color:vec4f, // luminance and total sample count
-    phases:array<vec4f,4>,
-}
-@group(0) @binding(0) var center_frame:texture_2d<f32>;
-@group(0) @binding(1) var origin_frame:texture_2d<f32>;
-@group(0) @binding(2) var endpoint_frame:texture_2d<f32>;
-@group(0) @binding(3) var accumulation:texture_2d<f32>;
-@group(0) @binding(4) var output_frame:texture_storage_2d<rgba32float,write>;
-@group(0) @binding(5) var<storage,read> dense:MotionField;
-@group(0) @binding(6) var<storage,read_write> stopped:atomic<u32>;
-@group(0) @binding(7) var<uniform> exposure:Exposure;
-
-fn flow_node(slot:u32,index:u32)->vec2u{return dense.nodes[index];}
-fn flow_grid(slot:u32)->vec2u{return dense.grid.xy;}
-fn flow_header(slot:u32)->vec4u{return dense.header;}
-
 fn associate_pixel(p:vec4f)->vec4f{
     let alpha=max(p.w,0.);
     return vec4f(rounded4(p*alpha).xyz,alpha);

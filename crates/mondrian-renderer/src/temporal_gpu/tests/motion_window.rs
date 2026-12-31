@@ -22,6 +22,29 @@ fn program(control: i64, samples: i64, angle: f32) -> PreparedEffectProgram {
             .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
             .unwrap();
     }
+    prepare(effect)
+}
+fn deblur_program(
+    duration: i64,
+    method: &str,
+    strength: f32,
+    sensitivity: f32,
+) -> PreparedEffectProgram {
+    let kind = EffectType::MotionDeblur;
+    let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+    for (key, value) in [
+        ("duration", PropertyValue::Int(duration)),
+        ("method", PropertyValue::Enum(method.to_owned())),
+        ("strength", PropertyValue::Float(strength)),
+        ("sensitivity", PropertyValue::Float(sensitivity)),
+    ] {
+        effect
+            .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+            .unwrap();
+    }
+    prepare(effect)
+}
+fn prepare(effect: mondrian_effects::EffectNode) -> PreparedEffectProgram {
     let context = EffectFrameContext::new(
         Rational::FPS_25,
         EffectProjectGeometry::new(WIDTH, HEIGHT, SampleAspectRatio::SQUARE).unwrap(),
@@ -69,19 +92,64 @@ fn image(offset: i64, cut: bool) -> Vec<[f32; 4]> {
         .collect()
 }
 
-#[test]
-fn device_motion_blur_integrates_real_frames_and_respects_scene_boundaries() {
+fn reconstruction_frame(offset: i64, cut: bool) -> Vec<[f32; 4]> {
+    let travel = if offset < 0 { 2 } else { 3 };
+    let shifted = (0..WIDTH * HEIGHT)
+        .map(|i| {
+            if cut && offset != 0 {
+                return [0.; 4];
+            }
+            let x = (i % WIDTH).wrapping_sub((offset * travel) as u32);
+            let y = i / WIDTH;
+            let mut z = x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b);
+            z = (z ^ (z >> 16)).wrapping_mul(0x7feb352d);
+            z = (z ^ (z >> 15)).wrapping_mul(0x846ca68b);
+            let v = ((z ^ (z >> 16)) & 255) as f32 / 255.;
+            [
+                v * 2. - 0.3,
+                v,
+                v * 1.5,
+                if y < 3 {
+                    0.
+                } else if y < 7 {
+                    0.01
+                } else {
+                    0.625
+                },
+            ]
+        })
+        .collect::<Vec<_>>();
+    if offset != 0 {
+        return shifted;
+    }
+    let mut out = shifted.clone();
+    for (i, taps) in shifted.windows(3).enumerate() {
+        if i % (WIDTH as usize) < WIDTH as usize - 2 {
+            for k in 0..3 {
+                out[i + 1][k] = taps[1][k] * 0.50 + (taps[0][k] + taps[2][k]) * 0.25;
+            }
+        }
+    }
+    out
+}
+
+fn hardware() -> HeterogeneousGpuContinuationRuntime {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("motion blur needs a physical device");
+        .expect("motion filtering needs a physical device");
     assert!(matches!(
         context.adapter.get_info().device_type,
         wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
     ));
-    let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+    HeterogeneousGpuContinuationRuntime::new(
         context,
         GpuColorFrameWgpuResourcePoolOptions::default(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn device_motion_blur_integrates_real_frames_and_respects_scene_boundaries() {
+    let mut runtime = hardware();
     for (case, (control, samples, angle, n, count, cut)) in [
         (1, 5, 180., 20, 3, false),
         (1, 5, 180., 0, 2, false),
@@ -95,6 +163,58 @@ fn device_motion_blur_integrates_real_frames_and_respects_scene_boundaries() {
     .into_iter()
     .enumerate()
     {
+        Case {
+            name: "motion_blur",
+            case,
+            n,
+            count,
+            cut,
+            image,
+            program: program(control, samples, angle),
+        }
+        .compare(&mut runtime);
+    }
+}
+
+#[test]
+fn device_motion_deblur_reconstructs_detail_and_preserves_coverage() {
+    let mut runtime = hardware();
+    for (case, (duration, method, strength, sensitivity, n, count, cut)) in [
+        (1, "standard", 100., 50., 20, 3, false),
+        (2, "high_quality", 80., 40., 20, 5, false),
+        (3, "high_quality", 200., 100., 20, 7, false),
+        (3, "standard", 100., 50., 0, 4, false),
+        (1, "high_quality", 100., 50., 39, 2, false),
+        (3, "standard", 100., 50., 20, 7, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        Case {
+            name: "motion_deblur",
+            case,
+            n,
+            count,
+            cut,
+            image: reconstruction_frame,
+            program: deblur_program(duration, method, strength, sensitivity),
+        }
+        .compare(&mut runtime);
+    }
+}
+
+struct Case {
+    name: &'static str,
+    case: usize,
+    n: i64,
+    count: usize,
+    cut: bool,
+    image: fn(i64, bool) -> Vec<[f32; 4]>,
+    program: PreparedEffectProgram,
+}
+impl Case {
+    fn compare(self, runtime: &mut HeterogeneousGpuContinuationRuntime) {
+        let Self { name, case, n, count, cut, image, program } = self;
         let extent = EffectFrameExtent::new(WIDTH, HEIGHT);
         let request = EffectTemporalExecutionRequest::new(
             1,
@@ -105,21 +225,18 @@ fn device_motion_blur_integrates_real_frames_and_respects_scene_boundaries() {
             extent.full_frame_roi(),
             ExecutionCancellationToken::new(),
         );
-        let execution =
-            prepare_temporal_frame_execution(&program(control, samples, angle), &request, |_| {
-                Ok(1)
-            })
-            .unwrap();
+        let execution = prepare_temporal_frame_execution(&program, &request, |_| Ok(1)).unwrap();
         let schedule = execution.plan_gpu_execution().unwrap();
         assert_eq!(schedule.leaves().len(), count);
         assert_eq!(schedule.steps().len(), 1);
         let step = schedule.steps()[0].operation();
-        let TemporalGpuStepOperation::MotionBlur { inputs, grade } = step else {
-            panic!("motion blur was not scheduled")
+        let TemporalGpuStepOperation::Motion { inputs, grade } = step else {
+            panic!("motion filtering was not scheduled")
         };
         assert_eq!(inputs.len(), count);
+        assert_eq!(grade.filter().name(), name);
         let plan =
-            crate::motion_blur_gpu::Plan::new([WIDTH, HEIGHT], grade, &wgpu::Limits::default())
+            crate::motion_gpu::Plan::new([WIDTH, HEIGHT], grade.filter(), &wgpu::Limits::default())
                 .unwrap();
         let demand = estimate_temporal_demand(&schedule, &EmptyMatte, &[None], |_| false).unwrap();
         assert_eq!(demand.textures, count as u64 + 1 + plan.textures);
@@ -176,6 +293,9 @@ fn device_motion_blur_integrates_real_frames_and_respects_scene_boundaries() {
         assert_eq!(gpu.output().peak_working_bytes() as u64, demand.bytes);
         let expected = cpu.tile().pixels();
         let original = image(0, cut);
+        if name == "motion_deblur" {
+            assert!(expected.iter().zip(&original).all(|(a, b)| a[3] == b[3]));
+        }
         if cut {
             assert_eq!(expected, original);
         } else {
