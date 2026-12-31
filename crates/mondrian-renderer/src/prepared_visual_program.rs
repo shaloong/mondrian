@@ -451,6 +451,8 @@ impl ScopedPreparedVisualProgramKey {
 enum PreparedClipEffects {
     Ready {
         analysis: Option<Arc<crate::clip_motion::AnalysisEvidence>>,
+        // Index into the frozen schedule. Avoid copying animated properties.
+        geometry_prefix_len: usize,
         program: PreparedEffectProgram,
         author_fingerprint: [u8; 32],
         grade_assignments: ClipGradeAssignments,
@@ -980,21 +982,32 @@ impl PreparedVisualProgram {
                 } else {
                     None
                 };
-                let analysis =
-                    match validate_clip_analysis_records(clip, sequence.settings.frame_rate) {
-                        Ok(analysis) => analysis,
-                        Err(reason) => {
-                            blocked_clips += 1;
-                            clip_effects.insert(
-                                clip.id,
-                                PreparedClipEffects::Blocked {
-                                    reason: Arc::from(reason),
-                                    retry: PreparedVisualBlockerRetry::AuthorOrDefinitionChange,
-                                },
-                            );
-                            continue;
-                        }
-                    };
+                let validation = clip
+                    .title_geometry_prefix_len()
+                    .map_err(|error| error.to_string())
+                    .and_then(|count| {
+                        mondrian_effects::effect::vector_motion::validate_stack(
+                            &clip.effects[..count],
+                        )
+                        .map_err(|error| error.to_string())?;
+                        let analysis =
+                            validate_clip_analysis_records(clip, sequence.settings.frame_rate)?;
+                        Ok((count, analysis))
+                    });
+                let (geometry_prefix_len, analysis) = match validation {
+                    Ok(stages) => stages,
+                    Err(reason) => {
+                        blocked_clips += 1;
+                        clip_effects.insert(
+                            clip.id,
+                            PreparedClipEffects::Blocked {
+                                reason: Arc::from(reason),
+                                retry: PreparedVisualBlockerRetry::AuthorOrDefinitionChange,
+                            },
+                        );
+                        continue;
+                    }
+                };
                 let author_fingerprint = if has_processing {
                     hierarchical_clip_author_fingerprint(sequence, clip, working_color_space)
                         .map_err(|reason| PreparedVisualProgramError::AuthorFingerprint {
@@ -1047,7 +1060,7 @@ impl PreparedVisualProgram {
                     .and_then(|inputs| {
                         let resources = resources.with_image_inputs(&inputs);
                         PreparedEffectProgram::prepare_hierarchical_with_resources(
-                            &clip.effects,
+                            &clip.effects[geometry_prefix_len..],
                             &clip.masks,
                             &grade_before,
                             &grade_after,
@@ -1066,6 +1079,7 @@ impl PreparedVisualProgram {
                         PreparedClipEffects::Ready {
                             program,
                             analysis,
+                            geometry_prefix_len,
                             author_fingerprint,
                             grade_assignments,
                         }
@@ -1165,6 +1179,41 @@ impl PreparedVisualProgram {
             retained_bytes_estimate,
             auxiliary_source_view_retained_bytes: 0,
         })
+    }
+
+    /// Resolve primary frames and historical source taps through the same
+    /// geometry stack, with each tap's own exact clip-local time.
+    pub(crate) fn title_geometry(
+        &self,
+        placement: TimelineClipExecutionRef,
+        time: TimelineTime,
+    ) -> Result<mondrian_core::VectorGroupTransform> {
+        let Some(PreparedClipEffects::Ready { geometry_prefix_len, .. }) =
+            self.clip_effects.get(&placement.clip_id)
+        else {
+            return Err(MondrianError::EffectGraphEvaluationFailed {
+                reason: format!("Title {} has no prepared geometry", placement.clip_id),
+            });
+        };
+        if *geometry_prefix_len == 0 {
+            return Ok(mondrian_core::VectorGroupTransform::IDENTITY);
+        }
+        let stack = self.schedule().clip_effect_stack(placement)?;
+        let prefix = stack.get(..*geometry_prefix_len).ok_or_else(|| {
+            MondrianError::EffectGraphEvaluationFailed {
+                reason: format!(
+                    "Title {} has an inconsistent geometry prefix",
+                    placement.clip_id
+                ),
+            }
+        })?;
+        mondrian_effects::effect::vector_motion::evaluate(
+            prefix,
+            time,
+            self.materialization.author_resolution(),
+            self.materialization.sample_aspect_ratio(),
+        )
+        .map_err(|error| MondrianError::EffectGraphEvaluationFailed { reason: error.to_string() })
     }
 
     /// The project color engine under which this immutable program was prepared.

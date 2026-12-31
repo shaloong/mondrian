@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 
 pub(super) const MAX_PIXELS: u64 = 4 * 1024 * 1024;
-const MAX_JOB_BYTES: usize = 96 * 1024 * 1024;
-const BACKGROUND_PAD: f64 = 8.0;
+pub(super) const MAX_JOB_BYTES: usize = 96 * 1024 * 1024;
+pub(super) const BACKGROUND_PAD: f64 = 8.0;
 type Pixel = [f32; 4];
 
 /// Already-validated evaluated property values in working-linear color.
@@ -21,15 +21,15 @@ pub(super) struct Style {
 }
 
 impl Style {
-    fn stroke_active(self) -> bool {
+    pub(super) fn stroke_active(self) -> bool {
         self.stroke_width > 0.0 && self.stroke_color[3] > 0.0
     }
 
-    fn shadow_active(self) -> bool {
+    pub(super) fn shadow_active(self) -> bool {
         self.shadow_distance > 0.0 && self.shadow_color[3] > 0.0
     }
 
-    fn background_active(self) -> bool {
+    pub(super) fn background_active(self) -> bool {
         self.background_opacity > 0.0 && self.background_color[3] > 0.0
     }
 

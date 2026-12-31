@@ -613,6 +613,15 @@ impl PreparedVisualSchedule {
         Ok(&self.tracks[track_index].track.clips[clip_index].content)
     }
 
+    /// Frozen author stack for pre-raster source sampling at arbitrary clip times.
+    pub fn clip_effect_stack(
+        &self,
+        placement: TimelineClipExecutionRef,
+    ) -> Result<&[mondrian_core::effect_data::EffectNode]> {
+        let (track_index, clip_index) = self.clip_location(placement)?;
+        Ok(&self.tracks[track_index].clip_effects[clip_index])
+    }
+
     /// Visible, half-open Clip author range. Transition handles do not change
     /// the trim origin used by consumers that select windows on the Clip grid.
     pub fn clip_effect_input_author_range(

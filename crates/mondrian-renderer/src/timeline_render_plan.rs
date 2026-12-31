@@ -1033,10 +1033,7 @@ fn evaluate_prepared_transition_input_elements_with_effects(
 }
 
 trait ClipEffectResolver {
-    fn analysis(
-        &self,
-        clip_id: mondrian_core::ClipId,
-    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>>;
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram>;
     fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>>;
 
     fn requires_source_image(
@@ -1157,11 +1154,8 @@ struct AuxiliaryPreviewClipEffectResolver<'a> {
 }
 
 impl ClipEffectResolver for AuxiliaryPreviewClipEffectResolver<'_> {
-    fn analysis(
-        &self,
-        clip_id: mondrian_core::ClipId,
-    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
-        self.program.clip_analysis_evidence(clip_id)
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram> {
+        Some(self.program)
     }
 
     fn scene_lighting(
@@ -1200,10 +1194,7 @@ struct DirectClipEffectResolver {
 
 #[cfg(test)]
 impl ClipEffectResolver for DirectClipEffectResolver {
-    fn analysis(
-        &self,
-        _: mondrian_core::ClipId,
-    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram> {
         None
     }
 
@@ -1235,11 +1226,8 @@ struct PreparedClipEffectResolver<'a> {
 }
 
 impl ClipEffectResolver for PreparedClipEffectResolver<'_> {
-    fn analysis(
-        &self,
-        clip_id: mondrian_core::ClipId,
-    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
-        self.program.clip_analysis_evidence(clip_id)
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram> {
+        Some(self.program)
     }
 
     fn requires_source_image(
@@ -1333,11 +1321,8 @@ struct BoundClipEffectInput<'a> {
 }
 
 impl ClipEffectResolver for BoundClipEffectInput<'_> {
-    fn analysis(
-        &self,
-        clip_id: mondrian_core::ClipId,
-    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
-        self.program.clip_analysis_evidence(clip_id)
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram> {
+        Some(self.program)
     }
 
     fn evaluate(&mut self, _: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>> {
@@ -1357,11 +1342,8 @@ impl ClipEffectResolver for BoundClipEffectInput<'_> {
 }
 
 impl ClipEffectResolver for SessionPreparedClipEffectResolver<'_> {
-    fn analysis(
-        &self,
-        clip_id: mondrian_core::ClipId,
-    ) -> Option<Arc<crate::clip_motion::AnalysisEvidence>> {
-        self.program.clip_analysis_evidence(clip_id)
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram> {
+        Some(self.program)
     }
 
     fn requires_source_image(
@@ -1805,7 +1787,9 @@ fn lower_flat_clip(
     // such a Clip to transparent SolidColor would erase the only media
     // placement able to supply that source.
     // Adjustment keeps its distinct lower-stack blend semantics.
-    let analysis = effects.analysis(ac.clip_id);
+    let analysis = effects
+        .prepared_program()
+        .and_then(|program| program.clip_analysis_evidence(ac.clip_id));
     if analysis.is_none()
         && !matches!(&ac.content, ClipContent::AdjustmentLayer { .. })
         && !effects.requires_source_image(placement, &effect_graph)?
@@ -1886,7 +1870,7 @@ fn lower_flat_clip(
                 }
                 _ => None,
             };
-            let title = if let Some(info) = title.clip_info()? {
+            let mut title = if let Some(info) = title.clip_info()? {
                 let Some(label) =
                     source.title_clip_info_at(frame.time, info, frame.title_assets)?
                 else {
@@ -1924,6 +1908,9 @@ fn lower_flat_clip(
                     media_sample,
                 )?
             };
+            if let Some(program) = effects.prepared_program() {
+                title.vector_transform = program.title_geometry(placement, ac.clip_time)?;
+            }
             TimelineRenderPlanElement::BasicTitle(TimelineBasicTitlePlan {
                 placement,
                 title,
@@ -2514,6 +2501,73 @@ mod tests {
                 assert_eq!(media.blend_mode, BlendMode::HardLight);
             }
             _ => panic!("expected media"),
+        }
+    }
+
+    #[test]
+    fn vector_motion_stays_in_title_geometry_on_preview_and_export() {
+        use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
+        let mut sequence = Sequence::new("Vector group");
+        sequence.settings.resolution = Resolution { width: 640, height: 360 };
+        let tb = sequence.time_base();
+        let mut title = Clip::new_basic_title("Animated", "Sans", tt(10, tb), tt(24, tb)).unwrap();
+        title.set_source_origin(tt(100, tb)).unwrap();
+        let mut motion = EffectNode::with_defaults(EffectType::VectorMotion);
+        for (t, v) in [(0, 100.), (20, 200.)] {
+            motion
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: EffectType::VectorMotion.property_path("scale"),
+                    keyframe: Keyframe::linear(tt(t, tb), PropertyValue::Float(v)),
+                })
+                .unwrap();
+        }
+        title.add_effect_node(motion);
+        sequence.video_tracks[0].add_clip(title).unwrap();
+        let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+        for request in [
+            TimelineEvaluationRequest::preview(fp(20, tb), 0.25),
+            TimelineEvaluationRequest::export(fp(20, tb)),
+        ] {
+            let plan = evaluate_prepared_visual_program(&program, request).unwrap();
+            let [TimelineRenderPlanElement::BasicTitle(title)] = plan.elements.as_slice() else {
+                panic!("expected an editable title")
+            };
+            assert_eq!(
+                title.title.vector_transform.coefficients(),
+                [1.5, 0., -160., 0., 1.5, -90.]
+            );
+            assert!(title.effect_graph.graph().is_identity());
+        }
+    }
+
+    #[test]
+    fn vector_motion_blocks_saved_non_title_and_late_geometry() {
+        use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
+        for (mut clip, expected) in [
+            (
+                Clip::new(AssetId::new(), TimelineTime::ZERO, TimelineTime::ONE).unwrap(),
+                "editable title geometry",
+            ),
+            (
+                Clip::new_basic_title("Title", "Sans", TimelineTime::ZERO, TimelineTime::ONE)
+                    .unwrap(),
+                "precede raster effects",
+            ),
+        ] {
+            let mut sequence = Sequence::new("Invalid vector stack");
+            if clip.is_basic_title() {
+                clip.add_effect_node(EffectNode::with_defaults(EffectType::Sharpen));
+            }
+            clip.add_effect_node(EffectNode::with_defaults(EffectType::VectorMotion));
+            sequence.video_tracks[0].add_clip(clip).unwrap();
+            let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+            assert_eq!(program.diagnostics().blocked_clips, 1);
+            let failure = evaluate_prepared_visual_program(
+                &program,
+                TimelineEvaluationRequest::export(fp(0, sequence.time_base())),
+            )
+            .unwrap_err();
+            assert!(failure.to_string().contains(expected), "{failure}");
         }
     }
 
@@ -4312,7 +4366,7 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq)]
-    enum RenderPlanSemanticElement {
+    enum RenderPlanSemanticElement<'a> {
         Media {
             asset_id: AssetId,
             color_space_override: Option<ColorSpace>,
@@ -4339,7 +4393,7 @@ mod tests {
             frame_seed: i64,
         },
         BasicTitle {
-            title: EvaluatedBasicTitle,
+            title: &'a EvaluatedBasicTitle,
             opacity: f32,
             blend_mode: BlendMode,
             transform: [f32; 6],
@@ -4362,8 +4416,8 @@ mod tests {
             frame_seed: i64,
         },
         CrossDissolve {
-            left: RenderPlanSemanticTransitionInput,
-            right: RenderPlanSemanticTransitionInput,
+            left: RenderPlanSemanticTransitionInput<'a>,
+            right: RenderPlanSemanticTransitionInput<'a>,
             progress: f64,
         },
         TimelineGrade {
@@ -4373,7 +4427,7 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq)]
-    enum RenderPlanSemanticTransitionInput {
+    enum RenderPlanSemanticTransitionInput<'a> {
         Transparent,
         Media {
             asset_id: AssetId,
@@ -4383,7 +4437,7 @@ mod tests {
             color: Color,
         },
         BasicTitle {
-            title: EvaluatedBasicTitle,
+            title: &'a EvaluatedBasicTitle,
         },
         NestedSequence {
             sequence_id: SequenceId,
@@ -4391,7 +4445,7 @@ mod tests {
         },
     }
 
-    fn preview_semantic_signature(plan: &TimelineRenderPlan) -> Vec<RenderPlanSemanticElement> {
+    fn preview_semantic_signature(plan: &TimelineRenderPlan) -> Vec<RenderPlanSemanticElement<'_>> {
         plan.elements
             .iter()
             .map(|element| match element {
@@ -4435,7 +4489,7 @@ mod tests {
                 }
                 TimelineRenderPlanElement::BasicTitle(title) => {
                     RenderPlanSemanticElement::BasicTitle {
-                        title: title.title.clone(),
+                        title: &title.title,
                         opacity: title.opacity,
                         blend_mode: title.blend_mode,
                         transform: title.transform,
@@ -4472,7 +4526,7 @@ mod tests {
 
     fn transition_input_signature(
         input: &TimelineTransitionInputPlan,
-    ) -> RenderPlanSemanticTransitionInput {
+    ) -> RenderPlanSemanticTransitionInput<'_> {
         match input {
             TimelineTransitionInputPlan::Transparent => {
                 RenderPlanSemanticTransitionInput::Transparent
@@ -4485,7 +4539,7 @@ mod tests {
                 RenderPlanSemanticTransitionInput::SolidColor { color: solid.color }
             }
             TimelineTransitionInputPlan::BasicTitle(title) => {
-                RenderPlanSemanticTransitionInput::BasicTitle { title: title.title.clone() }
+                RenderPlanSemanticTransitionInput::BasicTitle { title: &title.title }
             }
             TimelineTransitionInputPlan::NestedSequence(nested) => {
                 RenderPlanSemanticTransitionInput::NestedSequence {

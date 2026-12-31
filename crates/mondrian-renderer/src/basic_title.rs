@@ -468,6 +468,15 @@ pub enum BasicTitleRasterError {
         height: u32,
         max_pixels: u64,
     },
+    /// The selected glyph has no scalable contour. Never magnify a bitmap substitute.
+    #[error("Basic Title requires a vector outline for glyph {glyph_id}")]
+    MissingVectorOutline { glyph_id: u16 },
+    /// Geometry complexity is bounded separately from raster area.
+    #[error("Basic Title vector {resource} exceeds the generation limit {limit}")]
+    VectorBudgetExceeded {
+        resource: &'static str,
+        limit: usize,
+    },
     /// Pixel allocation arithmetic overflowed.
     #[error("Basic Title raster dimensions overflowed addressable memory")]
     RasterSizeOverflow,
@@ -1086,6 +1095,12 @@ fn hash_title_raster_request(
     // Revision tag prevents an implementation contract change from reusing
     // an earlier session key.
     3u8.hash(hasher);
+    if !title.vector_transform.is_identity() {
+        // A distinct namespace while retaining old request bytes verbatim
+        // for projects and frames with no effective group transform.
+        b"vector-group-v1".hash(hasher);
+        title.vector_transform.hash(hasher);
+    }
     title.text.hash(hasher);
     title.font_family.hash(hasher);
     title.font_weight.hash(hasher);
@@ -1252,7 +1267,7 @@ mod tests {
         default_basic_title_font_family, BasicTitle, BasicTitleVerticalAlign, TimelineTime,
     };
 
-    fn evaluated(text: &str) -> EvaluatedBasicTitle {
+    pub(super) fn evaluated(text: &str) -> EvaluatedBasicTitle {
         BasicTitle::new(text, default_basic_title_font_family())
             .expect("title")
             .evaluate(TimelineTime::ZERO)
@@ -1473,7 +1488,7 @@ mod tests {
         assert!(render(&transparent).frame().uses_bilinear_composite_projection());
     }
 
-    fn positioned_title() -> EvaluatedBasicTitle {
+    pub(super) fn positioned_title() -> EvaluatedBasicTitle {
         let mut title = evaluated("");
         title.appearance.opacity = 0.6;
         title.positioned_lines = vec![

@@ -609,6 +609,7 @@ impl AppState {
                 reason: "Clip analysis requires a file-backed video Clip".to_owned(),
             });
         }
+        let insertion = clip.effect_insertion_index(&effect_type)?;
         let mut effect =
             self.instantiate_effect_for_active_sequence(effect_type.clone(), "add_effect_to_clip")?;
         self.resolve_effect_resources(&mut effect)?;
@@ -618,7 +619,7 @@ impl AppState {
                 let clip = seq.find_clip_mut(clip_id).ok_or_else(|| {
                     mondrian_core::MondrianError::ClipNotFound { clip_id: clip_id.to_string() }
                 })?;
-                let effect_id = clip.add_effect_node(effect);
+                let effect_id = clip.insert_effect_node_at(insertion, effect);
                 Ok((seq.id, effect_id))
             })?;
         Ok(effect_id)

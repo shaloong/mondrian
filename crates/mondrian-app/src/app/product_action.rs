@@ -4090,6 +4090,7 @@ impl<'a> ProductActionAvailability<'a> {
                         && target.is_video_track
                         && (!payload.effect_type.requires_clip_media()
                             || target.clip.media_asset_id().is_some())
+                        && target.clip.effect_insertion_index(&payload.effect_type).is_ok()
                         && mondrian_effects::effect_definition(&payload.effect_type)
                             .is_some_and(|definition| definition.supports_visual_evaluation())
                 })
@@ -4103,7 +4104,14 @@ impl<'a> ProductActionAvailability<'a> {
             }
             VisualEffectProductAction::SetEnabled(payload) => {
                 visual_effect_target(sequence, payload.clip_id, payload.effect_id).is_some_and(
-                    |target| target.track_unlocked && target.effect.is_enabled != payload.enabled,
+                    |target| {
+                        target.track_unlocked
+                            && target.effect.is_enabled != payload.enabled
+                            && target
+                                .clip
+                                .validate_effect_enabled_change(payload.effect_id, payload.enabled)
+                                .is_ok()
+                    },
                 )
             }
             VisualEffectProductAction::AnalyzeStabilization(payload) => {
@@ -4166,6 +4174,8 @@ impl<'a> ProductActionAvailability<'a> {
                 visual_effect_target(sequence, payload.clip_id, payload.effect_id).is_some_and(
                     |target| {
                         target.track_unlocked
+                            && (payload.inputs.is_none()
+                                || !target.effect.effect_type.requires_title_geometry())
                             && target.clip.image_inputs_for_effect(payload.effect_id)
                                 != payload.inputs.as_deref()
                     },
@@ -4305,6 +4315,7 @@ impl<'a> ProductActionAvailability<'a> {
                 .is_some_and(|version| {
                     version.graph.nodes.len() < mondrian_core::MAX_GRADE_GRAPH_NODES
                         && !payload.effect_type.requires_clip_media()
+                        && !payload.effect_type.requires_title_geometry()
                         && mondrian_effects::effect_definition(&payload.effect_type)
                             .is_some_and(|effect| effect.supports_visual_evaluation())
                 }),

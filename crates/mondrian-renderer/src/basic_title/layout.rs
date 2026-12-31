@@ -14,6 +14,8 @@ use super::{
     MAX_RASTER_PIXELS,
 };
 use crate::CpuColorFrame;
+
+mod vector;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight, Wrap};
 use mondrian_core::{
     BasicTitleHorizontalAlign, BasicTitleVerticalAlign, EvaluatedBasicTitle, ImageSampling,
@@ -87,6 +89,7 @@ struct LineLayout {
 enum Draw {
     Cached,
     Text(Box<ShapedText>),
+    Vector(Box<vector::Group>),
     Positioned(Vec<LineLayout>),
 }
 
@@ -121,6 +124,108 @@ impl TitleLayout {
     }
 }
 
+/// Layout is shared. The legacy bitmap path uses sampled glyph metrics,
+/// whereas vector groups transform author-grid outlines at their final density.
+fn shape_runs(
+    font_system: &mut FontSystem,
+    title: &EvaluatedBasicTitle,
+    resolved: &ResolvedCanvas,
+    uniform_scale: f32,
+) -> Result<(Buffer, [f32; 2], u32), BasicTitleRasterError> {
+    let primary_id = resolved.face.id;
+    let requested_style = cosmic_style(title.font_style);
+    let requested_weight = Weight(title.font_weight);
+    let TitleCanvas { author_resolution, title_safe_margin, .. } = resolved.canvas;
+    let sampled_font_size = title.font_size * uniform_scale;
+    let sampled_line_height = sampled_font_size * title.line_height;
+    if !(sampled_font_size.is_finite()
+        && sampled_font_size > 0.
+        && sampled_line_height.is_finite()
+        && sampled_line_height > 0.
+        && title.tracking_em.is_finite())
+    {
+        return Err(BasicTitleRasterError::InvalidImageDomain {
+            reason: "invalid title layout metrics",
+        });
+    }
+    let safe_margin_per_side = title_safe_margin * 0.5;
+    let safe_width = author_resolution.width as f32 * (1.0 - title_safe_margin) * uniform_scale;
+    let safe_height = author_resolution.height as f32 * (1.0 - title_safe_margin) * uniform_scale;
+    let safe_left = author_resolution.width as f32 * safe_margin_per_side * uniform_scale;
+    let safe_top = author_resolution.height as f32 * safe_margin_per_side * uniform_scale;
+
+    let mut buffer = Buffer::new(
+        font_system,
+        Metrics::new(sampled_font_size, sampled_line_height),
+    );
+    buffer.set_size(Some(safe_width.max(1.0)), None);
+    buffer.set_wrap(Wrap::None);
+    let attrs = Attrs::new()
+        .family(Family::Name(title.font_family.as_str()))
+        .weight(requested_weight)
+        .style(requested_style)
+        .letter_spacing(title.tracking_em);
+    buffer.set_text(
+        title.text.as_str(),
+        &attrs,
+        Shaping::Advanced,
+        Some(cosmic_align(title.horizontal_align)),
+    );
+    buffer.shape_until_scroll(font_system, true);
+
+    let mut glyphs = 0u32;
+    let mut block_height = 0.0f32;
+    for run in buffer.layout_runs() {
+        block_height = block_height.max(run.line_top + run.line_height);
+        for glyph in run.glyphs {
+            glyphs = glyphs.saturating_add(1);
+            if glyph.font_id != primary_id {
+                let fallback = font_system
+                    .db()
+                    .face(glyph.font_id)
+                    .map(|face| face.post_script_name.clone())
+                    .unwrap_or_else(|| format!("{:?}", glyph.font_id));
+                return Err(BasicTitleRasterError::UndeclaredFontFallback {
+                    requested_family: title.font_family.clone(),
+                    fallback_postscript_name: fallback,
+                });
+            }
+        }
+    }
+    let vertical_offset = match title.vertical_align {
+        BasicTitleVerticalAlign::Top => safe_top,
+        BasicTitleVerticalAlign::Center => safe_top + ((safe_height - block_height).max(0.0) * 0.5),
+        BasicTitleVerticalAlign::Bottom => safe_top + (safe_height - block_height).max(0.0),
+    };
+    let [left, top] = title.layout_anchor.map_or([safe_left, vertical_offset], |position| {
+        let alignment_offset = match title.horizontal_align {
+            BasicTitleHorizontalAlign::Left => 0.0,
+            BasicTitleHorizontalAlign::Center => safe_width.max(1.0) * 0.5,
+            BasicTitleHorizontalAlign::Right => safe_width.max(1.0),
+        };
+        [
+            position[0] * uniform_scale - alignment_offset,
+            position[1] * uniform_scale,
+        ]
+    });
+    Ok((buffer, [left, top], glyphs))
+}
+
+fn decoration_style(title: &EvaluatedBasicTitle) -> title_decoration::Style {
+    let appearance = title.appearance;
+    title_decoration::Style {
+        fill: color_channels(title.fill),
+        stroke_width: appearance.stroke_width,
+        stroke_color: color_channels(appearance.stroke_color),
+        shadow_distance: appearance.shadow_distance,
+        shadow_softness: appearance.shadow_softness,
+        shadow_color: color_channels(appearance.shadow_color),
+        background_color: color_channels(appearance.background_color),
+        background_opacity: appearance.background_opacity,
+        opacity: appearance.opacity,
+    }
+}
+
 impl BasicTitleRasterizer {
     fn layout_title(
         &mut self,
@@ -152,7 +257,15 @@ impl BasicTitleRasterizer {
                 draw: Draw::Cached,
             });
         }
-        let (metadata, draw) = if title.positioned_lines.is_empty() {
+        let (metadata, draw) = if !title.vector_transform.is_identity() {
+            let group = vector::Group::prepare(self, title, &resolved)?;
+            let origin = title_rect_origin(group.bounds)?;
+            let (width, height) = group.bounds.dimensions()?;
+            (
+                resolved.metadata(identity, origin, width, height),
+                Draw::Vector(Box::new(group)),
+            )
+        } else if title.positioned_lines.is_empty() {
             let (metadata, shaped) = self.shape_text(title, &resolved, identity)?;
             (metadata, Draw::Text(Box::new(shaped)))
         } else {
@@ -219,91 +332,14 @@ impl BasicTitleRasterizer {
         identity: BasicTitleRasterIdentity,
     ) -> Result<(BasicTitleRasterMetadata, ShapedText), BasicTitleRasterError> {
         let font_system = self.font_system.get_or_insert_with(FontSystem::new);
-        let primary_id = resolved.face.id;
-        let requested_style = cosmic_style(title.font_style);
-        let requested_weight = Weight(title.font_weight);
-        let TitleCanvas { author_resolution, title_safe_margin, .. } = resolved.canvas;
         let uniform_scale = resolved.uniform_scale;
-        let sampled_font_size = title.font_size * uniform_scale;
-        let sampled_line_height = sampled_font_size * title.line_height;
-        let safe_margin_per_side = title_safe_margin * 0.5;
-        let safe_width = author_resolution.width as f32 * (1.0 - title_safe_margin) * uniform_scale;
-        let safe_height =
-            author_resolution.height as f32 * (1.0 - title_safe_margin) * uniform_scale;
-        let safe_left = author_resolution.width as f32 * safe_margin_per_side * uniform_scale;
-        let safe_top = author_resolution.height as f32 * safe_margin_per_side * uniform_scale;
-
-        let mut buffer = Buffer::new(
-            font_system,
-            Metrics::new(sampled_font_size, sampled_line_height),
-        );
-        buffer.set_size(Some(safe_width.max(1.0)), None);
-        buffer.set_wrap(Wrap::None);
-        let attrs = Attrs::new()
-            .family(Family::Name(title.font_family.as_str()))
-            .weight(requested_weight)
-            .style(requested_style)
-            .letter_spacing(title.tracking_em);
-        buffer.set_text(
-            title.text.as_str(),
-            &attrs,
-            Shaping::Advanced,
-            Some(cosmic_align(title.horizontal_align)),
-        );
-        buffer.shape_until_scroll(font_system, true);
-
-        let mut glyphs = 0u32;
-        let mut block_height = 0.0f32;
-        for run in buffer.layout_runs() {
-            block_height = block_height.max(run.line_top + run.line_height);
-            for glyph in run.glyphs {
-                glyphs = glyphs.saturating_add(1);
-                if glyph.font_id != primary_id {
-                    let fallback = font_system
-                        .db()
-                        .face(glyph.font_id)
-                        .map(|face| face.post_script_name.clone())
-                        .unwrap_or_else(|| format!("{:?}", glyph.font_id));
-                    return Err(BasicTitleRasterError::UndeclaredFontFallback {
-                        requested_family: title.font_family.clone(),
-                        fallback_postscript_name: fallback,
-                    });
-                }
-            }
-        }
-        let vertical_offset = match title.vertical_align {
-            BasicTitleVerticalAlign::Top => safe_top,
-            BasicTitleVerticalAlign::Center => {
-                safe_top + ((safe_height - block_height).max(0.0) * 0.5)
-            }
-            BasicTitleVerticalAlign::Bottom => safe_top + (safe_height - block_height).max(0.0),
-        };
-        let [left, top] = title.layout_anchor.map_or([safe_left, vertical_offset], |position| {
-            let alignment_offset = match title.horizontal_align {
-                BasicTitleHorizontalAlign::Left => 0.0,
-                BasicTitleHorizontalAlign::Center => safe_width.max(1.0) * 0.5,
-                BasicTitleHorizontalAlign::Right => safe_width.max(1.0),
-            };
-            [
-                position[0] * uniform_scale - alignment_offset,
-                position[1] * uniform_scale,
-            ]
-        });
+        let (mut buffer, [left, top], glyphs) =
+            shape_runs(font_system, title, resolved, uniform_scale)?;
         let offset_x = left.round() as i32;
         let offset_y = top.round() as i32;
 
         let appearance = title.appearance;
-        let style = title_decoration::Style {
-            fill: color_channels(title.fill),
-            stroke_width: appearance.stroke_width,
-            stroke_color: color_channels(appearance.stroke_color),
-            shadow_distance: appearance.shadow_distance,
-            shadow_softness: appearance.shadow_softness,
-            shadow_color: color_channels(appearance.shadow_color),
-            background_color: color_channels(appearance.background_color),
-            background_opacity: appearance.background_opacity,
-            opacity: appearance.opacity,
-        };
+        let style = decoration_style(title);
         let geometry_active = style.geometry_active();
         let mut bounds = PixelBounds::default();
         let mut ink: Option<title_decoration::Rect> = None;
@@ -403,6 +439,11 @@ impl BasicTitleRasterizer {
         let frame = match draw {
             Draw::Cached => return Ok(self.borrow_cached(metadata.identity)?),
             Draw::Text(text) => self.paint_text(title, &face, metadata, *text)?,
+            Draw::Vector(group) => {
+                let glyphs = group.glyphs;
+                let pixels = group.paint(count)?;
+                metadata.finish(title, &face, glyphs, pixels, true)
+            }
             Draw::Positioned(lines) => {
                 rasters.reserve_exact(lines.len());
                 let mut glyphs = 0u32;

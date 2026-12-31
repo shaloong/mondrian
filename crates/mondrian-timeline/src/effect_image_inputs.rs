@@ -55,6 +55,8 @@ pub enum EffectImageInputError {
         clip_id: ClipId,
         effect_id: EffectId,
     },
+    #[error("Vector geometry Effect {effect_id} cannot consume a raster image")]
+    GeometryOnly { effect_id: EffectId },
     #[error("Clip {clip_id} repeats image connections for Effect {effect_id}")]
     DuplicateEffect {
         clip_id: ClipId,
@@ -126,8 +128,13 @@ impl Clip {
         effect_id: EffectId,
         inputs: Option<Vec<EffectImageInput>>,
     ) -> Result<(), EffectImageInputError> {
-        if !self.effects.iter().any(|effect| effect.id == effect_id) {
-            return Err(EffectImageInputError::MissingEffect { clip_id: self.id, effect_id });
+        let effect = self
+            .effects
+            .iter()
+            .find(|effect| effect.id == effect_id)
+            .ok_or(EffectImageInputError::MissingEffect { clip_id: self.id, effect_id })?;
+        if inputs.is_some() && effect.effect_type.requires_title_geometry() {
+            return Err(EffectImageInputError::GeometryOnly { effect_id });
         }
         let row =
             inputs.map(|inputs| EffectImageInputConnections { effect_id, inputs: inputs.into() });

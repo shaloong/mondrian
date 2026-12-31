@@ -1229,7 +1229,67 @@ impl Clip {
             .map(|(path, _)| path.to_string())
     }
 
+    /// Add source geometry ahead of the pixel stack without reordering any
+    /// existing instances. Raster effects still append at the end.
+    pub fn effect_insertion_index(&self, kind: &EffectType) -> Result<usize> {
+        if !kind.requires_title_geometry() {
+            return Ok(self.effects.len());
+        }
+        if !self.is_basic_title() {
+            return Err(effect_order_error(
+                "Vector Motion requires editable title geometry",
+            ));
+        }
+        self.title_geometry_prefix_len()
+    }
+
+    /// Exclusive end of the enabled geometry prefix. Disabled effects keep
+    /// their saved order and never move the rasterization boundary.
+    pub fn title_geometry_prefix_len(&self) -> Result<usize> {
+        self.check_geometry_order(self.effects.iter().map(|node| (node, node.is_enabled)))
+    }
+
+    fn check_geometry_order<'a>(
+        &self,
+        order: impl IntoIterator<Item = (&'a EffectNode, bool)>,
+    ) -> Result<usize> {
+        let mut end = 0;
+        let mut raster = false;
+        for (index, (node, enabled)) in order.into_iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            if !node.effect_type.requires_title_geometry() {
+                raster = true;
+                continue;
+            }
+            if !self.is_basic_title() {
+                return Err(effect_order_error(
+                    "Vector Motion requires editable title geometry",
+                ));
+            }
+            if raster || self.image_inputs_for_effect(node.id).is_some() {
+                return Err(effect_order_error(
+                    "Vector Motion must precede raster effects and cannot accept image connections",
+                ));
+            }
+            end = index + 1;
+        }
+        Ok(end)
+    }
+
+    /// Disabling a stage must remain possible when repairing an invalid stack.
+    pub fn validate_effect_enabled_change(&self, effect_id: EffectId, enabled: bool) -> Result<()> {
+        if enabled {
+            self.check_geometry_order(
+                self.effects.iter().map(|node| (node, node.is_enabled || node.id == effect_id)),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn set_effect_enabled(&mut self, effect_id: EffectId, enabled: bool) -> Result<()> {
+        self.validate_effect_enabled_change(effect_id, enabled)?;
         let effect =
             self.effects.iter_mut().find(|effect| effect.id == effect_id).ok_or_else(|| {
                 MondrianError::WorkflowStepFailed {
@@ -1273,10 +1333,26 @@ impl Clip {
             ));
         }
         let anchor = self.effect_index(anchor_id)?;
-        Ok(match placement {
+        let changed = match placement {
             EffectRelativePlacement::Before(_) => source.checked_add(1) != Some(anchor),
             EffectRelativePlacement::After(_) => anchor.checked_add(1) != Some(source),
-        })
+        };
+        if changed
+            && self
+                .effects
+                .iter()
+                .any(|node| node.is_enabled && node.effect_type.requires_title_geometry())
+        {
+            let mut order: Vec<_> = self.effects.iter().collect();
+            let moved = order.remove(source);
+            let anchor = anchor - usize::from(source < anchor);
+            order.insert(
+                anchor + usize::from(matches!(placement, EffectRelativePlacement::After(_))),
+                moved,
+            );
+            self.check_geometry_order(order.into_iter().map(|node| (node, node.is_enabled)))?;
+        }
+        Ok(changed)
     }
 
     /// Move one Effect immediately before or after another stable instance.
@@ -1913,6 +1989,33 @@ mod tests {
         assert_eq!(clip.position, tt(12));
         assert_eq!(clip.duration, tt(30));
         assert!(clip.effects.is_empty());
+    }
+
+    #[test]
+    fn vector_motion_guards_source_order_and_enabled_edges_before_mutation() {
+        let mut title = Clip::new_basic_title("Test", "Sans", tt(0), tt(30)).unwrap();
+        let pixel = title.add_effect_node(EffectNode::new(EffectType::Sharpen));
+        let index = title.effect_insertion_index(&EffectType::VectorMotion).unwrap();
+        assert_eq!(index, 0);
+        let geometry =
+            title.insert_effect_node_at(index, EffectNode::new(EffectType::VectorMotion));
+        let after = EffectRelativePlacement::After(pixel);
+        assert!(title.reorder_effect_relative(geometry, after).is_err());
+        assert_eq!(title.effects[0].id, geometry);
+        assert!(title.set_effect_image_inputs(geometry, Some(vec![])).is_err());
+        title.set_effect_enabled(geometry, false).unwrap();
+        assert!(title.reorder_effect_relative(geometry, after).unwrap());
+        assert!(title.set_effect_enabled(geometry, true).is_err());
+        assert!(!title.effects[1].is_enabled);
+        title.set_effect_enabled(pixel, false).unwrap();
+        title.set_effect_enabled(geometry, true).unwrap();
+        assert!(title.set_effect_enabled(pixel, true).is_err());
+        assert_eq!(title.title_geometry_prefix_len().unwrap(), 2);
+
+        let mut media = Clip::new(AssetId::new(), tt(0), tt(30)).unwrap();
+        assert!(media.effect_insertion_index(&EffectType::VectorMotion).is_err());
+        media.add_effect_node(EffectNode::new(EffectType::VectorMotion));
+        assert!(media.title_geometry_prefix_len().is_err());
     }
 
     #[test]

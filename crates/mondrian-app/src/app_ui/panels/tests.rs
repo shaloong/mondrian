@@ -7236,6 +7236,54 @@ fn effect_panel_localizes_labels_while_preserving_tree_and_action_identity() {
 }
 
 #[test]
+fn vector_motion_reports_title_only_availability_and_inserts_before_raster_effects() {
+    use mondrian_effects::EffectType;
+    let mut sequence = Sequence::new("Title geometry");
+    let track_id = sequence.video_tracks[0].id;
+    let tb = sequence.time_base();
+    let media = Clip::new(AssetId::new(), tt(0, tb), tt(20, tb)).unwrap();
+    let title = Clip::new_basic_title(
+        "Title",
+        mondrian_core::default_basic_title_font_family(),
+        tt(20, tb),
+        tt(20, tb),
+    )
+    .unwrap();
+    let media_id = media.id;
+    let title_id = title.id;
+    sequence.video_tracks[0].add_clip(media).unwrap();
+    sequence.video_tracks[0].add_clip(title).unwrap();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    let select = |clip_id| SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips = vec![select(media_id)];
+    for (locale, name, reason) in [
+        (
+            AppUiLocale::EnUs,
+            "Vector Motion",
+            "Requires an editable title",
+        ),
+        (AppUiLocale::ZhCn, "矢量运动", "仅可用于可编辑的标题"),
+    ] {
+        let localizer = Localizer::new(locale).unwrap();
+        let panel =
+            PanelListModel::from_app_effect_registry_with_localizer(&state, Some(&localizer));
+        let item = panel.items.iter().find(|row| row.title == name).unwrap();
+        assert!(item.disabled && item.activate_action.is_none());
+        assert_eq!(item.subtitle, reason);
+    }
+    assert!(state.add_effect_to_clip(media_id, EffectType::VectorMotion).is_err());
+    state.selection.selected_clips = vec![select(title_id)];
+    let panel = PanelListModel::from_app_effect_registry(&state);
+    let item = panel.items.iter().find(|row| row.title == "矢量运动").unwrap();
+    assert!(!item.disabled && item.activate_action.is_some());
+    let pixel = state.add_effect_to_clip(title_id, EffectType::Sharpen).unwrap();
+    let motion = state.add_effect_to_clip(title_id, EffectType::VectorMotion).unwrap();
+    let title = state.active_sequence().unwrap().find_clip(title_id).unwrap();
+    assert_eq!([title.effects[0].id, title.effects[1].id], [motion, pixel]);
+}
+
+#[test]
 fn effect_panel_model_adds_effect_actions_for_selected_video_clip() {
     let mut sequence = Sequence::new("edit");
     let tb = sequence.time_base();

@@ -866,7 +866,13 @@ mod tests {
 
     #[test]
     fn timeline_and_background_title_requests_share_one_complete_identity() {
-        let request = request();
+        let mut request = request();
+        let original = request.identity();
+        request.title.vector_transform =
+            mondrian_core::VectorMotionParameters { rotation: 30., ..Default::default() }
+                .project(request.author_resolution, request.sample_aspect_ratio)
+                .unwrap();
+        assert_ne!(request.identity(), original);
         let timeline_request = PreviewTimelineTitleRequest {
             sample_aspect_ratio: mondrian_core::SampleAspectRatio::SQUARE,
             title: request.title.clone(),

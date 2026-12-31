@@ -5820,20 +5820,45 @@ fn export_executes_cross_dissolve_through_shared_working_compositor() {
 
 #[test]
 fn export_executes_basic_title_through_shared_working_compositor() {
+    render_basic_title_centroid("Mondrian", None);
+}
+
+#[test]
+fn export_vector_motion_offsets_coverage_in_author_pixels() {
+    // Both samples use the same outline rasterizer. Font-specific hinting
+    // on the legacy identity path should not influence the displacement.
+    let original = render_basic_title_centroid("A", Some(0.46875));
+    let moved = render_basic_title_centroid("A", Some(0.53125));
+    // The group moves by exactly 1/16 of the 320 pixel author canvas.
+    assert!(
+        (moved - original - 20.0).abs() < 0.1,
+        "{original} -> {moved}"
+    );
+}
+
+fn render_basic_title_centroid(text: &str, position: Option<f32>) -> f64 {
+    use mondrian_effects::{instantiate_effect_node, EffectType};
     let mut sequence = Sequence::new("export Basic Title");
     sequence.settings.resolution = mondrian_core::Resolution { width: 320, height: 180 };
     let time_base = sequence.time_base();
-    sequence.video_tracks[0]
-        .add_clip(
-            Clip::new_basic_title(
-                "Mondrian",
-                mondrian_core::default_basic_title_font_family(),
-                tt(0, time_base),
-                tt(24, time_base),
-            )
-            .expect("Basic Title"),
-        )
-        .expect("title placement");
+    let mut clip = Clip::new_basic_title(
+        text,
+        mondrian_core::default_basic_title_font_family(),
+        tt(0, time_base),
+        tt(24, time_base),
+    )
+    .expect("Basic Title");
+    if let Some(x) = position {
+        let mut motion = instantiate_effect_node(EffectType::VectorMotion).unwrap();
+        motion
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: EffectType::VectorMotion.property_path("position"),
+                value: PropertyValue::Vec2([x, 0.5].into()),
+            })
+            .unwrap();
+        clip.add_effect_node(motion);
+    }
+    sequence.video_tracks[0].add_clip(clip).expect("title placement");
     sequence.validate_author_identities().expect("valid author graph");
     let color_context = sequence
         .settings
@@ -5886,6 +5911,14 @@ fn export_executes_basic_title_through_shared_working_compositor() {
     assert!(frame.rgba_f32().data.iter().any(|pixel| pixel[3] > 0.0));
     assert_eq!(composite_diagnostics.float_linear_composites, 1);
     assert_eq!(composite_diagnostics.legacy_rgba8_composites, 0);
+    let pixels = &frame.rgba_f32().data;
+    let mass: f64 = pixels.iter().map(|p| f64::from(p[3])).sum();
+    pixels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i % 320) as f64 * f64::from(p[3]))
+        .sum::<f64>()
+        / mass
 }
 
 #[test]

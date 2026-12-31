@@ -941,19 +941,11 @@ impl PanelListModel {
         localizer: Option<&Localizer>,
     ) -> Self {
         let target = state.primary_selected_clip().filter(|selection| selection.is_video_track);
-        let apply_blocker = match target {
-            Some(selection) if selected_clip_track_is_locked(state, selection) => {
-                Some("所选剪辑所在轨道已锁定")
-            }
-            Some(_) => None,
-            None => Some("选择视频剪辑后应用效果"),
-        };
-        let action_target = if apply_blocker.is_none() {
-            target
-        } else {
-            None
-        };
-        let mut model = Self::effect_registry_model(action_target, apply_blocker, localizer);
+        let action_target =
+            target.filter(|selection| !selected_clip_track_is_locked(state, *selection));
+        let clip = action_target
+            .and_then(|selection| state.active_sequence()?.find_clip(selection.clip_id));
+        let mut model = Self::effect_registry_model(action_target, clip, localizer);
         video_transitions::append_registered_transitions(&mut model, state, localizer);
         model
     }
@@ -961,13 +953,12 @@ impl PanelListModel {
     /// Build the visible effect browser from the shared effect registry.
     pub fn from_effect_registry(selected_clip: Option<SelectedClipRef>) -> Self {
         let effect_target = selected_clip.filter(|selection| selection.is_video_track);
-        let apply_blocker = effect_target.is_none().then_some("选择视频剪辑后应用效果");
-        Self::effect_registry_model(effect_target, apply_blocker, None)
+        Self::effect_registry_model(effect_target, None, None)
     }
 
     fn effect_registry_model(
         effect_target: Option<SelectedClipRef>,
-        _apply_blocker: Option<&'static str>,
+        clip: Option<&Clip>,
         localizer: Option<&Localizer>,
     ) -> Self {
         let mut effects = effect_library_types()
@@ -1018,6 +1009,26 @@ impl PanelListModel {
                 let name = localized_effect_name(&effect_type, localizer);
                 let depth = categories.len();
                 let mut item = PanelListItem::new(name).with_tree_depth(depth as u8);
+                if effect_type.requires_title_geometry()
+                    && let Some(clip) = clip
+                {
+                    let message = if !clip.is_basic_title() {
+                        Some(("vector-motion-needs-title", "仅可用于可编辑的标题"))
+                    } else if clip.effect_insertion_index(&effect_type).is_err() {
+                        Some((
+                            "vector-motion-needs-prefix",
+                            "请将矢量运动放在像素效果之前并断开图像输入",
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((key, fallback)) = message {
+                        let reason =
+                            localizer.map_or_else(|| fallback.to_owned(), |ui| ui.text(key));
+                        items.push(item.with_subtitle(reason).disabled(true));
+                        continue;
+                    }
+                }
                 if let Some(selection) = effect_target {
                     item = item.with_activate_action(visual_effect_add_to_clip_action(
                         VisualEffectAddToClipPayload { clip_id: selection.clip_id, effect_type },

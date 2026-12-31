@@ -1769,11 +1769,14 @@ impl PreparedVisualProgram {
             ClipContent::SolidColor { color, .. } => {
                 TimelineTemporalSource::SolidColor { color: *color }
             }
-            ClipContent::BasicTitle { title } => TimelineTemporalSource::BasicTitle {
-                title: Arc::new(
-                    title.evaluate(time).map_err(|e| sampling_error(placement.clip_id, e))?,
-                ),
-            },
+            ClipContent::BasicTitle { title } => {
+                let mut title =
+                    title.evaluate(time).map_err(|e| sampling_error(placement.clip_id, e))?;
+                title.vector_transform = self
+                    .title_geometry(placement, time)
+                    .map_err(|e| sampling_error(placement.clip_id, e))?;
+                TimelineTemporalSource::BasicTitle { title: Arc::new(title) }
+            }
             ClipContent::AdjustmentLayer { .. } => {
                 return Err(TimelineTemporalPreparationError::AdjustmentUnsupported {
                     clip_id: placement.clip_id,
@@ -3822,6 +3825,58 @@ mod tests {
             .prepare_timeline_frame_execution(&program, owner.clone())
             .expect("finite title history freezes before actual image binding");
         (program, owner, prepared)
+    }
+
+    #[test]
+    fn vector_motion_samples_the_geometry_of_each_temporal_title_tap() {
+        use mondrian_core::automation::{Keyframe, PropertyHost, PropertyMutation, PropertyValue};
+        let mut sequence = Sequence::new("Vector source history");
+        sequence.settings.frame_rate = Rational::new(4, 1);
+        sequence.settings.resolution = mondrian_core::Resolution { width: 320, height: 180 };
+        let mut clip = Clip::new_basic_title(
+            "History",
+            title_test_font_family(),
+            TimelineTime::new(5, 1).unwrap(),
+            TimelineTime::new(3, 1).unwrap(),
+        )
+        .unwrap();
+        let mut motion = EffectNode::with_defaults(EffectType::VectorMotion);
+        for (time, scale) in [(TimelineTime::ZERO, 100.), (TimelineTime::ONE, 200.)] {
+            motion
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: EffectType::VectorMotion.property_path("scale"),
+                    keyframe: Keyframe::linear(time, PropertyValue::Float(scale)),
+                })
+                .unwrap();
+        }
+        clip.add_effect_node(motion);
+        clip.add_effect_node(temporal_effect(TimelineTime::new(3, 8).unwrap()));
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let program = Arc::new(PreparedVisualProgram::prepare(&sequence).unwrap());
+        let extent = EffectFrameExtent::new(160, 90);
+        let owner = TimelineFrameExecutionRequest::new(
+            crate::TimelineEvaluationRequest::export(FramePosition::new(24, sequence.time_base())),
+            602,
+            EffectExecutionContinuity::Discontinuous,
+            extent,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let prepared = crate::TimelineCompositeScratch::default()
+            .prepare_timeline_frame_execution(&program, owner)
+            .unwrap();
+        let [input] = prepared.temporal_title_inputs() else {
+            panic!("expected one title history")
+        };
+        assert_eq!(input.title().title.vector_transform.coefficients()[0], 2.);
+        let (_, past) = input
+            .source_samples()
+            .find(|(time, _)| *time == TimelineTime::new(5, 8).unwrap())
+            .expect("clip-local subframe tap");
+        assert_eq!(
+            past.vector_transform.coefficients(),
+            [1.625, 0., -100., 0., 1.625, -56.25]
+        );
     }
 
     #[test]
