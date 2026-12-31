@@ -1183,6 +1183,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "色彩压缩" => Some("parameter-group-color-compressor"),
         "基本校正" => Some("parameter-group-integrated-basic"),
         "创意" => Some("parameter-group-integrated-creative"),
+        "HDR 色轮" => Some("parameter-group-integrated-wheels"),
         "HSL 辅助" => Some("parameter-group-integrated-hsl"),
         "晕影" => Some("parameter-group-integrated-vignette"),
         _ => None,
@@ -1309,7 +1310,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6970;
+    const EXPECTED_MESSAGE_COUNT: usize = 6982;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -5651,8 +5652,8 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
         .expect("Integrated Color definition");
     assert_eq!(
         effect.properties.iter().count(),
-        50,
-        "fresh Integrated Color carries exactly the fifty Stage A+B+C workbook controls"
+        61,
+        "fresh Integrated Color must expose all six sections"
     );
     assert_eq!(effect_type.key(), "builtin.integrated_color");
     assert_eq!(effect_type.display_name(), "综合调色");
@@ -5673,7 +5674,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
     assert!(zh.requested.get_message("effect-integrated-color").is_some());
     assert!(en.requested.get_message("effect-integrated-color").is_some());
 
-    // The five sections include the shared curve editor heading.
+    // The six sections include the shared curve editor heading.
     for (literal, message_id, zh_label, en_label) in [
         (
             "基本校正",
@@ -5688,6 +5689,12 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             "Creative",
         ),
         ("曲线", "parameter-group-curves", "曲线", "Curves"),
+        (
+            "HDR 色轮",
+            "parameter-group-integrated-wheels",
+            "HDR 色轮",
+            "HDR Wheels",
+        ),
         (
             "HSL 辅助",
             "parameter-group-integrated-hsl",
@@ -5777,7 +5784,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
         &str,
         mondrian_core::automation::PropertyValue,
         bool,
-    ); 50] = [
+    ); 61] = [
         (
             "basic_enabled",
             "启用基本校正",
@@ -6010,6 +6017,83 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             false,
         ),
         (
+            "wheels_enabled",
+            "启用 HDR 色轮",
+            "Enable HDR Wheels",
+            mondrian_core::PropertyValue::Bool(true),
+            false,
+        ),
+        (
+            "wheels_hdr_white",
+            "色轮·HDR 白色",
+            "HDR Wheels Reference White",
+            mondrian_core::PropertyValue::Float(100.),
+            true,
+        ),
+        (
+            "hdr_range",
+            "白场以上过渡范围",
+            "Transition Above White",
+            mondrian_core::PropertyValue::Float(100.),
+            true,
+        ),
+        (
+            "shadow_wheel",
+            "阴影色轮",
+            "Shadows Wheel",
+            mondrian_core::PropertyValue::Color(mondrian_core::Color::WHITE),
+            true,
+        ),
+        (
+            "shadow_exposure",
+            "阴影曝光",
+            "Shadows Exposure",
+            mondrian_core::PropertyValue::Float(0.),
+            true,
+        ),
+        (
+            "midtone_wheel",
+            "中间调色轮",
+            "Midtones Wheel",
+            mondrian_core::PropertyValue::Color(mondrian_core::Color::WHITE),
+            true,
+        ),
+        (
+            "midtone_exposure",
+            "中间调曝光",
+            "Midtones Exposure",
+            mondrian_core::PropertyValue::Float(0.),
+            true,
+        ),
+        (
+            "highlight_wheel",
+            "高光色轮",
+            "Highlights Wheel",
+            mondrian_core::PropertyValue::Color(mondrian_core::Color::WHITE),
+            true,
+        ),
+        (
+            "highlight_exposure",
+            "高光曝光",
+            "Highlights Exposure",
+            mondrian_core::PropertyValue::Float(0.),
+            true,
+        ),
+        (
+            "specular_wheel",
+            "镜面高光色轮",
+            "Specular Wheel",
+            mondrian_core::PropertyValue::Color(mondrian_core::Color::WHITE),
+            true,
+        ),
+        (
+            "specular_exposure",
+            "镜面高光曝光",
+            "Specular Exposure",
+            mondrian_core::PropertyValue::Float(0.),
+            true,
+        ),
+        (
             "hsl_enabled",
             "启用 HSL 辅助",
             "Enable HSL Secondary",
@@ -6151,7 +6235,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             true,
         ),
     ];
-    assert_eq!(labels.len(), 50);
+    assert_eq!(labels.len(), 61);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _, _)| *parameter).collect::<Vec<_>>(),
         mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS.to_vec()
@@ -6166,7 +6250,9 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             "创意"
         } else if index < 32 {
             "曲线"
-        } else if index < 45 {
+        } else if index < 43 {
+            "HDR 色轮"
+        } else if index < 56 {
             "HSL 辅助"
         } else {
             "晕影"
@@ -6218,7 +6304,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             "{parameter} animation flag"
         );
     }
-    assert_eq!(label_keys.len(), 50, "fifty label ids");
+    assert_eq!(label_keys.len(), 61, "one label id per control");
 
     // The eight clean-room Look options: stable key order, message ids, FTL
     // copy and Pseudo coverage in both locales.
@@ -6355,6 +6441,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
         "parameter-group-integrated-basic",
         "parameter-group-integrated-creative",
         "parameter-group-curves",
+        "parameter-group-integrated-wheels",
         "parameter-group-integrated-hsl",
         "parameter-group-integrated-vignette",
     ] {
@@ -6362,8 +6449,8 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
     }
     assert_eq!(
         new_keys.len(),
-        64,
-        "title + 5 groups + 50 labels + 8 Look options"
+        76,
+        "title + 6 groups + 61 labels + 8 Look options"
     );
     let mut catalog_key_sets = Vec::new();
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {

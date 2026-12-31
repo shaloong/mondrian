@@ -190,11 +190,23 @@ fn apply_color_curves(effect: EffectUniform, input: vec3<f32>) -> vec3<f32> {
 }
 
 fn apply_hdr_grading(effect: EffectUniform, rgb: vec3<f32>) -> vec3<f32> {
+    if !point_rgb_finite(rgb) { return rgb; }
     let luminance = max(dot(rgb, effect.params.xyz), 1.0e-12);
-    let stops = log2(luminance / 0.18);
-    let normalized = clamp((stops + 12.0) / 24.0, 0.0, 1.0);
     let maximum_index = max(effect.header.z, 1u) - 1u;
-    let coordinate = normalized * f32(maximum_index);
+    var coordinate: f32;
+    if effect.header.w != 0u {
+        // Wheel knots own three intervals of the shared Float32 table.
+        let knots = effect.color;
+        let band = select(0u, 1u, luminance >= knots.y) + select(0u, 1u, luminance >= knots.z);
+        let segment_size = maximum_index / 3u;
+        let first = band * segment_size;
+        let last = select(first + segment_size, maximum_index, band == 2u);
+        let unit = clamp((luminance - knots[band]) / (knots[band + 1u] - knots[band]), 0.0, 1.0);
+        coordinate = f32(first) + unit * f32(last - first);
+    } else {
+        let stops = log2(luminance / 0.18);
+        coordinate = clamp((stops + 12.0) / 24.0, 0.0, 1.0) * f32(maximum_index);
+    }
     let lower = u32(floor(coordinate));
     let upper = min(lower + 1u, maximum_index);
     let fraction = coordinate - f32(lower);
@@ -203,13 +215,16 @@ fn apply_hdr_grading(effect: EffectUniform, rgb: vec3<f32>) -> vec3<f32> {
     let upper0 = textureLoad(creative_lut_tex, vec3<i32>(i32(upper), 0, base_layer), 0);
     let lower1 = textureLoad(creative_lut_tex, vec3<i32>(i32(lower), 1, base_layer), 0);
     let upper1 = textureLoad(creative_lut_tex, vec3<i32>(i32(upper), 1, base_layer), 0);
-    let primary = mix(lower0, upper0, fraction);
-    let secondary = mix(lower1, upper1, fraction);
+    let primary = lower0 + (upper0 - lower0) * fraction;
+    let secondary = lower1 + (upper1 - lower1) * fraction;
     let balanced = rgb * vec3<f32>(primary.z, primary.w, secondary.x);
     let exposed = balanced * primary.x;
+    if !point_rgb_finite(exposed) { return rgb; }
+    if primary.y == 1.0 { return exposed; }
     let exposed_luma = dot(exposed, effect.params.xyz);
-    return vec3<f32>(exposed_luma) +
+    let result = vec3<f32>(exposed_luma) +
         (exposed - vec3<f32>(exposed_luma)) * primary.y;
+    return select(rgb, result, point_rgb_finite(result));
 }
 
 fn invert_extremes(rgb: vec3<f32>) -> vec2<f32> {

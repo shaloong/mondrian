@@ -20475,6 +20475,17 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
         "色相对亮度",
         "亮度对饱和度",
         "饱和度对饱和度",
+        "启用 HDR 色轮",
+        "色轮·HDR 白色",
+        "白场以上过渡范围",
+        "阴影色轮",
+        "阴影曝光",
+        "中间调色轮",
+        "中间调曝光",
+        "高光色轮",
+        "高光曝光",
+        "镜面高光色轮",
+        "镜面高光曝光",
         "启用 HSL 辅助",
         "设置颜色",
         "添加颜色",
@@ -20501,7 +20512,7 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
         fresh_labels,
-        "fresh Integrated Color shows exactly the forty-three Stage A+B+C workbook rows in order"
+        "fresh Integrated Color shows all six sections in order"
     );
     assert_eq!(
         effect
@@ -20513,11 +20524,12 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
             let mut groups = vec![Some("基本校正"); 18];
             groups.extend(vec![Some("创意"); 8]);
             groups.extend(vec![Some("曲线"); 6]);
+            groups.extend(vec![Some("HDR 色轮"); 11]);
             groups.extend(vec![Some("HSL 辅助"); 13]);
             groups.extend(vec![Some("晕影"); 5]);
             groups
         },
-        "18 Basic, 8 Creative, 6 Curves, 13 HSL Secondary, 5 Vignette"
+        "18 Basic, 8 Creative, 6 Curves, 11 HDR Wheels, 13 HSL Secondary, 5 Vignette"
     );
     assert_eq!(
         effect
@@ -20531,6 +20543,8 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
             flags.extend([false, true, false, false]);
             flags.extend([true; 6]);
             flags.extend([false; 7]);
+            flags.extend([true; 10]);
+            flags.push(false);
             flags.extend([true; 3]);
             flags.extend([false; 2]);
             flags.extend([true; 7]);
@@ -20602,7 +20616,23 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
                 27..27,
                 vec![PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.5).unwrap()); 5],
             );
-            assert_eq!(values.len(), 50);
+            values.splice(
+                32..32,
+                [
+                    PropertyValue::Bool(true),
+                    PropertyValue::Float(100.0),
+                    PropertyValue::Float(100.0),
+                    anchor(1., 1., 1.),
+                    PropertyValue::Float(0.),
+                    anchor(1., 1., 1.),
+                    PropertyValue::Float(0.),
+                    anchor(1., 1., 1.),
+                    PropertyValue::Float(0.),
+                    anchor(1., 1., 1.),
+                    PropertyValue::Float(0.),
+                ],
+            );
+            assert_eq!(values.len(), 61);
             values
         },
         "workbook defaults in schema order"
@@ -20640,41 +20670,66 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
         .collect();
     assert_eq!(
         color_rows.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
-        vec![5, 33, 34, 35],
-        "exactly four Color picker rows: white_balance plus the three HSL anchors"
+        vec![5, 35, 37, 39, 41, 44, 45, 46],
+        "white balance, four HDR wheels, and three HSL anchors"
     );
     assert_eq!(
         color_rows
             .iter()
             .map(|(_, property)| property.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["白平衡", "设置颜色", "添加颜色", "移除颜色"]
+        vec![
+            "白平衡",
+            "阴影色轮",
+            "中间调色轮",
+            "高光色轮",
+            "镜面高光色轮",
+            "设置颜色",
+            "添加颜色",
+            "移除颜色"
+        ]
     );
+    for (index, property) in &color_rows {
+        let mut widget = property_panels::effect_property_value_widget(
+            &chinese_localizer(),
+            property,
+            true,
+            Some(selection),
+            effect.effect_id,
+        );
+        let picker = widget
+            .as_any_mut()
+            .unwrap()
+            .downcast_mut::<ColorPickerTrigger>()
+            .expect("color trigger");
+        let expected = if (35..=41).contains(index) {
+            ColorPickerAreaMode::Wheel
+        } else {
+            ColorPickerAreaMode::Square
+        };
+        assert_eq!(
+            picker.picker_mut().area_mode(),
+            expected,
+            "{}",
+            property.label
+        );
+    }
     assert!(
         !effect.properties.iter().any(|property| matches!(
             property.label.as_str(),
-            "基本校正·强度"
-                | "色彩空间"
-                | "HDR 范围"
-                | "人脸检测"
-                | "色轮·HDR 白色"
-                | "自定义图层"
-                | "旧版色调和饱和度"
-                | "亮度"
+            "基本校正·强度" | "色彩空间" | "人脸检测" | "自定义图层" | "旧版色调和饱和度" | "亮度"
         )),
         "excluded and absent Brightness rows must not appear"
     );
     for parameter in [
         "basic_intensity",
         "look_color_space",
-        "hdr_range",
         "hue_saturation_selector",
         "hue_hue_selector",
         "hue_luminance_selector",
         "luminance_saturation_selector",
         "saturation_saturation_selector",
         "face_detection",
-        "wheels_hdr_white",
         "speedgrade_custom_layer",
         "legacy_tone_and_saturation",
     ] {
@@ -20691,13 +20746,13 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
         mondrian_effects::INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.into_iter().enumerate()
     {
         assert!(
-            effect.properties[33 + index + usize::from(index >= 12)]
+            effect.properties[44 + index + usize::from(index >= 12)]
                 .schema
                 .parameter_id
                 .as_str()
                 .ends_with(&format!(".{parameter}")),
             "Stage C row {parameter} must be shown at schema index {}",
-            33 + index + usize::from(index >= 12)
+            44 + index + usize::from(index >= 12)
         );
     }
 
@@ -20732,9 +20787,30 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
         })
     );
 
-    // A Stage C HSL anchor Color edit also round-trips through the same typed
-    // Inspector property action and undo.
-    let anchor_index = 33;
+    // The HDR wheel and HSL anchor edits use the same typed inspector action
+    // and preserve one another's state across undo.
+    let wheel = &undone.inspector.effects[0].properties[41];
+    assert_eq!(wheel.label, "镜面高光色轮");
+    let action = inspector_effect_property_action(
+        Some(selection),
+        effect_id,
+        wheel.address.clone(),
+        PropertyValue::Color(edited),
+    )
+    .unwrap();
+    state.dispatch_action(action).expect("edit HDR wheel");
+    let after = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        after.inspector.effects[0].properties[41].value,
+        PropertyValue::Color(edited)
+    );
+    state.dispatch_action(mondrian_editor_state::Action::Undo).expect("undo wheel");
+    let undone = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        undone.inspector.effects[0].properties[41].value,
+        PropertyValue::Color(Color::WHITE)
+    );
+    let anchor_index = 44;
     let anchor_picker = &undone.inspector.effects[0].properties[anchor_index];
     assert_eq!(anchor_picker.label, "设置颜色");
     let anchor_edited = Color { r: 0.9, g: 0.2, b: 0.1, a: 1.0 };
@@ -20762,7 +20838,7 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
 
     // The Show Mask Bool round-trips through the Inspector property action and
     // undo (generic static toggle, not a color picker).
-    let mask_index = 36;
+    let mask_index = 47;
     let mask_property = &undone.inspector.effects[0].properties[mask_index];
     assert_eq!(mask_property.label, "显示蒙版");
     assert_eq!(mask_property.value, PropertyValue::Bool(false));
@@ -20814,7 +20890,7 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
         PropertyValue::Enum("none".to_owned())
     );
 
-    // The shared widget layer renders the four Color rows with four additional
+    // The shared widget layer renders the eight Color rows with eight additional
     // ColorPickers (the existing ColorPickerTrigger + Eyedropper route). Compare
     // against a baseline that removes only the effect rows, so unrelated
     // inspector pickers (if any) do not affect the count.
@@ -20836,8 +20912,8 @@ fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_actio
             .iter()
             .filter(|node| node.role == mondrian_ui_core::AccessibilityRole::ColorPicker)
             .count(),
-        baseline_color_pickers + 4,
-        "four additional ColorPicker affordances for the four Color rows"
+        baseline_color_pickers + 8,
+        "eight additional ColorPicker affordances for the eight Color rows"
     );
 
     // The add-node allowlist reaches the new effect from the grade hierarchy;

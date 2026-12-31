@@ -229,7 +229,13 @@ pub(in crate::app_ui::panels) fn inspector_property_value_widget_with_masks(
             )
         }
         PropertyValue::Color(value) => {
-            let trigger = color_picker_trigger(*value).enabled(can_edit);
+            let mut trigger = color_picker_trigger(*value).enabled(can_edit);
+            if mondrian_effects::integrated_color::is_hdr_wheel_color(&property.schema.parameter_id)
+            {
+                trigger
+                    .picker_mut()
+                    .set_area_mode(mondrian_ui_widgets::ColorPickerAreaMode::Wheel);
+            }
             Box::new(trigger.on_change(move |color| {
                 inspector_property_action(target.clone(), PropertyValue::Color(color))
             }))

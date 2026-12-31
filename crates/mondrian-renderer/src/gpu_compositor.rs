@@ -4910,10 +4910,16 @@ fn effect_uniforms_for_ops(
                         )
                     })?;
                 let luminance = grade.luminance_coefficients();
+                let anchors = grade.luminance_anchors();
                 GpuEffectUniform {
-                    header: [12, location.base_layer, location.sample_count, 0],
+                    header: [
+                        12,
+                        location.base_layer,
+                        location.sample_count,
+                        u32::from(anchors.is_some()),
+                    ],
                     params: [luminance[0], luminance[1], luminance[2], 0.0],
-                    color: [0.0; 4],
+                    color: anchors.unwrap_or([0.; 4]),
                     extra0: [0.0; 4],
                     extra1: [0.0; 4],
                     extra2: [0.0; 4],
