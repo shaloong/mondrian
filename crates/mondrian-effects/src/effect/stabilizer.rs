@@ -5,7 +5,8 @@ use super::{
     EffectGraphBuildError, EffectResourceRecovery, PreparedEffectEvaluator,
 };
 use crate::stabilization::{
-    StabilizationFraming, StabilizationMotion, StabilizationRecord, StabilizationWarp,
+    StabilizationError, StabilizationFraming, StabilizationMethod, StabilizationMotion,
+    StabilizationRecord, StabilizationWarp,
 };
 use crate::{EffectNode, EffectRenderOp, EffectType};
 use mondrian_core::{
@@ -19,17 +20,39 @@ const DEFAULT_SMOOTHNESS: f32 = 50.0;
 const DEFAULT_MAX_ZOOM: f32 = 150.0;
 const DEFAULT_ADDITIONAL_ZOOM: f32 = 100.0;
 
+impl StabilizationMethod {
+    /// Read only the static selection that changes source measurements.
+    pub fn from_effect(effect: &EffectNode) -> Result<Self, StabilizationError> {
+        let id = builtin_parameter_id(&EffectType::Stabilizer, "method");
+        match effect.evaluate_enum_parameter(&id, TimelineTime::ZERO).as_deref() {
+            Some("translation") => Ok(Self::Translation),
+            Some("similarity") => Ok(Self::Similarity),
+            Some("perspective") => Ok(Self::Perspective),
+            _ => Err(StabilizationError::InvalidControls),
+        }
+    }
+}
+
 pub(super) fn define_properties(properties: &mut PropertyBag) {
     for (key, label, options) in [
         (
+            "method",
+            "稳定方法",
+            &[
+                ("translation", "平移"),
+                ("similarity", "平移、旋转和缩放"),
+                ("perspective", "透视"),
+            ][..],
+        ),
+        (
             "result",
             "结果",
-            [("smooth", "平滑运动"), ("lock", "锁定画面")],
+            &[("smooth", "平滑运动"), ("lock", "锁定画面")][..],
         ),
         (
             "framing",
             "取景",
-            [("auto_zoom", "自动缩放"), ("show_edges", "显示空边")],
+            &[("auto_zoom", "自动缩放"), ("show_edges", "显示空边")][..],
         ),
     ] {
         define_builtin_enum_property(
@@ -40,7 +63,8 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
             label,
             options[0].0,
             options
-                .into_iter()
+                .iter()
+                .copied()
                 .map(|(option, name)| {
                     ParameterEnumOption::new(
                         option,
@@ -51,6 +75,17 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
                 .collect(),
         );
     }
+    define_builtin_property(
+        properties,
+        &EffectType::Stabilizer,
+        "preserve_scale",
+        GROUP,
+        "保留拍摄缩放",
+        PropertyValue::Bool(false),
+        None,
+        None,
+        None,
+    );
     for (key, label, default, min, max) in [
         ("smoothness", "平滑度", DEFAULT_SMOOTHNESS, 0.0, 1000.0),
         ("max_zoom", "最大缩放", DEFAULT_MAX_ZOOM, 100.0, 10_000.0),
@@ -87,12 +122,19 @@ fn invalid(effect: &EffectNode, reason: impl ToString) -> EffectGraphBuildError 
 pub(super) fn prepare(
     effect: &EffectNode,
 ) -> Result<PreparedEffectEvaluator, EffectGraphBuildError> {
+    StabilizationMethod::from_effect(effect).map_err(|error| invalid(effect, error))?;
+    let Some(PropertyValue::Bool(preserve_scale)) = effect.evaluate_parameter(
+        &builtin_parameter_id(&EffectType::Stabilizer, "preserve_scale"),
+        TimelineTime::ZERO,
+    ) else {
+        return Err(invalid(effect, "invalid scale preservation"));
+    };
     let record = StabilizationRecord::from_effect(effect)
         .map_err(|error| invalid(effect, error))?
         .ok_or_else(|| EffectGraphBuildError::ResourceUnavailable {
             effect_key: effect.effect_type.key(),
             effect_id: effect.id,
-            parameter_id: builtin_parameter_id(&EffectType::Stabilizer, "result"),
+            parameter_id: builtin_parameter_id(&EffectType::Stabilizer, "method"),
             recovery: EffectResourceRecovery::AuthorEdit,
             reason: "this Clip needs stabilization analysis".to_owned(),
         })?;
@@ -120,10 +162,11 @@ pub(super) fn prepare(
     };
     let path = record
         .analysis()
-        .prepare_path(
+        .prepare_path_with_scale(
             motion,
             framing,
             percent("additional_zoom", DEFAULT_ADDITIONAL_ZOOM),
+            preserve_scale,
             || false,
         )
         .map_err(|error| invalid(effect, error))?;

@@ -1,12 +1,14 @@
-//! Camera translation analysis and exact-time stabilization paths.
+//! Global camera analysis and exact-time stabilization paths.
 
-use glam::Vec2;
+mod camera;
+use crate::tracking::bounds;
+pub use crate::tracking::StabilizationMethod;
+use camera::Pose;
+use mondrian_core::Rational;
 use mondrian_core::{mask_data::MaskTrackingSettings, SourceSampleTarget, TimelineTime};
 use serde::{Deserialize, Serialize};
 
-use crate::tracking::{
-    track_stabilization_translation, TrackingError, TrackingFrame, TrackingQuality, TrackingRegion,
-};
+use crate::tracking::{track_stabilization_pair, TrackingError, TrackingFrame, TrackingQuality};
 use crate::EffectNode;
 
 /// Evidence for the connection between a decoded frame and its predecessor.
@@ -19,7 +21,7 @@ pub enum StabilizationLink {
     ShotBoundary,
     /// The consecutive analysis images were exactly equal.
     IdenticalFrame,
-    /// A whole-picture translation was measured with these quality metrics.
+    /// A global transform was measured with these quality metrics.
     Measured(TrackingQuality),
     /// There were too few textured, repeatable features to connect the images.
     InsufficientTexture,
@@ -45,8 +47,7 @@ impl StabilizationLink {
 pub struct StabilizationSample {
     /// Exact visual Clip author time of the decoded frame.
     pub time: TimelineTime,
-    /// Camera translation in normalized complete-raster coordinates.
-    pub translation: [f64; 2],
+    pose: Pose,
     /// Evidence at this timestamp, including explicit analysis breaks.
     pub link: StabilizationLink,
 }
@@ -83,6 +84,7 @@ pub enum StabilizationError {
 /// Streams decoded time-ordered frames while retaining only one analysis image.
 #[derive(Debug)]
 pub struct StabilizationAnalyzer {
+    method: StabilizationMethod,
     tracking: MaskTrackingSettings,
     previous_frame: Option<TrackingFrame>,
     samples: Vec<StabilizationSample>,
@@ -91,11 +93,20 @@ pub struct StabilizationAnalyzer {
 impl StabilizationAnalyzer {
     /// Start an empty session with the shared bounded feature-matching settings.
     pub fn new(tracking: MaskTrackingSettings) -> Result<Self, StabilizationError> {
+        Self::with_method(tracking, StabilizationMethod::Translation)
+    }
+
+    /// Select the global model before capturing any observations.
+    pub fn with_method(
+        tracking: MaskTrackingSettings,
+        method: StabilizationMethod,
+    ) -> Result<Self, StabilizationError> {
         tracking
             .validate()
             .map_err(|error| TrackingError::InvalidSettings(error.to_string()))?;
         Ok(Self {
             tracking,
+            method,
             previous_frame: None,
             samples: Vec::new(),
         })
@@ -115,27 +126,39 @@ impl StabilizationAnalyzer {
         if self.samples.last().is_some_and(|sample| time <= sample.time) {
             return Err(StabilizationError::InvalidTimeRange);
         }
-        let mut translation = [0.0; 2];
+        if self
+            .previous_frame
+            .as_ref()
+            .is_some_and(|p| [p.width(), p.height()] != [frame.width(), frame.height()])
+        {
+            return Err(TrackingError::FrameExtentMismatch.into());
+        }
+        let mut pose = Pose::IDENTITY;
         let link = match (&self.previous_frame, self.samples.last()) {
             (Some(previous), Some(sample)) if !shot_boundary => {
                 if previous == &frame {
-                    translation = sample.translation;
+                    pose = sample.pose;
                     StabilizationLink::IdenticalFrame
                 } else {
-                    match track_stabilization_translation(
+                    match track_stabilization_pair(
                         previous,
                         &frame,
-                        TrackingRegion { min: Vec2::ZERO, max: Vec2::ONE },
+                        self.method,
                         self.tracking,
                         canceled,
                     ) {
                         Ok(observation) => {
-                            let matrix = observation.transform.matrix();
-                            translation = [
-                                sample.translation[0] + matrix[2],
-                                sample.translation[1] + matrix[5],
-                            ];
-                            StabilizationLink::Measured(observation.quality)
+                            let aspect = f64::from(frame.width()) / f64::from(frame.height());
+                            if let Some(next) = sample.pose.advance(
+                                observation.transform.matrix(),
+                                self.method,
+                                aspect,
+                            ) {
+                                pose = next;
+                                StabilizationLink::Measured(observation.quality)
+                            } else {
+                                StabilizationLink::UnreliableMotion
+                            }
                         }
                         Err(TrackingError::InsufficientTexture) => {
                             StabilizationLink::InsufficientTexture
@@ -153,7 +176,7 @@ impl StabilizationAnalyzer {
             (Some(_), _) => StabilizationLink::ShotBoundary,
             (None, _) => StabilizationLink::FirstFrame,
         };
-        let sample = StabilizationSample { time, translation, link };
+        let sample = StabilizationSample { time, pose, link };
         self.samples.push(sample);
         self.previous_frame = Some(frame);
         Ok(sample)
@@ -161,7 +184,13 @@ impl StabilizationAnalyzer {
 
     /// Freeze the observations through an exclusive host-provided coverage endpoint.
     pub fn finish(self, end: TimelineTime) -> Result<StabilizationAnalysis, StabilizationError> {
-        StabilizationAnalysis::from_samples(self.samples.into_boxed_slice(), end)
+        let last = self.previous_frame.ok_or(StabilizationError::InvalidTimeRange)?;
+        StabilizationAnalysis::from_samples(
+            self.method,
+            [last.width(), last.height()],
+            self.samples.into_boxed_slice(),
+            end,
+        )
     }
 }
 
@@ -169,6 +198,8 @@ impl StabilizationAnalyzer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "StabilizationAnalysisWire")]
 pub struct StabilizationAnalysis {
+    method: StabilizationMethod,
+    raster: [u32; 2],
     samples: Box<[StabilizationSample]>,
     end: TimelineTime,
 }
@@ -176,6 +207,9 @@ pub struct StabilizationAnalysis {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StabilizationAnalysisWire {
+    method: StabilizationMethod,
+    raster: [u32; 2],
+    #[serde(deserialize_with = "bounds::frames")]
     samples: Box<[StabilizationSample]>,
     end: TimelineTime,
 }
@@ -184,20 +218,22 @@ impl TryFrom<StabilizationAnalysisWire> for StabilizationAnalysis {
     type Error = StabilizationError;
 
     fn try_from(wire: StabilizationAnalysisWire) -> Result<Self, Self::Error> {
-        Self::from_samples(wire.samples, wire.end)
+        Self::from_samples(wire.method, wire.raster, wire.samples, wire.end)
     }
 }
 
 /// Original media evidence shared by motion analysis jobs.
 pub use crate::tracking::AnalysisSource as StabilizationSource;
 
-const ANALYSIS_REVISION: u32 = 1;
+const ANALYSIS_REVISION: u32 = 3;
 const EFFECT_RECORD_KEY: &str = "stabilization_analysis";
 
 /// A serializable analysis tied to the exact decoded sources of the observations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "StabilizationRecordWire")]
 pub struct StabilizationRecord {
+    input_identity: [u8; 32],
+    rate: Rational,
     algorithm_revision: u32,
     source: StabilizationSource,
     settings: MaskTrackingSettings,
@@ -208,9 +244,12 @@ pub struct StabilizationRecord {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StabilizationRecordWire {
+    input_identity: [u8; 32],
+    rate: Rational,
     algorithm_revision: u32,
     source: StabilizationSource,
     settings: MaskTrackingSettings,
+    #[serde(deserialize_with = "bounds::frames")]
     targets: Box<[SourceSampleTarget]>,
     analysis: StabilizationAnalysis,
 }
@@ -224,24 +263,41 @@ impl TryFrom<StabilizationRecordWire> for StabilizationRecord {
                 wire.algorithm_revision,
             ));
         }
-        Self::new(wire.source, wire.settings, wire.targets, wire.analysis)
+        Self::new(
+            wire.source,
+            wire.input_identity,
+            wire.rate,
+            wire.settings,
+            wire.targets,
+            wire.analysis,
+        )
     }
 }
 
 impl StabilizationRecord {
     /// Whether this effect carries a saved record. Decoding verifies its validity.
     pub fn has_saved_analysis(effect: &EffectNode) -> bool {
-        effect.params.get(EFFECT_RECORD_KEY).is_some()
+        let Some(saved) = effect.params.get(EFFECT_RECORD_KEY) else {
+            return false;
+        };
+        saved["algorithm_revision"] == ANALYSIS_REVISION
+            && StabilizationMethod::from_effect(effect).is_ok_and(|method| {
+                serde_json::from_value::<StabilizationMethod>(saved["analysis"]["method"].clone())
+                    .is_ok_and(|saved| saved == method)
+            })
     }
 
     /// Read and validate the analysis published in an effect's authoring data.
     pub fn from_effect(effect: &EffectNode) -> Result<Option<Self>, serde_json::Error> {
-        effect
+        let record = effect
             .params
             .get(EFFECT_RECORD_KEY)
             .cloned()
-            .map(serde_json::from_value)
-            .transpose()
+            .map(serde_json::from_value::<Self>)
+            .transpose()?;
+        Ok(record.filter(|record| {
+            StabilizationMethod::from_effect(effect).is_ok_and(|method| method == record.method())
+        }))
     }
 
     /// Publish an analysis through the effect's persistent authoring data.
@@ -260,6 +316,20 @@ impl StabilizationRecord {
         self.source
     }
 
+    /// Model that produced the measured camera trajectory.
+    pub const fn method(&self) -> StabilizationMethod {
+        self.analysis.method
+    }
+
+    /// Host-resolved decode, alpha and working-color decisions.
+    pub const fn input_identity(&self) -> [u8; 32] {
+        self.input_identity
+    }
+    /// Clock used to sample the analyzed clip.
+    pub const fn rate(&self) -> Rational {
+        self.rate
+    }
+
     /// The exact tracker settings frozen with the observations.
     pub const fn settings(&self) -> MaskTrackingSettings {
         self.settings
@@ -272,6 +342,8 @@ impl StabilizationRecord {
     /// Bind one explicit source request to each exact analysis time.
     pub fn new(
         source: StabilizationSource,
+        input_identity: [u8; 32],
+        rate: Rational,
         settings: MaskTrackingSettings,
         targets: Box<[SourceSampleTarget]>,
         analysis: StabilizationAnalysis,
@@ -282,10 +354,21 @@ impl StabilizationRecord {
         settings
             .validate()
             .map_err(|error| TrackingError::InvalidSettings(error.to_string()))?;
-        if targets.len() != analysis.samples.len() {
+        if rate.num <= 0
+            || rate.den <= 0
+            || analysis.raster.into_iter().any(|n| n > settings.analysis_max_dimension)
+            || targets.len() != analysis.samples.len()
+            || analysis.samples.iter().any(|sample| {
+                matches!(sample.link, StabilizationLink::Measured(quality)
+                if quality.matched_features > settings.max_features
+                    || quality.inlier_ratio + f32::EPSILON < settings.minimum_inlier_ratio)
+            })
+        {
             return Err(StabilizationError::InvalidAnalysis);
         }
         Ok(Self {
+            input_identity,
+            rate,
             algorithm_revision: ANALYSIS_REVISION,
             source,
             settings,
@@ -337,39 +420,18 @@ pub enum StabilizationFraming {
 /// One extent-independent inverse mapping to the source raster.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StabilizedView {
-    /// Translation added to the inverse sample coordinate after center-based scaling.
+    /// Normalized displacement at the center of the complete frame.
     pub source_offset: [f64; 2],
     /// Magnification about the output center. Zero produces transparent output.
     pub zoom: f64,
-}
-
-impl StabilizedView {
-    /// Evaluate an inverse mapping in complete-frame edge-normalized coordinates.
-    pub fn source_position(self, output: [f64; 2]) -> Option<[f64; 2]> {
-        (self.zoom > 0.0).then(|| {
-            std::array::from_fn(|axis| {
-                0.5 + (output[axis] - 0.5) / self.zoom + self.source_offset[axis]
-            })
-        })
-    }
-
-    /// Whether the rectangle extends beyond the source even after framing.
-    pub fn exposes_edges(self) -> bool {
-        if self.zoom == 0.0 {
-            return true;
-        }
-        let half_width = 0.5 / self.zoom;
-        self.source_offset
-            .iter()
-            .any(|offset| offset.abs() + half_width > 0.5 + f64::EPSILON)
-    }
+    linear: [f64; 4],
+    perspective: [f64; 2],
 }
 
 /// Float32 inverse warp shared by the complete-frame CPU and device samplers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StabilizationWarp {
-    inverse_zoom: f32,
-    offset: [f32; 2],
+    matrix: [f32; 9],
     source: Option<StabilizationSource>,
 }
 
@@ -377,17 +439,16 @@ impl StabilizationWarp {
     /// Convert a stabilized view to the precision used on both execution backends.
     pub fn new(view: StabilizedView) -> Result<Self, StabilizationError> {
         if view.zoom == 0.0 {
-            return Ok(Self { inverse_zoom: 0.0, offset: [0.0; 2], source: None });
+            return Ok(Self { matrix: [0.; 9], source: None });
         }
-        let inverse_zoom = view.zoom.recip() as f32;
-        let offset = view.source_offset.map(|value| value as f32);
-        if inverse_zoom <= 0.0
-            || !inverse_zoom.is_finite()
-            || !offset.iter().all(|value| value.is_finite())
-        {
+        let [a, b, c, d] = view.linear.map(|v| v / view.zoom);
+        let [p, q] = view.perspective.map(|v| v / view.zoom);
+        let [x, y] = view.source_offset;
+        let matrix = [a, b, x, c, d, y, p, q, 1.].map(|v| v as f32);
+        if !(view.zoom > 0. && view.zoom.is_finite()) || !matrix.iter().all(|v| v.is_finite()) {
             return Err(StabilizationError::InvalidControls);
         }
-        Ok(Self { inverse_zoom, offset, source: None })
+        Ok(Self { matrix, source: None })
     }
 
     pub(crate) fn with_source(mut self, source: StabilizationSource) -> Self {
@@ -401,12 +462,12 @@ impl StabilizationWarp {
 
     /// Whether every output center samples the corresponding source texel.
     pub fn is_identity(self) -> bool {
-        self.inverse_zoom == 1.0 && self.offset == [0.0; 2]
+        self.matrix == [1., 0., 0., 0., 1., 0., 0., 0., 1.]
     }
 
-    /// Inverse zoom and normalized source offset for the device pass.
-    pub const fn gpu_controls(self) -> [f32; 4] {
-        [self.inverse_zoom, self.offset[0], self.offset[1], 0.0]
+    /// Centered, normalized, row-major inverse sample matrix.
+    pub const fn gpu_controls(self) -> [f32; 9] {
+        self.matrix
     }
 }
 
@@ -437,7 +498,7 @@ pub(crate) fn apply_stabilization_f32_controlled<E>(
         return Ok(true);
     }
     checkpoint()?;
-    if warp.inverse_zoom == 0.0 {
+    if warp.matrix[8] == 0.0 {
         for row in pixels.chunks_exact_mut(width) {
             checkpoint()?;
             row.fill([0.0; 4]);
@@ -447,22 +508,23 @@ pub(crate) fn apply_stabilization_f32_controlled<E>(
     let mut source = pixels.to_vec();
     crate::straight_alpha::premultiply_rgba_controlled(&mut source, checkpoint)?;
     let size = [width as f32, height as f32];
-    let center = size.map(|value| value * 0.5);
-    let offset = std::array::from_fn::<_, 2, _>(|axis| warp.offset[axis] * size[axis]);
-    let edge_epsilon = size.map(|value| value * 1.0e-6);
-    let map = |pixel_center: f32, axis: usize| {
-        (pixel_center - center[axis]) * warp.inverse_zoom + center[axis] + offset[axis]
-    };
+    let [a, b, tx, c, d, ty, p, q, _] = warp.matrix;
     for (row, output) in pixels.chunks_exact_mut(width).enumerate() {
         checkpoint()?;
-        let y = map(row as f32 + 0.5, 1);
-        if !(-edge_epsilon[1]..=size[1] + edge_epsilon[1]).contains(&y) {
-            output.fill([0.0; 4]);
-            continue;
-        }
+        let v = (row as f32 + 0.5) / size[1] - 0.5;
         for (col, pixel) in output.iter_mut().enumerate() {
-            let x = map(col as f32 + 0.5, 0);
-            *pixel = if (-edge_epsilon[0]..=size[0] + edge_epsilon[0]).contains(&x) {
+            let u = (col as f32 + 0.5) / size[0] - 0.5;
+            let w = p * u + q * v + 1.;
+            if w <= 1.0e-6 {
+                *pixel = [0.; 4];
+                continue;
+            }
+            let x = (a * u + b * v + tx) / w + 0.5;
+            let y = (c * u + d * v + ty) / w + 0.5;
+            let bounds = -1.0e-6..=1. + 1.0e-6;
+            *pixel = if bounds.contains(&x) && bounds.contains(&y) {
+                let x = x * size[0];
+                let y = y * size[1];
                 crate::coverage::straight_rgba_from_premultiplied(
                     crate::resample::sample_bilinear_clamped(
                         &source,
@@ -496,6 +558,8 @@ pub struct StabilizationPath {
 
 impl StabilizationAnalysis {
     fn from_samples(
+        method: StabilizationMethod,
+        raster: [u32; 2],
         samples: Box<[StabilizationSample]>,
         end: TimelineTime,
     ) -> Result<Self, StabilizationError> {
@@ -504,30 +568,42 @@ impl StabilizationAnalysis {
         {
             return Err(StabilizationError::InvalidTimeRange);
         }
-        if samples[0].link != StabilizationLink::FirstFrame {
+        if !bounds::valid_raster(raster)
+            || samples.len() > bounds::MAX_TRACK_FRAMES
+            || samples[0].link != StabilizationLink::FirstFrame
+        {
             return Err(StabilizationError::InvalidAnalysis);
         }
         for (index, sample) in samples.iter().enumerate() {
-            if !sample.translation.iter().all(|value| value.is_finite())
-                || (sample.link.starts_segment() && sample.translation != [0.0; 2])
+            if !sample.pose.valid(method, f64::from(raster[0]) / f64::from(raster[1]))
+                || (sample.link.starts_segment() && sample.pose != Pose::IDENTITY)
                 || (index > 0 && sample.link == StabilizationLink::FirstFrame)
                 || (sample.link == StabilizationLink::IdenticalFrame
-                    && sample.translation != samples[index - 1].translation)
+                    && sample.pose != samples[index - 1].pose)
             {
                 return Err(StabilizationError::InvalidAnalysis);
             }
             if let StabilizationLink::Measured(quality) = sample.link
-                && (quality.inlier_features == 0
+                && (usize::from(quality.inlier_features) < method.minimum()
                     || quality.inlier_features > quality.matched_features
                     || !(0.0..=1.0).contains(&quality.inlier_ratio)
-                    || !(0.0..=1.0).contains(&quality.feature_coverage)
+                    || (quality.inlier_ratio
+                        - f32::from(quality.inlier_features) / f32::from(quality.matched_features))
+                    .abs()
+                        > f32::EPSILON
+                    || !(method.minimum_coverage()..=1.0).contains(&quality.feature_coverage)
                     || !quality.rms_error_px.is_finite()
                     || quality.rms_error_px < 0.0)
             {
                 return Err(StabilizationError::InvalidAnalysis);
             }
         }
-        Ok(Self { samples, end })
+        Ok(Self { method, raster, samples, end })
+    }
+
+    /// Global motion model shared by every measured segment.
+    pub const fn method(&self) -> StabilizationMethod {
+        self.method
     }
 
     /// Recorded samples in strictly increasing Clip author time.
@@ -546,6 +622,19 @@ impl StabilizationAnalysis {
         motion: StabilizationMotion,
         framing: StabilizationFraming,
         additional_scale: f64,
+        canceled: impl FnMut() -> bool,
+    ) -> Result<StabilizationPath, StabilizationError> {
+        self.prepare_path_with_scale(motion, framing, additional_scale, false, canceled)
+    }
+
+    /// Rebuild replay controls without tracking again. Preserving scale cancels
+    /// only the local isotropic lens correction before applying framing zoom.
+    pub fn prepare_path_with_scale(
+        &self,
+        motion: StabilizationMotion,
+        framing: StabilizationFraming,
+        additional_scale: f64,
+        preserve_scale: bool,
         mut canceled: impl FnMut() -> bool,
     ) -> Result<StabilizationPath, StabilizationError> {
         if !additional_scale.is_finite()
@@ -565,43 +654,32 @@ impl StabilizationAnalysis {
         let ends = starts.clone().skip(1).chain(std::iter::once(self.samples.len()));
         for (start, end) in starts.zip(ends) {
             let segment = &self.samples[start..end];
-            let mut largest_offset = 0.0_f64;
+            let mut required_zoom = 1.0_f64;
+            let aspect = f64::from(self.raster[0]) / f64::from(self.raster[1]);
             for (index, sample) in segment.iter().enumerate() {
                 if canceled() {
                     return Err(StabilizationError::Canceled);
                 }
                 let target = match motion {
-                    StabilizationMotion::Lock => segment[0].translation,
+                    StabilizationMotion::Lock => Pose::IDENTITY,
                     StabilizationMotion::Smooth { radius_seconds } => {
                         local_line(segment, index, radius_seconds)
                     }
                 };
-                let source_offset = std::array::from_fn(|axis| {
-                    let offset = sample.translation[axis] - target[axis];
-                    if offset.abs() <= 1.0e-12 {
-                        0.0
-                    } else {
-                        offset
-                    }
-                });
-                largest_offset =
-                    largest_offset.max(source_offset[0].abs()).max(source_offset[1].abs());
+                let view = sample
+                    .pose
+                    .correction(target, aspect, preserve_scale)
+                    .ok_or(StabilizationError::InvalidAnalysis)?;
+                required_zoom = required_zoom.max(view.required_zoom());
                 samples.push(PreparedSample {
                     time: sample.time,
-                    view: StabilizedView { source_offset, zoom: 1.0 },
+                    view,
                     starts_segment: index == 0,
                 });
             }
             let zoom = match framing {
                 StabilizationFraming::ExposeEdges => 1.0,
-                StabilizationFraming::AutoZoom { max_scale } => {
-                    let available = 1.0 - 2.0 * largest_offset;
-                    if available > 0.0 {
-                        available.recip().min(max_scale)
-                    } else {
-                        max_scale
-                    }
-                }
+                StabilizationFraming::AutoZoom { max_scale } => required_zoom.min(max_scale),
             } * additional_scale;
             if !zoom.is_finite() || zoom < 0.0 || (zoom > 0.0 && !zoom.recip().is_finite()) {
                 return Err(StabilizationError::InvalidControls);
@@ -630,18 +708,14 @@ impl StabilizationPath {
             return Ok(left.view);
         };
         let phase = elapsed_seconds(time, left.time) / elapsed_seconds(right.time, left.time);
-        let source_offset = std::array::from_fn(|axis| {
-            left.view.source_offset[axis]
-                + phase * (right.view.source_offset[axis] - left.view.source_offset[axis])
-        });
-        Ok(StabilizedView { source_offset, zoom: left.view.zoom })
+        Ok(left.view.interpolate(right.view, phase))
     }
 }
 
-fn local_line(samples: &[StabilizationSample], index: usize, radius: f64) -> [f64; 2] {
+fn local_line(samples: &[StabilizationSample], index: usize, radius: f64) -> Pose {
     let center = samples[index];
     if radius == 0.0 {
-        return center.translation;
+        return center.pose;
     }
     let start = samples[..index]
         .partition_point(|sample| elapsed_seconds(center.time, sample.time) >= radius);
@@ -651,10 +725,10 @@ fn local_line(samples: &[StabilizationSample], index: usize, radius: f64) -> [f6
     let scale = elapsed_seconds(center.time, samples[start].time)
         .max(elapsed_seconds(samples[end - 1].time, center.time));
     if scale == 0.0 {
-        return center.translation;
+        return center.pose;
     }
     let (mut sw, mut sx, mut sxx) = (0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut sy, mut sxy) = ([0.0; 2], [0.0; 2]);
+    let (mut sy, mut sxy) = ([0.0; 8], [0.0; 8]);
     for sample in &samples[start..end] {
         let elapsed = elapsed_seconds(sample.time, center.time);
         let x = elapsed / scale;
@@ -662,19 +736,19 @@ fn local_line(samples: &[StabilizationSample], index: usize, radius: f64) -> [f6
         sw += weight;
         sx += weight * x;
         sxx += weight * x * x;
-        for axis in 0..2 {
-            let delta = sample.translation[axis] - center.translation[axis];
+        for axis in 0..8 {
+            let delta = sample.pose.0[axis] - center.pose.0[axis];
             sy[axis] += weight * delta;
             sxy[axis] += weight * x * delta;
         }
     }
     let determinant = sw * sxx - sx * sx;
     if determinant <= f64::EPSILON {
-        return center.translation;
+        return center.pose;
     }
-    std::array::from_fn(|axis| {
-        center.translation[axis] + (sxx * sy[axis] - sx * sxy[axis]) / determinant
-    })
+    Pose(std::array::from_fn(|axis| {
+        center.pose.0[axis] + (sxx * sy[axis] - sx * sxy[axis]) / determinant
+    }))
 }
 
 fn elapsed_seconds(later: TimelineTime, earlier: TimelineTime) -> f64 {
@@ -726,6 +800,8 @@ mod tests {
         let clip_out = time(3, 4);
         let record = StabilizationRecord::new(
             source,
+            [11; 32],
+            Rational::FPS_30,
             MaskTrackingSettings::default(),
             [clip_in, sample].into_iter().map(SourceSampleTarget::covering).collect(),
             freeze(
@@ -741,6 +817,32 @@ mod tests {
         let graph = program.evaluate(sample).unwrap();
         assert_eq!(graph.stabilization_sources().collect::<Vec<_>>(), [source]);
         assert!(program.evaluate(clip_out).is_err());
+
+        use mondrian_core::{PropertyHost, PropertyMutation, PropertyValue};
+        let update = |effect: &mut EffectNode, key, value| {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::Stabilizer.property_path(key),
+                    value,
+                })
+                .unwrap();
+        };
+        update(&mut effect, "preserve_scale", PropertyValue::Bool(true));
+        assert_eq!(
+            StabilizationRecord::from_effect(&effect).unwrap().as_ref(),
+            Some(&record)
+        );
+        update(
+            &mut effect,
+            "method",
+            PropertyValue::Enum("perspective".into()),
+        );
+        assert!(!StabilizationRecord::has_saved_analysis(&effect));
+        assert!(StabilizationRecord::from_effect(&effect).unwrap().is_none());
+        assert!(matches!(
+            PreparedEffectProgram::prepare(&[effect], &[], color),
+            Err(EffectGraphBuildError::ResourceUnavailable { .. })
+        ));
     }
 
     #[test]
@@ -772,7 +874,15 @@ mod tests {
             ],
             time(2, 5),
         );
-        let record = StabilizationRecord::new(source, settings, targets, analysis.clone()).unwrap();
+        let record = StabilizationRecord::new(
+            source,
+            [7; 32],
+            Rational::FPS_30,
+            settings,
+            targets,
+            analysis.clone(),
+        )
+        .unwrap();
         let payload = serde_json::to_value(record).unwrap();
         let reopened: StabilizationRecord = serde_json::from_value(payload.clone()).unwrap();
         assert_eq!(
@@ -801,6 +911,12 @@ mod tests {
             ),
             Err(StabilizationError::StaleSource)
         );
+        let mut invalid = payload.clone();
+        invalid["analysis"]["raster"] = serde_json::json!([961, 120]);
+        assert!(serde_json::from_value::<StabilizationRecord>(invalid).is_err());
+        let mut invalid = payload.clone();
+        invalid["rate"]["den"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<StabilizationRecord>(invalid).is_err());
         let mut old_revision = payload.clone();
         old_revision["algorithm_revision"] = serde_json::json!(0);
         assert!(serde_json::from_value::<StabilizationRecord>(old_revision).is_err());
@@ -819,9 +935,12 @@ mod tests {
         };
         use mondrian_core::{ColorFrameAlpha, ImageSampling};
 
-        let warp =
-            StabilizationWarp::new(StabilizedView { source_offset: [0.125, 0.0], zoom: 1.0 })
-                .unwrap();
+        let warp = StabilizationWarp::new(StabilizedView {
+            source_offset: [0.125, 0.0],
+            zoom: 1.0,
+            ..StabilizedView::IDENTITY
+        })
+        .unwrap();
         let mut builder = EffectGraphBuilderState::new();
         builder.append_unary(EffectRenderOp::StabilizationWarp { warp });
         let graph = compile_reference_render_graph(builder.finish()).unwrap();
@@ -860,7 +979,7 @@ mod tests {
     fn observed(time: TimelineTime, tx: f64, ty: f64) -> StabilizationSample {
         StabilizationSample {
             time,
-            translation: [tx, ty],
+            pose: Pose([tx, ty, 0., 0., 0., 0., 0., 0.]),
             link: StabilizationLink::Measured(TrackingQuality {
                 matched_features: 45,
                 inlier_features: 45,
@@ -873,7 +992,13 @@ mod tests {
 
     fn freeze(mut samples: Vec<StabilizationSample>, end: TimelineTime) -> StabilizationAnalysis {
         samples[0].link = StabilizationLink::FirstFrame;
-        StabilizationAnalysis { samples: samples.into_boxed_slice(), end }
+        // Synthetic smoothing fixtures can start at a nonzero displacement.
+        StabilizationAnalysis {
+            method: StabilizationMethod::Translation,
+            raster: [160, 120],
+            samples: samples.into_boxed_slice(),
+            end,
+        }
     }
 
     #[test]
@@ -916,8 +1041,7 @@ mod tests {
             )
             .unwrap();
         for (i, sample) in analysis.samples().iter().enumerate().take(46).skip(15) {
-            let stabilized =
-                sample.translation[0] - path.view_at(sample.time).unwrap().source_offset[0];
+            let stabilized = sample.pose.0[0] - path.view_at(sample.time).unwrap().source_offset[0];
             assert!(
                 (stabilized - i as f64 * 0.002).abs() < 0.002,
                 "frame {i}: {stabilized}"
@@ -944,7 +1068,7 @@ mod tests {
             observed(time(1, 1), 0.10, -0.05),
             StabilizationSample {
                 time: time(2, 1),
-                translation: [0.0; 2],
+                pose: Pose::IDENTITY,
                 link: StabilizationLink::ShotBoundary,
             },
             observed(time(3, 1), -0.04, 0.0),
@@ -963,7 +1087,11 @@ mod tests {
         let after = path.view_at(time(2, 1)).unwrap();
         assert_eq!(
             middle,
-            StabilizedView { source_offset: [0.05, -0.025], zoom: 1.25 }
+            StabilizedView {
+                source_offset: [0.05, -0.025],
+                zoom: 1.25,
+                ..StabilizedView::IDENTITY
+            }
         );
         assert_eq!(before.source_offset, [0.10, -0.05]);
         assert_eq!(before.zoom, path.view_at(TimelineTime::ZERO).unwrap().zoom);
@@ -1009,6 +1137,14 @@ mod tests {
     }
 
     fn texture(width: u32, height: u32, shift: [f64; 2]) -> TrackingFrame {
+        warped_texture(width, height, |x, y| [x - shift[0], y - shift[1]])
+    }
+
+    fn warped_texture(
+        width: u32,
+        height: u32,
+        map: impl Fn(f64, f64) -> [f64; 2],
+    ) -> TrackingFrame {
         let grid_value = |x: i32, y: i32| {
             let bits = (x as u32).wrapping_mul(0x9e37_79b9) ^ (y as u32).wrapping_mul(0x85eb_ca6b);
             let bits = (bits ^ (bits >> 16)).wrapping_mul(0x7feb_352d);
@@ -1023,13 +1159,168 @@ mod tests {
         };
         let luma = (0..width * height)
             .map(|i| {
-                let x = f64::from(i % width) - shift[0];
-                let y = f64::from(i / width) - shift[1];
+                let [x, y] = map(f64::from(i % width), f64::from(i / width));
                 (0.7 * grid_sample(x / 3.5, y / 3.5)
                     + 0.3 * grid_sample((x + 91.3) / 6.7, (y - 27.1) / 6.7)) as f32
             })
             .collect();
         TrackingFrame::new(width, height, luma).unwrap()
+    }
+
+    #[test]
+    fn stabilization_fits_off_axis_rotation_and_can_preserve_lens_zoom_without_reanalysis() {
+        let (w, h) = (192, 112);
+        let mut analyzer = StabilizationAnalyzer::with_method(
+            MaskTrackingSettings {
+                search_radius: 10,
+                max_features: 96,
+                ..Default::default()
+            },
+            StabilizationMethod::Similarity,
+        )
+        .unwrap();
+        let (s, c) = 0.042_f64.sin_cos();
+        let scale = 1.018;
+        let (cx, cy) = (60., 44.);
+        let candidate = warped_texture(w, h, |x, y| {
+            let x = x - cx;
+            let y = y - cy;
+            [cx + (c * x + s * y) / scale, cy + (c * y - s * x) / scale]
+        });
+        analyzer
+            .push_frame(time(0, 1), texture(w, h, [0.; 2]), false, || false)
+            .unwrap();
+        let measured = analyzer.push_frame(time(1, 1), candidate, false, || false).unwrap();
+        assert!(matches!(measured.link, StabilizationLink::Measured(_)));
+        let analysis = analyzer.finish(time(2, 1)).unwrap();
+        let path = |keep| {
+            analysis
+                .prepare_path_with_scale(
+                    StabilizationMotion::Lock,
+                    StabilizationFraming::ExposeEdges,
+                    1.,
+                    keep,
+                    || false,
+                )
+                .unwrap()
+        };
+        let view = path(false).view_at(time(1, 1)).unwrap();
+        for [x, y] in [[35., 32.], [134., 78.]] {
+            let actual = view.source_position([(x + 0.5) / 192., (y + 0.5) / 112.]).unwrap();
+            let x = x - cx;
+            let y = y - cy;
+            let expected = [cx + scale * (c * x - s * y), cy + scale * (s * x + c * y)];
+            assert!((actual[0] * 192. - 0.5 - expected[0]).abs() < 0.8);
+            assert!((actual[1] * 112. - 0.5 - expected[1]).abs() < 0.8);
+        }
+        let kept = path(true).view_at(time(1, 1)).unwrap();
+        let [a, b, c, d] = kept.linear;
+        assert!((a * d - b * c - 1.).abs() < 1.0e-12);
+        assert_eq!(view.source_offset, kept.source_offset);
+        assert!(b.abs() > 0.01);
+    }
+
+    #[test]
+    fn stabilization_projective_auto_framing_covers_corners_and_refuses_horizons() {
+        let method = StabilizationMethod::Perspective;
+        let matrix = [1.08, 0.02, 0.025, -0.03, 1.01, 0.01, 0.11, -0.08, 1.];
+        let pose = Pose::IDENTITY.advance(matrix, method, 1.5).unwrap();
+        let mut first = observed(time(0, 1), 0., 0.);
+        first.link = StabilizationLink::FirstFrame;
+        let mut last = observed(time(1, 1), 0., 0.);
+        last.pose = pose;
+        let analysis = StabilizationAnalysis::from_samples(
+            method,
+            [180, 120],
+            Box::new([first, last]),
+            time(2, 1),
+        )
+        .unwrap();
+        let analysis: StabilizationAnalysis =
+            serde_json::from_slice(&serde_json::to_vec(&analysis).unwrap()).unwrap();
+        let path = analysis
+            .prepare_path(
+                StabilizationMotion::Lock,
+                StabilizationFraming::AutoZoom { max_scale: 2. },
+                1.,
+                || false,
+            )
+            .unwrap();
+        let view = path.view_at(time(1, 1)).unwrap();
+        assert!(view.zoom > 1.);
+        assert!(!view.exposes_edges());
+        for i in 0..10 {
+            let at = path.view_at(time(i, 10)).unwrap();
+            assert_eq!(at.zoom, view.zoom);
+            assert!(!at.exposes_edges());
+        }
+        let unframed = StabilizedView { zoom: 1., ..view };
+        let [x, y] = [0.61, 0.25];
+        let actual = unframed.source_position([x, y]).unwrap();
+        let w = 0.11 * x - 0.08 * y + 1.;
+        assert!((actual[0] - (1.08 * x + 0.02 * y + 0.025) / w).abs() < 1.0e-12);
+        assert!((actual[1] - (-0.03 * x + 1.01 * y + 0.01) / w).abs() < 1.0e-12);
+        assert_eq!(
+            path.retained_bytes_estimate(),
+            2 * std::mem::size_of::<PreparedSample>()
+        );
+        assert!(Pose::IDENTITY
+            .advance([1., 0., 0., 0., 1., 0., -1.1, 0., 1.], method, 1.5)
+            .is_none());
+        assert_eq!(
+            StabilizationAnalysis::from_samples(
+                StabilizationMethod::Similarity,
+                [180, 120],
+                Box::new([first, last]),
+                time(2, 1)
+            ),
+            Err(StabilizationError::InvalidAnalysis)
+        );
+    }
+
+    #[test]
+    fn stabilization_unwraps_rotation_before_smoothing_across_the_half_turn() {
+        let mut pose = Pose::IDENTITY;
+        let (s, c) = 0.2_f64.sin_cos();
+        let step = [
+            c,
+            -s,
+            0.5 * (1. - c + s),
+            s,
+            c,
+            0.5 * (1. - s - c),
+            0.,
+            0.,
+            1.,
+        ];
+        let mut samples = Vec::new();
+        for i in 0..21 {
+            let mut sample = observed(time(i, 30), 0., 0.);
+            if i == 0 {
+                sample.link = StabilizationLink::FirstFrame;
+            }
+            sample.pose = pose;
+            samples.push(sample);
+            pose = pose.advance(step, StabilizationMethod::Similarity, 1.).unwrap();
+        }
+        let analysis = StabilizationAnalysis::from_samples(
+            StabilizationMethod::Similarity,
+            [120, 120],
+            samples.into_boxed_slice(),
+            time(21, 30),
+        )
+        .unwrap();
+        let path = analysis
+            .prepare_path(
+                StabilizationMotion::Smooth { radius_seconds: 0.4 },
+                StabilizationFraming::ExposeEdges,
+                1.,
+                || false,
+            )
+            .unwrap();
+        assert!(StabilizationWarp::new(path.view_at(time(16, 30)).unwrap())
+            .unwrap()
+            .is_identity());
     }
 
     #[test]
@@ -1050,8 +1341,8 @@ mod tests {
         let StabilizationLink::Measured(quality) = sample.link else {
             panic!("{sample:?}")
         };
-        let x = sample.translation[0] * f64::from(w);
-        let y = sample.translation[1] * f64::from(h);
+        let x = sample.pose.0[0] * f64::from(w);
+        let y = sample.pose.0[1] * f64::from(h);
         eprintln!(
             "stabilization tracked {x}, {y}, {} inliers, fit {} px",
             quality.inlier_features, quality.rms_error_px
@@ -1069,8 +1360,8 @@ mod tests {
             )
             .unwrap();
         let coord = path.view_at(time(1, 30)).unwrap().source_position([0.5; 2]).unwrap();
-        assert!((coord[0] - 0.5 - sample.translation[0]).abs() < 1e-13);
-        assert!((coord[1] - 0.5 - sample.translation[1]).abs() < 1e-13);
+        assert!((coord[0] - 0.5 - sample.pose.0[0]).abs() < 1e-13);
+        assert!((coord[1] - 0.5 - sample.pose.0[1]).abs() < 1e-13);
     }
 
     #[test]

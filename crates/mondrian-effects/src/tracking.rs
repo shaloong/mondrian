@@ -6,7 +6,7 @@
 //! the application adapter.
 
 pub mod baked_mesh;
-mod bounds;
+pub(crate) mod bounds;
 pub mod camera;
 pub mod motion;
 pub mod planar;
@@ -426,6 +426,38 @@ struct Match {
     to: [f64; 2],
 }
 
+/// Global camera model fitted to the same bounded feature correspondences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StabilizationMethod {
+    /// Rigid image shift.
+    Translation,
+    /// Isotropic scale and rotation in raster pixels, plus translation.
+    Similarity,
+    /// Eight-parameter projective mapping.
+    Perspective,
+}
+
+impl StabilizationMethod {
+    // A small moving foreground patch cannot constrain image-wide keystone
+    // distortion. Require broader support as the model gains degrees of freedom.
+    pub(crate) const fn minimum_coverage(self) -> f32 {
+        match self {
+            Self::Translation => 0.0,
+            Self::Similarity => 0.025,
+            Self::Perspective => 0.10,
+        }
+    }
+
+    pub(crate) const fn minimum(self) -> usize {
+        match self {
+            Self::Translation => MIN_OBJECT_MATCHES,
+            Self::Similarity => 6,
+            Self::Perspective => MIN_PLANAR_MATCHES,
+        }
+    }
+}
+
 /// Track one adjacent CPU frame pair with a deterministic bounded workload.
 pub fn track_frame_pair(
     reference: &TrackingFrame,
@@ -435,35 +467,43 @@ pub fn track_frame_pair(
     settings: MaskTrackingSettings,
     canceled: impl FnMut() -> bool,
 ) -> Result<TrackingObservation, TrackingError> {
+    let method = match model {
+        MaskTrackingModel::ObjectTranslation => StabilizationMethod::Translation,
+        MaskTrackingModel::PlanarHomography => StabilizationMethod::Perspective,
+    };
     track_frame_pair_with_refinement(
-        reference, candidate, region, model, settings, false, canceled,
+        reference, candidate, region, method, settings, false, canceled,
     )
 }
 
-/// Estimate subpixel translation over the same safe feature patches used by mask tracking.
-pub(crate) fn track_stabilization_translation(
+/// Estimate global camera motion using subpixel refinement on covered patches.
+pub(crate) fn track_stabilization_pair(
     reference: &TrackingFrame,
     candidate: &TrackingFrame,
-    region: TrackingRegion,
+    method: StabilizationMethod,
     settings: MaskTrackingSettings,
     canceled: impl FnMut() -> bool,
 ) -> Result<TrackingObservation, TrackingError> {
-    track_frame_pair_with_refinement(
+    let observation = track_frame_pair_with_refinement(
         reference,
         candidate,
-        region,
-        MaskTrackingModel::ObjectTranslation,
+        TrackingRegion { min: Vec2::ZERO, max: Vec2::ONE },
+        method,
         settings,
         true,
         canceled,
-    )
+    )?;
+    if observation.quality.feature_coverage < method.minimum_coverage() {
+        return Err(TrackingError::LowConfidence);
+    }
+    Ok(observation)
 }
 
 fn track_frame_pair_with_refinement(
     reference: &TrackingFrame,
     candidate: &TrackingFrame,
     region: TrackingRegion,
-    model: MaskTrackingModel,
+    method: StabilizationMethod,
     settings: MaskTrackingSettings,
     refine: bool,
     mut canceled: impl FnMut() -> bool,
@@ -486,16 +526,19 @@ fn track_frame_pair_with_refinement(
         refine,
         &mut canceled,
     )?;
-    let minimum = match model {
-        MaskTrackingModel::ObjectTranslation => MIN_OBJECT_MATCHES,
-        MaskTrackingModel::PlanarHomography => MIN_PLANAR_MATCHES,
-    };
-    if matches.len() < minimum {
+    if matches.len() < method.minimum() {
         return Err(TrackingError::InsufficientMatches);
     }
-    let (transform, inliers, rms_error_px) = match model {
-        MaskTrackingModel::ObjectTranslation => fit_translation(reference, &matches),
-        MaskTrackingModel::PlanarHomography => {
+    let (transform, inliers, rms_error_px) = match method {
+        StabilizationMethod::Translation => fit_translation(reference, &matches),
+        StabilizationMethod::Similarity => fit_consensus(
+            reference,
+            &matches,
+            method.minimum(),
+            |pairs| solve_similarity(reference, pairs),
+            &mut canceled,
+        ),
+        StabilizationMethod::Perspective => {
             fit_planar_homography(reference, &matches, &mut canceled)
         }
     }?;
@@ -665,15 +708,18 @@ fn match_features(
                 x += refine_peak(score(-1, 0), best.0, score(1, 0));
                 y += refine_peak(score(0, -1), best.0, score(0, 1));
             }
+            // Camera poses are evaluated at texel centers. The mask tracker
+            // keeps its own index-coordinate convention.
+            let center = if refine { 0.5 } else { 0. };
+            let normalize = |x: f64, y: f64| {
+                [
+                    (x + center) / f64::from(reference.width),
+                    (y + center) / f64::from(reference.height),
+                ]
+            };
             matches.push(Match {
-                from: [
-                    f64::from(feature.x) / f64::from(reference.width),
-                    f64::from(feature.y) / f64::from(reference.height),
-                ],
-                to: [
-                    x / f64::from(reference.width),
-                    y / f64::from(reference.height),
-                ],
+                from: normalize(f64::from(feature.x), f64::from(feature.y)),
+                to: normalize(x, y),
             });
         }
     }
@@ -802,6 +848,65 @@ fn fit_planar_homography(
     matches: &[Match],
     canceled: &mut impl FnMut() -> bool,
 ) -> Result<(TrackingTransform, Vec<usize>, f64), TrackingError> {
+    fit_consensus(
+        frame,
+        matches,
+        MIN_PLANAR_MATCHES,
+        solve_homography,
+        canceled,
+    )
+}
+
+// Solve a complex linear least-squares fit after centering in raster pixels.
+// Fitting normalized x/y directly would shear rotations on non-square frames.
+fn solve_similarity(
+    frame: &TrackingFrame,
+    pairs: &[Match],
+) -> Result<TrackingTransform, TrackingError> {
+    let size = glam::DVec2::new(f64::from(frame.width), f64::from(frame.height));
+    let point = |p| glam::DVec2::from_array(p) * size;
+    let mean = |select: fn(&Match) -> [f64; 2]| {
+        pairs.iter().map(|m| point(select(m))).sum::<glam::DVec2>() / pairs.len() as f64
+    };
+    let start = mean(|m| m.from);
+    let end = mean(|m| m.to);
+    let (mut dot, mut cross, mut spread) = (0.0, 0.0, 0.0);
+    for pair in pairs {
+        let a = point(pair.from) - start;
+        let b = point(pair.to) - end;
+        dot += a.dot(b);
+        cross += a.perp_dot(b);
+        spread += a.length_squared();
+    }
+    if spread < 1.0 {
+        return Err(TrackingError::DegenerateTransform);
+    }
+    let (a, b) = (dot / spread, cross / spread);
+    let t = (end - start * a - start.perp() * b) / size;
+    let transform = TrackingTransform {
+        matrix: [
+            a,
+            -b * size.y / size.x,
+            t.x,
+            b * size.x / size.y,
+            a,
+            t.y,
+            0.,
+            0.,
+            1.,
+        ],
+    };
+    transform.validate()?;
+    Ok(transform)
+}
+
+fn fit_consensus(
+    frame: &TrackingFrame,
+    matches: &[Match],
+    minimum: usize,
+    solve: impl Fn(&[Match]) -> Result<TrackingTransform, TrackingError>,
+    canceled: &mut impl FnMut() -> bool,
+) -> Result<(TrackingTransform, Vec<usize>, f64), TrackingError> {
     let threshold = 3.0 / f64::from(frame.width.max(frame.height));
     let mut rng = 0x9e37_79b9_7f4a_7c15_u64 ^ matches.len() as u64;
     let mut best_inliers = Vec::new();
@@ -812,7 +917,7 @@ fn fit_planar_homography(
         }
         let sample = four_distinct_indices(matches.len(), &mut rng);
         let sample_matches = sample.map(|index| matches[index]);
-        let Ok(candidate) = solve_homography(&sample_matches) else {
+        let Ok(candidate) = solve(&sample_matches) else {
             continue;
         };
         let (inliers, error) = homography_inliers(candidate, matches, threshold);
@@ -823,13 +928,13 @@ fn fit_planar_homography(
             best_error = error;
         }
     }
-    if best_inliers.len() < MIN_PLANAR_MATCHES {
+    if best_inliers.len() < minimum {
         return Err(TrackingError::LowConfidence);
     }
     let refit = best_inliers.iter().map(|index| matches[*index]).collect::<Vec<_>>();
-    let transform = solve_homography(&refit)?;
+    let transform = solve(&refit)?;
     let (inliers, squared_error) = homography_inliers(transform, matches, threshold);
-    if inliers.len() < MIN_PLANAR_MATCHES {
+    if inliers.len() < minimum {
         return Err(TrackingError::LowConfidence);
     }
     let scale = f64::from(frame.width.max(frame.height));
@@ -842,7 +947,10 @@ fn four_distinct_indices(length: usize, state: &mut u64) -> [usize; 4] {
     for index in 0..4 {
         loop {
             *state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let candidate = (*state as usize) % length;
+            // Multiply high keeps the full generator state on both 32- and
+            // 64-bit targets. Modulo low bits repeats a four-way outlier
+            // pattern in every hypothesis when the count is a power of two.
+            let candidate = ((u128::from(*state) * length as u128) >> 64) as usize;
             if !result[..index].contains(&candidate) {
                 result[index] = candidate;
                 break;
@@ -1062,6 +1170,28 @@ pub fn transform_tracking_shape(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stabilization_consensus_is_portable_and_breaks_periodic_outliers() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ 64;
+        let first = super::four_distinct_indices(64, &mut seed);
+        assert_eq!(first, [11, 0, 38, 61]);
+        let frame = super::TrackingFrame::new(160, 96, vec![0.; 160 * 96]).unwrap();
+        let pairs: Vec<_> = (0..64)
+            .map(|i| {
+                let from = [(i % 8) as f64 / 8., (i / 8) as f64 / 8.];
+                let to = if i % 4 == 0 {
+                    [0.91, 0.77]
+                } else {
+                    [from[0] + 0.03, from[1] - 0.02]
+                };
+                super::Match { from, to }
+            })
+            .collect();
+        let (_, inliers, error) =
+            super::fit_planar_homography(&frame, &pairs, &mut || false).unwrap();
+        assert_eq!(inliers.len(), 48);
+        assert!(error < 1.0e-4);
+    }
     use super::*;
 
     #[test]

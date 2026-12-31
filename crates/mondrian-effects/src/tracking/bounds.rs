@@ -14,11 +14,11 @@ pub const MAX_TRACK_RASTER_DIMENSION: u32 = 2048;
 pub(super) const MAX_POINTS: usize = 10;
 pub(super) const MIN_EDGE: u32 = 16;
 
-pub(super) fn valid_raster(raster: [u32; 2]) -> bool {
+pub(crate) fn valid_raster(raster: [u32; 2]) -> bool {
     raster.iter().all(|n| (MIN_EDGE..=MAX_TRACK_RASTER_DIMENSION).contains(n))
 }
 
-pub(super) fn frames<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn frames<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Box<[T]>, D::Error> {
     slice(d, 1..=MAX_TRACK_FRAMES)

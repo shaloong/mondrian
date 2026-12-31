@@ -237,6 +237,11 @@ impl CleanPlateTrack {
         analysis: &StabilizationAnalysis,
         canceled: impl FnMut() -> bool,
     ) -> Result<Self, CleanPlateError> {
+        // Reference alignment accepts translations, never discard the
+        // rotational or projective part of a track from a different owner.
+        if analysis.method() != crate::stabilization::StabilizationMethod::Translation {
+            return Err(StabilizationError::InvalidAnalysis.into());
+        }
         let path = analysis.prepare_path(
             StabilizationMotion::Lock,
             StabilizationFraming::ExposeEdges,
