@@ -536,6 +536,25 @@ fn temporal_spatial_chain(
     })
 }
 
+fn temporal_motion_budget(
+    extent: EffectFrameExtent,
+    operation: &TemporalGpuStepOperation,
+    limits: &wgpu::Limits,
+) -> Result<Option<crate::motion_blur_gpu::Plan>, TemporalGpuExecutionError> {
+    let TemporalGpuStepOperation::MotionBlur { grade, inputs } = operation else {
+        return Ok(None);
+    };
+    crate::motion_blur_gpu::Plan::new([extent.width(), extent.height()], grade, limits)
+        .filter(|_| inputs.len() == grade.window().shifts().len())
+        .map(Some)
+        .ok_or_else(|| {
+            TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {
+                pass: "motion_blur",
+                detail: "motion window or flow grid exceeds device limits".into(),
+            })
+        })
+}
+
 fn temporal_histogram_budget(
     extent: EffectFrameExtent,
     operation: &TemporalGpuStepOperation,
@@ -737,6 +756,8 @@ fn record_temporal_schedule(
             }
             per_stage_spatial_scratch =
                 per_stage_spatial_scratch.saturating_add(crate::deflicker_gpu::SCRATCH_BYTES);
+        } else if let Some(plan) = temporal_motion_budget(extent, step.operation(), &limits)? {
+            per_stage_spatial_scratch = per_stage_spatial_scratch.saturating_add(plan.bytes);
         } else if let Some(plan) = temporal_histogram_budget(extent, step.operation(), &limits)? {
             per_stage_spatial_scratch = per_stage_spatial_scratch.saturating_add(plan.bytes);
         } else if let Some(plan) = temporal_vector_blur_plan(extent, step.operation())? {
@@ -972,6 +993,36 @@ fn record_temporal_schedule(
                             working_color_space,
                         )
                         .map_err(TemporalGpuExecutionError::Composite)?
+                }
+                TemporalGpuStepOperation::MotionBlur { inputs, grade } => {
+                    let frames =
+                        inputs.iter().copied().map(input_handle).collect::<Result<Vec<_>, _>>()?;
+                    let stop = || cancellation.is_canceled() || Instant::now() >= deadline;
+                    let input = crate::gpu_compositor::MotionBlurInput::new(
+                        &frames,
+                        grade,
+                        working_color_space,
+                        &stop,
+                    )
+                    .map_err(TemporalGpuExecutionError::Composite)?;
+                    compositor
+                        .record_motion_blur(
+                            device,
+                            encoder,
+                            ids,
+                            table,
+                            resource_pool.as_ref(),
+                            input,
+                        )
+                        .map_err(|e| {
+                            if cancellation.is_canceled() {
+                                TemporalGpuExecutionError::Cancelled
+                            } else if Instant::now() >= deadline {
+                                TemporalGpuExecutionError::DeadlineExceeded
+                            } else {
+                                TemporalGpuExecutionError::Composite(e)
+                            }
+                        })?
                 }
                 TemporalGpuStepOperation::Histogram { inputs, current, pass } => {
                     let frames =
@@ -1372,6 +1423,8 @@ pub(crate) fn estimate_temporal_demand(
             temporal_vector_blur_plan(extent, step.operation())?
         {
             (extent, plan.scratch_bytes, u64::from(plan.draws - 1))
+        } else if let Some(plan) = temporal_motion_budget(extent, step.operation(), &limits)? {
+            (extent, plan.bytes, plan.textures)
         } else if let Some(plan) = temporal_histogram_budget(extent, step.operation(), &limits)? {
             (extent, plan.bytes, plan.textures)
         } else if let Some(bytes) = temporal_wire_bytes(extent, step.operation()) {
@@ -1523,6 +1576,7 @@ mod tests {
     mod auto_correct;
     mod deflicker;
     mod film_grain;
+    mod motion_blur;
     mod shadow_highlight;
     mod simple_wire_removal;
 

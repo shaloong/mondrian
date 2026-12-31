@@ -1,0 +1,203 @@
+//! Device shutter integration. Each pair is consumed before the workspace and
+//! field are reused. The ping-pong accumulator lives only for this operation.
+use crate::{
+    dense_flow_gpu::{DenseFlowGpu, DevicePlan},
+    gpu_command::GpuCommandEncoder,
+};
+use mondrian_effects::{
+    dense_flow::FlowPlan,
+    motion_blur::{MotionBlurGrade, SAMPLES_PER_PASS},
+};
+use std::sync::OnceLock;
+use wgpu::util::DeviceExt;
+
+const LABEL: &str = "mondrian.motion-blur";
+type Controls = [[u32; 4]; 6];
+const _: () = assert!(SAMPLES_PER_PASS == 16);
+
+pub(crate) struct Plan {
+    flow: DevicePlan,
+    passes: usize,
+    pub(crate) bytes: u64,
+    pub(crate) textures: u64,
+}
+impl Plan {
+    pub(crate) fn new(
+        extent: [u32; 2],
+        grade: &MotionBlurGrade,
+        limits: &wgpu::Limits,
+    ) -> Option<Self> {
+        let flow = DevicePlan::new(&FlowPlan::new(extent, grade.detail()).ok()?, limits)?;
+        if limits.max_bindings_per_bind_group < 8
+            || limits.max_sampled_textures_per_shader_stage < 4
+            || limits.max_storage_textures_per_shader_stage < 1
+        {
+            return None;
+        }
+        let passes = grade
+            .segments()
+            .iter()
+            .map(|s| s.phases().len().div_ceil(SAMPLES_PER_PASS).max(1))
+            .sum::<usize>();
+        if passes == 0 {
+            return None;
+        }
+        let textures = u64::from(passes > 1);
+        let bytes = flow.budget.scratch_bytes
+            + flow.budget.field_bytes
+            + 4
+            + size_of::<Controls>() as u64 * passes as u64
+            + textures * u64::from(extent[0]) * u64::from(extent[1]) * 16;
+        Some(Self { flow, passes, bytes, textures })
+    }
+}
+
+pub(crate) struct Window<'a> {
+    pub(crate) frames: &'a [&'a wgpu::Texture],
+    pub(crate) output: &'a wgpu::Texture,
+    pub(crate) grade: &'a MotionBlurGrade,
+}
+
+#[derive(Default)]
+pub(crate) struct MotionBlurGpu {
+    flow: DenseFlowGpu,
+    pipeline: OnceLock<wgpu::ComputePipeline>,
+}
+
+fn pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(LABEL),
+        source: wgpu::ShaderSource::Wgsl(
+            concat!(
+                include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
+                include_str!("dense_flow_gpu/shared.wgsl"),
+                include_str!("dense_flow_gpu/warp.wgsl"),
+                include_str!("motion_blur.wgsl"),
+            )
+            .into(),
+        ),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(LABEL),
+        layout: None,
+        module: &shader,
+        entry_point: Some("integrate_shutter"),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+impl MotionBlurGpu {
+    pub(crate) fn record(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn GpuCommandEncoder,
+        window: Window<'_>,
+        stop: impl Fn() -> bool,
+    ) -> Option<()> {
+        let Window { frames, output, grade } = window;
+        if frames.len() != grade.window().shifts().len()
+            || frames.contains(&output)
+            || output.format() != wgpu::TextureFormat::Rgba32Float
+            || !output.usage().contains(
+                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            )
+            || stop()
+        {
+            return None;
+        }
+        let size = output.size();
+        let plan = Plan::new([size.width, size.height], grade, &device.limits())?;
+        let pipe = self.pipeline.get_or_init(|| pipeline(device));
+        let layout = pipe.get_bind_group_layout(0);
+        let mut ws = plan.flow.workspace(device, grade.luma())?;
+        let mut field = None;
+        let scratch = (plan.passes > 1).then(|| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(LABEL),
+                size,
+                dimension: wgpu::TextureDimension::D2,
+                sample_count: 1,
+                mip_level_count: 1,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            })
+        });
+        let barrier = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(LABEL),
+            contents: &[0; 4],
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let views = frames.iter().map(|f| f.create_view(&Default::default())).collect::<Vec<_>>();
+        let center = &views[grade.window().current()];
+        let dst = output.create_view(&Default::default());
+        let temp = scratch.map(|s| s.create_view(&Default::default()));
+        let mut previous = center;
+        let mut pass_index = 0;
+        for segment in grade.segments() {
+            if stop() {
+                return None;
+            }
+            let pair = [frames[segment.from()], frames[segment.to()]];
+            let current = self.flow.record(device, encoder, &mut ws, pair, field.take())?;
+            let phases = segment.phases();
+            for start in (0..phases.len().max(1)).step_by(SAMPLES_PER_PASS) {
+                if stop() {
+                    return None;
+                }
+                let batch = &phases[start..(start + SAMPLES_PER_PASS).min(phases.len())];
+                let remaining = plan.passes - pass_index;
+                let next = if remaining % 2 == 1 {
+                    &dst
+                } else {
+                    temp.as_ref()?
+                };
+                let mut data: Controls = [[0; 4]; 6];
+                data[0] = [
+                    batch.len() as u32,
+                    1 << u32::from(segment.from() < segment.to()),
+                    u32::from(pass_index == 0),
+                    u32::from(remaining == 1),
+                ];
+                let [r, g, b] = grade.luma().map(f32::to_bits);
+                data[1] = [r, g, b, (grade.samples() as f32).to_bits()];
+                for (i, t) in batch.iter().enumerate() {
+                    data[2 + i / 4][i % 4] = t.to_bits();
+                }
+                let controls = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(LABEL),
+                    contents: bytemuck::bytes_of(&data),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+                let view = wgpu::BindingResource::TextureView;
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(LABEL),
+                    layout: &layout,
+                    entries: &[
+                        entry(0, view(center)),
+                        entry(1, view(&views[segment.from()])),
+                        entry(2, view(&views[segment.to()])),
+                        entry(3, view(previous)),
+                        entry(4, view(next)),
+                        entry(5, current.buffer.as_entire_binding()),
+                        entry(6, barrier.as_entire_binding()),
+                        entry(7, controls.as_entire_binding()),
+                    ],
+                });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(LABEL),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
+                previous = next;
+                pass_index += 1;
+            }
+            field = Some(current);
+        }
+        Some(())
+    }
+}
