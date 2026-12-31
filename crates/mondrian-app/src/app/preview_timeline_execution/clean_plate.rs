@@ -219,13 +219,16 @@ impl Plan {
             .values()
             .flat_map(|plate| plate.references.values())
             .any(|reference| {
-                reference.closure.nodes().iter().any(Node::needs_asset_simulation_history)
+                reference.closure.nodes().iter().any(Node::needs_simulation_history)
                     || reference.plates.needs_simulation_worker()
             })
     }
 
     fn needs_range(&self, closure: &Closure) -> bool {
-        closure.nodes().iter().any(ordered::has_displacement)
+        closure
+            .nodes()
+            .iter()
+            .any(|node| ordered::has_displacement(node) || node.needs_visual_simulation_history())
             || self
                 .plates
                 .values()
@@ -819,8 +822,12 @@ impl Reference {
             scratch,
             control,
             client.as_deref_mut(),
-            None,
-            projection_bytes as u64,
+            ordered::SimulationScope {
+                viewer_budget: None,
+                range,
+                blocked,
+                projection_bytes: projection_bytes as u64,
+            },
         )? {
             closure = Arc::new(bound);
             title_bytes

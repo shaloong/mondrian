@@ -1374,14 +1374,14 @@ impl PreparedPreviewTimelineWork {
                 !node.evaluation().temporal_batches().is_empty()
                     || native_plane::needs_worker(node)
                     || ordered::has_displacement(node)
-                    || node.needs_asset_simulation_history()
+                    || node.needs_simulation_history()
                     || node.evaluation().plan().elements.iter().any(|element| {
                         matches!(element, TimelineRenderPlanElement::RegisteredTransition(_))
                     })
             })
     }
 
-    pub(super) fn freeze_displacement_sources(
+    pub(super) fn freeze_sparse_sources(
         &self,
         capture: impl FnOnce(
             &std::collections::BTreeSet<AssetId>,
@@ -1665,8 +1665,12 @@ impl PreparedPreviewTimelineWork {
             scratch,
             control,
             client.as_deref_mut(),
-            Some(self.graph_budget),
-            self.projection_context.as_ref().map_or(0, |p| p.bytes as u64),
+            ordered::SimulationScope {
+                viewer_budget: Some(self.graph_budget),
+                blocked,
+                range: self.plates.sparse.as_ref().map(ordered::SparseRange::session),
+                projection_bytes: self.projection_context.as_ref().map_or(0, |p| p.bytes as u64),
+            },
         ) {
             Ok(bound) => bound,
             Err(reason) => return PreviewTimelineResolution::Unavailable { reason },

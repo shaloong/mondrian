@@ -980,7 +980,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             self.execution.borrow_mut().set_pending(true);
             return PreviewTimelineWorkPoll::Pending;
         }
-        if let Err(reason) = work.freeze_displacement_sources(|assets| {
+        if let Err(reason) = work.freeze_sparse_sources(|assets| {
             self.capture_range_preview_sources(snapshot, assets, None)
         }) {
             return unavailable(reason);

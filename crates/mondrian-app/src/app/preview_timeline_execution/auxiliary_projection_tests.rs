@@ -229,20 +229,37 @@ fn render_three_sequence_ports(
             .unwrap();
     }
     let root = super::auxiliary_sequence_with_effect(effect);
-    let resolved = output(resolve(
-        &root,
-        &children,
-        &RefCell::new(PreparedVisualProgramCache::for_auxiliary_preview()),
-        &RefCell::new(TimelineCompositeScratch::default()),
+    let (result, ticks) = super::ordered_tests::resolve_solid_worker(
+        PreviewTimelineFrameRequest::new(
+            &root,
+            &children,
+            0,
+            root.settings.resolution,
+            PreviewResolutionScale::Full,
+            root.settings.root_program_color_context(&Default::default()).unwrap(),
+        ),
+        PreparedVisualProgramCache::for_auxiliary_preview(),
         &mut |_| panic!("sequence-only fixture unexpectedly resolved an asset"),
-        &mut |_| panic!("sequence-only fixture unexpectedly requested media"),
-        None,
-    ));
+        |_| panic!("sequence-only fixture unexpectedly requested media"),
+        |ids| {
+            assert!(
+                ids.is_empty(),
+                "solid children do not need file-backed sources"
+            );
+            Default::default()
+        },
+    );
+    assert!(ticks.is_empty());
+    let resolved = output(result);
     let mut bindings = Vec::new();
     collect_auxiliary_bindings(&resolved.plan.elements[0], &mut bindings);
     let [binding] = bindings.as_slice() else {
         panic!("one multi-source consumer required")
     };
+    assert!(
+        !binding.graph.needs_simulation_history(),
+        "historical inputs must be bound before materializing the current three ports"
+    );
     let actual = binding
         .sources
         .iter()

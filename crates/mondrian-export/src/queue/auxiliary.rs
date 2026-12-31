@@ -1811,7 +1811,18 @@ mod tests {
         let mut timeline = snapshot_with_effect(node);
         timeline.sequences = children;
         timeline.sequence.settings.frame_rate = mondrian_core::Rational::new(30, 1);
-        let mut session = ExportVisualRenderSession::default();
+        // Historical flow reads need the same frozen source programs as
+        // delivery. Capture once after authoring the ports and final cadence,
+        // then seek within the same execution attempt.
+        let mut session = super::super::tests::captured_visual_session_for_test(&mut timeline);
+        let range = timeline.prepared_execution().unwrap().visual().visual_range();
+        for child in &timeline.sequences {
+            assert!(
+                range.program(child.id).is_some(),
+                "missing frozen child {}",
+                child.id
+            );
+        }
         let mut draw =
             |frame| render_float_auxiliary_delivery(&timeline, frame, &mut session, false);
         let first = draw(4);

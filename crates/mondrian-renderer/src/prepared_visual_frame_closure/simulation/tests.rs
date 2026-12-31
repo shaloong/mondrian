@@ -199,6 +199,44 @@ fn wave_world_history_replays_a_pinned_sequence_on_its_own_grid_before_the_selec
     };
     let graph = &layer.effect_graph;
     let occurrence = SimulationOccurrence([27; 32]);
+    assert!(owner.needs_visual_simulation_history());
+    let source = graph.simulation_sources(occurrence).next().unwrap();
+    let mut input = SimulationVisualInput {
+        owner,
+        placement: Some(layer.placement),
+        graph,
+        request: SimulationSample {
+            source,
+            time: source.origin,
+            field_extent: EffectFrameExtent::new(20, 20),
+            available_bytes: 21 * 13 * 32 - 1,
+        },
+    };
+    let grid = child_grid(&input, &range, policy);
+    assert!(input.working_bytes(grid, true).is_err());
+    input.request.available_bytes += 1;
+    assert_eq!(input.working_bytes(grid, true).unwrap(), 21 * 13 * 32);
+    let mut scratch = crate::TimelineCompositeScratch::default();
+    let mut control = mondrian_effects::EffectProcessorControl::uncancelled();
+    let transparent = input
+        .register(
+            None,
+            grid,
+            ImageSampling::UNIT_SQUARE,
+            scratch.color_execution_mut(),
+            &mut control,
+        )
+        .unwrap();
+    assert_eq!(transparent.rgba_f32().data, vec![[0.; 4]; 21 * 13]);
+    assert!(input
+        .register(
+            Some((transparent, owner.color_context().engine().clone())),
+            Resolution { width: 20, height: 13 },
+            ImageSampling::UNIT_SQUARE,
+            scratch.color_execution_mut(),
+            &mut control,
+        )
+        .is_err());
     assert!(SimulationConsumer::new(&range, owner, None, graph, occurrence, policy).is_err());
     let consumer = SimulationConsumer::new(
         &range,
@@ -224,6 +262,19 @@ fn wave_world_history_replays_a_pinned_sequence_on_its_own_grid_before_the_selec
     assert!(reader.frames.contains(&15));
 }
 
+fn child_grid(
+    input: &SimulationVisualInput<'_, ()>,
+    range: &crate::PreparedVisualRangeClosure,
+    policy: PreparedVisualChildCanvasPolicy,
+) -> Resolution {
+    let PreparedSimulationPicture::Frame { closure, .. } =
+        input.prepare(range, policy, evaluate).unwrap()
+    else {
+        panic!("pinned child")
+    };
+    closure.node(closure.root()).unwrap().execution_resolution()
+}
+
 struct MapReader {
     frame: crate::CpuColorFrame,
     times: Vec<TimelineTime>,
@@ -235,7 +286,7 @@ struct MapReader {
     revision: u64,
 }
 
-impl AssetSimulationHost<()> for MapReader {
+impl SimulationPictureHost<()> for MapReader {
     type Error = String;
     fn invalid(reason: String) -> String {
         reason
@@ -273,6 +324,12 @@ impl AssetSimulationHost<()> for MapReader {
         self.times.push(sequence_time);
         self.picture_live = true;
         Ok(&self.frame)
+    }
+    fn load_visual(
+        &mut self,
+        _: SimulationVisualInput<'_, ()>,
+    ) -> Result<&crate::CpuColorFrame, String> {
+        Err("unexpected non-Asset source".into())
     }
     fn release(&mut self) {
         self.picture_live = false;
@@ -384,13 +441,13 @@ fn simulation_fixture(
 #[test]
 fn simulation_asset_binding_uses_clip_clock_and_revalidates_before_checkpoint_reuse() {
     let (closure, mut reader) = simulation_fixture(EffectType::WaveWorld, EchoOrder::None);
-    let bind = |reader: &mut MapReader| closure.bind_asset_simulations(1 << 22, reader);
-    assert!(closure.bind_asset_simulations(1, &mut reader).is_err());
+    let bind = |reader: &mut MapReader| closure.bind_simulations(1 << 22, reader);
+    assert!(closure.bind_simulations(1, &mut reader).is_err());
     assert!(reader.times.is_empty());
     let (bound, held) = bind(&mut reader).unwrap().unwrap();
     assert!(held > 0);
-    assert!(!bound.node(bound.root()).unwrap().needs_asset_simulation_history());
-    assert!(closure.node(closure.root()).unwrap().needs_asset_simulation_history());
+    assert!(!bound.node(bound.root()).unwrap().needs_simulation_history());
+    assert!(closure.node(closure.root()).unwrap().needs_simulation_history());
     // The adapter, not the graph, applies the extra 1/8 s authored offset.
     let times = (30..35).map(|tick| TimelineTime::new(tick, 120).unwrap()).collect::<Vec<_>>();
     assert_eq!(reader.times, times);
@@ -428,17 +485,17 @@ fn temporal_asset_simulations_bind_every_live_tap_and_keep_the_frozen_demands() 
         let original = simulation_batch(&closure);
         assert!(original.execution().needs_simulation_history());
         assert_eq!(original.auxiliary_demands().demands().len(), 2);
-        assert!(closure.bind_asset_simulations(1, &mut reader).is_err());
+        assert!(closure.bind_simulations(1, &mut reader).is_err());
         assert!(reader.admissions.is_empty());
         reader.denied = Some(earlier);
         assert_eq!(
-            closure.bind_asset_simulations(1 << 28, &mut reader).unwrap_err(),
+            closure.bind_simulations(1 << 28, &mut reader).unwrap_err(),
             "missing Asset"
         );
         assert!(original.execution().needs_simulation_history());
         reader.denied = None;
         reader.admissions.clear();
-        let (bound, held) = closure.bind_asset_simulations(1 << 28, &mut reader).unwrap().unwrap();
+        let (bound, held) = closure.bind_simulations(1 << 28, &mut reader).unwrap().unwrap();
         assert!(held > 0);
         assert_eq!(reader.admissions, [earlier, display]);
         assert!(!reader.picture_live);
@@ -464,12 +521,12 @@ fn temporal_asset_simulations_bind_every_live_tap_and_keep_the_frozen_demands() 
             assert!(!graph.needs_simulation_history());
             assert_ne!(graph.semantic_fingerprint(), old.semantic_fingerprint());
         }
-        assert!(bound.bind_asset_simulations(1, &mut reader).unwrap().is_none());
+        assert!(bound.bind_simulations(1, &mut reader).unwrap().is_none());
         // A valid earlier tap cannot bypass the current consumer's proof,
         // even with warm simulation checkpoints for both instants.
         reader.denied = Some(display);
         assert_eq!(
-            closure.bind_asset_simulations(1 << 28, &mut reader).unwrap_err(),
+            closure.bind_simulations(1 << 28, &mut reader).unwrap_err(),
             "missing Asset"
         );
         assert!(!reader.picture_live);
@@ -483,7 +540,7 @@ fn temporal_asset_simulations_skip_a_stage_downstream_of_the_tapped_prefix() {
         simulation_fixture(EffectType::WaveWorld, EchoOrder::BeforeSimulation);
     let tap = TimelineTime::new(1, 96).unwrap();
     reader.denied = Some(TimelineTime::new(25, 96).unwrap());
-    let (bound, _) = closure.bind_asset_simulations(1 << 26, &mut reader).unwrap().unwrap();
+    let (bound, _) = closure.bind_simulations(1 << 26, &mut reader).unwrap().unwrap();
     assert_eq!(reader.admissions, [TimelineTime::new(7, 24).unwrap()]);
     let batch = simulation_batch(&bound);
     assert!(!batch.execution().needs_simulation_history());

@@ -61,6 +61,10 @@ impl PreparedTimelineVisualSnapshot {
         Self { closure, title_fonts, retained_bytes, range }
     }
 
+    pub(crate) fn visual_range(&self) -> &PreparedVisualRangeClosure {
+        &self.closure
+    }
+
     /// Exact Effect-definition registry revision shared by every Program.
     pub const fn effect_registry_revision(&self) -> u64 {
         self.closure.effect_registry_revision()

@@ -1,4 +1,4 @@
-//! Bind file-backed history before lowering either compositor. The
+//! Bind picture history before lowering either compositor. The
 //! snapshot and the decode transport stay with the adapter. Both hosts use
 //! the exact same clock mapping, occurrence identity and grant accounting.
 use super::*;
@@ -12,10 +12,10 @@ use mondrian_effects::{
 };
 use std::hash::{Hash, Hasher};
 
-/// A single immutable physical source snapshot, borrowed by one frame traversal.
+/// A single immutable source snapshot, borrowed by one frame traversal.
 /// The host can retain one decoded picture between adjacent reads (e.g. a
 /// frozen Still). It must release that picture before loading a different one.
-pub trait AssetSimulationHost<T> {
+pub trait SimulationPictureHost<T> {
     type Error: fmt::Debug;
     fn invalid(message: String) -> Self::Error;
     fn check(&mut self) -> Result<(), Self::Error>;
@@ -35,6 +35,11 @@ pub trait AssetSimulationHost<T> {
         admission_time: TimelineTime,
         sequence_time: TimelineTime,
         available_bytes: usize,
+    ) -> Result<&CpuColorFrame, Self::Error>;
+    /// Render the exact requested Clip or Sequence on its frozen source grid.
+    fn load_visual(
+        &mut self,
+        input: SimulationVisualInput<'_, T>,
     ) -> Result<&CpuColorFrame, Self::Error>;
     /// Drop the last working picture before admitting another graph.
     fn release(&mut self);
@@ -92,16 +97,16 @@ fn occurrence<T>(
 struct Reader<'a, T, H> {
     node: &'a PreparedVisualFrameNode<T>,
     placement: Option<TimelineClipExecutionRef>,
-    clock: AdmissionClock,
+    clock: AdmissionClock<'a>,
     host: &'a mut H,
 }
 
-enum AdmissionClock {
-    Frame,
-    TemporalTap,
+enum AdmissionClock<'a> {
+    Frame(&'a Arc<CompiledEffectGraph>),
+    TemporalTap(&'a mondrian_effects::PreparedEffectTemporalExecution),
 }
 
-impl<T, H: AssetSimulationHost<T>> Reader<'_, T, H> {
+impl<T, H: SimulationPictureHost<T>> Reader<'_, T, H> {
     fn sequence_time(&self, time: TimelineTime) -> Result<TimelineTime, H::Error> {
         match self.placement {
             Some(placement) => self
@@ -116,13 +121,13 @@ impl<T, H: AssetSimulationHost<T>> Reader<'_, T, H> {
 
     fn admission_time(&self, source: SimulationSource) -> Result<TimelineTime, H::Error> {
         match self.clock {
-            AdmissionClock::Frame => Ok(self.node.time()),
-            AdmissionClock::TemporalTap => self.sequence_time(source.now),
+            AdmissionClock::Frame(_) => Ok(self.node.time()),
+            AdmissionClock::TemporalTap(_) => self.sequence_time(source.now),
         }
     }
 }
 
-impl<T, H: AssetSimulationHost<T>> SimulationHistoryReader for Reader<'_, T, H> {
+impl<T, H: SimulationPictureHost<T>> SimulationHistoryReader for Reader<'_, T, H> {
     type Error = H::Error;
     fn check(&mut self) -> Result<(), H::Error> {
         self.host.check()
@@ -134,21 +139,54 @@ impl<T, H: AssetSimulationHost<T>> SimulationHistoryReader for Reader<'_, T, H> 
         &mut self,
         source: SimulationSource,
     ) -> Result<Option<SimulationRevision>, H::Error> {
+        if !matches!(source.reference, VisualSourceReference::Asset { .. }) {
+            // An owner revision alone does not prove the media, title fonts
+            // and nested inputs reachable at every earlier instant.
+            self.host.check()?;
+            return Ok(None);
+        }
         let admission_time = self.admission_time(source)?;
         self.host.revision(self.node, source.reference, admission_time)
     }
     fn read(&mut self, request: SimulationSample) -> Result<AuxiliaryFloatFrame<'_>, H::Error> {
-        let admission_time = self.admission_time(request.source)?;
-        let time = self.sequence_time(request.time)?;
-        let frame = self.host.load(
-            self.node,
+        let frame = if matches!(
             request.source.reference,
-            admission_time,
-            time,
-            request.available_bytes,
-        )?;
+            VisualSourceReference::Asset { .. }
+        ) {
+            let admission_time = self.admission_time(request.source)?;
+            let time = self.sequence_time(request.time)?;
+            self.host.load(
+                self.node,
+                request.source.reference,
+                admission_time,
+                time,
+                request.available_bytes,
+            )?
+        } else {
+            let (placement, graph) = match self.clock {
+                AdmissionClock::Frame(graph) => (self.placement, graph),
+                AdmissionClock::TemporalTap(execution) => {
+                    let time = request.source.now;
+                    let graph = execution
+                        .graph_at(time)
+                        .ok_or_else(|| H::invalid("simulation lost its temporal context".into()))?;
+                    (
+                        self.placement.map(|p| TimelineClipExecutionRef { clip_time: time, ..p }),
+                        graph,
+                    )
+                }
+            };
+            self.host.load_visual(SimulationVisualInput {
+                owner: self.node,
+                graph,
+                placement,
+                request,
+            })?
+        };
         if frame.rgba_f32().color_space != self.node.color_context().working_color_space() {
-            return Err(H::invalid("simulation Asset changed working space".into()));
+            return Err(H::invalid(
+                "simulation picture changed working space".into(),
+            ));
         }
         Ok(AuxiliaryFloatFrame::new(
             crate::timeline_auxiliary_frame_view(frame),
@@ -157,39 +195,40 @@ impl<T, H: AssetSimulationHost<T>> SimulationHistoryReader for Reader<'_, T, H> 
     }
 }
 
-fn asset_history(graph: &CompiledEffectGraph) -> bool {
-    !graph.auxiliary_inputs().is_empty()
-        && graph.needs_simulation_history()
-        && graph
-            .simulation_sources(SimulationOccurrence([0; 32]))
-            .all(|source| matches!(source.reference, VisualSourceReference::Asset { .. }))
-}
-
-fn temporal_asset_history(execution: &mondrian_effects::PreparedEffectTemporalExecution) -> bool {
-    execution.needs_simulation_history()
-        && execution
-            .simulation_sources(SimulationOccurrence([0; 32]))
-            .all(|source| matches!(source.reference, VisualSourceReference::Asset { .. }))
-}
-
 impl<T> PreparedVisualFrameNode<T> {
-    /// Ordinary graphs and extracted temporal prefixes needing an Asset replay.
-    pub fn needs_asset_simulation_history(&self) -> bool {
-        self.evaluation()
-            .temporal_batches()
-            .iter()
-            .any(|batch| temporal_asset_history(batch.execution()))
-            || self.evaluation().plan().elements.iter().any(|element| {
-                element
-                    .visit_effect_graphs(|_, graph| {
-                        if asset_history(graph) {
-                            Err(())
-                        } else {
-                            Ok(())
-                        }
-                    })
-                    .is_err()
-            })
+    /// Both the ordinary executable plan and any extracted temporal prefixes.
+    pub fn needs_simulation_history(&self) -> bool {
+        self.has_simulation_history(false)
+    }
+
+    /// Visual inputs need a pinned range even when the visible sample
+    /// itself is transparent and contributes no child node.
+    pub fn needs_visual_simulation_history(&self) -> bool {
+        self.has_simulation_history(true)
+    }
+
+    fn has_simulation_history(&self, visual_only: bool) -> bool {
+        let occurrence = SimulationOccurrence([0; 32]);
+        let visual = |source: SimulationSource| {
+            !matches!(source.reference, VisualSourceReference::Asset { .. })
+        };
+        self.evaluation().temporal_batches().iter().any(|batch| {
+            let execution = batch.execution();
+            execution.needs_simulation_history()
+                && (!visual_only || execution.simulation_sources(occurrence).any(visual))
+        }) || self.evaluation().plan().elements.iter().any(|element| {
+            element
+                .visit_effect_graphs(|_, graph| {
+                    if graph.needs_simulation_history()
+                        && (!visual_only || graph.simulation_sources(occurrence).any(visual))
+                    {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err()
+        })
     }
 }
 
@@ -197,25 +236,25 @@ impl<T: Clone> PreparedVisualFrameClosure<T> {
     /// Preserve the immutable author closure and return a private execution
     /// view only when at least one live graph needs historical pictures.
     /// The returned byte count is held until all bound graphs are released.
-    pub fn bind_asset_simulations<H: AssetSimulationHost<T>>(
+    pub fn bind_simulations<H: SimulationPictureHost<T>>(
         &self,
         available_bytes: u64,
         host: &mut H,
     ) -> Result<Option<(Self, u64)>, H::Error> {
-        if !self.nodes.iter().any(PreparedVisualFrameNode::needs_asset_simulation_history) {
+        if !self.nodes.iter().any(PreparedVisualFrameNode::needs_simulation_history) {
             return Ok(None);
         }
         let available = usize::try_from(available_bytes).unwrap_or(usize::MAX);
         let mut budget = SimulationHistoryBudget::new(available);
         let mut bound = self.clone();
         for (owner, output) in self.nodes.iter().zip(&mut bound.nodes) {
-            if !owner.needs_asset_simulation_history() {
+            if !owner.needs_simulation_history() {
                 continue;
             }
             let mut updated_plan = None;
             for (index, element) in owner.evaluation().plan().elements.iter().enumerate() {
                 element.visit_effect_graphs(|placement, graph| {
-                    if !asset_history(graph) {
+                    if !graph.needs_simulation_history() {
                         return Ok(());
                     }
                     let id = occurrence(owner, placement);
@@ -225,7 +264,7 @@ impl<T: Clone> PreparedVisualFrameClosure<T> {
                         &mut Reader {
                             node: owner,
                             placement,
-                            clock: AdmissionClock::Frame,
+                            clock: AdmissionClock::Frame(graph),
                             host,
                         },
                     );
@@ -260,9 +299,6 @@ impl<T: Clone> PreparedVisualFrameClosure<T> {
                     .map_err(|e| H::invalid(e.to_string()))?;
             }
             output.evaluation.frame.try_bind_simulation_history(|placement, execution| {
-                if !temporal_asset_history(execution) {
-                    return Ok(execution.clone());
-                }
                 let placement = Some(placement);
                 let result = execution.bind_simulation_history(
                     occurrence(owner, placement),
@@ -270,7 +306,7 @@ impl<T: Clone> PreparedVisualFrameClosure<T> {
                     &mut Reader {
                         node: owner,
                         placement,
-                        clock: AdmissionClock::TemporalTap,
+                        clock: AdmissionClock::TemporalTap(execution),
                         host,
                     },
                 );

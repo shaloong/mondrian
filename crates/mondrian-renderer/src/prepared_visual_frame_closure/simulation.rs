@@ -5,7 +5,9 @@ use crate::PreparedVisualRangeClosure;
 use mondrian_effects::simulation_history::{SimulationOccurrence, SimulationSample};
 
 mod asset;
-pub use asset::{asset_simulation_revision, AssetSimulationHost};
+mod visual;
+pub use asset::{asset_simulation_revision, SimulationPictureHost};
+pub use visual::SimulationVisualInput;
 
 /// One exact external request. Rendering and registration stay in the normal
 /// host adapters, so missing sources and transparent boundaries remain distinct.

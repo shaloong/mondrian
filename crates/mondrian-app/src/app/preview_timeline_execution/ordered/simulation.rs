@@ -7,10 +7,19 @@ use mondrian_core::{SourceSampleTarget, TimelineTime};
 use mondrian_effects::{simulation_history::SimulationRevision, EffectProcessorControl};
 use mondrian_renderer::{
     asset_simulation_revision, register_timeline_auxiliary_raster, timeline_auxiliary_frame_view,
-    AssetSimulationHost,
+    SimulationPictureHost,
 };
 
 type Node = PreparedVisualFrameNode<PreparedTimelinePreviewEffectRoutes>;
+
+pub(in crate::app::preview_timeline_execution) struct SimulationScope<'a> {
+    pub(in crate::app::preview_timeline_execution) viewer_budget:
+        Option<EffectGraphExecutionBudget>,
+    pub(in crate::app::preview_timeline_execution) projection_bytes: u64,
+    pub(in crate::app::preview_timeline_execution) range: Option<RangeSession<'a>>,
+    pub(in crate::app::preview_timeline_execution) blocked:
+        &'a mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
+}
 
 pub(in crate::app::preview_timeline_execution) fn bind_simulations(
     closure: &PreviewClosure,
@@ -18,10 +27,10 @@ pub(in crate::app::preview_timeline_execution) fn bind_simulations(
     scratch: &RefCell<TimelineCompositeScratch>,
     control: &mut EffectProcessorControl<'_>,
     client: Option<&mut PreviewProcessorSourceClient<'_>>,
-    viewer_budget: Option<EffectGraphExecutionBudget>,
-    projection_bytes: u64,
+    scope: SimulationScope<'_>,
 ) -> Result<Option<(PreviewClosure, u64)>, PreviewUnavailability> {
-    if !closure.nodes().iter().any(Node::needs_asset_simulation_history) {
+    let SimulationScope { viewer_budget, projection_bytes, range, blocked } = scope;
+    if !closure.nodes().iter().any(Node::needs_simulation_history) {
         return Ok(None);
     }
     let client = client
@@ -35,13 +44,17 @@ pub(in crate::app::preview_timeline_execution) fn bind_simulations(
         .checked_sub(titles)
         .and_then(|v| v.checked_sub(projection_bytes))
         .ok_or_else(|| unavailable("simulation exhausted the Preview working set"))?;
-    let Some((bound, held)) = closure.bind_asset_simulations(
+    let Some((bound, held)) = closure.bind_simulations(
         available,
         &mut Pictures {
             sources,
             scratch,
             control,
             client,
+            range,
+            blocked,
+            calibration: None,
+            views: Default::default(),
             last: None,
             reservation: None,
         },
@@ -68,7 +81,7 @@ pub(in crate::app::preview_timeline_execution) fn bind_simulations(
     let bound = bound
         .try_map_payload(|node, current| {
             let original = closure.node(node.id()).expect("simulation preserves node IDs");
-            if !original.needs_asset_simulation_history() {
+            if !original.needs_simulation_history() {
                 return Ok(original.evaluation().payload().clone());
             }
             match viewer_budget {
@@ -92,6 +105,10 @@ pub(in crate::app::preview_timeline_execution) fn bind_simulations(
 
 struct Pictures<'a, 'work, 'ctrl> {
     sources: &'a PreviewSourcePreparation,
+    range: Option<RangeSession<'a>>,
+    blocked: &'a mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
+    calibration: Option<RefCell<PreviewGrainCalibrationCache>>,
+    views: auxiliary_projection::OrderedProgramViews,
     scratch: &'a RefCell<TimelineCompositeScratch>,
     client: &'a mut PreviewProcessorSourceClient<'work>,
     control: &'a mut EffectProcessorControl<'ctrl>,
@@ -139,7 +156,7 @@ fn requested_key(
     Ok(key)
 }
 
-impl AssetSimulationHost<PreparedTimelinePreviewEffectRoutes> for Pictures<'_, '_, '_> {
+impl SimulationPictureHost<PreparedTimelinePreviewEffectRoutes> for Pictures<'_, '_, '_> {
     type Error = PreviewUnavailability;
     fn invalid(message: String) -> Self::Error {
         unavailable(message)
@@ -267,6 +284,108 @@ impl AssetSimulationHost<PreparedTimelinePreviewEffectRoutes> for Pictures<'_, '
             self.last = Some(Picture { reference, sample, working, _source: media });
         }
         Ok(&self.last.as_ref().expect("validated simulation media").working)
+    }
+
+    fn load_visual(
+        &mut self,
+        input: mondrian_renderer::SimulationVisualInput<'_, PreparedTimelinePreviewEffectRoutes>,
+    ) -> Result<&CpuColorFrame, Self::Error> {
+        self.check()?;
+        self.last = None;
+        let range =
+            self.range.ok_or_else(|| unavailable("simulation has no pinned visual range"))?;
+        let sources = range
+            .sources
+            .ok_or_else(|| unavailable("simulation has no frozen source transport"))?;
+        let scratch = self.scratch;
+        let limit = input.available_bytes() as u64;
+        if limit > scratch.borrow().cpu_working_set_diagnostics().grant.max_active_bytes {
+            return Err(unavailable("simulation exceeded its Preview grant"));
+        }
+        let deadline = input.owner().evaluation().execution_request().cancellation().deadline();
+        let working = clean_plate::with_cpu_limit(scratch, limit, || {
+            let mut transport = OrderedTransport {
+                client: &mut *self.client,
+                control: &mut *self.control,
+                calibration: self
+                    .calibration
+                    .take()
+                    .unwrap_or_else(|| RefCell::new(sources.calibration.clone())),
+                views: std::mem::take(&mut self.views),
+            };
+            let picture = range
+                .owner
+                .prepare_sample(
+                    input.owner(),
+                    SampleTarget::Simulation(&input),
+                    Some(sources),
+                    scratch,
+                    Some(&mut transport),
+                )
+                .map_err(frozen_failure)?;
+            let (frame, grid, sampling) = match picture {
+                SamplePicture::Frame(frame) => {
+                    let root = frame
+                        .closure
+                        .node(frame.closure.root())
+                        .ok_or_else(|| unavailable("missing simulation root"))?;
+                    let grid = root.execution_resolution();
+                    let sampling = root
+                        .materialization_contract()
+                        .image_sampling(grid)
+                        .map_err(|e| unavailable(e.to_string()))?;
+                    let engine = root.color_context().engine().clone();
+                    (Some((frame, engine)), grid, sampling)
+                }
+                SamplePicture::Transparent(grid, sampling) => (None, grid, sampling),
+            };
+            let required = input.working_bytes(grid, frame.is_some()).map_err(unavailable)?;
+            if self.reservation.as_ref().is_none_or(|(bytes, _)| *bytes != required) {
+                self.reservation = None;
+                let lease = transport
+                    .client
+                    .reserve_auxiliary(required, None, deadline, transport.control)
+                    .map_err(|e| unavailable(e.to_string()))?;
+                validate_auxiliary_working_reservation(required, lease.as_ref())
+                    .map_err(|e| e.unavailability())?;
+                self.reservation = lease.map(|lease| (required, lease));
+            }
+            let output = if let Some((frame, engine)) = frame {
+                let mut output = None;
+                range.owner.render_frame(
+                    frame.admit(scratch, None)?,
+                    FramePurpose::History { sampling, output: &mut output },
+                    range,
+                    scratch,
+                    &mut transport,
+                    self.blocked,
+                )?;
+                let frame = output
+                    .ok_or_else(|| unavailable("simulation did not return a working frame"))?;
+                Some((frame, engine))
+            } else {
+                None
+            };
+            self.calibration = Some(transport.calibration);
+            self.views = transport.views;
+            input
+                .register(
+                    output,
+                    grid,
+                    sampling,
+                    scratch.borrow_mut().color_execution_mut(),
+                    transport.control,
+                )
+                .map_err(unavailable)
+        })?;
+        self.check()?;
+        self.last = Some(Picture {
+            reference: input.reference(),
+            sample: None,
+            working,
+            _source: None,
+        });
+        Ok(&self.last.as_ref().expect("rendered simulation picture").working)
     }
 
     fn release(&mut self) {

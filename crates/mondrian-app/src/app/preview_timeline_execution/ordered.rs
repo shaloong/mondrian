@@ -14,16 +14,16 @@ use crate::app::preview_processor_sources::{
     PreviewTimelineProcessorSources,
 };
 mod displacement;
+mod range;
 mod simulation;
 use auxiliary_projection::PreviewAuxiliaryProjectionContext;
-pub(super) use displacement::{
-    has_displacement, materialize_displacements, RangeSession, SparseRange,
-};
+pub(super) use displacement::{has_displacement, materialize_displacements};
 use mondrian_assets::AssetRecord;
 use mondrian_effects::{EffectSequentialRender, EffectSequentialRenderPreflight};
 use mondrian_playback::ViewerFrameWorkLease;
 use mondrian_renderer::{PreparedVisualNestedRange, PreparedVisualRangeClosure};
-pub(super) use simulation::bind_simulations;
+pub(super) use range::{RangeSession, SparseRange};
+pub(super) use simulation::{bind_simulations, SimulationScope};
 use std::ops::RangeInclusive;
 use std::sync::Mutex;
 
@@ -190,6 +190,40 @@ impl OrderedTransport<'_, '_, '_> {
             // Warm-up samples never publish a reusable output.
             |_, _| {},
         )
+    }
+}
+
+enum FramePurpose<'a> {
+    Viewer {
+        sampling: mondrian_core::ImageSampling,
+        facts: Option<&'a mut Vec<PreviewTimelineExecutionFact>>,
+    },
+    History {
+        sampling: mondrian_core::ImageSampling,
+        output: &'a mut Option<CpuColorFrame>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum SampleTarget<'a> {
+    Frame(FramePosition),
+    Prefix(&'a PreparedClipEffectInputSample),
+    Simulation(
+        &'a mondrian_renderer::SimulationVisualInput<'a, PreparedTimelinePreviewEffectRoutes>,
+    ),
+}
+
+enum SamplePicture<T> {
+    Frame(T),
+    Transparent(Resolution, mondrian_core::ImageSampling),
+}
+
+impl<T> SamplePicture<T> {
+    fn frame(self) -> Result<T, PreviewTimelineAbort> {
+        match self {
+            Self::Frame(value) => Ok(value),
+            Self::Transparent(..) => Err(history_error("a prepared frame lost its source grid")),
+        }
     }
 }
 
@@ -430,16 +464,14 @@ impl OrderedPreview {
                 };
                 let pixels = self.render_frame(
                     closure,
-                    work,
-                    sources,
+                    FramePurpose::Viewer {
+                        sampling: work.sampling,
+                        facts: (frame == requested.frame).then_some(&mut facts),
+                    },
+                    RangeSession { owner: self, sources: Some(sources), active: &[] },
                     scratch,
                     &mut transport,
                     blocked,
-                    if frame == requested.frame {
-                        Some(&mut facts)
-                    } else {
-                        None
-                    },
                 )?;
                 if frame == requested.frame {
                     selected = pixels;
@@ -566,7 +598,14 @@ impl OrderedPreview {
     ) -> Result<Option<OrderedFrame>, PreviewUnavailability> {
         let root = work.closure.node(work.closure.root()).expect("prepared closure root");
         let frame = self
-            .prepare_sample(root, position, None, Some(inputs), scratch, Some(transport))
+            .prepare_sample(
+                root,
+                SampleTarget::Frame(position),
+                Some(inputs),
+                scratch,
+                Some(transport),
+            )
+            .and_then(SamplePicture::frame)
             .map_err(frozen_failure)?;
         if position.frame != root.position().frame
             && !frame.closure.nodes().iter().any(|node| {
@@ -584,16 +623,14 @@ impl OrderedPreview {
     /// Resolve all source facts before registering surviving occurrences.
     /// Projection can remove an entire branch, so no abandoned view may
     /// advance the sequential preflight or claim a pixel reservation.
-    #[allow(clippy::too_many_arguments)]
     fn prepare_sample(
         &self,
         root: &PreparedVisualFrameNode<PreparedTimelinePreviewEffectRoutes>,
-        position: FramePosition,
-        clip_input: Option<&PreparedClipEffectInputSample>,
+        target: SampleTarget<'_>,
         inputs: Option<&OrderedPreviewSources>,
         scratch: &RefCell<TimelineCompositeScratch>,
         mut transport: Option<&mut OrderedTransport<'_, '_, '_>>,
-    ) -> Result<OrderedFrame, PreviewTimelineAbort> {
+    ) -> Result<SamplePicture<OrderedFrame>, PreviewTimelineAbort> {
         let authority = root.evaluation().execution_request();
         let evaluator = PreviewFrameEvaluator {
             scratch,
@@ -641,35 +678,57 @@ impl OrderedPreview {
                 };
             let resolution = root.execution_resolution();
             let color = root.color_context().clone();
-            let closure = match clip_input {
-                Some(input) => self.range.prepare_clip_effect_input(
-                    input,
-                    resolution,
-                    color,
-                    self.canvas,
-                    evaluate,
-                ),
-                None => self.range.prepare_frame_for_targets(
-                    position,
-                    resolution,
-                    color,
-                    self.canvas,
-                    evaluate,
-                ),
+            let closure = match target {
+                SampleTarget::Prefix(input) => self
+                    .range
+                    .prepare_clip_effect_input(input, resolution, color, self.canvas, evaluate)
+                    .map(SamplePicture::Frame)
+                    .map_err(|e| e.to_string()),
+                SampleTarget::Frame(position) => self
+                    .range
+                    .prepare_frame_for_targets(position, resolution, color, self.canvas, evaluate)
+                    .map(SamplePicture::Frame)
+                    .map_err(|e| e.to_string()),
+                SampleTarget::Simulation(input) => {
+                    use mondrian_renderer::PreparedSimulationPicture;
+                    input.prepare(&self.range, self.canvas, evaluate).and_then(|picture| {
+                        match picture {
+                            PreparedSimulationPicture::Frame { closure, .. } => {
+                                Ok(SamplePicture::Frame(closure))
+                            }
+                            PreparedSimulationPicture::Transparent {
+                                resolution, sampling, ..
+                            } => Ok(SamplePicture::Transparent(resolution, sampling)),
+                            _ => Err("simulation could not prepare its visual source".into()),
+                        }
+                    })
+                }
             };
             if let Some(abort) = grain_abort {
                 return Err(abort);
             }
-            let closure = closure.map_err(|error| unavailable(error.to_string()))?;
+            let closure = match closure.map_err(unavailable)? {
+                SamplePicture::Frame(closure) => closure,
+                SamplePicture::Transparent(grid, sampling) => {
+                    return Ok(SamplePicture::Transparent(grid, sampling))
+                }
+            };
             reject_auxiliary_visual_cycles(&closure)?;
-            closure.try_map_payload(|_, _| Ok(PreparedTimelinePreviewEffectRoutes::default()))
+            closure
+                .try_map_payload(|_, _| Ok(PreparedTimelinePreviewEffectRoutes::default()))
+                .map(SamplePicture::Frame)
         };
         let collect = |closure: &PreviewClosure| {
             let mut demands = Vec::new();
             collect_prepared_auxiliary_source_demands(closure, &mut demands)?;
             Ok(demands)
         };
-        let closure = prepare(None)?;
+        let closure = match prepare(None)? {
+            SamplePicture::Frame(closure) => closure,
+            SamplePicture::Transparent(grid, sampling) => {
+                return Ok(SamplePicture::Transparent(grid, sampling))
+            }
+        };
         let demands = collect(&closure)?;
         let (closure, sources, projection) = if demands.is_empty()
             && closure.nodes().iter().all(|node| node.auxiliary_visual_sources().is_empty())
@@ -710,8 +769,16 @@ impl OrderedPreview {
                 self.maximum_program_bytes,
                 &mut Some(&mut resolve),
                 collect,
-                |projection, _| prepare(Some(projection)),
+                |projection, _| prepare(Some(projection))?.frame(),
             )?;
+            if matches!(target, SampleTarget::Simulation(_))
+                && (!prepared.unavailable_visual.is_empty()
+                    || !prepared.unavailable_auxiliary.is_empty())
+            {
+                return Err(history_error(
+                    "simulation requires complete historical sources",
+                ));
+            }
             let PreviewPreparationState::Sources(sources) = prepared.state else {
                 unreachable!("ordered source projection precedes execution")
             };
@@ -722,22 +789,35 @@ impl OrderedPreview {
                 prepared.projection_context,
             )
         };
-        Ok(OrderedFrame { closure, sources, projection })
+        Ok(SamplePicture::Frame(OrderedFrame {
+            closure,
+            sources,
+            projection,
+        }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_frame(
         &self,
         frame: OrderedFrame,
-        work: &PreparedPreviewTimelineWork,
-        inputs: &OrderedPreviewSources,
+        purpose: FramePurpose<'_>,
+        range: RangeSession<'_>,
         scratch: &RefCell<TimelineCompositeScratch>,
         io: &mut OrderedTransport<'_, '_, '_>,
         blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
-        facts: Option<&mut Vec<PreviewTimelineExecutionFact>>,
     ) -> Result<Option<SelectedFrame>, PreviewUnavailability> {
         let OrderedFrame { mut closure, mut sources, projection } = frame;
-        let deadline = work.request().cancellation().deadline();
+        let (sampling, historical) = match &purpose {
+            FramePurpose::Viewer { sampling, .. } => (*sampling, false),
+            FramePurpose::History { sampling, .. } => (*sampling, true),
+        };
+        let inputs = range.sources.ok_or_else(|| unavailable("missing source range"))?;
+        let deadline = closure
+            .node(closure.root())
+            .expect("prepared root")
+            .evaluation()
+            .execution_request()
+            .cancellation()
+            .deadline();
         let demands = collect_prepared_visual_source_demands(&closure)?;
         // A transparent out-of-range sample owns validation evidence only.
         // Exact auxiliary keys must never be replaced by a later proxy choice.
@@ -761,9 +841,21 @@ impl OrderedPreview {
                     None => inputs.media_key(&request)?,
                 };
                 let (client, control) = &mut *transport.borrow_mut();
-                let frames = client
-                    .fetch(vec![key], deadline, control)
-                    .map_err(|error| unavailable(error.to_string()))?;
+                let frames = if historical {
+                    let source = key.decode.source();
+                    if !source.fingerprint().authorizes_reuse()
+                        || mondrian_media::MediaFileFingerprint::capture(source.path())
+                            != source.fingerprint()
+                    {
+                        return Err(unavailable(
+                            "simulation child media changed after source admission",
+                        ));
+                    }
+                    client.fetch_reference_frames(&[key], deadline, control)
+                } else {
+                    client.fetch(vec![key], deadline, control)
+                }
+                .map_err(|error| unavailable(error.to_string()))?;
                 let [frame]: [_; 1] = frames
                     .try_into()
                     .map_err(|_| unavailable("ordered Preview received a different media batch"))?;
@@ -810,8 +902,12 @@ impl OrderedPreview {
             scratch,
             io.control,
             Some(&mut *io.client),
-            None,
-            projection.as_ref().map_or(0, |p| p.bytes as u64),
+            SimulationScope {
+                viewer_budget: None,
+                range: Some(range),
+                blocked,
+                projection_bytes: projection.as_ref().map_or(0, |p| p.bytes as u64),
+            },
         )? {
             closure = bound;
             history_bytes = held;
@@ -855,12 +951,12 @@ impl OrderedPreview {
                 let frame = self
                     .prepare_sample(
                         node,
-                        node.position(),
-                        Some(input),
+                        SampleTarget::Prefix(input),
                         Some(inputs),
                         scratch,
                         Some(io),
                     )?
+                    .frame()?
                     .admit(scratch, None)?;
                 let demands = collect_prepared_visual_source_demands(&frame.closure)?;
                 Ok(clean_plate::ReferenceSources {
@@ -894,7 +990,7 @@ impl OrderedPreview {
                 simulation_bytes: history_bytes,
                 sources: &sources,
                 plates: &plates,
-                range: Some(RangeSession { owner: self, sources: Some(inputs), active: &[] }),
+                range: Some(range),
                 temporal_gpu_input_lease: None,
             },
             scratch,
@@ -908,16 +1004,20 @@ impl OrderedPreview {
         let root = closure.node(closure.root()).expect("prepared closure root");
         let resolution = root.execution_resolution();
         let mut elements = elements.unwrap_or_default();
-        let sampling = work.sampling;
+        if historical
+            && resolved_preview_presentation_quality(&elements) != FramePresentationQuality::Ready
+        {
+            return Err(unavailable("simulation received an inexact child frame"));
+        }
         if let Some(context) = &projection {
             attach_projection_context(&mut elements, context, resolution, sampling);
         }
         let cpu = scratch.borrow().cpu_visual_execution_lease();
         let mut input_sources = PreviewTimelineProcessorSources::new(&mut client, Some(root), cpu);
         let authority = mondrian_renderer::TimelineFrameExecutionAuthority::new(
-            work.request().generation(),
-            work.request().continuity(),
-            work.request().cancellation().clone(),
+            root.evaluation().execution_request().generation(),
+            root.evaluation().execution_request().continuity(),
+            root.evaluation().execution_request().cancellation().clone(),
         );
         let mut execution = mondrian_renderer::TimelineProcessorInputExecution::with_sources(
             authority,
@@ -949,10 +1049,13 @@ impl OrderedPreview {
                 .ok_or_else(|| unavailable("simulation exhausted the ordered Preview grant"))?;
             clean_plate::with_cpu_limit(scratch, limit, composite)
         }?;
-        let Some(facts) = facts else {
+        let FramePurpose::Viewer { facts: Some(facts), .. } = purpose else {
             control
                 .discard_feedback_since(feedback_start)
                 .map_err(|error| unavailable(error.to_string()))?;
+            if let FramePurpose::History { output: destination, .. } = purpose {
+                *destination = Some(output.frame);
+            }
             return Ok(None);
         };
         facts.extend(nested_facts);

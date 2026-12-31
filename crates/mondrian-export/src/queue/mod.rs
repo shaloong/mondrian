@@ -5230,8 +5230,52 @@ fn prepare_export_visual_frame_closure(
     root_color_context: ProgramColorContext,
     intent: TimelineVisualExecutionIntent,
     clip_input: Option<&PreparedClipEffectInputSample>,
-    mut sequential: Option<&mut mondrian_effects::EffectSequentialRenderPreflight>,
+    sequential: Option<&mut mondrian_effects::EffectSequentialRenderPreflight>,
 ) -> Result<PreparedExportVisualClosure, String> {
+    let request = PreparedVisualFrameClosureRequest {
+        root_sequence,
+        sequences: &timeline.sequences,
+        root_position,
+        root_resolution,
+        root_color_context,
+        child_canvas_policy: PreparedVisualChildCanvasPolicy::Authored,
+    };
+    match prepare_export_picture(
+        timeline,
+        visual_session,
+        cancellation,
+        intent,
+        sequential,
+        ExportPictureTarget::Root(request, clip_input),
+    )? {
+        ExportPicture::Frame(closure) => Ok(closure),
+        ExportPicture::Transparent(..) => Err("export root lost its frame closure".into()),
+    }
+}
+
+enum ExportPictureTarget<'a> {
+    Root(
+        PreparedVisualFrameClosureRequest<'a>,
+        Option<&'a PreparedClipEffectInputSample>,
+    ),
+    Simulation(&'a mondrian_renderer::SimulationVisualInput<'a, PreparedExportNode>),
+}
+
+enum ExportPicture {
+    Frame(PreparedExportVisualClosure),
+    Transparent(Resolution, mondrian_core::ImageSampling),
+}
+
+/// Original frames and detached history pictures share the same evaluator,
+/// frozen media domains, title assets, grain binding and route admission.
+fn prepare_export_picture(
+    timeline: &TimelineExportSnapshot,
+    visual_session: &mut ExportVisualRenderSession,
+    cancellation: &ExecutionCancellationToken,
+    intent: TimelineVisualExecutionIntent,
+    mut sequential: Option<&mut mondrian_effects::EffectSequentialRenderPreflight>,
+    target: ExportPictureTarget<'_>,
+) -> Result<ExportPicture, String> {
     let title_assets = Arc::clone(visual_session.title_assets.get_or_insert_with(|| {
         let mut assets: mondrian_core::TitleAssetMetadata = timeline
             .media
@@ -5260,14 +5304,6 @@ fn prepare_export_visual_frame_closure(
         Arc::new(assets)
     }));
     let visual_session = std::cell::RefCell::new(visual_session);
-    let request = PreparedVisualFrameClosureRequest {
-        root_sequence,
-        sequences: &timeline.sequences,
-        root_position,
-        root_resolution,
-        root_color_context,
-        child_canvas_policy: PreparedVisualChildCanvasPolicy::Authored,
-    };
     let bind_program = |sequence: &mondrian_timeline::sequence::Sequence| {
         let program = visual_session.borrow_mut().prepare_program(sequence)?;
         PreparedVisualProgramBinding::checked(sequence, program).map_err(|error| error.to_string())
@@ -5465,13 +5501,30 @@ fn prepare_export_visual_frame_closure(
             PreparedExportNode { heterogeneous, planes },
         ))
     };
-    let closure = match clip_input {
-        Some(input) => {
-            prepare_bound_clip_effect_input_closure(request, input, bind_program, evaluate)
+    let closure = match target {
+        ExportPictureTarget::Root(request, input) => match input {
+            Some(input) => {
+                prepare_bound_clip_effect_input_closure(request, input, bind_program, evaluate)
+            }
+            None => prepare_bound_visual_frame_closure_for_targets(request, bind_program, evaluate),
         }
-        None => prepare_bound_visual_frame_closure_for_targets(request, bind_program, evaluate),
-    }
-    .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?,
+        ExportPictureTarget::Simulation(input) => {
+            use mondrian_renderer::PreparedSimulationPicture;
+            let range = timeline
+                .prepared_execution()
+                .ok_or("simulation requires the frozen export source range")?
+                .visual()
+                .visual_range();
+            match input.prepare(range, PreparedVisualChildCanvasPolicy::Authored, evaluate)? {
+                PreparedSimulationPicture::Frame { closure, .. } => closure,
+                PreparedSimulationPicture::Transparent { resolution, sampling, .. } => {
+                    return Ok(ExportPicture::Transparent(resolution, sampling))
+                }
+                _ => return Err("export simulation could not prepare its visual source".into()),
+            }
+        }
+    };
     if data_planes::catalog_bytes(&closure)? != catalogs.reserved_bytes() as u64 {
         return Err("export native plane catalog ownership changed during preparation".into());
     }
@@ -5505,7 +5558,7 @@ fn prepare_export_visual_frame_closure(
     {
         admit_ordered_export_media(&closure, &timeline.media, scratch)?;
     }
-    Ok(closure)
+    Ok(ExportPicture::Frame(closure))
 }
 
 /// Account for original-grid sources before decoding or advancing any instance
@@ -5673,7 +5726,7 @@ fn execute_export_visual_frame_closure(
 ) -> Result<(), String> {
     // Bind once, before choosing a backend. A GPU refusal can retry on the
     // CPU without replaying or changing the exact historical state.
-    let Some((bound, held)) = auxiliary::bind_simulations(closure, context)? else {
+    let Some((bound, held)) = auxiliary::bind_simulations(timeline, closure, context)? else {
         return execute_bound_visual_frame(timeline, context, closure, target);
     };
     auxiliary::with_cpu_reservation(context, held, |context| {

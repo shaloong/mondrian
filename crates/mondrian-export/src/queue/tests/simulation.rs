@@ -6,15 +6,27 @@ use mondrian_timeline::PictureSourceExtent;
 
 #[test]
 fn export_simulation_asset_replay_observes_budget_cancellation_and_exact_source() {
-    verify_simulation_replay(false);
+    verify_simulation_replay(SimulationFixture::Asset);
 }
 
 #[test]
 fn export_temporal_simulation_asset_replay_binds_the_sampled_prefix_before_execution() {
-    verify_simulation_replay(true);
+    verify_simulation_replay(SimulationFixture::Temporal);
 }
 
-fn verify_simulation_replay(temporal: bool) {
+#[test]
+fn export_simulation_replay_renders_clip_sequence_and_asset_on_the_same_graph() {
+    verify_simulation_replay(SimulationFixture::Mixed);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SimulationFixture {
+    Asset,
+    Temporal,
+    Mixed,
+}
+
+fn verify_simulation_replay(case: SimulationFixture) {
     mondrian_core::ensure_mondrian_default_ocio_loaded().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("water.mp4");
@@ -73,8 +85,83 @@ fn verify_simulation_replay(temporal: bool) {
             PropertyValue::Float(1.),
         )
         .unwrap();
+    let mut children = Vec::new();
+    if case == SimulationFixture::Mixed {
+        let mut child = Sequence::new("moving terrain");
+        child.settings.frame_rate = Rational::new(50, 1);
+        child.settings.resolution = Resolution { width: 32, height: 16 };
+        for (start, color) in [
+            (0, mondrian_core::Color::WHITE),
+            (1, mondrian_core::Color::BLACK),
+        ] {
+            child.video_tracks[0]
+                .add_clip(
+                    Clip::new_solid_color(
+                        AssetId::new(),
+                        color,
+                        TimelineTime::new(start, 25).unwrap(),
+                        TimelineTime::new(1, 25).unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let terrain = PropertyValue::VisualSource(VisualSourceReference::Sequence {
+            sequence_id: child.id,
+            retime: Default::default(),
+        });
+        children.push(child);
+        water
+            .set_static_value_by_parameter(&kind.parameter_id("ground").unwrap(), terrain.clone())
+            .unwrap();
+        let mut foam = instantiate_effect_node(EffectType::Foam).unwrap();
+        foam.set_static_value_by_parameter(
+            &EffectType::Foam.parameter_id("flow_map").unwrap(),
+            terrain,
+        )
+        .unwrap();
+        clip.add_effect_node(foam);
+
+        // This earlier independent Clip is outside the selected display cell.
+        // The two historical Shatter ports must use different source transports.
+        let independent = Clip::new_solid_color(
+            AssetId::new(),
+            mondrian_core::Color::WHITE,
+            TimelineTime::new(1, 2).unwrap(),
+            TimelineTime::new(1, 2).unwrap(),
+        )
+        .unwrap();
+        let mut fracture = instantiate_effect_node(EffectType::Shatter).unwrap();
+        for (key, value) in [
+            ("pattern", PropertyValue::Enum("custom".into())),
+            ("repeats", PropertyValue::Int(2)),
+            (
+                "custom_map",
+                PropertyValue::VisualSource(VisualSourceReference::Asset {
+                    asset_id: asset,
+                    retime: Default::default(),
+                }),
+            ),
+            (
+                "gradient_layer",
+                PropertyValue::VisualSource(VisualSourceReference::Clip {
+                    clip_id: independent.id,
+                    retime: Default::default(),
+                }),
+            ),
+        ] {
+            fracture
+                .set_static_value_by_parameter(
+                    &EffectType::Shatter.parameter_id(key).unwrap(),
+                    value,
+                )
+                .unwrap();
+        }
+        clip.add_effect_node(fracture);
+        sequence.video_tracks[0].add_clip(independent).unwrap();
+    }
     clip.add_effect_node(water);
-    if temporal {
+    if case == SimulationFixture::Temporal {
         let mut echo = instantiate_effect_node(EffectType::Echo).unwrap();
         echo.set_static_value_by_parameter(
             &EffectType::Echo.parameter_id("echo_time").unwrap(),
@@ -83,11 +170,13 @@ fn verify_simulation_replay(temporal: bool) {
         .unwrap();
         clip.add_effect_node(echo);
     }
-    sequence.video_tracks[0].add_clip(clip).unwrap();
+    sequence.video_tracks[usize::from(case == SimulationFixture::Mixed)]
+        .add_clip(clip)
+        .unwrap();
     let mut timeline = TimelineExportSnapshot::unprepared(
         Default::default(),
         sequence,
-        Vec::new(),
+        children,
         HashMap::from([(asset, media)]),
         TimelineExportRange::EntireSequence,
     );
@@ -121,8 +210,12 @@ fn verify_simulation_replay(temporal: bool) {
         visual_session: &mut session,
         cancellation: &cancel,
     };
-    assert!(closure.node(closure.root()).unwrap().needs_asset_simulation_history());
-    if temporal {
+    assert!(closure.node(closure.root()).unwrap().needs_simulation_history());
+    assert_eq!(
+        closure.node(closure.root()).unwrap().needs_visual_simulation_history(),
+        case == SimulationFixture::Mixed
+    );
+    if case == SimulationFixture::Temporal {
         let batch = &closure.node(closure.root()).unwrap().evaluation().temporal_batches()[0];
         assert_eq!(batch.auxiliary_demands().demands().len(), 2);
         assert!(batch.execution().needs_simulation_history());
@@ -131,7 +224,7 @@ fn verify_simulation_replay(temporal: bool) {
     context.visual_session.composite_scratch.reconfigure_cpu_working_set(
         mondrian_renderer::TimelineCpuWorkingSetGrant { max_active_bytes: 1, ..grant },
     );
-    assert!(auxiliary::bind_simulations(&closure, &mut context).is_err());
+    assert!(auxiliary::bind_simulations(&timeline, &closure, &mut context).is_err());
     context.visual_session.composite_scratch.reconfigure_cpu_working_set(grant);
     let mut first = None;
     execute_export_visual_frame_closure(
@@ -153,11 +246,12 @@ fn verify_simulation_replay(temporal: bool) {
             .max_active_bytes,
         grant.max_active_bytes
     );
-    let (bound, held) = auxiliary::bind_simulations(&closure, &mut context).unwrap().unwrap();
+    let (bound, held) =
+        auxiliary::bind_simulations(&timeline, &closure, &mut context).unwrap().unwrap();
     assert!(held > 0);
-    assert!(!bound.node(bound.root()).unwrap().needs_asset_simulation_history());
-    assert!(closure.node(closure.root()).unwrap().needs_asset_simulation_history());
-    if temporal {
+    assert!(!bound.node(bound.root()).unwrap().needs_simulation_history());
+    assert!(closure.node(closure.root()).unwrap().needs_simulation_history());
+    if case == SimulationFixture::Temporal {
         let batch = &bound.node(bound.root()).unwrap().evaluation().temporal_batches()[0];
         for frame in [1, 2] {
             let local_time = TimelineTime::new(frame, 25).unwrap();
@@ -176,8 +270,8 @@ fn verify_simulation_replay(temporal: bool) {
     assert_eq!(second.unwrap().rgba_f32().data, first.rgba_f32().data);
     let missing = HashMap::new();
     context.media = &missing;
-    assert!(auxiliary::bind_simulations(&closure, &mut context).is_err());
+    assert!(auxiliary::bind_simulations(&timeline, &closure, &mut context).is_err());
     context.media = &timeline.media;
     cancel.cancel();
-    assert!(auxiliary::bind_simulations(&closure, &mut context).is_err());
+    assert!(auxiliary::bind_simulations(&timeline, &closure, &mut context).is_err());
 }

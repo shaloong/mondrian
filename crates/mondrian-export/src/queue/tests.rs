@@ -3385,7 +3385,7 @@ fn refresh_test_execution_snapshot_with_audio_selection(
     timeline.install_prepared_execution(execution);
 }
 
-fn captured_visual_session_for_test(
+pub(super) fn captured_visual_session_for_test(
     timeline: &mut TimelineExportSnapshot,
 ) -> ExportVisualRenderSession {
     let resource_policy = service::ExportExecutionResourcePolicy::default();

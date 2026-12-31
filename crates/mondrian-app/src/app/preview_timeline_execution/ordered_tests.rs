@@ -302,42 +302,56 @@ fn simulation_sequence(asset: &mondrian_assets::AssetRecord) -> Sequence {
 
 #[test]
 fn preview_worker_binds_simulation_assets_before_resolving_the_root_route() {
-    verify_preview_simulation_worker(false);
+    verify_preview_simulation_worker(SimulationFixture::Asset);
 }
 
 #[test]
 fn preview_worker_binds_temporal_simulation_assets_on_each_admitted_tap_clock() {
-    verify_preview_simulation_worker(true);
+    verify_preview_simulation_worker(SimulationFixture::Temporal);
 }
 
-fn verify_preview_simulation_worker(temporal: bool) {
-    let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
-    let mut sequence = simulation_sequence(&asset);
-    if temporal {
-        let mut echo = instantiate_effect_node(EffectType::Echo).unwrap();
-        echo.set_static_value_by_parameter(
-            &EffectType::Echo.parameter_id("echo_time").unwrap(),
-            mondrian_core::PropertyValue::Float(-1.0 / 32.0),
-        )
-        .unwrap();
-        sequence.video_tracks[0].clips[0].add_effect_node(echo);
-    }
-    let mut admitted = Vec::new();
-    let grid = sequence.settings.resolution;
-    let color = sequence.settings.root_program_color_context(&Default::default()).unwrap();
+#[test]
+fn preview_worker_renders_simulation_sequence_history_at_each_source_instant() {
+    verify_preview_simulation_worker(SimulationFixture::Sequence);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SimulationFixture {
+    Asset,
+    Temporal,
+    Sequence,
+}
+
+/// Run a non-ordered Preview through the worker's actual source transport.
+/// Even a solid owner can depend on a historical visual sequence. The inline
+/// executor has neither the frozen range nor a client for those reads.
+pub(super) fn resolve_solid_worker(
+    request: PreviewTimelineFrameRequest<'_>,
+    programs: PreparedVisualProgramCache,
+    resolver: &mut PreviewAuxiliaryAssetResolver<'_>,
+    frame_at: impl Fn(TimelineTime) -> PreviewTimelineMediaFrame,
+    capture: impl Fn(
+        &std::collections::BTreeSet<AssetId>,
+    ) -> HashMap<AssetId, mondrian_assets::AssetRecord>,
+) -> (PreviewTimelineResolution, Vec<TimelineTime>) {
     let store = RefCell::new(PreviewFrameStoreAdapter::new(
         PreviewFrameStoreAdapterConfig { viewer_byte_budget: 1 << 22, ..Default::default() },
     ));
     let mut ticks = Vec::new();
-    let frame_at = |time| {
-        let mut intent = request(&asset, time, VisualSourceBoundary::Clamp);
-        intent.target_resolution = grid;
-        intent.input_color = color.media_input(false);
-        ready(&planned(&asset, &intent), 8)
-    };
     let mut dispatch = |work: Arc<PreparedPreviewTimelineWork>| {
         assert!(work.needs_visual_worker());
         assert!(work.ordered_media_assets().is_none());
+        work.freeze_sparse_sources(|ids| {
+            Ok(OrderedPreviewSources::new(
+                capture(ids),
+                PreviewHardwareDecodeAdmissionState::default(),
+                Default::default(),
+                mondrian_media::PreviewRepresentationQuality::Full,
+                Default::default(),
+                None,
+            ))
+        })
+        .unwrap();
         let sources = work
             .processor_sources(
                 PreviewMediaWorkPolicy {
@@ -378,25 +392,15 @@ fn verify_preview_simulation_worker(temporal: bool) {
         ))
     };
     let result = resolve_preview_timeline_with_graph(
-        PreviewTimelineFrameRequest::new(
-            &sequence,
-            &[],
-            1,
-            grid,
-            PreviewResolutionScale::Full,
-            color.clone(),
-        ),
+        request,
         PreviewTimelineSourceAdapters::new(
             &mut |media: PreviewTimelineMediaRequest| frame_at(media.source_sample.time()),
             &mut |_| panic!("no title"),
         )
-        .with_auxiliary_assets(&mut |intent| {
-            admitted.push(intent.sequence_time);
-            Ok(planned(&asset, intent))
-        })
+        .with_auxiliary_assets(resolver)
         .with_execution(&mut dispatch),
         PreviewTimelineGraph {
-            programs: &RefCell::new(PreparedVisualProgramCache::default()),
+            programs: &RefCell::new(programs),
             scratch: &RefCell::new(TimelineCompositeScratch::default()),
             generation: 42,
             cancellation: &ExecutionCancellationToken::new(),
@@ -406,10 +410,72 @@ fn verify_preview_simulation_worker(temporal: bool) {
         },
         None,
     );
+    (result, ticks)
+}
+
+fn verify_preview_simulation_worker(case: SimulationFixture) {
+    let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
+    let mut sequence = simulation_sequence(&asset);
+    let mut children = Vec::new();
+    if case == SimulationFixture::Sequence {
+        // The displayed picture reads frame 5. Only actual child traversal
+        // can request the masked source on the five earlier 120 Hz ticks.
+        let mut child = auxiliary_matte_sequence(asset.id);
+        child.settings.frame_rate = Rational::new(120, 1);
+        sequence.video_tracks[0].clips[0].effects[0]
+            .set_static_value_by_parameter(
+                &EffectType::WaveWorld.parameter_id("ground").unwrap(),
+                mondrian_core::PropertyValue::VisualSource(VisualSourceReference::Sequence {
+                    sequence_id: child.id,
+                    retime: Default::default(),
+                }),
+            )
+            .unwrap();
+        children.push(child);
+    }
+    if case == SimulationFixture::Temporal {
+        let mut echo = instantiate_effect_node(EffectType::Echo).unwrap();
+        echo.set_static_value_by_parameter(
+            &EffectType::Echo.parameter_id("echo_time").unwrap(),
+            mondrian_core::PropertyValue::Float(-1.0 / 32.0),
+        )
+        .unwrap();
+        sequence.video_tracks[0].clips[0].add_effect_node(echo);
+    }
+    let mut admitted = Vec::new();
+    let grid = sequence.settings.resolution;
+    let color = sequence.settings.root_program_color_context(&Default::default()).unwrap();
+    let frame_at = |time| {
+        let mut intent = request(&asset, time, VisualSourceBoundary::Clamp);
+        intent.target_resolution = grid;
+        intent.input_color = color.media_input(false);
+        ready(&planned(&asset, &intent), 8)
+    };
+    let (result, ticks) = resolve_solid_worker(
+        PreviewTimelineFrameRequest::new(
+            &sequence,
+            &children,
+            1,
+            grid,
+            PreviewResolutionScale::Full,
+            color.clone(),
+        ),
+        PreparedVisualProgramCache::default(),
+        &mut |intent| {
+            admitted.push(intent.sequence_time);
+            Ok(planned(&asset, intent))
+        },
+        frame_at,
+        |ids| {
+            assert!(case == SimulationFixture::Sequence);
+            assert!(ids.contains(&asset.id));
+            HashMap::from([(asset.id, asset.clone())])
+        },
+    );
     let PreviewTimelineResolution::Ready(output) = result else {
         panic!("{result:?}")
     };
-    if temporal {
+    if case == SimulationFixture::Temporal {
         assert!(admitted.contains(&TimelineTime::new(1, 24).unwrap()));
         assert!(admitted.contains(&TimelineTime::new(1, 96).unwrap()));
         for tick in 0..5 {

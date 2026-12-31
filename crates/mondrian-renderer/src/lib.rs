@@ -392,14 +392,14 @@ pub use prepared_visual_execution::{
 pub use prepared_visual_frame_closure::{
     asset_simulation_revision, prepare_bound_clip_effect_input_closure,
     prepare_bound_visual_frame_closure, prepare_bound_visual_frame_closure_for_targets,
-    prepare_nested_visual_frame_closure, prepare_visual_frame_closure, AssetSimulationHost,
+    prepare_nested_visual_frame_closure, prepare_visual_frame_closure,
     PreparedAuxiliaryVisualSource, PreparedAuxiliaryVisualUnavailable, PreparedSimulationPicture,
     PreparedVisualAuxiliaryAddress, PreparedVisualAuxiliaryKey, PreparedVisualChildCanvasPolicy,
     PreparedVisualFrameClosure, PreparedVisualFrameClosureError, PreparedVisualFrameClosureRequest,
     PreparedVisualFrameEvaluation, PreparedVisualFrameInvocation, PreparedVisualFrameNode,
     PreparedVisualFrameNodeId, PreparedVisualFrameSourceContext, PreparedVisualFrameTarget,
     PreparedVisualInstanceStep, PreparedVisualNestedBinding, PreparedVisualNestedInstanceStep,
-    PreparedVisualNestedSample, SimulationConsumer,
+    PreparedVisualNestedSample, SimulationConsumer, SimulationPictureHost, SimulationVisualInput,
 };
 pub use prepared_visual_program::{
     prepared_visual_author_fingerprint, PreparedAuxiliaryConsumerLocation,
