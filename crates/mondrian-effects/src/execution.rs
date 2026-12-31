@@ -364,6 +364,8 @@ pub enum EffectFloatExecutionError {
     CardDance(crate::CardDanceError),
     /// Invalid fracture mesh, material or projection.
     Shatter(crate::ShatterError),
+    /// Invalid film sources or replay workspace.
+    Foam(crate::FoamError),
     /// A time-selected result is absent or on a different grid.
     TimeDisplacement(crate::time_displacement::DisplacementError),
     /// Fog depth or color layer is invalid.
@@ -418,6 +420,11 @@ impl From<crate::fog3d::Fog3DError> for EffectFloatExecutionError {
 impl From<crate::CardDanceError> for EffectFloatExecutionError {
     fn from(error: crate::CardDanceError) -> Self {
         Self::CardDance(error)
+    }
+}
+impl From<crate::FoamError> for EffectFloatExecutionError {
+    fn from(error: crate::FoamError) -> Self {
+        Self::Foam(error)
     }
 }
 
@@ -4558,6 +4565,7 @@ fn effect_render_op_supports_rgba_f32(op: &EffectRenderOp) -> bool {
         | EffectRenderOp::Caustics { .. }
         | EffectRenderOp::CardDance { .. }
         | EffectRenderOp::Shatter { .. }
+        | EffectRenderOp::Foam { .. }
         | EffectRenderOp::TimeDisplacement { .. }
         | EffectRenderOp::Fog3D { .. } => false,
         _ => true,
@@ -4727,6 +4735,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Caustics { .. } => "caustics",
         EffectRenderOp::CardDance { .. } => "card_dance",
         EffectRenderOp::Shatter { .. } => "shatter",
+        EffectRenderOp::Foam { .. } => "foam",
         EffectRenderOp::TimeDisplacement { .. } => "time_displacement",
         EffectRenderOp::Fog3D { .. } => "fog_3d",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",

@@ -1561,6 +1561,9 @@ pub enum EffectTemporalExecutionError {
     CardDance(#[from] crate::CardDanceError),
     #[error(transparent)]
     Shatter(#[from] crate::ShatterError),
+    /// Invalid film sources or replay workspace.
+    #[error(transparent)]
+    Foam(#[from] crate::FoamError),
     /// A time-selected result is absent or on a different grid.
     #[error(transparent)]
     TimeDisplacement(#[from] crate::time_displacement::DisplacementError),

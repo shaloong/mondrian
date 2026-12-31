@@ -12,6 +12,7 @@ mod dead_pixel_fixer;
 pub(crate) mod denoise;
 mod environment_map;
 mod film_damage;
+mod foam;
 pub(crate) mod identity;
 mod light_rays;
 mod lighting_effects;
@@ -1924,6 +1925,10 @@ pub enum EffectRenderOp {
     Shatter {
         grade: Arc<crate::ShatterGrade>,
     },
+    /// Owner-time integrated bubble geometry with live picture inputs.
+    Foam {
+        grade: Arc<crate::FoamGrade>,
+    },
     /// Reconstruct a frame from the measured inverse motion field.
     MotionWarp {
         grade: Arc<crate::MotionWarpGrade>,
@@ -2658,6 +2663,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::PointTrails { grade } => {
                 formatter.debug_struct("PointTrails").field("grade", grade).finish()
+            }
+            Self::Foam { grade } => {
+                formatter.debug_struct("Foam").field("bubbles", &grade.bubble_count()).finish()
             }
             Self::CardDance { grade } => {
                 formatter.debug_struct("CardDance").field("grade", grade).finish()
@@ -3447,6 +3455,7 @@ impl EffectRenderOp {
             EffectRenderOp::Caustics { grade } => grade.estimated_cost(),
             EffectRenderOp::CardDance { grade } => grade.estimated_cost(),
             EffectRenderOp::Shatter { grade } => 48 + grade.tiles().len().div_ceil(128) as u32,
+            EffectRenderOp::Foam { grade } => grade.estimated_cost(),
             EffectRenderOp::PointTrails { grade } => grade.estimated_cost(),
             EffectRenderOp::MotionWarp { grade } => grade.estimated_cost(),
             EffectRenderOp::VideoCollage { .. } => 8,
@@ -6782,6 +6791,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Caustics, key) => caustics::parameter_unit(key),
         (EffectType::CardDance, key) => card_dance::parameter_unit(key),
         (EffectType::Shatter, key) => shatter::parameter_unit(key),
+        (EffectType::Foam, key) => foam::parameter_unit(key),
         (EffectType::Fog3D, "opacity" | "scattering" | "layer_contribution") => {
             ParameterUnit::Percent
         }
@@ -7720,6 +7730,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::Caustics
         | EffectType::CardDance
         | EffectType::Shatter
+        | EffectType::Foam
         | EffectType::VideoCollage => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,

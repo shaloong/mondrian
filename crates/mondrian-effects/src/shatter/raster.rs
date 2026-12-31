@@ -2,6 +2,7 @@ use super::{
     solids::{self, vertex, Body},
     *,
 };
+use crate::picture_sampling::{affine, sample};
 
 struct Ray {
     origin: Vec3,
@@ -130,10 +131,10 @@ impl Scene<'_> {
         let mut color = match mode {
             Surface::Hidden => return Vec4::ZERO,
             Surface::Solid => tint.truncate().extend(1.),
-            Surface::Original | Surface::TintedOriginal => scene::sample(self.primary, h.uv, true),
+            Surface::Original | Surface::TintedOriginal => sample(self.primary, h.uv, true),
             Surface::Layer | Surface::TintedLayer => {
                 let source = self.textures[h.side].expect("validated face material");
-                scene::sample(source.frame, scene::affine(source.transform, h.uv), true)
+                sample(source.frame, affine(source.transform, h.uv), true)
             }
         };
         if matches!(mode, Surface::TintedOriginal | Surface::TintedLayer) {

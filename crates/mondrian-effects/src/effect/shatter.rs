@@ -219,11 +219,14 @@ fn history(
     queries: &[PreparedPropertyQuery],
     origin: TimelineTime,
 ) -> Result<Vec<Impact>, EffectGraphBuildError> {
+    const HZ: u32 = 60;
+    let clock = crate::simulation_clock::SimulationClock::new(origin, frame.time, HZ)
+        .map_err(|_| frame.invalid("impact time"))?;
     let start = origin.to_f64();
     let now = frame.time.to_f64().max(start);
     let budget = || frame.invalid("impact history exceeds replay budget");
     let mut times = vec![start];
-    let mut ticks = Vec::<(u64, u64)>::new();
+    let mut ticks = Vec::<(i64, i64)>::new();
     for query in queries {
         let keys = query.key_times();
         let lo = keys.partition_point(|t| *t <= start);
@@ -237,8 +240,12 @@ fn history(
             let right = now.min(keys[keys.len() - 1]);
             if left < right {
                 ticks.push((
-                    ((left - start) * 60.).ceil() as u64,
-                    ((right - start) * 60.).floor() as u64,
+                    ((left - start) * f64::from(HZ)).ceil() as i64,
+                    if right == now {
+                        clock.tick()
+                    } else {
+                        (((right - start) * f64::from(HZ)).floor() as i64).min(clock.tick())
+                    },
                 ));
             }
         }
@@ -250,10 +257,12 @@ fn history(
         if from > b {
             continue;
         }
-        if b - from > MAX_EVENTS as u64 {
+        if b - from > MAX_EVENTS as i64 {
             return Err(budget());
         }
-        times.extend((from..=b).map(|tick| start + tick as f64 / 60.));
+        for tick in from..=b {
+            times.push(clock.at(tick).map_err(|_| frame.invalid("impact time"))?.to_f64());
+        }
         next = b.saturating_add(1);
     }
     times.sort_unstable_by(f64::total_cmp);

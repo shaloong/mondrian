@@ -11,6 +11,11 @@ pub(super) static SHATTER: Builtin = Builtin {
     define: shatter::define_properties,
     factory: Factory::Prepared(|_| Arc::new(|effect, _, _| shatter::prepare(effect))),
 };
+pub(super) static FOAM: Builtin = Builtin {
+    define: foam::define_properties,
+    factory: Factory::Prepared(|_| Arc::new(|effect, _, _| foam::prepare(effect))),
+};
+
 pub(super) static CARD_DANCE: Builtin = Builtin {
     define: card_dance::define_properties,
     factory: Factory::Frame(card_dance::graph_builder),

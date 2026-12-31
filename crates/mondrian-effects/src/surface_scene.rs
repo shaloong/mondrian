@@ -1,7 +1,7 @@
-//! Shared scalar camera, projection, surface filtering and tile bins.
+//! Shared scalar camera, projection, lighting and tile bins.
 //! Coordinates are normalized by physical picture height.
-use crate::{EffectFloatFrameError, EffectFloatFrameView};
-use glam::{DMat3, DVec2, DVec3, Vec2, Vec3, Vec4};
+use crate::EffectFloatFrameError;
+use glam::{DMat3, DVec2, DVec3, Vec2, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -194,37 +194,6 @@ pub(crate) fn head_count(mut size: [u32; 2]) -> Option<u32> {
         size = size.map(|n| n.div_ceil(2));
     }
     Some(total)
-}
-
-pub(crate) fn sample(frame: EffectFloatFrameView<'_>, uv: Vec2, associated: bool) -> Vec4 {
-    let width = frame.extent().width();
-    let height = frame.extent().height();
-    if width == 0 || height == 0 {
-        return Vec4::ZERO;
-    }
-    let size = Vec2::new(width as f32, height as f32);
-    let p = (uv * size - Vec2::splat(0.5)).clamp(Vec2::ZERO, size - Vec2::ONE);
-    let f = p - p.floor();
-    let tap = |x: u32, y: u32| {
-        let px = Vec4::from_array(frame.pixels()[(y * width + x) as usize]);
-        if !px.is_finite() {
-            return Vec4::ZERO;
-        }
-        if !associated {
-            return px;
-        }
-        let a = px.w.clamp(0., 1.);
-        (px.truncate() * a).extend(a)
-    };
-    let x = p.x as u32;
-    let y = p.y as u32;
-    let line = |j| tap(x, j) * (1. - f.x) + tap((x + 1).min(width - 1), j) * f.x;
-    line(y) * (1. - f.y) + line((y + 1).min(height - 1)) * f.y
-}
-
-pub(crate) fn affine(t: [f32; 6], p: Vec2) -> Vec2 {
-    let [a, b, c, d, e, f] = t;
-    Vec2::new((a * p.x + b * p.y) + c, (d * p.x + e * p.y) + f)
 }
 
 pub(crate) fn reserve<T>(n: usize) -> Result<Vec<T>, EffectFloatFrameError> {

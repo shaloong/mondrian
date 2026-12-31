@@ -414,6 +414,8 @@ pub enum EffectType {
     EnvironmentMap,
     /// Break a textured sheet into moving three-dimensional fragments.
     Shatter,
+    /// Advects shaded bubbles over an optional texture, environment and flow map.
+    Foam,
 }
 
 mod catalog;

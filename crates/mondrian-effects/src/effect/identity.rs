@@ -252,6 +252,7 @@ operation_tags! {
     VrConverter => (222, 220),
     EnvironmentMap => (223, 221),
     Shatter => (224, 222),
+    Foam => (225, 223),
 }
 
 impl SignatureTag {
@@ -1426,6 +1427,7 @@ impl EffectRenderOp {
             EffectRenderOp::Caustics { grade } => grade.hash_state(state),
             EffectRenderOp::CardDance { grade } => grade.hash_state(state),
             EffectRenderOp::Shatter { grade } => grade.hash_state(state),
+            EffectRenderOp::Foam { grade } => grade.hash_state(state),
             EffectRenderOp::PointTrails { grade } => grade.hash_state(state),
             EffectRenderOp::MotionWarp { grade } => grade.hash_state(state),
             EffectRenderOp::MultiIdMatte { grade, .. } => grade.hash(state),

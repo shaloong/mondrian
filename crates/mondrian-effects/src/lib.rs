@@ -85,7 +85,7 @@ mod scene_lighting;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 215;
+const EXPECTED_BUILTIN_COUNT: usize = 216;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,
@@ -114,8 +114,12 @@ mod multi_source;
 pub use multi_source::MultiSourceEffect;
 pub mod caustics;
 pub use caustics::{caustics_frame_f32, CausticsError, CausticsGrade, CausticsSource};
+pub mod foam;
+pub use foam::{foam_frame_f32, FoamError, FoamGrade};
 pub mod card_dance;
+mod picture_sampling;
 pub mod shatter;
+mod simulation_clock;
 mod surface_scene;
 pub use card_dance::{card_dance_frame_f32, CardDanceError, CardDanceGrade, CardDanceSource};
 pub use shatter::{shatter_frame_f32, ShatterError, ShatterGrade, ShatterSource};

@@ -6,7 +6,8 @@ use super::{
 };
 use glam::{Vec2, Vec3, Vec4};
 
-use crate::surface_scene::{affine, insert, reserve, sample};
+use crate::picture_sampling::{affine, sample};
+use crate::surface_scene::{insert, reserve};
 struct Scene<'a> {
     primary: EffectFloatFrameView<'a>,
     back: Option<AuxiliaryFloatFrame<'a>>,

@@ -1,6 +1,7 @@
 //! Connectivity and motion. Label grouping runs only for a custom source.
 //! Integer center sums are at most 400² × 399, independent of image size.
 use super::*;
+use crate::picture_sampling::{affine, sample};
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -45,7 +46,7 @@ pub(super) fn components<E: From<EffectFloatFrameError>>(
         }
         let d = Vec2::from_slice(&t[0]) - Vec2::new(x, y);
         let uv = Vec2::new(d.x * cos + d.y * sin, d.y * cos - d.x * sin) + Vec2::splat(0.5);
-        let p = (scene::affine(map.transform, uv) * dims)
+        let p = (affine(map.transform, uv) * dims)
             .clamp(Vec2::ZERO, dims - Vec2::ONE)
             .as_uvec2();
         let color = map.frame.pixels()[p.y as usize * size.width() as usize + p.x as usize];
@@ -215,7 +216,7 @@ pub(super) fn body(
         )
     };
     let luma = gradient.map(|g| {
-        let pixel = scene::sample(g.frame, scene::affine(g.transform, uv), false);
+        let pixel = sample(g.frame, affine(g.transform, uv), false);
         pixel.truncate().dot(c.vector(4)).clamp(0., 1.)
     });
     let release = if pinned {

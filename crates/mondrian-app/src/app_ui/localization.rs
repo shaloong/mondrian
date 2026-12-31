@@ -978,6 +978,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "景深模糊" => Some("parameter-group-camera-lens-blur-boundary"),
         "焦散" => Some("parameter-group-caustics"),
         "碎片" => Some("parameter-group-shatter"),
+        "泡沫" => Some("parameter-group-foam"),
         "卡片动画" => Some("parameter-group-card-dance"),
         "深度模糊" => Some("parameter-group-depth-blur"),
         "高级闪电" => Some("parameter-group-advanced-lightning"),
@@ -1338,7 +1339,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6677;
+    const EXPECTED_MESSAGE_COUNT: usize = 6744;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2534,7 +2535,7 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 215);
+        assert_eq!(registered.len(), 216);
         assert!(registered.contains("builtin.vr_converter"));
         assert!(registered.contains("builtin.environment_map"));
         assert!(registered.contains("builtin.vector_motion"));
@@ -2551,6 +2552,7 @@ mod tests {
         assert!(universe.contains("builtin.multi_id_matte"));
         assert!(universe.contains("builtin.card_dance"));
         assert!(universe.contains("builtin.shatter"));
+        assert!(universe.contains("builtin.foam"));
         assert!(universe.contains("builtin.caustics"));
         assert!(universe.contains("builtin.depth_blur"));
         assert!(universe.contains("builtin.surface_map"));
@@ -2642,6 +2644,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn foam_localizes_live_sources_and_every_film_material() {
+        let kind = mondrian_effects::EffectType::Foam;
+        let effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+        let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
+        assert_eq!(effect.properties.iter().count(), 35);
+        for (key, chinese, english) in [
+            ("texture_layer", "气泡纹理图层", "Texture Layer"),
+            ("environment", "环境映射", "Environment Map"),
+            ("flow_map", "流动映射", "Flow Map"),
+        ] {
+            let row = effect.properties.property(&kind.property_path(key)).unwrap();
+            let schema = &row.descriptor.schema;
+            assert!(!schema.is_animatable);
+            assert_eq!(zh.parameter_text(&schema.message_id, "missing"), chinese);
+            assert_eq!(en.parameter_text(&schema.message_id, "missing"), english);
+            assert_eq!(en.parameter_group_text(&schema.message_id, "泡沫"), "Foam");
+        }
+        let film = effect.properties.property(&kind.property_path("texture")).unwrap();
+        let options = &film.descriptor.schema.enum_options;
+        assert_eq!(options.len(), 19);
+        for option in options {
+            assert_ne!(zh.parameter_text(&option.message_id, "missing"), "missing");
+            assert_ne!(en.parameter_text(&option.message_id, "missing"), "missing");
+        }
+        assert_eq!(
+            en.parameter_text(&options[2].message_id, "missing"),
+            "Soap Film"
+        );
+    }
     #[test]
     fn card_dance_visual_ports_expose_distinct_localized_sources() {
         let kind = mondrian_effects::EffectType::CardDance;
