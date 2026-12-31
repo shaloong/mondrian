@@ -141,6 +141,50 @@ impl SimulationHistoryReader for Reader {
 }
 
 #[test]
+fn temporal_simulation_history_reuses_forward_ticks_but_never_a_foreign_invocation() {
+    let mut echo = instantiate_effect_node(EffectType::Echo).unwrap();
+    echo.set_static_value_by_parameter(
+        &EffectType::Echo.parameter_id("echo_time").unwrap(),
+        PropertyValue::Float(-0.1),
+    )
+    .unwrap();
+    let program = program(&[node(), echo]);
+    let extent = EffectFrameExtent::new(256, 256);
+    let request = crate::EffectTemporalExecutionRequest::new(
+        7,
+        crate::EffectExecutionContinuity::Discontinuous,
+        at(24),
+        extent,
+        ImageSampling::UNIT_SQUARE,
+        extent.full_frame_roi(),
+        mondrian_core::ExecutionCancellationToken::new(),
+    );
+    let execution = crate::prepare_temporal_frame_execution(&program, &request, |_| Ok(1)).unwrap();
+    let mut budget = SimulationHistoryBudget::new(1 << 24);
+    let mut reader = Reader::new();
+    reader.missing = Some(0);
+    assert!(execution.bind_simulation_history(root(1), &mut budget, &mut reader).is_err());
+    assert_eq!(budget.remaining(), 1 << 24);
+    reader.missing = None;
+    reader.reads.clear();
+    let first = execution.bind_simulation_history(root(1), &mut budget, &mut reader).unwrap();
+    assert_eq!(
+        reader.reads.iter().map(|s| s.time).collect::<Vec<_>>(),
+        (0..24).map(at).collect::<Vec<_>>()
+    );
+    let after = budget.remaining();
+    assert!(matches!(
+        first.bind_simulation_history(root(2), &mut budget, &mut reader),
+        Err(SimulationHistoryError::Binding)
+    ));
+    assert_eq!(budget.remaining(), after);
+    reader.reads.clear();
+    execution.bind_simulation_history(root(2), &mut budget, &mut reader).unwrap();
+    assert!(!reader.reads.is_empty());
+    assert!(reader.reads.iter().all(|s| s.source.occurrence == root(2)));
+}
+
+#[test]
 fn wave_world_history_is_scoped_to_exact_root_and_retimed_consumer() {
     let p = program(&[node()]);
     let graph = p.evaluate(at(12)).unwrap();

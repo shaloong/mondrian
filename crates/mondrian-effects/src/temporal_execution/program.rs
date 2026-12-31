@@ -7,6 +7,8 @@
 
 use super::*;
 
+mod simulation;
+
 const MAX_TEMPORAL_GRAPH_CONTEXTS: usize = 512;
 const MAX_TEMPORAL_EXPANDED_VALUES: usize = 65_536;
 
@@ -98,8 +100,8 @@ pub(super) struct PreparedTemporalValueProgram {
     contexts: Arc<[TemporalGraphContext]>,
     ordered_values: Arc<[TemporalValueAddress]>,
     root: TemporalValueAddress,
-    remaining_uses: HashMap<TemporalValueAddress, usize>,
-    temporal_samples: HashMap<TemporalValueAddress, TemporalReads>,
+    remaining_uses: Arc<HashMap<TemporalValueAddress, usize>>,
+    temporal_samples: Arc<HashMap<TemporalValueAddress, TemporalReads>>,
     source_times: Arc<[TimelineTime]>,
     fingerprint: [u8; 32],
     temporal_nodes: usize,
@@ -228,8 +230,8 @@ pub(super) fn prepare_temporal_value_program(
         contexts: builder.contexts.into(),
         ordered_values: builder.ordered_values.into(),
         root,
-        remaining_uses: builder.remaining_uses,
-        temporal_samples: builder.temporal_samples,
+        remaining_uses: Arc::new(builder.remaining_uses),
+        temporal_samples: Arc::new(builder.temporal_samples),
         source_times: builder.source_times.into(),
         fingerprint,
         temporal_nodes: builder.temporal_nodes,

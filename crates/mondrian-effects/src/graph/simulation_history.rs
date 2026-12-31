@@ -167,7 +167,22 @@ impl CompiledEffectGraph {
 
     /// True only before host binding and only for reachable dynamic stages.
     pub fn needs_simulation_history(&self) -> bool {
-        self.simulation_consumers().any(|c| c.replay.request().is_some())
+        self.needs_simulation_history_for(|_| true)
+    }
+
+    pub(crate) fn needs_simulation_history_for(
+        &self,
+        live: impl Fn(EffectGraphNodeId) -> bool,
+    ) -> bool {
+        self.simulation_consumers().any(|c| live(c.id) && c.replay.request().is_some())
+    }
+
+    pub(crate) fn has_bound_simulation_history_for(
+        &self,
+        live: impl Fn(EffectGraphNodeId) -> bool,
+    ) -> bool {
+        self.simulation_consumers()
+            .any(|c| live(c.id) && matches!(c.replay, Replay::Bound))
     }
 
     fn simulation_source(
@@ -202,14 +217,24 @@ impl CompiledEffectGraph {
         &self,
         occurrence: SimulationOccurrence,
     ) -> impl Iterator<Item = SimulationSource> + '_ {
-        self.simulation_consumers().flat_map(move |consumer| {
-            consumer
-                .replay
-                .request()
-                .into_iter()
-                .flat_map(|r| r.ports)
-                .filter_map(move |port| self.simulation_source(&consumer, port, occurrence))
-        })
+        self.simulation_sources_for(occurrence, |_| true)
+    }
+
+    pub(crate) fn simulation_sources_for<'a>(
+        &'a self,
+        occurrence: SimulationOccurrence,
+        live: impl Fn(EffectGraphNodeId) -> bool + 'a,
+    ) -> impl Iterator<Item = SimulationSource> + 'a {
+        self.simulation_consumers()
+            .filter(move |c| live(c.id))
+            .flat_map(move |consumer| {
+                consumer
+                    .replay
+                    .request()
+                    .into_iter()
+                    .flat_map(|r| r.ports)
+                    .filter_map(move |port| self.simulation_source(&consumer, port, occurrence))
+            })
     }
 
     /// Validate a request against frozen graph evidence, including origin and
@@ -228,8 +253,21 @@ impl CompiledEffectGraph {
         budget: &mut SimulationHistoryBudget,
         reader: &mut R,
     ) -> Result<Arc<Self>, SimulationHistoryError<R::Error>> {
+        self.bind_simulation_history_for(occurrence, budget, reader, None, |_| true)
+    }
+
+    pub(crate) fn bind_simulation_history_for<R: SimulationHistoryReader>(
+        self: &Arc<Self>,
+        occurrence: SimulationOccurrence,
+        budget: &mut SimulationHistoryBudget,
+        reader: &mut R,
+        exact_time: Option<TimelineTime>,
+        live: impl Fn(EffectGraphNodeId) -> bool,
+    ) -> Result<Arc<Self>, SimulationHistoryError<R::Error>> {
         use SimulationHistoryError::{Binding, Budget};
-        let count = self.simulation_consumers().count();
+        let live = &live;
+        let consumers = || self.simulation_consumers().filter(move |c| live(c.id));
+        let count = consumers().count();
         if count == 0 {
             return Ok(self.clone());
         }
@@ -238,23 +276,31 @@ impl CompiledEffectGraph {
         // snapshots need a side list, not another copy of all effects.
         let publication_bytes = count.checked_mul(size_of::<Publication>()).ok_or(Budget)?;
         let available_bytes = budget.remaining().checked_sub(publication_bytes).ok_or(Budget)?;
-        let mut held =
-            self.simulation_consumers().fold(self.retained_bytes_estimate(), |total, c| {
-                total.saturating_sub(render_op_retained_bytes_estimate(&c.effect.render_op()))
-            });
+        let mut held = consumers().fold(self.retained_bytes_estimate(), |total, c| {
+            total.saturating_sub(render_op_retained_bytes_estimate(&c.effect.render_op()))
+        });
         if held > available_bytes {
             return Err(Budget);
         }
         let mut publications = Vec::new();
         publications.try_reserve_exact(count).map_err(|_| Budget)?;
         let mut graph = self.graph.clone();
-        for consumer in self.simulation_consumers() {
+        for consumer in consumers() {
+            if let Some(time) = exact_time {
+                // A static graph repeated at another tap cannot prove that
+                // its replay controls were evaluated on that tap's clock.
+                if consumer.replay.request().is_none_or(|r| r.now != time) {
+                    return Err(Binding);
+                }
+            }
             let grant = available_bytes.checked_sub(held).ok_or(Budget)?;
             let update = consumer.replay.bind(
                 |port| self.simulation_source(&consumer, port, occurrence),
                 reader,
                 grant,
-            )?;
+            );
+            reader.finish_replay();
+            let update = update?;
             held = held
                 .checked_add(update.held_bytes)
                 .filter(|v| *v <= available_bytes)

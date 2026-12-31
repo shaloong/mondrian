@@ -119,6 +119,9 @@ pub trait SimulationHistoryReader {
     /// Read a single exact source. A transparent boundary is a real transparent
     /// picture, whereas an unavailable source must return an error.
     fn read(&mut self, request: SimulationSample) -> Result<AuxiliaryFloatFrame<'_>, Self::Error>;
+    /// Release temporary pictures and their leases after each replay, also
+    /// on failure. Readers borrowing permanent storage have nothing to release.
+    fn finish_replay(&mut self) {}
     /// Check cancellation, including during pre-roll and checkpoint hits.
     fn check(&mut self) -> Result<(), Self::Error>;
 }
