@@ -45,7 +45,7 @@ fn authored(grade: Grade) -> EffectNode {
 
 #[test]
 fn spatial_chain_integrated_color_rejects_incomplete_grades_before_lowering() {
-    for count in [13, 20] {
+    for count in [15, 22] {
         let mut node = authored(Grade::Selective);
         for parameter in &INTEGRATED_COLOR_PARAMETER_IDS[count..] {
             let path = EffectType::IntegratedColor.property_path(parameter);
@@ -164,10 +164,41 @@ fn compare_expanded(context: &crate::GpuContext, with_curve: bool) {
     let expected = EffectExecutionSession::default()
         .apply_compiled_rgba_f32(input, &graph, 0, &mut EffectProcessorControl::uncancelled())
         .unwrap();
-    assert_eq!(
-        diagnostics.spatial_effect_passes,
-        if with_curve { 10 } else { 8 }
-    );
+    // Grow Bounds draws once. The fused grade draws seven times. A curve
+    // splits the grade into two creative and six selective draws, with a
+    // separately counted fused point stage in between.
+    use mondrian_effects::{
+        EffectGpuPointOp, EffectGpuSpatialPass as Pass, EffectGpuStage as Stage,
+    };
+    let [Stage::Spatial { pass: Pass::GrowBounds { .. }, .. }, grades @ ..] = pipeline.stages()
+    else {
+        panic!("the extent change must precede grading");
+    };
+    if with_curve {
+        let [Stage::Spatial {
+            pass: Pass::IntegratedColor { grade: creative }, ..
+        }, Stage::PointOps { operations, .. }, Stage::Spatial {
+            pass: Pass::IntegratedColor { grade: selective }, ..
+        }] = grades
+        else {
+            panic!("expected a curve between creative and selective grades");
+        };
+        assert_eq!(creative.device_plan().draws(), 2);
+        assert!(matches!(
+            operations.as_slice(),
+            [EffectGpuPointOp::ColorCurves { .. }]
+        ));
+        assert_eq!(selective.device_plan().draws(), 6);
+        assert_eq!(diagnostics.spatial_effect_passes, 9);
+        assert_eq!(diagnostics.spatial_point_stages, 1);
+    } else {
+        let [Stage::Spatial { pass: Pass::IntegratedColor { grade }, .. }] = grades else {
+            panic!("neutral curves should leave one fused grade");
+        };
+        assert_eq!(grade.device_plan().draws(), 7);
+        assert_eq!(diagnostics.spatial_effect_passes, 8);
+        assert_eq!(diagnostics.spatial_point_stages, 0);
+    }
     assert_eq!(diagnostics.cpu_fallback_composites, 0);
     assert_eq!(expected.extent(), bounds.extent());
     assert_eq!(actual[0], [0.; 4]);

@@ -1308,7 +1308,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6901;
+    const EXPECTED_MESSAGE_COUNT: usize = 6903;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -5616,8 +5616,8 @@ fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both
 }
 
 #[test]
-fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_look_options_in_both_locales(
-) {
+fn col01_integrated_color_localization_covers_title_groups_labels_and_look_options_in_both_locales()
+{
     use std::collections::BTreeSet;
 
     let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
@@ -5629,8 +5629,8 @@ fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_
         .expect("Integrated Color definition");
     assert_eq!(
         effect.properties.iter().count(),
-        41,
-        "fresh Integrated Color carries exactly the forty-one Stage A+B+C workbook controls"
+        43,
+        "fresh Integrated Color carries exactly the forty-three Stage A+B+C workbook controls"
     );
     assert_eq!(effect_type.key(), "builtin.integrated_color");
     assert_eq!(effect_type.display_name(), "综合调色");
@@ -5651,7 +5651,7 @@ fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_
     assert!(zh.requested.get_message("effect-integrated-color").is_some());
     assert!(en.requested.get_message("effect-integrated-color").is_some());
 
-    // All four groups map to their FTL ids and localize in both locales.
+    // The five sections include the shared curve editor heading.
     for (literal, message_id, zh_label, en_label) in [
         (
             "基本校正",
@@ -5665,6 +5665,7 @@ fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_
             "创意",
             "Creative",
         ),
+        ("曲线", "parameter-group-curves", "曲线", "Curves"),
         (
             "HSL 辅助",
             "parameter-group-integrated-hsl",
@@ -5746,7 +5747,7 @@ fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_
         "Vignette"
     );
 
-    // Thirty-six workbook-order labels with the definition's message id, copy,
+    // Integrated Color labels with the definition's message id, copy,
     // default and animation flag.
     let labels: [(
         &str,
@@ -5754,7 +5755,23 @@ fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_
         &str,
         mondrian_core::automation::PropertyValue,
         bool,
-    ); 41] = [
+    ); 43] = [
+        (
+            "input_lut",
+            "输入 LUT",
+            "Input LUT",
+            mondrian_core::automation::PropertyValue::Resource(
+                mondrian_core::automation::ParameterResourceReference::Unbound,
+            ),
+            false,
+        ),
+        (
+            "input_lut_space",
+            "输入 LUT 处理空间",
+            "Input LUT Processing Space",
+            mondrian_core::automation::PropertyValue::Enum("scene_linear".into()),
+            false,
+        ),
         (
             "high_dynamic_range",
             "高动态范围",
@@ -6063,7 +6080,7 @@ fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_
             true,
         ),
     ];
-    assert_eq!(labels.len(), 41);
+    assert_eq!(labels.len(), 43);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _, _)| *parameter).collect::<Vec<_>>(),
         mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS.to_vec()
@@ -6072,13 +6089,13 @@ fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_
     for (index, (parameter, zh_label, en_label, default, animatable)) in
         labels.into_iter().enumerate()
     {
-        let expected_group = if index < 13 {
+        let expected_group = if index < 15 {
             "基本校正"
-        } else if index < 20 {
+        } else if index < 22 {
             "创意"
-        } else if index < 25 {
+        } else if index < 27 {
             "曲线"
-        } else if index < 37 {
+        } else if index < 39 {
             "HSL 辅助"
         } else {
             "晕影"
@@ -6130,7 +6147,7 @@ fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_
             "{parameter} animation flag"
         );
     }
-    assert_eq!(label_keys.len(), 41, "forty-one label ids");
+    assert_eq!(label_keys.len(), 43, "forty-three label ids");
 
     // The eight clean-room Look options: stable key order, message ids, FTL
     // copy and Pseudo coverage in both locales.
@@ -6258,15 +6275,15 @@ fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_
         }
     }
 
-    // Both catalogs carry the 49 COL-01 Stage A+B+C keys (title + 4 groups +
-    // 36 labels + 8 look options), keep earlier copy untouched, are LF-only /
-    // BOM-free with identical key sets and a single final LF.
+    // Include the curve editor heading. Processing-space options share the
+    // standalone LUT vocabulary already checked by the resource editor.
     let mut new_keys = label_keys;
     new_keys.extend(option_keys);
     for key in [
         "effect-integrated-color",
         "parameter-group-integrated-basic",
         "parameter-group-integrated-creative",
+        "parameter-group-curves",
         "parameter-group-integrated-hsl",
         "parameter-group-integrated-vignette",
     ] {
@@ -6274,8 +6291,8 @@ fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_
     }
     assert_eq!(
         new_keys.len(),
-        49,
-        "title + 4 groups + 36 labels + 8 options"
+        57,
+        "title + 5 groups + 43 labels + 8 Look options"
     );
     let mut catalog_key_sets = Vec::new();
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {

@@ -6238,6 +6238,8 @@ parameter-builtin-gamut-mapping-gamut-mapping-method-clip = Clip
 
 effect-integrated-color = Integrated Color
 parameter-group-integrated-basic = Basic Correction
+parameter-mondrian-effect-builtin-integrated-color-input-lut-label = Input LUT
+parameter-mondrian-effect-builtin-integrated-color-input-lut-space-label = Input LUT Processing Space
 parameter-mondrian-effect-builtin-integrated-color-high-dynamic-range-label = High Dynamic Range
 parameter-mondrian-effect-builtin-integrated-color-basic-hdr-white-label = Basic Correction · HDR White
 parameter-mondrian-effect-builtin-integrated-color-white-balance-label = White Balance

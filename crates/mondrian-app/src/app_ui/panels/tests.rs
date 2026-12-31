@@ -20385,8 +20385,7 @@ fn inspector_exposes_all_three_way_and_rgb_trim_controls() {
 }
 
 #[test]
-fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_and_add_node_action()
-{
+fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_action() {
     use mondrian_timeline::GradeScope;
 
     let mut state = AppState::new();
@@ -20411,6 +20410,8 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
     let effect = &models.inspector.effects[0];
     assert_eq!(effect.label, "综合调色");
     let fresh_labels = [
+        "输入 LUT",
+        "输入 LUT 处理空间",
         "高动态范围",
         "基本校正·HDR 白色",
         "白平衡",
@@ -20460,7 +20461,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
         fresh_labels,
-        "fresh Integrated Color shows exactly the thirty-six Stage A+B+C workbook rows in order"
+        "fresh Integrated Color shows exactly the forty-three Stage A+B+C workbook rows in order"
     );
     assert_eq!(
         effect
@@ -20469,14 +20470,14 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
             .map(|property| property.group_label.as_deref())
             .collect::<Vec<_>>(),
         {
-            let mut groups = vec![Some("基本校正"); 13];
+            let mut groups = vec![Some("基本校正"); 15];
             groups.extend(vec![Some("创意"); 7]);
             groups.extend(vec![Some("曲线"); 5]);
             groups.extend(vec![Some("HSL 辅助"); 12]);
             groups.extend(vec![Some("晕影"); 4]);
             groups
         },
-        "13 Basic Correction rows, 7 Creative, 12 HSL Secondary, then 4 Vignette rows"
+        "15 Basic Correction rows, 7 Creative, 12 HSL Secondary, then 4 Vignette rows"
     );
     assert_eq!(
         effect
@@ -20485,16 +20486,17 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
             .map(|property| property.is_animatable)
             .collect::<Vec<_>>(),
         {
-            let mut flags = vec![false];
+            let mut flags = vec![false; 3];
             flags.extend(vec![true; 12]);
             flags.push(false);
             flags.extend(vec![true; 6]);
-            flags.extend(vec![false; 5]);flags.extend(vec![true; 3]);
+            flags.extend(vec![false; 5]);
+            flags.extend(vec![true; 3]);
             flags.extend(vec![false; 2]);
             flags.extend(vec![true; 11]);
             flags
         },
-        "the three Bools and the Look Enum are non-animatable; all 28 Floats and 4 Colors are animatable"
+        "LUT binding, enums, curves and toggles are static"
     );
     assert_eq!(
         effect
@@ -20506,6 +20508,10 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
             let g0 = 192.0 / 255.0;
             let anchor = |r: f32, g: f32, b: f32| PropertyValue::Color(Color { r, g, b, a: 1.0 });
             let mut values = vec![
+                PropertyValue::Resource(
+                    mondrian_core::automation::ParameterResourceReference::Unbound,
+                ),
+                PropertyValue::Enum("scene_linear".into()),
                 PropertyValue::Bool(false),
                 PropertyValue::Float(100.0),
                 PropertyValue::Color(Color { r: g0, g: g0, b: g0, a: 1.0 }),
@@ -20544,15 +20550,15 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
                 PropertyValue::Float(50.0),
             ];
             values.splice(
-                20..20,
+                22..22,
                 vec![PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.5).unwrap()); 5],
             );
-            assert_eq!(values.len(), 41);
+            assert_eq!(values.len(), 43);
             values
         },
         "workbook defaults in schema order"
     );
-    let look_property = &effect.properties[13];
+    let look_property = &effect.properties[15];
     assert_eq!(look_property.label, "Look");
     assert_eq!(look_property.schema.value_type, PropertyValueType::Enum);
     assert_eq!(
@@ -20574,8 +20580,8 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
             .properties
             .iter()
             .enumerate()
-            .all(|(index, property)| index == 13 || property.enum_labels.is_empty()),
-        "the Look menu is the only enum row; no Stage C or legacy menus exist"
+            .all(|(index, property)| matches!(index, 1 | 15) || property.enum_labels.is_empty()),
+        "only the LUT space and Look have menus"
     );
     let color_rows: Vec<_> = effect
         .properties
@@ -20585,7 +20591,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         .collect();
     assert_eq!(
         color_rows.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
-        vec![2, 25, 26, 27],
+        vec![4, 27, 28, 29],
         "exactly four Color picker rows: white_balance plus the three HSL anchors"
     );
     assert_eq!(
@@ -20598,8 +20604,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
     assert!(
         !effect.properties.iter().any(|property| matches!(
             property.label.as_str(),
-            "输入 LUT"
-                | "基本校正·强度"
+            "基本校正·强度"
                 | "色彩空间"
                 | "HDR 范围"
                 | "人脸检测"
@@ -20612,7 +20617,6 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         "excluded and absent Brightness rows must not appear"
     );
     for parameter in [
-        "input_lut",
         "basic_intensity",
         "look_color_space",
         "hdr_range",
@@ -20640,19 +20644,19 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         mondrian_effects::INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.into_iter().enumerate()
     {
         assert!(
-            effect.properties[25 + index]
+            effect.properties[27 + index]
                 .schema
                 .parameter_id
                 .as_str()
                 .ends_with(&format!(".{parameter}")),
             "Stage C row {parameter} must be shown at schema index {}",
-            25 + index
+            27 + index
         );
     }
 
     // A Color edit round-trips through the Inspector action and undo.
     let effect_id = effect.effect_id;
-    let picker = &effect.properties[2];
+    let picker = &effect.properties[4];
     let edited = Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 };
     let action = inspector_effect_property_action(
         Some(selection),
@@ -20664,7 +20668,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
     state.dispatch_action(action).expect("edit white balance picker");
     let after = AppUiPanelModels::from_app_state(&state);
     assert_eq!(
-        after.inspector.effects[0].properties[2].value,
+        after.inspector.effects[0].properties[4].value,
         PropertyValue::Color(edited)
     );
     state
@@ -20672,7 +20676,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         .expect("undo Color picker edit");
     let undone = AppUiPanelModels::from_app_state(&state);
     assert_eq!(
-        undone.inspector.effects[0].properties[2].value,
+        undone.inspector.effects[0].properties[4].value,
         PropertyValue::Color(Color {
             r: 192.0 / 255.0,
             g: 192.0 / 255.0,
@@ -20683,7 +20687,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
 
     // A Stage C HSL anchor Color edit also round-trips through the same typed
     // Inspector property action and undo.
-    let anchor_index = 25;
+    let anchor_index = 27;
     let anchor_picker = &undone.inspector.effects[0].properties[anchor_index];
     assert_eq!(anchor_picker.label, "设置颜色");
     let anchor_edited = Color { r: 0.9, g: 0.2, b: 0.1, a: 1.0 };
@@ -20711,7 +20715,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
 
     // The Show Mask Bool round-trips through the Inspector property action and
     // undo (generic static toggle, not a color picker).
-    let mask_index = 28;
+    let mask_index = 30;
     let mask_property = &undone.inspector.effects[0].properties[mask_index];
     assert_eq!(mask_property.label, "显示蒙版");
     assert_eq!(mask_property.value, PropertyValue::Bool(false));
@@ -20739,7 +20743,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
 
     // The Look Enum round-trips through the same typed Inspector property
     // action and undo.
-    let look_picker = &undone.inspector.effects[0].properties[13];
+    let look_picker = &undone.inspector.effects[0].properties[15];
     assert_eq!(look_picker.value, PropertyValue::Enum("none".to_owned()));
     let look_action = inspector_effect_property_action(
         Some(selection),
@@ -20751,7 +20755,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
     state.dispatch_action(look_action).expect("edit Look enum");
     let after_look = AppUiPanelModels::from_app_state(&state);
     assert_eq!(
-        after_look.inspector.effects[0].properties[13].value,
+        after_look.inspector.effects[0].properties[15].value,
         PropertyValue::Enum("teal_orange".to_owned())
     );
     state
@@ -20759,7 +20763,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         .expect("undo Look enum edit");
     let undone = AppUiPanelModels::from_app_state(&state);
     assert_eq!(
-        undone.inspector.effects[0].properties[13].value,
+        undone.inspector.effects[0].properties[15].value,
         PropertyValue::Enum("none".to_owned())
     );
 
@@ -20839,7 +20843,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
             .expect("fresh Integrated Color")
             .properties;
-        for parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[13..] {
+        for parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[15..] {
             assert!(
                 properties
                     .remove_property(&EffectType::IntegratedColor.property_path(parameter))
@@ -20847,7 +20851,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
                 "remove stored post-Stage-A row {parameter}"
             );
         }
-        assert_eq!(properties.iter().count(), 13);
+        assert_eq!(properties.iter().count(), 15);
         sequence.video_tracks[0].clips[0].effects[0].properties = properties;
     }
     {
@@ -20858,8 +20862,8 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         let effect = &models.inspector.effects[0];
         assert_eq!(
             effect.properties.len(),
-            13,
-            "Stage A bag shows only its 13 stored rows"
+            15,
+            "Stage A bag shows only its 15 stored rows"
         );
         assert_eq!(
             effect
@@ -20867,14 +20871,18 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
                 .iter()
                 .map(|property| property.label.as_str())
                 .collect::<Vec<_>>(),
-            fresh_labels[..13].to_vec()
+            fresh_labels[..15].to_vec()
         );
         assert!(effect
             .properties
             .iter()
             .all(|property| property.group_label.as_deref() == Some("基本校正")));
         assert!(
-            effect.properties.iter().all(|property| property.enum_labels.is_empty()),
+            effect
+                .properties
+                .iter()
+                .enumerate()
+                .all(|(index, property)| property.enum_labels.is_empty() == (index != 1)),
             "Stage A stored-only rows synthesize no Look menu"
         );
         assert!(effect.properties.iter().all(|property| property.label != "Look"));
@@ -20884,7 +20892,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
             .all(|property| property.label != "设置颜色" && property.label != "数量"));
     }
 
-    // Saved 20-key Stage A+B bag: Inspector shows exactly the stored Basic
+    // Saved 22-key Stage A+B bag: Inspector shows exactly the stored Basic
     // Correction + Creative rows (localized Look menu) and synthesizes none of
     // the sixteen Stage C rows.
     {
@@ -20892,7 +20900,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
             .expect("fresh Integrated Color")
             .properties;
-        for &parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[20..] {
+        for &parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[22..] {
             assert!(
                 properties
                     .remove_property(&EffectType::IntegratedColor.property_path(parameter))
@@ -20900,7 +20908,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
                 "remove stored Stage C row {parameter}"
             );
         }
-        assert_eq!(properties.iter().count(), 20);
+        assert_eq!(properties.iter().count(), 22);
         sequence.video_tracks[0].clips[0].effects[0].properties = properties;
     }
     {
@@ -20911,8 +20919,8 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         let effect = &models.inspector.effects[0];
         assert_eq!(
             effect.properties.len(),
-            20,
-            "Stage A+B bag shows only its 20 stored rows"
+            22,
+            "Stage A+B bag shows only its 22 stored rows"
         );
         assert_eq!(
             effect
@@ -20920,7 +20928,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
                 .iter()
                 .map(|property| property.label.as_str())
                 .collect::<Vec<_>>(),
-            fresh_labels[..20].to_vec()
+            fresh_labels[..22].to_vec()
         );
         assert_eq!(
             effect
@@ -20929,13 +20937,13 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
                 .map(|property| property.group_label.as_deref())
                 .collect::<Vec<_>>(),
             {
-                let mut groups = vec![Some("基本校正"); 13];
+                let mut groups = vec![Some("基本校正"); 15];
                 groups.extend(vec![Some("创意"); 7]);
                 groups
             }
         );
         assert_eq!(
-            effect.properties[13].enum_labels,
+            effect.properties[15].enum_labels,
             std::collections::BTreeMap::from([
                 ("none".to_owned(), "无".to_owned()),
                 ("warm_film".to_owned(), "暖调胶片".to_owned()),
@@ -20962,16 +20970,14 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
             .all(|property| property.label != "设置颜色" && property.label != "数量"));
     }
 
-    // A stale pre-design legacy key (输入 LUT is one of the 14 excluded rows)
-    // never gains a legacy editor and never synthesizes Stage B/C rows: the
-    // Inspector shows only the 14 stored rows and the dialect gate classifies it
-    // as a malformed/non-canonical bag.
+    // An unexpected LUT strength row remains visible for diagnosis. It cannot
+    // synthesize missing rows or satisfy the integrated definition.
     {
         let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
         let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
             .expect("fresh Integrated Color")
             .properties;
-        for parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[13..] {
+        for parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[15..] {
             assert!(
                 properties
                     .remove_property(&EffectType::IntegratedColor.property_path(parameter))
@@ -20980,24 +20986,24 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
             );
         }
         let stale = mondrian_core::automation::PropertyDescriptor::new(
-            EffectType::IntegratedColor.property_path("input_lut"),
-            "输入 LUT",
+            EffectType::IntegratedColor.property_path("input_lut_strength"),
+            "输入 LUT 强度",
             PropertyValue::Float(0.0),
         );
         properties.upsert(mondrian_core::automation::AnimatedProperty::from_descriptor(stale));
-        assert_eq!(properties.iter().count(), 14);
+        assert_eq!(properties.iter().count(), 16);
         sequence.video_tracks[0].clips[0].effects[0].properties = properties;
     }
     {
         let stored =
             &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
         let reason = layout_error(stored);
-        assert!(reason.contains("input_lut"), "{reason}");
+        assert!(reason.contains("input_lut_strength"), "{reason}");
         let models = AppUiPanelModels::from_app_state(&state);
         let effect = &models.inspector.effects[0];
-        assert_eq!(effect.properties.len(), 14);
-        let mut expected_stale_labels = fresh_labels[..13].to_vec();
-        expected_stale_labels.push("输入 LUT");
+        assert_eq!(effect.properties.len(), 16);
+        let mut expected_stale_labels = fresh_labels[..15].to_vec();
+        expected_stale_labels.push("输入 LUT 强度");
         assert_eq!(
             effect
                 .properties
@@ -21013,12 +21019,16 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
                 .all(|property| property.group_label.as_deref() != Some("创意")),
             "stale bag synthesizes no Creative group rows"
         );
-        assert!(effect.properties.iter().all(|property| property.enum_labels.is_empty()));
+        assert!(effect
+            .properties
+            .iter()
+            .enumerate()
+            .all(|(index, property)| property.enum_labels.is_empty() == (index != 1)));
         assert!(effect.properties.iter().all(|property| property.label != "Look"));
     }
 
-    // Malformed 21-key partial Stage C bag (Stage A+B + Show Mask only): the
-    // Inspector shows only the 21 stored rows in workbook order, localizes the
+    // Malformed 23-key partial Stage C bag (Stage A+B + Show Mask only): the
+    // Inspector shows only the 23 stored rows in workbook order, localizes the
     // stored Look menu and the stored Show Mask label, and never synthesizes the
     // fifteen missing Stage C controls. The dialect gate names the missing keys.
     {
@@ -21026,7 +21036,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
             .expect("fresh Integrated Color")
             .properties;
-        for &parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[20..] {
+        for &parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[22..] {
             if parameter == "hsl_show_mask" {
                 continue;
             }
@@ -21037,7 +21047,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
                 "remove missing Stage C row {parameter}"
             );
         }
-        assert_eq!(properties.iter().count(), 21);
+        assert_eq!(properties.iter().count(), 23);
         sequence.video_tracks[0].clips[0].effects[0].properties = properties;
     }
     {
@@ -21051,10 +21061,10 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         let effect = &models.inspector.effects[0];
         assert_eq!(
             effect.properties.len(),
-            21,
+            23,
             "malformed partial shows stored rows only"
         );
-        let mut expected_partial_labels = fresh_labels[..20].to_vec();
+        let mut expected_partial_labels = fresh_labels[..22].to_vec();
         expected_partial_labels.push("显示蒙版");
         assert_eq!(
             effect
@@ -21071,24 +21081,24 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
                 .map(|property| property.group_label.as_deref())
                 .collect::<Vec<_>>(),
             {
-                let mut groups = vec![Some("基本校正"); 13];
+                let mut groups = vec![Some("基本校正"); 15];
                 groups.extend(vec![Some("创意"); 7]);
                 groups.push(Some("HSL 辅助"));
                 groups
             }
         );
         assert_eq!(
-            effect.properties[13].enum_labels.len(),
+            effect.properties[15].enum_labels.len(),
             8,
             "stored Look menu still localizes all eight options"
         );
         assert_eq!(
-            effect.properties[20].value,
+            effect.properties[22].value,
             PropertyValue::Bool(false),
             "stored Show Mask Bool keeps its default value"
         );
-        for (index, missing) in fresh_labels.iter().enumerate().skip(21) {
-            if index == 23 {
+        for missing in &fresh_labels[22..] {
+            if *missing == "显示蒙版" {
                 continue;
             }
             assert!(
@@ -21103,6 +21113,6 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         assert!(effect
             .properties
             .iter()
-            .all(|property| property.label != "输入 LUT" && property.label != "数量"));
+            .all(|property| property.label != "输入 LUT 强度" && property.label != "数量"));
     }
 }

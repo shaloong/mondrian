@@ -6166,6 +6166,8 @@ parameter-builtin-gamut-mapping-gamut-mapping-method-clip = 裁切
 
 effect-integrated-color = 综合调色
 parameter-group-integrated-basic = 基本校正
+parameter-mondrian-effect-builtin-integrated-color-input-lut-label = 输入 LUT
+parameter-mondrian-effect-builtin-integrated-color-input-lut-space-label = 输入 LUT 处理空间
 parameter-mondrian-effect-builtin-integrated-color-high-dynamic-range-label = 高动态范围
 parameter-mondrian-effect-builtin-integrated-color-basic-hdr-white-label = 基本校正·HDR 白色
 parameter-mondrian-effect-builtin-integrated-color-white-balance-label = 白平衡
