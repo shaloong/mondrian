@@ -22,6 +22,8 @@ const HATCH: ScribbleHatch = ScribbleHatch {
     spacing_variation: 1.0,
     curvature: 0.049_987_793,
     curvature_variation: 0.009_994_507,
+    overlap: 0.0,
+    overlap_variation: 5.0,
     seed: 1,
 };
 
@@ -71,6 +73,22 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
             HATCH.spacing_variation,
             0.0,
             200.0,
+            0.1,
+        ),
+        (
+            "path_overlap",
+            "路径重叠",
+            HATCH.overlap,
+            -1000.,
+            1000.,
+            0.1,
+        ),
+        (
+            "path_overlap_variation",
+            "路径重叠变化",
+            HATCH.overlap_variation,
+            0.,
+            1000.,
             0.1,
         ),
         ("curvature", "曲度", HATCH.curvature, 0.0, 1.0, 0.01),
@@ -124,7 +142,7 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
 }
 
 pub(super) fn graph_builder() -> EffectGraphBuilder {
-    let [path, all_masks, sequential_fill, style, color, opacity, width, angle, spacing, spacing_variation, curvature, curvature_variation, seed, start, end] =
+    let [path, all_masks, sequential_fill, style, color, opacity, width, angle, spacing, spacing_variation, curvature, curvature_variation, overlap, overlap_variation, seed, start, end] =
         [
             "path",
             "all_masks",
@@ -138,6 +156,8 @@ pub(super) fn graph_builder() -> EffectGraphBuilder {
             "spacing_variation",
             "curvature",
             "curvature_variation",
+            "path_overlap",
+            "path_overlap_variation",
             "seed",
             "start",
             "end",
@@ -149,19 +169,13 @@ pub(super) fn graph_builder() -> EffectGraphBuilder {
             effect_id: effect.id,
             reason,
         };
-        let (all_masks, sequential) = match (
+        let (Some(PropertyValue::Bool(all_masks)), Some(PropertyValue::Bool(sequential))) = (
             effect.evaluate_parameter(&all_masks, context.time),
             effect.evaluate_parameter(&sequential_fill, context.time),
-        ) {
-            (None, None) => (false, true),
-            (Some(PropertyValue::Bool(all)), Some(PropertyValue::Bool(sequential))) => {
-                (all, sequential)
-            }
-            _ => {
-                return Err(invalid(
-                    "Scribble mask controls must be a pair of booleans".into(),
-                ))
-            }
+        ) else {
+            return Err(invalid(
+                "Scribble mask controls must be a pair of booleans".into(),
+            ));
         };
         let masks = if all_masks {
             let masks = graph
@@ -203,13 +217,18 @@ pub(super) fn graph_builder() -> EffectGraphBuilder {
         if !(0.0..=1.0).contains(&ink.a) {
             return Err(invalid("Scribble ink alpha must be in 0..=1".into()));
         }
-        let float = |id, default| effect.evaluate_f32_parameter(id, context.time, default);
+        let float = |id| match effect.evaluate_parameter(id, context.time) {
+            Some(PropertyValue::Float(value)) if value.is_finite() => Ok(value),
+            _ => Err(invalid(format!(
+                "Scribble requires a finite scalar for {id}"
+            ))),
+        };
         let grade = StrokeGrade::new(
             style,
             [0.0; 3],
-            float(&width, 2.0),
+            float(&width)?,
             crate::STROKE_MAX_BRUSH_HARDNESS,
-            ink.a * float(&opacity, 1.0),
+            ink.a * float(&opacity)?,
         )
         .and_then(|grade| grade.with_finite_ink([ink.r, ink.g, ink.b]))
         .map_err(|error| invalid(error.to_string()))?;
@@ -218,20 +237,19 @@ pub(super) fn graph_builder() -> EffectGraphBuilder {
             _ => return Err(invalid("invalid Scribble seed".into())),
         };
         let hatch = ScribbleHatch {
-            angle: float(&angle, HATCH.angle),
-            spacing: float(&spacing, HATCH.spacing),
-            spacing_variation: float(&spacing_variation, HATCH.spacing_variation),
-            curvature: float(&curvature, HATCH.curvature),
-            curvature_variation: float(&curvature_variation, HATCH.curvature_variation),
+            angle: float(&angle)?,
+            spacing: float(&spacing)?,
+            spacing_variation: float(&spacing_variation)?,
+            curvature: float(&curvature)?,
+            curvature_variation: float(&curvature_variation)?,
+            overlap: float(&overlap)?,
+            overlap_variation: float(&overlap_variation)?,
             seed,
         };
-        if !hatch.angle.is_finite() {
-            return Err(invalid("Scribble angle must be finite".into()));
-        }
         let controls = MaskPathStrokeControls::new(
             masks.len() == 1 || sequential,
-            float(&start, 0.0),
-            float(&end, 100.0),
+            float(&start)?,
+            float(&end)?,
             0.0,
         )
         .map_err(|error| invalid(error.to_string()))?;

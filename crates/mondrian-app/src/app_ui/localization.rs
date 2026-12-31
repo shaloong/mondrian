@@ -1331,7 +1331,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6811;
+    const EXPECTED_MESSAGE_COUNT: usize = 6813;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -3670,6 +3670,23 @@ mod tests {
         let effect = instantiate_effect_node(EffectType::Scribble).unwrap();
         let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
         let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+        for (name, default, chinese, english) in [
+            ("path_overlap", 0., "路径重叠", "Path Overlap"),
+            (
+                "path_overlap_variation",
+                5.,
+                "路径重叠变化",
+                "Path Overlap Variation",
+            ),
+        ] {
+            let row = effect.properties.property(&effect.effect_type.property_path(name)).unwrap();
+            let schema = &row.descriptor.schema;
+            assert!(schema.is_animatable);
+            assert_eq!(schema.default_value, PropertyValue::Float(default));
+            assert_eq!(row.descriptor.display_name, chinese);
+            assert_eq!(zh.parameter_text(&schema.message_id, "missing"), chinese);
+            assert_eq!(en.parameter_text(&schema.message_id, "missing"), english);
+        }
         for (name, default, chinese, english) in [
             ("all_masks", false, "所有蒙版", "All Masks"),
             (

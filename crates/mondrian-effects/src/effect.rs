@@ -6317,7 +6317,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             ParameterUnit::Percent
         }
         (EffectType::Scribble, "angle") => ParameterUnit::Degrees,
-        (EffectType::Scribble, "width" | "spacing" | "spacing_variation") => ParameterUnit::Pixels,
+        (
+            EffectType::Scribble,
+            "width" | "spacing" | "spacing_variation" | "path_overlap" | "path_overlap_variation",
+        ) => ParameterUnit::Pixels,
         (EffectType::Scribble, "start" | "end") => ParameterUnit::Percent,
         (EffectType::WriteOn, "position" | "size") => ParameterUnit::Pixels,
         (EffectType::WriteOn, "duration" | "spacing") => ParameterUnit::TimelineTime,

@@ -30,6 +30,8 @@ pub(crate) struct ScribbleHatch {
     pub(crate) spacing_variation: f32,
     pub(crate) curvature: f32,
     pub(crate) curvature_variation: f32,
+    pub(crate) overlap: f32,
+    pub(crate) overlap_variation: f32,
     pub(crate) seed: u32,
 }
 
@@ -41,6 +43,8 @@ impl ScribbleHatch {
             self.spacing_variation,
             self.curvature,
             self.curvature_variation,
+            self.overlap,
+            self.overlap_variation,
         ]
         .map(f32::to_bits)
         .hash(state);
@@ -69,6 +73,8 @@ impl Edge {
 struct Crossing {
     point: DVec2,
     edge: usize,
+    // Keep the geometric intersection intact for contour connectivity.
+    shift: f64,
 }
 
 struct Segment {
@@ -151,6 +157,20 @@ impl HatchPath {
             }
             points[index] = point;
             if arrived {
+                if from.shift != 0.0 || to.shift != 0.0 {
+                    // Topology and length were checked on the original contour.
+                    // Interpolate the signed excursion at the intervening corners.
+                    let dy = to.point.y - from.point.y;
+                    if dy <= 0.0 {
+                        break;
+                    }
+                    points[0].x += from.shift;
+                    for p in &mut points[1..index] {
+                        let t = (p.y - from.point.y) / dy;
+                        p.x += from.shift + (to.shift - from.shift) * t;
+                    }
+                    points[index].x += to.shift;
+                }
                 for pair in points[..=index].windows(2) {
                     self.push(pair[0], pair[1])?;
                 }
@@ -178,6 +198,8 @@ pub(super) fn make_primitives<E>(
         || !(0.0..=200.0).contains(&hatch.spacing_variation)
         || !(0.0..=1.0).contains(&hatch.curvature)
         || !(0.0..=1.0).contains(&hatch.curvature_variation)
+        || !(-1000.0..=1000.).contains(&hatch.overlap)
+        || !(0.0..=1000.).contains(&hatch.overlap_variation)
         || !(1..=1000).contains(&hatch.seed)
     {
         return Err(MaskPathStrokeError::InvalidGeometry {
@@ -330,6 +352,7 @@ fn append_contour<E>(
                     Crossing {
                         point: DVec2::new(edge.low.x + (edge.high.x - edge.low.x) * t, row),
                         edge: id,
+                        shift: 0.,
                     },
                     MASK_PATH_STROKE_MAX_FLATTENED_VERTICES,
                     "scribble crossings",
@@ -345,8 +368,26 @@ fn append_contour<E>(
             } else {
                 pair_index
             };
-            let [left_hit, right_hit] = [hits[2 * pair_index], hits[2 * pair_index + 1]];
-            let [left, right] = [left_hit.point.x, right_hit.point.x];
+            let [mut left_hit, mut right_hit] = [hits[2 * pair_index], hits[2 * pair_index + 1]];
+            if right_hit.point.x <= left_hit.point.x {
+                // A tangent or coincident crossing has no interior to extend.
+                continue;
+            }
+            if hatch.overlap != 0.0 || hatch.overlap_variation != 0.0 {
+                // Key the two endpoints by the original pair, before reversing the
+                // scan order. Changing trim or traversal cannot reshuffle variation.
+                let seed = hatch.seed ^ (pair_index as u32).wrapping_mul(0x9e37_79b9);
+                let excursion = |salt| {
+                    f64::from(hatch.overlap)
+                        + noise(seed, index, salt) * f64::from(hatch.overlap_variation)
+                };
+                left_hit.shift = -excursion(2);
+                right_hit.shift = excursion(3);
+            }
+            let [left, right] = [
+                left_hit.point.x + left_hit.shift,
+                right_hit.point.x + right_hit.shift,
+            ];
             if right <= left {
                 continue;
             }
@@ -423,11 +464,54 @@ mod tests {
         spacing_variation: 0.0,
         curvature: 0.0,
         curvature_variation: 0.0,
+        overlap: 0.,
+        overlap_variation: 0.,
         seed: 1,
     };
 
     fn rect(x: f32, width: f32) -> MaskShape {
         MaskShape::Rectangle { x, y: 0.0, width, height: 1.0, corner_radius: 0.0 }
+    }
+
+    #[test]
+    fn scribble_overlap_moves_both_endpoints_and_the_contour_turn() {
+        let vertices = |overlap, overlap_variation, seed| {
+            make_primitives(
+                &[rect(0.25, 0.5)],
+                DVec2::new(32., 16.),
+                MaskPathStrokeControls::default(),
+                ScribbleHatch { overlap, overlap_variation, seed, ..STRAIGHT },
+                &mut Work::new(&mut || Ok::<_, ()>(())),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|p| p.endpoints)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            vertices(2., 0., 1),
+            [[6., 4., 26., 4.], [26., 4., 26., 12.], [26., 12., 6., 12.]]
+        );
+        assert_eq!(
+            vertices(-2., 0., 1),
+            [
+                [10., 4., 22., 4.],
+                [22., 4., 22., 12.],
+                [22., 12., 10., 12.]
+            ]
+        );
+        assert!(vertices(-8., 0., 1).is_empty());
+        assert!(vertices(-1000., 0., 1).is_empty());
+        let positive = vertices(1000., 0., 1);
+        assert_eq!(positive[0], [-992., 4., 1024., 4.]);
+        let a = vertices(0., 5., 1);
+        assert_eq!(a, vertices(0., 5., 1));
+        assert_ne!(a, vertices(0., 5., 2));
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[0][2], a[1][0]);
+        assert_eq!(a[1][2], a[2][0]);
+        assert!((a[0][0] - 8.).abs() <= 5. && (a[0][2] - 24.).abs() <= 5.);
+        assert_ne!(a[0][0] - 8., 24. - a[0][2]);
     }
 
     #[test]
@@ -521,6 +605,8 @@ mod tests {
             spacing_variation: 0.0,
             curvature: 0.0,
             curvature_variation: 0.0,
+            overlap: 0.,
+            overlap_variation: 0.,
             seed: 1,
         };
         let rejected = super::super::MaskPathStrokeLayout::prepare_with_hatch(

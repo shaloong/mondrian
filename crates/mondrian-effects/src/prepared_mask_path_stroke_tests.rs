@@ -60,7 +60,7 @@ fn draws(graph: &CompiledEffectGraph) -> usize {
 }
 
 #[test]
-fn scribble_legacy_schema_preserves_single_path_identity_and_rejects_partial_controls() {
+fn scribble_requires_complete_controls_and_canonicalizes_single_path_order() {
     let selected = mask(0.125);
     let mut current = instantiate_effect_node(EffectType::Scribble).unwrap();
     set(
@@ -74,8 +74,33 @@ fn scribble_legacy_schema_preserves_single_path_identity_and_rejects_partial_con
             .evaluate(TimelineTime::ZERO)
             .unwrap()
     };
-    let reference = compile(&current);
-    assert_eq!(current.properties.iter().count(), 15);
+    assert_eq!(current.properties.iter().count(), 17);
+    let fresh = compile(&current);
+    let controls = [
+        "all_masks",
+        "sequential_fill",
+        "path_overlap",
+        "path_overlap_variation",
+    ];
+    for missing in 1..16 {
+        let mut incomplete = current.clone();
+        for (index, key) in controls.iter().enumerate() {
+            if missing & (1 << index) != 0 {
+                incomplete
+                    .properties
+                    .remove_property(&EffectType::Scribble.property_path(key))
+                    .unwrap();
+            }
+        }
+        let reopened = serde_json::from_slice(&serde_json::to_vec(&incomplete).unwrap()).unwrap();
+        assert!(
+            matches!(
+                prepare(&reopened, std::slice::from_ref(&selected)),
+                Err(EffectGraphBuildError::InvalidAuthorState { .. })
+            ),
+            "accepted missing controls {missing:04b}"
+        );
+    }
     for (name, impact) in [
         (
             "all_masks",
@@ -90,34 +115,26 @@ fn scribble_legacy_schema_preserves_single_path_identity_and_rejects_partial_con
             current.properties.property(&EffectType::Scribble.property_path(name)).unwrap();
         assert_eq!(property.descriptor.schema.cache_impact, impact);
     }
-    for omit in ["all_masks", "sequential_fill"] {
-        let mut partial = current.clone();
-        partial
-            .properties
-            .remove_property(&EffectType::Scribble.property_path(omit))
-            .unwrap();
-        assert!(matches!(
-            prepare(&partial, std::slice::from_ref(&selected)),
-            Err(EffectGraphBuildError::InvalidAuthorState { .. })
-        ));
-    }
+    set(
+        &mut current,
+        "path_overlap_variation",
+        PropertyValue::Float(0.),
+    );
+    let neutral = compile(&current);
+    assert_ne!(fresh.identity(), neutral.identity());
     set(&mut current, "sequential_fill", PropertyValue::Bool(false));
-    assert_eq!(reference.identity(), compile(&current).identity());
-    for key in ["all_masks", "sequential_fill"] {
-        current
-            .properties
-            .remove_property(&EffectType::Scribble.property_path(key))
-            .unwrap();
-    }
-    let mut legacy: EffectNode =
+    assert_eq!(neutral.identity(), compile(&current).identity());
+    let mut reopened: EffectNode =
         serde_json::from_slice(&serde_json::to_vec(&current).unwrap()).unwrap();
-    assert_eq!(reference.identity(), compile(&legacy).identity());
-    assert_eq!(legacy.properties.iter().count(), 13);
-    legacy
+    assert_eq!(neutral.identity(), compile(&reopened).identity());
+    reopened
         .properties
         .remove_property(&EffectType::Scribble.property_path("end"))
         .unwrap();
-    assert!(prepare(&legacy, &[selected]).is_err());
+    assert!(matches!(
+        prepare(&reopened, &[selected]),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
 }
 
 #[test]
@@ -225,6 +242,7 @@ fn scribble_sequential_and_independent_trim_have_one_union_of_coverage() {
         ("curvature", 0.0),
         ("curvature_variation", 0.0),
         ("spacing_variation", 0.0),
+        ("path_overlap_variation", 0.0),
         ("spacing", 9.0),
         ("end", 50.0),
         ("opacity", 0.5),
@@ -332,6 +350,7 @@ fn scribble_fills_both_concave_spans_and_leaves_the_gap_transparent() {
         "curvature",
         "curvature_variation",
         "spacing_variation",
+        "path_overlap_variation",
     ] {
         set(&mut scribble, control, PropertyValue::Float(0.0));
     }
@@ -504,4 +523,62 @@ fn mask_path_stroke_empty_trim_is_identity_and_legacy_stroke_keeps_inert_control
     let edited = prepare(&edited, &[source]).unwrap().evaluate(TimelineTime::ZERO).unwrap();
     assert_eq!(draws(&edited), 1);
     assert_eq!(baseline.identity(), edited.identity());
+}
+
+#[test]
+fn scribble_animated_path_overlap_seeks_in_physical_pixels() {
+    let mut effect = instantiate_effect_node(EffectType::Scribble).unwrap();
+    let selected = mask(0.25);
+    set(
+        &mut effect,
+        "path",
+        PropertyValue::MaskReference(Some(selected.id)),
+    );
+    for (key, v) in [
+        ("spacing", 9.),
+        ("angle", 0.),
+        ("spacing_variation", 0.),
+        ("curvature", 0.),
+        ("curvature_variation", 0.),
+        ("path_overlap_variation", 0.),
+    ] {
+        set(&mut effect, key, PropertyValue::Float(v));
+    }
+    let path = EffectType::Scribble.property_path("path_overlap");
+    for (time, v) in [(TimelineTime::ZERO, -6.), (TimelineTime::ONE, 6.)] {
+        effect
+            .properties
+            .set_keyframe(
+                &path,
+                Keyframe::from_preset(time, PropertyValue::Float(v), InterpolationType::Hold),
+            )
+            .unwrap();
+    }
+    let program = prepare(&effect, &[selected]).unwrap();
+    let source = [[0.; 4]; 1000];
+    let format = EffectValueFormat::new(
+        EffectWorkingPrecision::Float32,
+        EffectColorDomain::SceneLinearRgb,
+        ColorFrameAlpha::StraightCoverage,
+    );
+    let sample = |time| {
+        let graph = program.evaluate(time).unwrap();
+        assert_eq!(draws(&graph), 1);
+        let output = apply_compiled_effect_graph_rgba_f32(
+            EffectFloatFrameView::new(
+                EffectFrameExtent::new(100, 10),
+                format,
+                ImageSampling::UNIT_SQUARE,
+                &source,
+            ),
+            &graph,
+            0,
+        )
+        .unwrap();
+        [12usize, 21, 26, 35, 43, 48, 60].map(|x| output.pixels()[400 + x][3])
+    };
+    let expanded = [0., 1., 1., 1., 1., 1., 0.];
+    assert_eq!(sample(TimelineTime::ONE), expanded);
+    assert_eq!(sample(TimelineTime::ZERO), [0., 0., 0., 1., 0., 0., 0.]);
+    assert_eq!(sample(TimelineTime::ONE), expanded);
 }
