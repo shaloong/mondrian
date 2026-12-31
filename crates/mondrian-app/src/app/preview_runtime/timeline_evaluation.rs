@@ -487,13 +487,17 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             return false;
         }
         let mut current_media = HashMap::new();
-        let intent = MediaKeyIntent::Demand {
-            quality: crate::app::preview_quality::preview_representation_quality(
-                self.execution_scale(snapshot),
-            ),
-            proxy_demands,
-            record_color_rejection: false,
-            request_missing_proxy_generation: false,
+        let intent = if evidence.ordered {
+            MediaKeyIntent::OrderedRecipe
+        } else {
+            MediaKeyIntent::Demand {
+                quality: crate::app::preview_quality::preview_representation_quality(
+                    self.execution_scale(snapshot),
+                ),
+                proxy_demands,
+                record_color_rejection: false,
+                request_missing_proxy_generation: false,
+            }
         };
         evidence.media.iter().all(|(request, expected)| {
             // Revalidate the physical revision once per source configuration.
@@ -976,13 +980,18 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             self.execution.borrow_mut().set_pending(true);
             return PreviewTimelineWorkPoll::Pending;
         }
+        if let Err(reason) = work.freeze_displacement_sources(|assets| {
+            self.capture_range_preview_sources(snapshot, assets, None)
+        }) {
+            return unavailable(reason);
+        }
         let ordered_sources = match work
             .ordered_media_assets()
             .map(|assets| {
-                self.capture_ordered_preview_sources(
+                self.capture_range_preview_sources(
                     snapshot,
                     assets,
-                    work.request().frame_extent(),
+                    Some(work.request().frame_extent()),
                 )
             })
             .transpose()

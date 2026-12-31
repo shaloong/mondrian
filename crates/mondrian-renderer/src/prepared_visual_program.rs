@@ -2136,6 +2136,20 @@ impl PreparedVisualProgram {
                     EffectVisualSourceWindow::Selected => None,
                     EffectVisualSourceWindow::ClipStart(count) => Some(count as i64),
                     EffectVisualSourceWindow::WholeClip => Some(i64::MAX),
+                    EffectVisualSourceWindow::ContinuousClip => {
+                        // A displacement sample can lie between the last
+                        // owner-grid frame and the exclusive Clip end. Keep a
+                        // conservative *dependency* bound without decoding
+                        // that endpoint or walking the intervening frames.
+                        let range = self.schedule.clip_effect_input_author_range(clip.placement)?;
+                        let first =
+                            self.schedule.clip_to_sequence_time(clip.placement, range.start)?;
+                        let end =
+                            self.schedule.clip_to_sequence_time(clip.placement, range.end()?)?;
+                        earliest = earliest.min(first);
+                        latest = latest.max(end);
+                        None
+                    }
                 };
                 if let Some(maximum_samples) = maximum_samples {
                     let range = self.schedule.clip_effect_input_author_range(clip.placement)?;
@@ -4513,6 +4527,157 @@ pub(crate) mod tests {
         expected.sort_unstable_by_key(|asset_id| asset_id.to_string());
         assert_eq!(dependencies.media_asset_ids, expected);
         assert_eq!(dependencies.transition_ids, vec![transition_id]);
+    }
+
+    #[test]
+    fn time_displacement_deduplicates_exact_prefix_samples_and_rejects_partial_frames() {
+        use crate::{
+            time_displacement_host::PreparedDisplacementDemand, CpuColorFrame,
+            PreparedVisualAuxiliaryKey,
+        };
+        use mondrian_core::{ColorFrameAlpha, ImageSampling, TimeScale, WorkingRgbaF32Frame};
+
+        let mut sequence = Sequence::new("Sparse retimed pictures");
+        sequence.settings.frame_rate = Rational::new(8, 1);
+        let grid = sequence.time_base();
+        let time = |frame| tt(frame, grid);
+        let mut clip = Clip::new(AssetId::new(), time(0), time(8)).unwrap();
+        clip.set_constant_source_time_map(time(16), TimeScale::new(-1, 1).unwrap())
+            .unwrap();
+        let kind = EffectType::TimeDisplacement;
+        let mut shift = EffectNode::with_defaults(kind.clone());
+        for (parameter, value) in [
+            (
+                "map_source",
+                PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Asset {
+                    asset_id: AssetId::new(),
+                    retime: Default::default(),
+                }),
+            ),
+            ("max_displacement_time", PropertyValue::Float(0.25)),
+            ("time_resolution", PropertyValue::Float(8.)),
+        ] {
+            shift
+                .set_static_value_by_parameter(&kind.parameter_id(parameter).unwrap(), value)
+                .unwrap();
+        }
+        clip.add_effect_node(EffectNode::with_defaults(EffectType::Invert));
+        clip.add_effect_node(shift);
+        clip.add_effect_node(EffectNode::with_defaults(EffectType::Invert));
+        let clip_id = clip.id;
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let program = prepare_stable(&sequence);
+        let placement = TimelineClipExecutionRef {
+            sequence_id: sequence.id,
+            sequence_revision: sequence.revision,
+            clip_id,
+            clip_time: time(4),
+            endpoint: TimelineClipEndpointContext::Ordinary,
+        };
+        let graph = program.evaluate_clip_effects(clip_id, time(4)).unwrap();
+        let key = graph
+            .auxiliary_inputs()
+            .iter()
+            .find_map(|spec| {
+                graph.time_displacement_binding(spec.slot()).and_then(|_| {
+                    PreparedVisualAuxiliaryKey::for_slot(&graph, Some(placement), spec.slot())
+                })
+            })
+            .unwrap();
+        let demand = PreparedDisplacementDemand::new(&program, &graph, key, grid).unwrap();
+        let space = sequence.settings.color.working_color_space;
+        let frame = |values: [f32; 4]| {
+            CpuColorFrame::working(WorkingRgbaF32Frame {
+                width: 4,
+                height: 1,
+                color_space: space,
+                alpha: ColorFrameAlpha::Opaque,
+                sampling: ImageSampling::UNIT_SQUARE,
+                data: values.map(|v| [v, v, v, 1.]).to_vec(),
+            })
+        };
+        let map = frame([1., 0., 1., 0.5]);
+        let sampled = std::cell::RefCell::new(Vec::new());
+        let render = |input: &PreparedClipEffectInputSample, _held: u64| {
+            assert_eq!(input.graph().stage_bindings().len(), 1);
+            let clip_time = input.sample().placement().clip_time;
+            let n = [2, 4, 6].into_iter().find(|&n| time(n) == clip_time).unwrap();
+            assert_eq!(
+                input.sample().source().unwrap().source_sample,
+                mondrian_core::SourceSampleTarget::strict_predecessor(time(16 - n))
+            );
+            sampled.borrow_mut().push(n);
+            Ok(frame([n as f32; 4]))
+        };
+        let output = demand.render_cpu(&program, &map, space, 1 << 20, || false, render).unwrap();
+        sampled.borrow_mut().sort_unstable();
+        assert_eq!(*sampled.borrow(), [2, 4, 6]);
+        assert_eq!(
+            output.rgba_f32().data.iter().map(|p| p[0]).collect::<Vec<_>>(),
+            [6., 2., 6., 4.]
+        );
+        sampled.borrow_mut().clear();
+        assert!(demand.render_cpu(&program, &map, space, 1, || false, render).is_err());
+        assert_eq!(*sampled.borrow(), [4]);
+        sampled.borrow_mut().clear();
+        assert!(demand
+            .render_cpu(
+                &program,
+                &map,
+                space,
+                1 << 20,
+                || !sampled.borrow().is_empty(),
+                render
+            )
+            .is_err());
+        assert_eq!(*sampled.borrow(), [4]);
+    }
+    #[test]
+    fn time_displacement_audits_the_final_partial_cell_only_for_upstream_references() {
+        use mondrian_core::{PropertyValue, VisualSourceReference};
+        let mut sequence = Sequence::new("Subframe dependency");
+        let base = sequence.time_base();
+        let quarter = Rational::new(base.num, base.den * 4);
+        let mut clip = Clip::new(AssetId::new(), tt(41, quarter), tt(22, quarter)).unwrap();
+        clip.clip_time_in = tt(17, quarter);
+        let selected = tt(11, base);
+        let mut references = Vec::new();
+        for (kind, param) in [
+            (EffectType::SetMatte, "matte_source"),
+            (EffectType::TimeDisplacement, "map_source"),
+            (EffectType::SetMatte, "matte_source"),
+        ] {
+            let source = VisualSourceReference::Sequence {
+                sequence_id: SequenceId::new(),
+                retime: Default::default(),
+            };
+            let mut effect = EffectNode::with_defaults(kind.clone());
+            effect
+                .set_static_value_by_parameter(
+                    &kind.parameter_id(param).unwrap(),
+                    PropertyValue::VisualSource(source),
+                )
+                .unwrap();
+            clip.add_effect_node(effect);
+            references.push(source);
+        }
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let dependencies = prepare_stable(&sequence)
+            .auxiliary_range_dependencies(selected, selected)
+            .unwrap();
+        assert_eq!(dependencies.len(), 3);
+        for (index, reference) in references.into_iter().enumerate() {
+            let d = dependencies
+                .iter()
+                .find(|dependency| dependency.reference == reference)
+                .unwrap();
+            let expected = if index == 0 {
+                (tt(41, quarter), tt(63, quarter))
+            } else {
+                (selected, selected)
+            };
+            assert_eq!((d.first, d.last), expected);
+        }
     }
 
     #[test]

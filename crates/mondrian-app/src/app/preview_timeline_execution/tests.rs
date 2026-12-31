@@ -235,6 +235,7 @@ fn preview_clean_plate_materializes_each_reference_as_a_source_local_root() {
                     blocked: &mut None,
                     temporal_gpu_input_lease: None,
                     plates: None,
+                    range: None,
                     reference_titles: &RefCell::new(
                         mondrian_renderer::BasicTitleRasterizer::with_cache_budget(1, 0),
                     ),

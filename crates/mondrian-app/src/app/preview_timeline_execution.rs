@@ -1370,10 +1370,23 @@ impl PreparedPreviewTimelineWork {
             || self.closure.nodes().iter().any(|node| {
                 !node.evaluation().temporal_batches().is_empty()
                     || native_plane::needs_worker(node)
+                    || ordered::has_displacement(node)
                     || node.evaluation().plan().elements.iter().any(|element| {
                         matches!(element, TimelineRenderPlanElement::RegisteredTransition(_))
                     })
             })
+    }
+
+    pub(super) fn freeze_displacement_sources(
+        &self,
+        capture: impl FnOnce(
+            &std::collections::BTreeSet<AssetId>,
+        ) -> Result<OrderedPreviewSources, PreviewUnavailability>,
+    ) -> Result<(), PreviewUnavailability> {
+        if let Some(range) = &self.plates.sparse {
+            range.freeze(capture)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn ordered_media_assets(&self) -> Option<&std::collections::BTreeSet<AssetId>> {
@@ -1648,6 +1661,7 @@ impl PreparedPreviewTimelineWork {
             PreviewFrameInputs {
                 sources: &work.sources,
                 plates: &work.plates,
+                range: work.plates.sparse.as_ref().map(ordered::SparseRange::session),
                 temporal_gpu_input_lease: work.temporal_gpu_input_lease.get(),
             },
             scratch,
@@ -1714,7 +1728,7 @@ impl PreparedPreviewTimelineWork {
             });
         PreviewTimelineResolution::Ready(ResolvedPreviewTimeline {
             ordered_projection: None,
-            ordered_plates: None,
+            ordered_plates: work.plates.sparse.as_ref().and_then(|_| work.plates.evidence()),
             plan: ResolvedPreviewPlan {
                 processor_sources,
                 working: None,
@@ -1773,6 +1787,7 @@ fn attach_projection_context(
 struct PreviewFrameInputs<'a> {
     sources: &'a PreviewSourcePreparation,
     plates: &'a clean_plate::Plan,
+    range: Option<ordered::RangeSession<'a>>,
     temporal_gpu_input_lease: Option<&'a Arc<mondrian_playback::ViewerFrameWorkLease>>,
 }
 
@@ -1829,6 +1844,7 @@ fn execute_preview_closure(
         blocked,
         temporal_gpu_input_lease: frame.temporal_gpu_input_lease,
         plates: Some(frame.plates),
+        range: frame.range,
         reference_titles: &reference_titles,
         facts: Vec::new(),
     };
@@ -2047,6 +2063,7 @@ struct PreviewTimelineExecutionAdapter<'a, 'control, 'client, MediaFrame, TitleF
     blocked: &'a mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
     temporal_gpu_input_lease: Option<&'a Arc<mondrian_playback::ViewerFrameWorkLease>>,
     plates: Option<&'a clean_plate::Plan>,
+    range: Option<ordered::RangeSession<'a>>,
     reference_titles: &'a RefCell<mondrian_renderer::BasicTitleRasterizer>,
 }
 
@@ -2078,6 +2095,7 @@ where
         let node = inputs.node();
         let mut node_aux = clean_plate::reduce_node(self, &inputs)?;
         native_plane::materialize(self, &inputs, &mut node_aux)?;
+        ordered::materialize_displacements(self, &inputs, &mut node_aux)?;
         let resolved = resolve_prepared_visual_node(self, &inputs, &node_aux)?;
         let resolved_visual_identity =
             super::preview_render_cache_identity::canonical_resolved_node_materialization(
@@ -2511,6 +2529,7 @@ fn prepare_preview_temporal_auxiliary<MediaFrame, TitleFrame>(
             let frame = if matches!(
                 key.address,
                 PreparedVisualAuxiliaryAddress::CleanPlate
+                    | PreparedVisualAuxiliaryAddress::TimeDisplacement
                     | PreparedVisualAuxiliaryAddress::DataPlane(_)
             ) {
                 let frame = node_aux.get(&key).ok_or_else(|| {
@@ -2571,6 +2590,13 @@ fn prepare_preview_temporal_auxiliary<MediaFrame, TitleFrame>(
             let primary = (request.frame_extent(), request.sampling());
             let source_domain =
                 frame.and_then(MediaPreviewFrame::cpu_image_domain).unwrap_or(primary);
+            if key.address == PreparedVisualAuxiliaryAddress::TimeDisplacement
+                && frame.and_then(MediaPreviewFrame::cpu_image_domain) != Some(primary)
+            {
+                return Err(refused(
+                    "temporal displacement lost its entering image grid".into(),
+                ));
+            }
             let spec = graph
                 .auxiliary_inputs()
                 .iter()
@@ -4704,6 +4730,7 @@ fn bind_resolved_preview_auxiliary(
             if matches!(
                 key.address,
                 PreparedVisualAuxiliaryAddress::CleanPlate
+                    | PreparedVisualAuxiliaryAddress::TimeDisplacement
                     | PreparedVisualAuxiliaryAddress::DataPlane(_)
             ) {
                 let frame = node_aux
@@ -4712,6 +4739,11 @@ fn bind_resolved_preview_auxiliary(
                 let domain = frame
                     .cpu_image_domain()
                     .ok_or_else(|| refused("auxiliary source lost its actual image grid"))?;
+                if key.address == PreparedVisualAuxiliaryAddress::TimeDisplacement
+                    && domain != (primary_extent, primary_sampling)
+                {
+                    return Err(refused("time displacement lost its entering image grid"));
+                }
                 bound.push(ResolvedPreviewAuxiliarySource {
                     slot: spec.slot(),
                     evidence: PreviewAuxiliaryEvidence::Visual(Box::new(
@@ -4831,12 +4863,13 @@ fn prepared_auxiliary_visual_evidence(
         PreviewUnavailability::blocked(PreviewOutputStage::TimelineEvaluation, detail)
     };
     use PreparedVisualAuxiliaryAddress::{
-        Authored, CleanPlate, DataPlane, GrainSample, InputHistory,
+        Authored, CleanPlate, DataPlane, GrainSample, InputHistory, TimeDisplacement,
     };
     let sequence_id = match key.address {
         Authored(VisualSourceReference::Sequence { sequence_id, .. }) => sequence_id,
         Authored(VisualSourceReference::Clip { .. }) | InputHistory(_) => node.sequence_id(),
         CleanPlate
+        | TimeDisplacement
         | DataPlane(_)
         | GrainSample(_)
         | Authored(VisualSourceReference::Asset { .. } | VisualSourceReference::Unbound) => {
@@ -4870,7 +4903,7 @@ fn prepared_auxiliary_visual_evidence(
                                         && target.endpoint == owner.endpoint
                                 })
                         }
-                        CleanPlate | DataPlane(_) | GrainSample(_) => false,
+                        CleanPlate | TimeDisplacement | DataPlane(_) | GrainSample(_) => false,
                         Authored(_) => target.is_none(),
                     }
                 })
@@ -4892,6 +4925,9 @@ fn prepared_auxiliary_visual_evidence(
         }
         PreparedAuxiliaryVisualSource::Transparent { time, revision, resolution, sampling } => {
             (*time, *revision, *resolution, *sampling, None)
+        }
+        PreparedAuxiliaryVisualSource::TimeDisplacement(_) => {
+            return Err(refused("time displacement requires a completed scatter"));
         }
         PreparedAuxiliaryVisualSource::CleanPlate(_) => {
             return Err(refused("Clean Plate requires window materialization"));

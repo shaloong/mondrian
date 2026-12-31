@@ -13,7 +13,11 @@ use crate::app::preview_processor_sources::{
     PreviewProcessorSourceClient, PreviewProcessorSourceDefinitions,
     PreviewTimelineProcessorSources,
 };
+mod displacement;
 use auxiliary_projection::PreviewAuxiliaryProjectionContext;
+pub(super) use displacement::{
+    has_displacement, materialize_displacements, RangeSession, SparseRange,
+};
 use mondrian_assets::AssetRecord;
 use mondrian_effects::{EffectSequentialRender, EffectSequentialRenderPreflight};
 use mondrian_playback::ViewerFrameWorkLease;
@@ -30,6 +34,7 @@ use crate::app::preview_runtime::grain_calibration::{
 /// Only the Visual worker takes the reservation, once it enters execution.
 pub(in crate::app) struct OrderedPreviewSources {
     assets: HashMap<AssetId, AssetRecord>,
+    sparse_proxy_assets: HashSet<AssetId>,
     hardware: PreviewHardwareDecodeAdmissionState,
     config: mondrian_media::ProxyConfig,
     quality: mondrian_media::PreviewRepresentationQuality,
@@ -50,16 +55,24 @@ impl OrderedPreviewSources {
         config: mondrian_media::ProxyConfig,
         quality: mondrian_media::PreviewRepresentationQuality,
         calibration: PreviewGrainCalibrationCache,
-        result: ViewerFrameWorkLease,
+        result: impl Into<Option<ViewerFrameWorkLease>>,
     ) -> Self {
         Self {
             assets,
+            sparse_proxy_assets: HashSet::new(),
             hardware,
             config,
             quality,
             calibration,
-            result: Mutex::new(Some(result)),
+            result: Mutex::new(result.into()),
         }
+    }
+
+    /// Discontinuous sampling inherits the visible frame's authorized proxy
+    /// choices. A sequential traversal still requests originals throughout.
+    pub(in crate::app) fn with_sparse_proxies(mut self, allow: impl Fn(AssetId) -> bool) -> Self {
+        self.sparse_proxy_assets = self.assets.keys().copied().filter(|id| allow(*id)).collect();
+        self
     }
 
     fn media_key(
@@ -80,7 +93,15 @@ impl OrderedPreviewSources {
             &self.config,
             self.hardware,
             self.quality,
-            TimelineMediaAccess::Ordered,
+            if self.sparse_proxy_assets.contains(&request.asset_id) {
+                TimelineMediaAccess::Viewer {
+                    prefer_proxy: true,
+                    request_missing_proxy_generation: false,
+                    force_cpu: true,
+                }
+            } else {
+                TimelineMediaAccess::Ordered
+            },
         )?;
         let blocked =
             |detail| PreviewUnavailability::blocked(PreviewOutputStage::MediaResolution, detail);
@@ -543,7 +564,7 @@ impl OrderedPreview {
     ) -> Result<Option<OrderedFrame>, PreviewUnavailability> {
         let root = work.closure.node(work.closure.root()).expect("prepared closure root");
         let frame = self
-            .prepare_sample(root, position, None, inputs, scratch, transport)
+            .prepare_sample(root, position, None, Some(inputs), scratch, Some(transport))
             .map_err(frozen_failure)?;
         if position.frame != root.position().frame
             && !frame.closure.nodes().iter().any(|node| {
@@ -567,9 +588,9 @@ impl OrderedPreview {
         root: &PreparedVisualFrameNode<PreparedTimelinePreviewEffectRoutes>,
         position: FramePosition,
         clip_input: Option<&PreparedClipEffectInputSample>,
-        inputs: &OrderedPreviewSources,
+        inputs: Option<&OrderedPreviewSources>,
         scratch: &RefCell<TimelineCompositeScratch>,
-        transport: &mut OrderedTransport<'_, '_, '_>,
+        mut transport: Option<&mut OrderedTransport<'_, '_, '_>>,
     ) -> Result<OrderedFrame, PreviewTimelineAbort> {
         let authority = root.evaluation().execution_request();
         let evaluator = PreviewFrameEvaluator {
@@ -584,11 +605,23 @@ impl OrderedPreview {
                  invocation: PreparedVisualFrameInvocation<'_>| {
                     let view = projection
                         .map(|projection| {
-                            transport.views.resolve(projection, program, invocation.instance_path)
+                            transport
+                                .as_deref_mut()
+                                .ok_or_else(|| "missing stage projection transport".to_owned())?
+                                .views
+                                .resolve(projection, program, invocation.instance_path)
                         })
                         .transpose()?;
                     let mut bind = |binding: PreviewGrainGraphBinding<'_>, graph| {
-                        transport.bind_grain(inputs, authority.cancellation(), binding, graph)
+                        transport
+                            .as_deref_mut()
+                            .ok_or_else(|| unavailable("missing stage grain transport"))?
+                            .bind_grain(
+                                inputs.ok_or_else(|| unavailable("missing stage grain sources"))?,
+                                authority.cancellation(),
+                                binding,
+                                graph,
+                            )
                     };
                     let evaluation = evaluator
                         .evaluate(
@@ -664,8 +697,11 @@ impl OrderedPreview {
                 allow_ordered: false,
                 ordered: None,
             };
-            let mut resolve =
-                |request: &PreviewAuxiliaryAssetRequest| inputs.auxiliary_plan(request);
+            let mut resolve = |request: &PreviewAuxiliaryAssetRequest| {
+                inputs
+                    .ok_or_else(|| unavailable("missing stage auxiliary sources"))?
+                    .auxiliary_plan(request)
+            };
             auxiliary_projection::prepare_sources_with(
                 &mut prepared,
                 scratch,
@@ -801,10 +837,18 @@ impl OrderedPreview {
             }),
             &mut |node, input| {
                 let frame = self
-                    .prepare_sample(node, node.position(), Some(input), inputs, scratch, io)?
+                    .prepare_sample(
+                        node,
+                        node.position(),
+                        Some(input),
+                        Some(inputs),
+                        scratch,
+                        Some(io),
+                    )?
                     .admit(scratch, None)?;
                 let demands = collect_prepared_visual_source_demands(&frame.closure)?;
                 Ok(clean_plate::ReferenceSources {
+                    projection: frame.projection,
                     closure: Arc::new(frame.closure),
                     sources: frame.sources,
                     demands,
@@ -833,6 +877,7 @@ impl OrderedPreview {
             PreviewFrameInputs {
                 sources: &sources,
                 plates: &plates,
+                range: Some(RangeSession { owner: self, sources: Some(inputs), active: &[] }),
                 temporal_gpu_input_lease: None,
             },
             scratch,
@@ -902,7 +947,7 @@ impl OrderedPreview {
         Ok(Some(SelectedFrame {
             frame: output.frame,
             projection,
-            evidence: plates.evidence(),
+            evidence: plates.evidence_with_policy(true),
             key: viewer_preview_cache_key_for_resolved_plan(
                 root.sequence_id(),
                 resolution.width,

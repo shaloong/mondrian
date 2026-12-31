@@ -439,6 +439,15 @@ pub struct GpuVisualFrameExecutor {
 }
 
 impl GpuVisualFrameExecutor {
+    /// Swap a frame owner's active grant between submitted turns. Detached
+    /// stage execution deducts the parent's live images before recording.
+    pub fn replace_resource_grant(
+        &mut self,
+        grant: GpuVisualFrameExecutionResourceGrant,
+    ) -> GpuVisualFrameExecutionResourceGrant {
+        std::mem::replace(&mut self.resource_grant, grant)
+    }
+
     /// Create the retained compositor pipelines for one device lifetime.
     pub fn new(
         device: &wgpu::Device,

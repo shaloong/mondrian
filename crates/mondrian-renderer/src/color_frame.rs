@@ -634,6 +634,12 @@ struct CachedGpuColorFrameBindGroup {
 }
 
 impl GpuColorFrameWgpuResource {
+    /// Wrap an already populated working texture with fresh view and bind caches.
+    pub(crate) fn from_working_texture(device: &wgpu::Device, texture: wgpu::Texture) -> Self {
+        let (view, sampler) = create_color_frame_view_and_sampler(device, &texture);
+        Self::new(texture, view, sampler)
+    }
+
     fn new(
         texture: wgpu::Texture,
         texture_view: wgpu::TextureView,

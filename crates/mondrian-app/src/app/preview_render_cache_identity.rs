@@ -31,6 +31,8 @@ pub(crate) enum PreviewRenderCacheIdentityError {
     InvocationInputs,
     #[error("Clean Plate requires a resolved window identity")]
     UnresolvedCleanPlate,
+    #[error("Time displacement requires the resolved sparse inputs")]
+    UnresolvedTimeDisplacement,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -223,7 +225,8 @@ pub(crate) fn canonical_resolved_node_materialization(
                                     mondrian_renderer::PreparedVisualAuxiliaryAddress::Authored(reference) => bytes.json(&reference)?,
                                     mondrian_renderer::PreparedVisualAuxiliaryAddress::InputHistory(offset) => bytes.json(&("effect_input_history", offset))?,
                                     mondrian_renderer::PreparedVisualAuxiliaryAddress::GrainSample(picture) => encode_fixed_grain_picture(&mut bytes, picture)?,
-                                    mondrian_renderer::PreparedVisualAuxiliaryAddress::CleanPlate => bytes.json("clean_plate_window")?,
+                                    mondrian_renderer::PreparedVisualAuxiliaryAddress::TimeDisplacement => bytes.json("time_displacement")?,
+                mondrian_renderer::PreparedVisualAuxiliaryAddress::CleanPlate => bytes.json("clean_plate_window")?,
                                     mondrian_renderer::PreparedVisualAuxiliaryAddress::DataPlane(kind) => encode_data_plane(&mut bytes, kind),
                                 }
                                 bytes.json(&source.sequence_id)?;
@@ -374,6 +377,9 @@ fn canonical_auxiliary_instance_path(
                     }
                     mondrian_renderer::PreparedVisualAuxiliaryAddress::DataPlane(kind) => {
                         encode_data_plane(bytes, kind);
+                    }
+                    mondrian_renderer::PreparedVisualAuxiliaryAddress::TimeDisplacement => {
+                        return Err(PreviewRenderCacheIdentityError::UnresolvedTimeDisplacement);
                     }
                     mondrian_renderer::PreparedVisualAuxiliaryAddress::CleanPlate => {
                         return Err(PreviewRenderCacheIdentityError::UnresolvedCleanPlate);

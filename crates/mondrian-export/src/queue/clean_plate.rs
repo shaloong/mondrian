@@ -121,40 +121,15 @@ fn reduce_one(
     mode: ExportPreparedVisualMode,
     resident_gpu: u64,
 ) -> Result<CpuColorFrame, ExportPreparedVisualError> {
-    let sequence = std::iter::once(&timeline.sequence)
-        .chain(&timeline.sequences)
-        .find(|sequence| {
-            sequence.id == node.sequence_id() && sequence.revision == node.sequence_revision()
-        })
-        .ok_or_else(|| "Clean Plate owner is missing from the frozen Export snapshot".to_owned())?;
-    let intent = match node.evaluation().execution_request().evaluation().intent {
-        mondrian_renderer::TimelineRenderIntent::Export => TimelineVisualExecutionIntent::Export,
-        #[cfg(feature = "validation")]
-        mondrian_renderer::TimelineRenderIntent::ReferenceOutput => {
-            TimelineVisualExecutionIntent::ReferenceOutput
-        }
-        _ => return Err("Clean Plate received an unsupported Export intent".to_owned().into()),
-    };
     let prepare = |context: &mut ExportFrameRenderContext<'_>,
                    input: &PreparedClipEffectInputSample| {
-        prepare_export_visual_frame_closure(
-            timeline,
-            context.visual_session,
-            context.cancellation,
-            sequence,
-            node.position(),
-            node.execution_resolution(),
-            node.color_context().clone(),
-            intent,
-            Some(input),
-            None,
-        )
+        stage_input::prepare(timeline, context, node, input)
     };
     let current_closure = prepare(context, current)?;
     let reference_bytes = current_closure
         .conservative_cpu_materialization_active_bytes()
         .map_err(|error| error.to_string())?;
-    let picture = render_reference(timeline, context, &current_closure)?;
+    let picture = stage_input::render_cpu(timeline, context, &current_closure)?;
     drop(current_closure);
     let current_frame = picture.rgba_f32();
     let grid = CleanPlateGrid {
@@ -213,7 +188,7 @@ fn reduce_one(
     let resolve = |context: &mut ExportFrameRenderContext<'_>,
                    input: &PreparedClipEffectInputSample| {
         let closure = prepare(context, input)?;
-        render_reference(timeline, context, &closure)
+        stage_input::render_cpu(timeline, context, &closure)
     };
     let track = if demand.grade().alignment()
         == mondrian_effects::clean_plate::CleanPlateAlignmentMode::Frozen
@@ -280,21 +255,6 @@ fn reduce_one(
             )
             .map_err(|error| format!("Export Clean Plate failed: {error}").into())
     })
-}
-
-fn render_reference(
-    timeline: &TimelineExportSnapshot,
-    context: &mut ExportFrameRenderContext<'_>,
-    closure: &PreparedExportVisualClosure,
-) -> Result<CpuColorFrame, String> {
-    let mut result = None;
-    execute_export_visual_frame_closure(
-        timeline,
-        context,
-        closure,
-        SequenceRenderTarget::Working(&mut result),
-    )?;
-    result.ok_or_else(|| "Export Clean Plate reference did not produce a working raster".to_owned())
 }
 
 fn source_identity(

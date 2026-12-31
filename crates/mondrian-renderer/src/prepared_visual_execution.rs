@@ -248,6 +248,7 @@ fn auxiliary_child(source: &PreparedAuxiliaryVisualSource) -> Option<PreparedVis
     match source {
         PreparedAuxiliaryVisualSource::Child { child, .. } => Some(*child),
         PreparedAuxiliaryVisualSource::Transparent { .. }
+        | PreparedAuxiliaryVisualSource::TimeDisplacement(_)
         | PreparedAuxiliaryVisualSource::CleanPlate(_)
         | PreparedAuxiliaryVisualSource::Unavailable(_) => None,
     }

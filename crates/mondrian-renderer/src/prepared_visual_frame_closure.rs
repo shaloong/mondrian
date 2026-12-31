@@ -88,6 +88,8 @@ pub enum PreparedVisualAuxiliaryAddress {
     InputHistory(TimelineTime),
     /// The owning Clip's input history reduced into one working raster.
     CleanPlate,
+    /// A deferred, sparse gather from this exact Clip stage's entering graph.
+    TimeDisplacement,
     /// The owning Clip's original media sample used to measure grain.
     GrainSample(mondrian_effects::grain_calibration::GrainSamplePicture),
     /// A numeric channel in the consumer's original media.
@@ -136,6 +138,14 @@ impl PreparedVisualAuxiliaryKey {
                 stage_index: stage.stage_index(),
                 slot,
                 address: PreparedVisualAuxiliaryAddress::InputHistory(binding.offset()),
+            });
+        }
+        if let Some((stage, _, _)) = graph.time_displacement_binding(slot) {
+            return Some(Self {
+                placement,
+                stage_index: stage.stage_index(),
+                slot,
+                address: PreparedVisualAuxiliaryAddress::TimeDisplacement,
             });
         }
         if let Some((stage, _)) = graph.clean_plate_binding(slot) {
@@ -225,6 +235,8 @@ pub enum PreparedAuxiliaryVisualSource {
     },
     /// A host reduction whose references are executed one at a time.
     CleanPlate(Arc<crate::clean_plate::PreparedCleanPlateDemand>),
+    /// The map is a separate authored slot. No candidate times are expanded here.
+    TimeDisplacement(Arc<crate::time_displacement_host::PreparedDisplacementDemand>),
     /// Interactive evidence for this specific consumer.
     Unavailable(PreparedAuxiliaryVisualUnavailable),
 }
@@ -1814,6 +1826,23 @@ where
                     InputHistory(offset) => {
                         self.prepare_clip_effect_input(id, key, &graph, offset, depth)?
                     }
+                    PreparedVisualAuxiliaryAddress::TimeDisplacement => {
+                        let node = &self.nodes[id.index()];
+                        let demand =
+                            crate::time_displacement_host::PreparedDisplacementDemand::new(
+                                node.program(),
+                                &graph,
+                                key,
+                                node.position().time_base,
+                            )
+                            .map_err(|reason| {
+                                PreparedVisualFrameClosureError::AuxiliaryVisualSourcePreparation {
+                                    key: Box::new(key),
+                                    reason,
+                                }
+                            })?;
+                        PreparedAuxiliaryVisualSource::TimeDisplacement(Arc::new(demand))
+                    }
                     CleanPlate => {
                         let invalid = |reason| {
                             PreparedVisualFrameClosureError::AuxiliaryVisualSourcePreparation {
@@ -2252,6 +2281,7 @@ fn collect_auxiliary_visual_keys(
                             VisualSourceReference::Sequence { .. }
                                 | VisualSourceReference::Clip { .. }
                         ) | PreparedVisualAuxiliaryAddress::InputHistory(_)
+                            | PreparedVisualAuxiliaryAddress::TimeDisplacement
                             | PreparedVisualAuxiliaryAddress::CleanPlate
                     )
                     .then(|| (key, Arc::clone(graph)))

@@ -475,6 +475,7 @@ fn estimate_ns(
                         | EffectGpuSpatialPass::LightingEffects { .. }
                         | EffectGpuSpatialPass::Caustics { .. }
                         | EffectGpuSpatialPass::CardDance { .. }
+                        | EffectGpuSpatialPass::TimeDisplacement { .. }
                         | EffectGpuSpatialPass::Fog3D { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                 ) {
@@ -881,6 +882,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "multi_id_matte" => 6.0,
         "data_matte" => 4.0,
         "channel_extract" => 6.0,
+        "time_displacement" => 1.0,
         "fog_3d" => 8.0,
         "camera_lens_blur" => 120.0,
         "surface_map" => 82.0,
@@ -1134,6 +1136,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "multi_id_matte" => 34.0,
         "data_matte" => 25.0,
         "channel_extract" => 32.0,
+        "time_displacement" => 4.0,
         "fog_3d" => 48.0,
         "camera_lens_blur" => 600.0,
         "surface_map" => 520.0,

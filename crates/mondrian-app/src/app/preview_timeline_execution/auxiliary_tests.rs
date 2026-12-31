@@ -275,6 +275,68 @@ fn auxiliary_asset_host_binding_reaches_cpu_on_the_actual_primary_grid() {
 }
 
 #[test]
+fn preview_time_displacement_samples_the_prefix_without_materializing_its_span() {
+    use mondrian_core::{Keyframe, PropertyValue, TimelineTime, VisualSourceRetime};
+    use mondrian_effects::{instantiate_effect_node, EffectType};
+    let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
+    let sample = |start: f32, end: f32, max: f32| {
+        let kind = EffectType::TimeDisplacement;
+        let mut shift = instantiate_effect_node(kind.clone()).unwrap();
+        for (label, value) in [
+            (
+                "map_source",
+                PropertyValue::VisualSource(VisualSourceReference::Asset {
+                    asset_id: asset.id,
+                    retime: VisualSourceRetime::default(),
+                }),
+            ),
+            ("max_displacement_time", PropertyValue::Float(max)),
+            ("time_resolution", PropertyValue::Float(3600.0)),
+        ] {
+            shift
+                .set_static_value_by_parameter(&kind.parameter_id(label).unwrap(), value)
+                .unwrap();
+        }
+        let mut prefix = instantiate_effect_node(EffectType::BasicCorrection).unwrap();
+        let path = EffectType::BasicCorrection.property_path("master_exposure");
+        for (time, stops) in [(TimelineTime::ZERO, start), (TimelineTime::ONE, end)] {
+            prefix
+                .properties
+                .set_keyframe(&path, Keyframe::linear(time, PropertyValue::Float(stops)))
+                .unwrap();
+        }
+        let mut sequence = auxiliary_sequence_with_effect(prefix);
+        let clip = &mut sequence.video_tracks[0].clips[0];
+        clip.content = mondrian_core::timeline_data::ClipContent::SolidColor {
+            asset_id: AssetId::new(),
+            color: mondrian_core::Color::from_rgba8(40, 64, 80, 255),
+        };
+        clip.add_effect_node(shift);
+        let frame = resolve_auxiliary_fixture(&sequence, &asset);
+        crate::app::preview_cpu_execution::composite_resolved_preview_working(
+            3,
+            1,
+            &frame.plan.elements,
+            &frame.plan.color_context,
+            frame.plan.sampling,
+            &mut TimelineCompositeScratch::default(),
+            &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+        )
+        .unwrap()
+        .frame
+        .rgba_f32()
+        .data
+        .clone()
+    };
+    // Black at 25% coverage selects a future time for a negative scale.
+    let advanced = sample(0., 2., -3600.);
+    assert_eq!(advanced, sample(2., 2., 3600.));
+    let current = sample(0., 2., 3600.);
+    assert_ne!(advanced, current);
+    assert!(advanced.iter().all(|rgba| rgba[3] == 1.0));
+}
+
+#[test]
 fn preview_channel_combiner_reads_the_selected_source_on_the_actual_grid() {
     use mondrian_core::{PropertyValue, VisualSourceReference};
     use mondrian_effects::{instantiate_effect_node, EffectType};

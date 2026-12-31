@@ -138,6 +138,19 @@ pub(super) fn prepare_gpu_rasters(
         let key = auxiliary_key_for_slot(graph, Some(placement), spec.slot())?;
         use PreparedVisualAuxiliaryAddress::{Authored, CleanPlate, DataPlane, GrainSample, InputHistory};
         let (picture, (extent, sampling)) = match key.address {
+            PreparedVisualAuxiliaryAddress::TimeDisplacement=>{
+                let (frame,sampling)=context.visual_session.displaced_gpu.get(&key).ok_or("export lost its resident displacement result")?;
+                let desc=frame.descriptor();
+                let extent=EffectFrameExtent::new(desc.width,desc.height);
+                if extent!=primary.0 || primary.1!=Some(*sampling){
+                    return Err("displacement result changed its input grid".into());
+                }
+                (GpuVisualAuxiliaryPicture::Gpu(frame.clone()),(extent,*sampling))
+            }
+            Authored(_) if context.visual_session.frozen_auxiliary.contains_key(&key)=>{
+                let (frame,domain)=frozen_frame(context,key,primary)?;
+                (GpuVisualAuxiliaryPicture::Cpu(frame),domain)
+            }
             Authored(VisualSourceReference::Asset { asset_id, retime }) => {
                 let (source, domain) = plan_asset(inputs.node(), context.media, asset_id, retime, inputs.node().time())?;
                 match source {
@@ -177,7 +190,7 @@ pub(super) fn prepare_gpu_rasters(
                     PreparedAuxiliaryVisualSource::Transparent { resolution, sampling, .. } => {
                         transparent_gpu_picture((EffectFrameExtent::new(resolution.width, resolution.height), *sampling))
                     }
-                    PreparedAuxiliaryVisualSource::CleanPlate(_) => {
+                    PreparedAuxiliaryVisualSource::TimeDisplacement(_) | PreparedAuxiliaryVisualSource::CleanPlate(_) => {
                         return Err(format!("expected a child picture at Export slot {}", key.slot));
                     }
                     PreparedAuxiliaryVisualSource::Unavailable(reason) => {
@@ -257,6 +270,19 @@ pub(super) fn prepare_rasters(
                     Authored, CleanPlate, DataPlane, GrainSample, InputHistory,
                 };
                 let (source, source_domain) = match key.address {
+                    PreparedVisualAuxiliaryAddress::TimeDisplacement => {
+                        let (frame, domain) =
+                            frozen_frame(context, key, (primary.0, Some(primary.1)))?;
+                        if domain != primary {
+                            return Err("displacement result changed its input grid".into());
+                        }
+                        (Source::Frozen(frame), domain)
+                    }
+                    Authored(_) if context.visual_session.frozen_auxiliary.contains_key(&key) => {
+                        let (frame, domain) =
+                            frozen_frame(context, key, (primary.0, Some(primary.1)))?;
+                        (Source::Frozen(frame), domain)
+                    }
                     Authored(
                         VisualSourceReference::Clip { .. } | VisualSourceReference::Sequence { .. },
                     )
@@ -494,7 +520,8 @@ fn visual_source<'a>(
                 *sampling,
             ),
         )),
-        PreparedAuxiliaryVisualSource::CleanPlate(_) => Err(format!(
+        PreparedAuxiliaryVisualSource::TimeDisplacement(_)
+        | PreparedAuxiliaryVisualSource::CleanPlate(_) => Err(format!(
             "Export Clean Plate slot {} requires window materialization",
             key.slot,
         )),
@@ -595,6 +622,79 @@ fn plan_asset<'a>(
     Ok((source, domain))
 }
 
+/// Materialize a scheduler input on its authored grid. This is the same
+/// working-space picture later passed to the color graph as the Map.
+pub(super) fn displacement_map(
+    inputs: &ExportNodeInputs<'_>,
+    key: PreparedVisualAuxiliaryKey,
+    context: &mut ExportFrameRenderContext<'_>,
+) -> Result<CpuColorFrame, String> {
+    let node = inputs.node();
+    let (source, domain) = match key.address {
+        PreparedVisualAuxiliaryAddress::Authored(VisualSourceReference::Asset {
+            asset_id,
+            retime,
+        }) => plan_asset(
+            node,
+            context.media,
+            asset_id,
+            retime,
+            temporal_consumer_time(node, key)?,
+        )?,
+        PreparedVisualAuxiliaryAddress::Authored(
+            VisualSourceReference::Clip { .. } | VisualSourceReference::Sequence { .. },
+        ) => visual_source(inputs, key)?,
+        _ => return Err("required displacement map is unbound".into()),
+    };
+    let bytes = frame_bytes(domain.0)?;
+    let held = if matches!(source, Source::Asset(_)) {
+        add_bytes(bytes, bytes)?
+    } else {
+        bytes
+    };
+    context
+        .visual_session
+        .composite_scratch
+        .admit_cpu_active_working_set(held, TimelineCpuCompositePrecision::Float32)
+        .map_err(|e| e.to_string())?;
+    let decoded;
+    let picture = match source {
+        Source::Visual(frame) => frame,
+        Source::Asset(request) => {
+            let (key, request) = *request;
+            decoded = decode_export_picture(
+                key,
+                request,
+                &mut HashMap::new(),
+                context.stage_diagnostics.as_deref_mut(),
+                context.visual_session,
+                context.cancellation,
+                ExportDecodedSourceRoute::CpuWorking,
+                None,
+                false,
+            )?;
+            Some(decoded.cpu_frame()?)
+        }
+        Source::Frozen(_) => {
+            return Err("cannot resolve a reduced frame as a displacement map".into())
+        }
+    };
+    let cancel = context.cancellation;
+    let mut checkpoint = || {
+        cancel
+            .is_canceled()
+            .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
+    };
+    register_timeline_auxiliary_raster(
+        picture,
+        domain.0,
+        domain.1,
+        node.color_context().working_color_space(),
+        &mut EffectProcessorControl::new(&mut checkpoint),
+    )
+    .map_err(|e| e.to_string())
+}
+
 fn temporal_consumer_time(
     node: &PreparedVisualFrameNode<PreparedExportNode>,
     key: PreparedVisualAuxiliaryKey,
@@ -632,9 +732,14 @@ pub(super) fn prepare_temporal_rasters(
     batch.visit_auxiliary_demands(
         |key, graph, demand| {
             if let Some(resident) = resident_sources.as_deref_mut()
-                && matches!(key.address, PreparedVisualAuxiliaryAddress::InputHistory(_))
-                && let Some(PreparedExportVisualOutput::EffectInputGpu(frame, sampling)) =
-                    inputs.auxiliary_output(key)
+                && let Some((frame,sampling))=(match key.address{
+                    PreparedVisualAuxiliaryAddress::TimeDisplacement=>context.visual_session.displaced_gpu.get(&key).map(|(frame,sampling)|(frame,sampling)),
+                    PreparedVisualAuxiliaryAddress::InputHistory(_)=>match inputs.auxiliary_output(key){
+                        Some(PreparedExportVisualOutput::EffectInputGpu(frame,sampling))=>Some((frame,sampling)),
+                        _=>None,
+                    },
+                    _=>None,
+                })
             {
                 let descriptor = frame.descriptor();
                 let domain = (
@@ -647,6 +752,9 @@ pub(super) fn prepare_temporal_rasters(
                     .find(|spec| spec.slot() == key.slot)
                     .ok_or_else(|| format!("resident auxiliary lost slot: {key:?}"))?
                     .role();
+                if key.address==PreparedVisualAuxiliaryAddress::TimeDisplacement && domain!=primary {
+                    return Err(format!("displacement lost its temporal input grid: {key:?}"));
+                }
                 if timeline_auxiliary_registration_geometry(role, primary, domain).0 != domain {
                     return Err(format!(
                         "resident auxiliary needs a different registration grid: {key:?}"
@@ -664,6 +772,15 @@ pub(super) fn prepare_temporal_rasters(
             }
             let mut fixed_picture = None;
             let (source, domain) = match key.address {
+                PreparedVisualAuxiliaryAddress::TimeDisplacement=>{
+                    let (frame,domain)=frozen_frame(context,key,(primary.0,Some(primary.1)))?;
+                    if domain!=primary{return Err("temporal displacement changed its grid".into());}
+                    (Source::Frozen(frame),domain)
+                }
+                PreparedVisualAuxiliaryAddress::Authored(_) if context.visual_session.frozen_auxiliary.contains_key(&key)=>{
+                    let (frame,domain)=frozen_frame(context,key,(primary.0,Some(primary.1)))?;
+                    (Source::Frozen(frame),domain)
+                }
                 PreparedVisualAuxiliaryAddress::GrainSample(picture) => {
                     let media = key
                         .placement
@@ -975,6 +1092,93 @@ mod tests {
             color_context,
             SequenceRenderTarget::Working(output),
         )
+    }
+
+    fn displacement_fixture() -> TimelineExportSnapshot {
+        use mondrian_core::Keyframe;
+        let mut map = Sequence::new("Scheduling map");
+        map.settings.resolution = Resolution { width: 19, height: 11 };
+        map.video_tracks[0].add_clip(solid(Color::WHITE, TimelineTime::ZERO)).unwrap();
+        let kind = EffectType::TimeDisplacement;
+        let mut shift = instantiate_effect_node(kind.clone()).unwrap();
+        for (name, value) in [
+            (
+                "map_source",
+                PropertyValue::VisualSource(VisualSourceReference::Sequence {
+                    sequence_id: map.id,
+                    retime: Default::default(),
+                }),
+            ),
+            ("max_displacement_time", PropertyValue::Float(0.25)),
+            ("time_resolution", PropertyValue::Float(60.)),
+        ] {
+            shift
+                .set_static_value_by_parameter(&kind.parameter_id(name).unwrap(), value)
+                .unwrap();
+        }
+        let mut prefix = instantiate_effect_node(EffectType::BasicCorrection).unwrap();
+        let path = EffectType::BasicCorrection.property_path("master_exposure");
+        for (at, exposure) in [
+            (TimelineTime::ZERO, 0.),
+            (TimelineTime::new(1, 2).unwrap(), 2.),
+        ] {
+            prefix
+                .properties
+                .set_keyframe(&path, Keyframe::linear(at, PropertyValue::Float(exposure)))
+                .unwrap();
+        }
+        let mut timeline = snapshot_with_effect(prefix);
+        timeline.sequence.settings.frame_rate = Rational::new(8, 1);
+        let clip = &mut timeline.sequence.video_tracks[1].clips[0];
+        clip.content = mondrian_core::timeline_data::ClipContent::SolidColor {
+            asset_id: AssetId::new(),
+            color: Color::from_rgba8(40, 64, 80, 255),
+        };
+        clip.add_effect_node(shift);
+        timeline.sequences.push(map);
+        timeline
+    }
+
+    #[test]
+    fn export_time_displacement_reads_the_animated_prefix_once_per_selected_time() {
+        let mut timeline = displacement_fixture();
+        let read = |timeline: &TimelineExportSnapshot, frame| {
+            let mut output = None;
+            render_working_at(timeline, frame, &mut output).unwrap();
+            output.unwrap().rgba_f32().data.clone()
+        };
+        let advanced = read(&timeline, 2);
+        let clip = &mut timeline.sequence.video_tracks[1].clips[0];
+        let prefix = clip.effects[0].clone();
+        clip.effects = Default::default();
+        clip.add_effect_node(prefix);
+        assert_eq!(advanced, read(&timeline, 4));
+        assert_ne!(advanced, read(&timeline, 2));
+    }
+
+    #[test]
+    #[ignore = "real GPU Export sparse stage qualification; run independently"]
+    fn export_time_displacement_keeps_the_detached_prefix_and_scatter_on_device() {
+        let timeline = displacement_fixture();
+        let _gpu = GpuVisualExecutionGuard::activate();
+        let mut session = ExportVisualRenderSession::default();
+        let cpu = render_float_auxiliary_delivery(&timeline, 2, &mut session, false);
+        let grant = session.gpu_output.visual_active_grant;
+        let gpu = render_float_auxiliary_delivery(&timeline, 2, &mut session, true);
+        let stats = session.visual_diagnostics();
+        // One entering grid, one selected prefix and one final delivery. The
+        // CPU scheduling map causes neither an output readback nor a GPU retry.
+        assert_eq!(stats.gpu_visual_nodes_completed, 3);
+        assert_eq!(stats.gpu_visual_spatial_effect_layers, 1);
+        assert_eq!(stats.gpu_visual_output_readbacks, 1);
+        assert_eq!(stats.gpu_visual_spatial_cpu_retries, 0);
+        assert_eq!(session.gpu_output.visual_active_grant, grant);
+        assert!(session.displacement_stack.is_empty());
+        assert!(session.displaced_gpu.is_empty());
+        assert_eq!(gpu.len(), 16 * 16 * 4);
+        assert_eq!(cpu.len(), gpu.len());
+        assert!(cpu.chunks_exact(4).all(|pixel| pixel[3] == 1.0 && pixel[1] > 0.0));
+        assert_auxiliary_float32_parity(&cpu, &gpu);
     }
 
     #[test]

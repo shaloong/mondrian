@@ -1874,6 +1874,7 @@ impl EffectSpatialGpu {
                 | EffectGpuSpatialPass::BallAction { .. }
                 | EffectGpuSpatialPass::Caustics { .. }
                 | EffectGpuSpatialPass::CardDance { .. }
+                | EffectGpuSpatialPass::TimeDisplacement { .. }
                 | EffectGpuSpatialPass::Fog3D { .. }
                 | EffectGpuSpatialPass::PaintBucket { .. }
                 | EffectGpuSpatialPass::EyedropperFill { .. }
@@ -2069,7 +2070,8 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
             EffectGpuSpatialPass::Caustics { .. } => Ok(0),
-            EffectGpuSpatialPass::CardDance { .. } | EffectGpuSpatialPass::Fog3D { .. } => Ok(0),
+            EffectGpuSpatialPass::CardDance { .. } | EffectGpuSpatialPass::TimeDisplacement { .. }
+            | EffectGpuSpatialPass::Fog3D { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
@@ -2563,6 +2565,7 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Caustics { .. }
             | EffectGpuSpatialPass::CardDance { .. }
+            | EffectGpuSpatialPass::TimeDisplacement { .. }
             | EffectGpuSpatialPass::Fog3D { .. }
             | EffectGpuSpatialPass::VideoCollage { .. } => {
                 return Err(EffectSpatialGpuError::UnsupportedPass(

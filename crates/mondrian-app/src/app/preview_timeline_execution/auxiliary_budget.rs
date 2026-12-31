@@ -58,7 +58,11 @@ pub(super) fn estimate_prepared_auxiliary_working_set(
                         native_plane::domain(sources, node, key)?;
                         continue;
                     }
-                    if key.address == PreparedVisualAuxiliaryAddress::CleanPlate {
+                    if matches!(
+                        key.address,
+                        PreparedVisualAuxiliaryAddress::CleanPlate
+                            | PreparedVisualAuxiliaryAddress::TimeDisplacement
+                    ) {
                         let bytes =
                             super::super::preview_auxiliary::visual_auxiliary_working_bytes(
                                 spec.role(),
@@ -206,9 +210,11 @@ pub(super) fn estimate_prepared_auxiliary_working_set(
                         .iter()
                         .find(|spec| spec.slot() == key.slot)
                         .ok_or_else(|| refused("temporal auxiliary budget lost its slot"))?;
-                    let (domain, has_pixels) = if key.address
-                        == PreparedVisualAuxiliaryAddress::CleanPlate
-                    {
+                    let (domain, has_pixels) = if matches!(
+                        key.address,
+                        PreparedVisualAuxiliaryAddress::CleanPlate
+                            | PreparedVisualAuxiliaryAddress::TimeDisplacement
+                    ) {
                         (primary, true)
                     } else if matches!(key.address, PreparedVisualAuxiliaryAddress::DataPlane(_)) {
                         (native_plane::domain(sources, node, key)?, true)

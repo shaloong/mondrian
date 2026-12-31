@@ -52,6 +52,7 @@ pub(super) enum MediaKeyIntent<'a> {
         request_missing_proxy_generation: bool,
     },
     FrozenRecipe,
+    OrderedRecipe,
 }
 
 impl<O: Clone> PreviewProductionRuntime<O> {
@@ -304,11 +305,11 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         failures.get(key).map(|(_, reason)| *reason)
     }
 
-    pub(super) fn capture_ordered_preview_sources(
+    pub(super) fn capture_range_preview_sources(
         &self,
         snapshot: &PreviewExecutionSnapshot<'_>,
         assets: &std::collections::BTreeSet<AssetId>,
-        extent: mondrian_effects::EffectFrameExtent,
+        target: Option<mondrian_effects::EffectFrameExtent>,
     ) -> Result<OrderedPreviewSources, PreviewUnavailability> {
         let blocked =
             |detail| PreviewUnavailability::blocked(PreviewOutputStage::MediaResolution, detail);
@@ -328,18 +329,22 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let config = authoring.proxy().config().clone();
         let hardware_admission = self.hardware_decode_admission.get();
         let quality = preview_representation_quality(self.execution_scale(snapshot));
-        let bytes = usize::try_from(extent.width())
-            .ok()
-            .and_then(|width| width.checked_mul(extent.height() as usize))
-            .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<[f32; 4]>()));
-        let result = bytes
-            .and_then(|bytes| self.frame_store.borrow_mut().reserve_working_result(bytes))
-            .ok_or_else(|| {
-                PreviewUnavailability::blocked(
-                    PreviewOutputStage::TimelineComposite,
-                    "ordered Preview target exceeds the Viewer working residency grant",
-                )
-            })?;
+        let result = target
+            .map(|extent| {
+                let bytes = usize::try_from(extent.width())
+                    .ok()
+                    .and_then(|width| width.checked_mul(extent.height() as usize))
+                    .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<[f32; 4]>()));
+                bytes
+                    .and_then(|bytes| self.frame_store.borrow_mut().reserve_working_result(bytes))
+                    .ok_or_else(|| {
+                        PreviewUnavailability::blocked(
+                            PreviewOutputStage::TimelineComposite,
+                            "ordered Preview target exceeds the Viewer working residency grant",
+                        )
+                    })
+            })
+            .transpose()?;
         Ok(OrderedPreviewSources::new(
             captured,
             hardware_admission,
@@ -347,7 +352,12 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             quality,
             self.grain_calibration.borrow().clone(),
             result,
-        ))
+        )
+        .with_sparse_proxies(|id| {
+            target.is_none()
+                && self.raster_requirement.get() == PreviewRasterRequirement::Viewer
+                && authoring.proxy().prefers_proxy(id)
+        }))
     }
 
     /// Visible media and Clean Plate samples use the same decode quality,
@@ -410,18 +420,22 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 self.viewer_cpu_fallback_active.get(),
                 request_missing_proxy_generation,
             ),
-            MediaKeyIntent::FrozenRecipe => (
+            MediaKeyIntent::FrozenRecipe | MediaKeyIntent::OrderedRecipe => (
                 preview_representation_quality(self.execution_scale(snapshot)),
                 true,
                 false,
             ),
         };
         let proxy = authoring.proxy();
-        let access = TimelineMediaAccess::Viewer {
-            prefer_proxy: self.raster_requirement.get() == PreviewRasterRequirement::Viewer
-                && proxy.prefers_proxy(*asset_id),
-            request_missing_proxy_generation: generate_proxy,
-            force_cpu,
+        let access = if matches!(intent, MediaKeyIntent::OrderedRecipe) {
+            TimelineMediaAccess::Ordered
+        } else {
+            TimelineMediaAccess::Viewer {
+                prefer_proxy: self.raster_requirement.get() == PreviewRasterRequirement::Viewer
+                    && proxy.prefers_proxy(*asset_id),
+                request_missing_proxy_generation: generate_proxy,
+                force_cpu,
+            }
         };
         match request.resolve_source(
             &asset,

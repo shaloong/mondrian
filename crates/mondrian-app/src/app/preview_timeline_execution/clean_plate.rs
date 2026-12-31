@@ -26,13 +26,24 @@ pub(crate) type FreezeMedia<'a> = dyn FnMut(
 
 #[derive(Default)]
 pub(super) struct Plan {
+    pub(super) sparse: Option<ordered::SparseRange>,
+    sparse_evidence: std::sync::Mutex<StageEvidence>,
     plates: HashMap<(PreparedVisualFrameNodeId, PreparedVisualAuxiliaryKey), Plate>,
+}
+
+/// Track each distinct media configuration once. Every individual reply
+/// still proves its own timestamp before the worker drops the picture.
+#[derive(Default)]
+struct StageEvidence {
+    configurations: HashMap<PreviewTimelineMediaRequest, usize>,
+    evidence: CleanPlateSourceEvidence,
 }
 
 /// Frozen inputs required to validate a computed window before a cache hit or
 /// publication. It owns source facts even after each reference raster retires.
 #[derive(Default)]
 pub(crate) struct CleanPlateSourceEvidence {
+    pub(crate) ordered: bool,
     pub(crate) media: Vec<(PreviewTimelineMediaRequest, MediaPreviewKey)>,
     pub(crate) auxiliary: HashMap<PreviewAuxiliaryAssetRequest, PreviewAuxiliaryAssetPlan>,
     pub(crate) unavailable_auxiliary: HashSet<PreviewAuxiliaryAssetRequest>,
@@ -53,13 +64,21 @@ impl std::fmt::Debug for CleanPlateSourceEvidence {
 impl Plan {
     pub(super) fn is_empty(&self) -> bool {
         self.plates.is_empty()
+            && self.sparse_evidence.lock().is_ok_and(|e| e.evidence.sequences.is_empty())
     }
 
     pub(super) fn evidence(&self) -> Option<Arc<CleanPlateSourceEvidence>> {
+        self.evidence_with_policy(false)
+    }
+
+    pub(super) fn evidence_with_policy(
+        &self,
+        ordered: bool,
+    ) -> Option<Arc<CleanPlateSourceEvidence>> {
         if self.is_empty() {
             return None;
         }
-        let mut evidence = CleanPlateSourceEvidence::default();
+        let mut evidence = CleanPlateSourceEvidence { ordered, ..Default::default() };
         self.collect_evidence(&mut evidence, &mut HashSet::new());
         Some(Arc::new(evidence))
     }
@@ -69,33 +88,20 @@ impl Plan {
         evidence: &mut CleanPlateSourceEvidence,
         seen_media: &mut HashSet<(PreviewTimelineMediaRequest, MediaPreviewKey)>,
     ) {
+        let state = self.sparse_evidence.lock().unwrap_or_else(|poison| poison.into_inner());
+        let dynamic = &state.evidence;
+        evidence.sequences.extend(dynamic.sequences.iter().copied());
+        evidence.media.extend(
+            dynamic.media.iter().filter(|pair| seen_media.insert((*pair).clone())).cloned(),
+        );
+        evidence.auxiliary.extend(dynamic.auxiliary.clone());
+        evidence
+            .unavailable_auxiliary
+            .extend(dynamic.unavailable_auxiliary.iter().cloned());
+        drop(state);
         for plate in self.plates.values() {
             for reference in plate.references.values() {
-                evidence.sequences.extend(
-                    reference
-                        .closure
-                        .nodes()
-                        .iter()
-                        .map(|node| (node.sequence_id(), node.sequence_revision())),
-                );
-                evidence.auxiliary.extend(reference.sources.auxiliary.clone());
-                evidence
-                    .unavailable_auxiliary
-                    .extend(reference.sources.unavailable_auxiliary.iter().cloned());
-                for (request, key) in &reference.media {
-                    if reference.sources.auxiliary.values().any(|plan| {
-                        plan.media_request.as_ref() == Some(request) && &plan.validated_key == key
-                    }) {
-                        continue;
-                    }
-                    let mut request = request.clone();
-                    request.cpu_working_required = true;
-                    let binding = (request, key.clone());
-                    if seen_media.insert(binding.clone()) {
-                        evidence.media.push(binding);
-                    }
-                }
-                reference.plates.collect_evidence(evidence, seen_media);
+                reference.collect_evidence(evidence, seen_media);
             }
         }
     }
@@ -108,7 +114,8 @@ struct Plate {
     maximum_samples: usize,
 }
 
-struct Reference {
+pub(super) struct Reference {
+    projection: Option<Arc<auxiliary_projection::PreviewAuxiliaryProjectionContext>>,
     closure: Arc<Closure>,
     sources: PreviewSourcePreparation,
     media: Vec<(PreviewTimelineMediaRequest, MediaPreviewKey)>,
@@ -117,6 +124,7 @@ struct Reference {
 }
 
 pub(super) struct ReferenceSources {
+    pub(super) projection: Option<Arc<auxiliary_projection::PreviewAuxiliaryProjectionContext>>,
     pub(super) closure: Arc<Closure>,
     pub(super) sources: PreviewSourcePreparation,
     pub(super) demands: Vec<PreparedPreviewSourceDemand>,
@@ -164,7 +172,7 @@ where
         Some(freeze) => Capture::Frozen(freeze),
         None => Capture::Inline { media, title },
     };
-    prepare_with(closure, graph.scratch, capture, &mut |node, input| {
+    let mut plan = prepare_with(closure, graph.scratch, capture, &mut |node, input| {
         let sequence = std::iter::once(settings.root_sequence)
             .chain(settings.sequences)
             .find(|seq| seq.id == node.sequence_id() && seq.revision == node.sequence_revision())
@@ -194,10 +202,26 @@ where
         };
         Ok(ReferenceSources {
             closure: prepared.closure,
+            projection: prepared.projection_context,
             sources: *sources,
             demands,
         })
-    })
+    })?;
+    if plan.needs_range(closure) {
+        plan.sparse = Some(ordered::SparseRange::capture(graph, settings)?);
+    }
+    Ok(plan)
+}
+
+impl Plan {
+    fn needs_range(&self, closure: &Closure) -> bool {
+        closure.nodes().iter().any(ordered::has_displacement)
+            || self
+                .plates
+                .values()
+                .flat_map(|plate| plate.references.values())
+                .any(|reference| reference.plates.needs_range(&reference.closure))
+    }
 }
 
 pub(super) fn prepare_with<'a>(
@@ -223,6 +247,26 @@ pub(super) fn prepare_with<'a>(
         active: Vec::new(),
     }
     .plan(closure)
+}
+
+/// Prepare one bounded prefix, including any nested reference windows, then
+/// let the caller retire its pictures and closure before the next time group.
+pub(super) fn prepare_reference<'a>(
+    scratch: &RefCell<TimelineCompositeScratch>,
+    freeze: &'a mut FreezeMedia<'a>,
+    prepare: &'a mut PrepareReference<'a>,
+    node: &Node,
+    input: &PreparedClipEffectInputSample,
+) -> Result<Reference, PreviewTimelineAbort> {
+    let remaining = scratch.borrow().cpu_working_set_diagnostics().grant.max_active_bytes / 8;
+    Planner {
+        prepare,
+        capture: Capture::Frozen(freeze),
+        remaining,
+        maximum_samples: usize::try_from(remaining / REFERENCE_PLAN_BYTES).unwrap_or(usize::MAX),
+        active: Vec::new(),
+    }
+    .reference(node, input)
 }
 
 impl Planner<'_> {
@@ -314,7 +358,8 @@ impl Planner<'_> {
             ));
         }
         self.charge(REFERENCE_PLAN_BYTES)?;
-        let ReferenceSources { closure, mut sources, demands } = (self.prepare)(node, input)?;
+        let ReferenceSources { closure, mut sources, demands, projection } =
+            (self.prepare)(node, input)?;
         self.charge((closure.len().saturating_sub(1) as u64).saturating_mul(REFERENCE_PLAN_BYTES))?;
         let mut media = Vec::new();
         let mut seen = HashSet::new();
@@ -405,7 +450,14 @@ impl Planner<'_> {
                 .ok_or_else(|| history_error("Clean Plate title byte count overflowed"))?,
         )?;
         let plates = self.plan(&closure)?;
-        Ok(Reference { closure, sources, media, titles, plates })
+        Ok(Reference {
+            closure,
+            sources,
+            media,
+            titles,
+            plates,
+            projection,
+        })
     }
 
     fn charge(&mut self, bytes: u64) -> Result<(), PreviewTimelineAbort> {
@@ -459,6 +511,7 @@ pub(super) fn reduce_node<MediaFrame, TitleFrame>(
                 execution.processor_client.as_deref_mut(),
                 execution.reference_titles,
                 execution.blocked,
+                execution.range,
                 control,
             )
         };
@@ -565,6 +618,100 @@ pub(super) fn reduce_node<MediaFrame, TitleFrame>(
 }
 
 impl Reference {
+    fn collect_evidence(
+        &self,
+        evidence: &mut CleanPlateSourceEvidence,
+        seen_media: &mut HashSet<(PreviewTimelineMediaRequest, MediaPreviewKey)>,
+    ) {
+        evidence.sequences.extend(
+            self.closure
+                .nodes()
+                .iter()
+                .map(|node| (node.sequence_id(), node.sequence_revision())),
+        );
+        evidence.auxiliary.extend(self.sources.auxiliary.clone());
+        evidence
+            .unavailable_auxiliary
+            .extend(self.sources.unavailable_auxiliary.iter().cloned());
+        for (request, key) in &self.media {
+            if self.sources.auxiliary.values().any(|plan| {
+                plan.media_request.as_ref() == Some(request) && &plan.validated_key == key
+            }) {
+                continue;
+            }
+            let mut request = request.clone();
+            request.cpu_working_required = true;
+            let binding = (request, key.clone());
+            if seen_media.insert(binding.clone()) {
+                evidence.media.push(binding);
+            }
+        }
+        self.plates.collect_evidence(evidence, seen_media);
+    }
+
+    pub(super) fn record_evidence(
+        &self,
+        plan: &Plan,
+        limit: u64,
+    ) -> Result<(), PreviewTimelineAbort> {
+        let mut turn = CleanPlateSourceEvidence::default();
+        self.collect_evidence(&mut turn, &mut HashSet::new());
+        let mut state = plan
+            .sparse_evidence
+            .lock()
+            .map_err(|_| history_error("sparse stage evidence unavailable"))?;
+        let StageEvidence { configurations, evidence } = &mut *state;
+        for (request, key) in turn.media {
+            let mut config = request.clone();
+            config.source_sample = mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO);
+            match configurations.entry(config) {
+                Entry::Vacant(v) => {
+                    v.insert(evidence.media.len());
+                    evidence.media.push((request, key));
+                }
+                Entry::Occupied(o) => {
+                    let mut expected = evidence.media[*o.get()].1.clone();
+                    expected.decode =
+                        expected.decode.at_source_sample(request.source_sample).map_err(error)?;
+                    if key != expected {
+                        return Err(history_error(
+                            "displacement stage changed its physical media source",
+                        ));
+                    }
+                }
+            }
+        }
+        for (request, key) in turn.auxiliary {
+            if evidence.auxiliary.get(&request).is_some_and(|prior| prior != &key)
+                || evidence.unavailable_auxiliary.contains(&request)
+            {
+                return Err(history_error(
+                    "displacement stage changed an auxiliary source",
+                ));
+            }
+            evidence.auxiliary.insert(request, key);
+        }
+        for request in turn.unavailable_auxiliary {
+            if evidence.auxiliary.contains_key(&request) {
+                return Err(history_error("displacement stage lost an auxiliary source"));
+            }
+            evidence.unavailable_auxiliary.insert(request);
+        }
+        evidence.sequences.extend(turn.sequences);
+        let entries = evidence
+            .sequences
+            .len()
+            .saturating_add(evidence.media.len())
+            .saturating_add(evidence.auxiliary.len())
+            .saturating_add(evidence.unavailable_auxiliary.len());
+        if (entries as u64).saturating_mul(REFERENCE_PLAN_BYTES) > limit {
+            return Err(history_error(
+                "sparse source metadata exceeds the Preview plan grant",
+            ));
+        }
+        Ok(())
+    }
+
     fn estimated_active_bytes(&self, materialization: u64) -> Result<u64, PreviewTimelineAbort> {
         self.titles.values().try_fold(materialization, |active, request| {
             let resolution = request.target_resolution;
@@ -576,7 +723,7 @@ impl Reference {
         })
     }
 
-    fn render(
+    pub(super) fn render(
         &self,
         scratch: &RefCell<TimelineCompositeScratch>,
         mut client: Option<
@@ -584,6 +731,7 @@ impl Reference {
         >,
         title_rasterizer: &RefCell<mondrian_renderer::BasicTitleRasterizer>,
         blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
+        range: Option<ordered::RangeSession<'_>>,
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<MediaPreviewFrame, PreviewTimelineAbort> {
         let mut sources = self.sources.clone();
@@ -651,6 +799,38 @@ impl Reference {
             )?;
             sources.titles.insert(*key, PreviewTimelineTitleFrame::Ready(frame));
         }
+        // A detached stage may itself sample pictures from another layer.
+        // Resolve this wave's actual domains before charging the Viewer.
+        // Drop the lease at this turn's boundary, never at the end of the window.
+        let working =
+            auxiliary_budget::estimate_prepared_auxiliary_working_set(&closure, &sources)?
+                .working_bytes;
+        let projection_bytes = self.projection.as_ref().map_or(0, |context| context.bytes);
+        admit(
+            materialization
+                .checked_add(title_bytes)
+                .and_then(|bytes| bytes.checked_add(working as u64))
+                .and_then(|bytes| bytes.checked_add(projection_bytes as u64))
+                .ok_or_else(|| history_error("stage reference working set overflowed"))?,
+        )?;
+        let _lease = if let Some(io) = client.as_deref_mut() {
+            let owner = closure.node(closure.root()).expect("prepared reference root");
+            let deadline = owner.evaluation().execution_request().cancellation().deadline();
+            let reservation = io
+                .reserve_auxiliary(working, self.projection.as_ref(), deadline, control)
+                .map_err(error)?;
+            super::super::preview_auxiliary::validate_auxiliary_working_reservation(
+                working,
+                reservation.as_ref(),
+            )
+            .map_err(|error| error.unavailability())?;
+            reservation
+        } else {
+            None
+        };
+        if let Some(context) = &self.projection {
+            context.validate().map_err(|error| error.unavailability())?;
+        }
         let mut media = |request| {
             sources.media.get(&request).cloned().unwrap_or_else(|| {
                 PreviewTimelineMediaFrame::Unavailable {
@@ -683,6 +863,7 @@ impl Reference {
             blocked,
             temporal_gpu_input_lease: None,
             plates: Some(&self.plates),
+            range,
             reference_titles: title_rasterizer,
         };
         let mut execute = || {
@@ -711,7 +892,7 @@ impl Reference {
     }
 }
 
-fn with_cpu_limit<T>(
+pub(super) fn with_cpu_limit<T>(
     scratch: &RefCell<TimelineCompositeScratch>,
     max_active_bytes: u64,
     run: impl FnOnce() -> Result<T, PreviewTimelineAbort>,

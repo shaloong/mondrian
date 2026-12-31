@@ -88,6 +88,9 @@ pub(crate) fn plan(
     match pass {
         EffectGpuSpatialPass::Caustics { .. } => crate::caustics_gpu::plan(pass, extent),
         EffectGpuSpatialPass::CardDance { .. } => crate::card_dance_gpu::plan(pass, extent),
+        EffectGpuSpatialPass::TimeDisplacement { .. } => {
+            crate::time_displacement_gpu::result::plan(pass, extent)
+        }
         EffectGpuSpatialPass::Fog3D { .. } => crate::fog3d_gpu::plan(pass, extent),
         EffectGpuSpatialPass::VideoCollage { .. } => crate::video_collage_gpu::plan(pass, extent),
         _ => Err(EffectSpatialGpuError::UnsupportedPass(pass.name())),
@@ -98,6 +101,7 @@ pub(crate) fn plan(
 pub(crate) struct MultiSourceGpu {
     caustics: OnceLock<crate::caustics_gpu::CausticsGpu>,
     card_dance: OnceLock<crate::card_dance_gpu::CardDanceGpu>,
+    time_displacement: OnceLock<crate::time_displacement_gpu::result::Publish>,
     fog: OnceLock<crate::fog3d_gpu::Fog3DGpu>,
     collage: OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
 }
@@ -131,6 +135,10 @@ impl MultiSourceGpu {
             EffectGpuSpatialPass::Caustics { .. } => self
                 .caustics
                 .get_or_init(|| crate::caustics_gpu::CausticsGpu::new(job.device))
+                .record(job),
+            EffectGpuSpatialPass::TimeDisplacement { .. } => self
+                .time_displacement
+                .get_or_init(|| crate::time_displacement_gpu::result::Publish::new(job.device))
                 .record(job),
             EffectGpuSpatialPass::Fog3D { .. } => {
                 self.fog.get_or_init(|| crate::fog3d_gpu::Fog3DGpu::new(job.device)).record(job)

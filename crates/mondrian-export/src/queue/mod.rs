@@ -21,7 +21,9 @@ use transition_inputs::*;
 mod auxiliary;
 mod clean_plate;
 mod data_planes;
+mod displacement;
 mod grain_calibration;
+mod stage_input;
 
 mod audio_delivery;
 mod audio_pcm;
@@ -336,6 +338,7 @@ struct ExportGpuOutputBackend {
     heterogeneous_runtime: HeterogeneousGpuContinuationRuntime,
     native_import: Option<mondrian_renderer::NativeVideoImportRuntime>,
     clean_plate: Option<Arc<mondrian_renderer::clean_plate::CleanPlateGpu>>,
+    displacement: Option<Arc<mondrian_renderer::time_displacement_gpu::TimeDisplacementGpu>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -4254,6 +4257,8 @@ struct ExportVisualRenderSession {
     direct_cpu_range: bool,
     clean_plate: clean_plate::Session,
     frozen_auxiliary: auxiliary::FrozenFrames,
+    displaced_gpu: displacement::ResidentFrames,
+    displacement_stack: Vec<displacement::Stage>,
 }
 
 impl ExportVisualRenderSession {
@@ -4353,6 +4358,8 @@ impl ExportVisualRenderSession {
             direct_cpu_range: false,
             clean_plate: clean_plate::Session::default(),
             frozen_auxiliary: auxiliary::FrozenFrames::new(),
+            displaced_gpu: displacement::ResidentFrames::new(),
+            displacement_stack: Vec::new(),
         })
     }
 
@@ -4908,14 +4915,26 @@ impl PreparedVisualExecutionAdapter<PreparedExportNode>
         &mut self,
         inputs: ExportNodeInputs<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        // Maps schedule work and must be CPU-accessible before any prefix
+        // dispatch. Keep the whole child subtree in its native CPU route.
+        if self.mode == ExportPreparedVisualMode::Gpu && displacement::is_map_subtree(&inputs) {
+            return ExportPreparedVisualAdapter {
+                context: self.context,
+                timeline: self.timeline,
+                root_target: None,
+                mode: ExportPreparedVisualMode::Cpu,
+            }
+            .materialize_node(inputs);
+        }
         let planes = &inputs.node().evaluation().payload().planes;
+        let displaced = displacement::required(inputs.node());
         let reduce = inputs.node().auxiliary_visual_sources().iter().any(|(_, source)| {
             matches!(
                 source,
                 mondrian_renderer::PreparedAuxiliaryVisualSource::CleanPlate(_)
             )
         });
-        if !reduce && planes.retained_bytes == 0 {
+        if !reduce && !displaced && planes.retained_bytes == 0 {
             return self.render_node(inputs);
         }
         let (mut frames, plates) = if reduce {
@@ -4945,6 +4964,19 @@ impl PreparedVisualExecutionAdapter<PreparedExportNode>
         let reserved = plates
             .checked_add(planes.retained_bytes)
             .ok_or_else(|| "export frozen auxiliary size overflow".to_owned())?;
+        let (resident, reserved) = if displaced {
+            displacement::materialize(
+                self.timeline,
+                self.context,
+                &inputs,
+                self.mode,
+                &mut frames,
+                reserved,
+            )?
+        } else {
+            (displacement::ResidentFrames::new(), reserved)
+        };
+        let saved_gpu = std::mem::replace(&mut self.context.visual_session.displaced_gpu, resident);
         let previous = std::mem::replace(&mut self.context.visual_session.frozen_auxiliary, frames);
         let result = auxiliary::with_cpu_reservation(self.context, reserved, |context| {
             let mut adapter = ExportPreparedVisualAdapter {
@@ -4957,6 +4989,7 @@ impl PreparedVisualExecutionAdapter<PreparedExportNode>
             self.root_target = adapter.root_target;
             result
         });
+        self.context.visual_session.displaced_gpu = saved_gpu;
         self.context.visual_session.frozen_auxiliary = previous;
         result
     }
@@ -4967,6 +5000,15 @@ impl ExportPreparedVisualAdapter<'_, '_, '_> {
         &mut self,
         inputs: ExportNodeInputs<'_>,
     ) -> Result<PreparedExportVisualOutput, ExportPreparedVisualError> {
+        if inputs.is_root()
+            && self.root_target.is_none()
+            && self.mode == ExportPreparedVisualMode::Gpu
+            && inputs.node().clip_effect_input().is_some()
+        {
+            let (frame, sampling) = render_prepared_visual_node_gpu(self.context, &inputs, false)?;
+            let sampling = sampling.ok_or("detached GPU stage input lost sampling".to_owned())?;
+            return Ok(PreparedExportVisualOutput::EffectInputGpu(frame, sampling));
+        }
         if inputs.is_root() {
             let target = self
                 .root_target
@@ -5801,7 +5843,19 @@ fn resident_media_temporal_batch(batch: &TimelineTemporalDemandBatch) -> bool {
     // visuals need a resident-leaf binding rather than a readback here.
     batch
         .visit_auxiliary_demands(
-            |key, _, _| match key.address {
+            |key, graph, _| match key.address {
+                PreparedVisualAuxiliaryAddress::Authored(
+                    mondrian_core::VisualSourceReference::Clip { .. }
+                    | mondrian_core::VisualSourceReference::Sequence { .. },
+                ) if graph.auxiliary_inputs().iter().any(|slot| {
+                    graph
+                        .time_displacement_binding(slot.slot())
+                        .is_some_and(|(_, _, map)| map == key.slot)
+                }) =>
+                {
+                    Ok(())
+                }
+                PreparedVisualAuxiliaryAddress::TimeDisplacement => Ok(()),
                 PreparedVisualAuxiliaryAddress::Authored(
                     mondrian_core::VisualSourceReference::Asset { .. },
                 )

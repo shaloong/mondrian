@@ -646,6 +646,7 @@ pub(super) fn build_export_gpu_output_runtime(
         visual: None,
         native_import: None,
         clean_plate: None,
+        displacement: None,
         context,
         runtime: GpuColorExecutionSession::with_resource_pool(resource_pool)
             .map_err(|err| format!("create GPU output runtime failed: {err}"))?,

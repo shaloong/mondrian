@@ -6484,6 +6484,7 @@ mod tests {
     mod split;
     mod surface_map;
     mod three_way_color;
+    mod time_displacement;
     mod twirl;
     mod vegas_path;
     mod wave_warp;
