@@ -9,10 +9,8 @@
 //! into code values, and a third mode maps the two ranges without the log curve
 //! so a scan can be checked for black and white alignment.
 //!
-//! The highlight control only acts on the decoding direction. Values above the
-//! white point are pulled towards one with a soft shoulder instead of being
-//! clipped at the white point, which keeps a bright window from turning into a
-//! flat patch.
+//! On decode, a soft shoulder starts below the white point and approaches
+//! the internal white asymptotically. A zero width clips at white.
 //!
 //! Every channel is converted on its own and the alpha channel is passed
 //! through, so the effect is pixel local and deterministic: two runs over the
@@ -53,8 +51,6 @@ pub const CINEON_CONVERTER_DEFAULT_HIGHLIGHT: f32 = 20.0;
 const CINEON_CONVERTER_CODE_VALUES: f32 = 1023.0;
 /// The smallest gamma that still yields a finite exponent.
 const MINIMUM_GAMMA: f32 = 1.0e-3;
-/// The highlight amount that maps to a fully engaged shoulder.
-const HIGHLIGHT_RANGE: f32 = 150.0;
 
 /// The direction the converter runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,7 +109,7 @@ pub struct CineonConverterParameters {
     pub internal_white: f32,
     /// Gamma of the log curve, 0.009995 to 5.
     pub gamma: f32,
-    /// Soft shoulder applied above the white point, 0 to 150.
+    /// Width of the soft shoulder in 10-bit code values, 0 to 150.
     pub highlight: f32,
 }
 
@@ -149,6 +145,7 @@ impl CineonConverterError {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CineonConverterGrade {
     parameters: CineonConverterParameters,
+    soft_width: f32,
 }
 
 impl CineonConverterGrade {
@@ -187,12 +184,20 @@ impl CineonConverterGrade {
             CINEON_CONVERTER_MIN_HIGHLIGHT,
             CINEON_CONVERTER_MAX_HIGHLIGHT,
         )?;
-        Ok(Self { parameters })
+        let span = parameters.white_point - parameters.black_point;
+        // The shoulder starts no lower than the black point. A collapsed
+        // code range uses the same hard threshold as the range normalizer.
+        let soft_width = if parameters.conversion == CineonConversion::LogToLinear && span > 0.0 {
+            (parameters.highlight / span).min(1.0)
+        } else {
+            0.0
+        };
+        Ok(Self { parameters, soft_width })
     }
 
     /// The documented defaults.
     pub fn documented_defaults() -> Self {
-        Self { parameters: CineonConverterParameters::default() }
+        Self::new(CineonConverterParameters::default()).expect("validated converter defaults")
     }
 
     /// Borrows the validated parameters.
@@ -228,8 +233,7 @@ impl CineonConverterGrade {
     /// Packs the uniform cells for the fused point shader.
     ///
     /// `params` carries the black point, the white point and the internal range,
-    /// all normalised; `extra0` carries the gamma, the highlight fraction and
-    /// the direction tag.
+    /// all normalised. `extra0` carries gamma, normalised width and direction.
     pub fn gpu_controls(&self) -> ([f32; 4], [f32; 4]) {
         let parameters = &self.parameters;
         (
@@ -241,7 +245,7 @@ impl CineonConverterGrade {
             ],
             [
                 parameters.gamma,
-                parameters.highlight / HIGHLIGHT_RANGE,
+                self.soft_width,
                 f32::from(parameters.conversion.as_u8()),
                 0.0,
             ],
@@ -281,12 +285,20 @@ fn normalize_range(value: f32, low: f32, high: f32) -> f32 {
     }
 }
 
-/// Pulls values above one towards one with a soft shoulder.
-fn shoulder(value: f32, highlight: f32) -> f32 {
-    if highlight <= 0.0 || value <= 1.0 {
-        value
+/// Above the knee, map distance d to w*d/(w+d). The slope is one at
+/// the join. Use the equivalent complement for large values to avoid
+/// overflow and the distance form near zero to preserve dark detail.
+fn shoulder(value: f32, width: f32) -> f32 {
+    let knee = 1.0 - width;
+    let distance = value - knee;
+    if width <= 0.0 || distance <= 0.0 {
+        return value;
+    }
+    let fraction = width / (width + distance);
+    if distance <= width {
+        knee + distance * fraction
     } else {
-        value / (1.0 + highlight * (value - 1.0))
+        1.0 - width * fraction
     }
 }
 
@@ -301,8 +313,7 @@ fn converted(value: f32, grade: &CineonConverterGrade) -> f32 {
     match parameters.conversion {
         CineonConversion::LogToLinear => {
             let normalised = normalize_range(value, black, white);
-            let normalised = shoulder(normalised, parameters.highlight / HIGHLIGHT_RANGE);
-            let normalised = normalised.clamp(0.0, 1.0);
+            let normalised = shoulder(normalised, grade.soft_width).clamp(0.0, 1.0);
             let linear = normalised.powf(1.0 / gamma);
             internal_black + linear * (internal_white - internal_black)
         }
@@ -454,7 +465,7 @@ mod tests {
         let (params, extra) = grade.gpu_controls();
         assert_eq!(params, [0.0, 1.0, 0.25, 0.75]);
         assert_eq!(extra[0], 2.2);
-        assert_eq!(extra[1], 1.0);
+        assert_eq!(extra[1], 0.0);
         assert_eq!(extra[2], 1.0);
         assert_eq!(extra[3], 0.0);
     }
@@ -464,7 +475,8 @@ mod tests {
         let grade = CineonConverterGrade::documented_defaults();
         assert!((converted(95.0 / 1023.0, &grade) - 0.0).abs() <= 1.0e-6);
         let white = converted(685.0 / 1023.0, &grade);
-        assert!((white - 1.0).abs() <= 1.0e-6, "{white}");
+        let expected = (1.0_f32 - 10.0 / 590.0).powf(1.0 / 1.7);
+        assert!((white - expected).abs() <= 1.0e-6, "{white}");
         let mid = converted(400.0 / 1023.0, &grade);
         assert!(mid > 0.0 && mid < 1.0, "{mid}");
     }
@@ -482,15 +494,92 @@ mod tests {
     }
 
     #[test]
-    fn highlight_keeps_values_above_the_white_point_below_one() {
+    fn zero_width_clips_the_white_point() {
         let parameters = CineonConverterParameters {
-            highlight: 150.0,
+            highlight: 0.0,
             ..CineonConverterParameters::default()
         };
         let grade = grade(parameters);
         let clipped = converted(1.0, &grade);
         assert!(clipped <= 1.0);
-        assert!(clipped > 0.9, "{clipped}");
+        assert_eq!(clipped, 1.0);
+    }
+
+    #[test]
+    fn soft_highlights_reserve_headroom_with_a_smooth_join_and_finite_hdr_tail() {
+        let p = CineonConverterParameters {
+            black_point: 100.0,
+            white_point: 700.0,
+            gamma: 1.0,
+            highlight: 150.0,
+            ..Default::default()
+        };
+        let soft = grade(p);
+        assert_eq!(soft.gpu_controls().1[1], 0.25);
+        let decode = |x: f32| converted((100.0 + x * 600.0) / 1023.0, &soft);
+        for (x, y) in [
+            (-1., 0.),
+            (0., 0.),
+            (0.25, 0.25),
+            (0.75, 0.75),
+            (1., 0.875),
+            (1.5, 0.9375),
+        ] {
+            assert!(
+                (decode(x) - y).abs() < 2e-6,
+                "input {x}, actual {}",
+                decode(x)
+            );
+        }
+        assert_eq!(converted(f32::MAX, &soft), 1.);
+        let delta = 0.0005;
+        for direction in [-1., 1.] {
+            let slope = (decode(0.75 + direction * delta) - decode(0.75)) / (direction * delta);
+            assert!((slope - 1.).abs() < 0.004, "{slope}");
+        }
+        let mut prev = 0.0;
+        for i in 0..4096 {
+            let y = decode(i as f32 / 1024.);
+            assert!((prev..=1.).contains(&y));
+            prev = y;
+        }
+        let dimmer = grade(CineonConverterParameters {
+            internal_black: 0.2,
+            internal_white: 0.7,
+            gamma: 2.,
+            ..p
+        });
+        let y = converted(700. / 1023., &dimmer);
+        assert!((y - (0.2 + 0.5 * 0.875_f32.sqrt())).abs() < 1e-6);
+        let lighter = grade(CineonConverterParameters { highlight: 75., ..p });
+        assert!((converted(700. / 1023., &lighter) - 0.9375).abs() < 1e-6);
+    }
+
+    #[test]
+    fn narrow_ranges_protect_black_and_inactive_modes_keep_the_exact_grade() {
+        let p = CineonConverterParameters {
+            black_point: 600.,
+            white_point: 650.,
+            highlight: 150.,
+            gamma: 1.,
+            ..Default::default()
+        };
+        let full = grade(p);
+        assert_eq!(full.gpu_controls().1[1], 1.);
+        assert_eq!(converted(600. / 1023., &full), 0.);
+        assert_eq!(converted(650. / 1023., &full), 0.5);
+        assert_eq!(shoulder(1e-15, 1.), 1e-15);
+        for inactive in [
+            CineonConverterParameters { highlight: 0., ..p },
+            CineonConverterParameters { white_point: 600., ..p },
+            CineonConverterParameters { white_point: 500., ..p },
+            CineonConverterParameters { conversion: CineonConversion::LinearToLog, ..p },
+            CineonConverterParameters { conversion: CineonConversion::LinearToLinear, ..p },
+        ] {
+            let inactive = grade(inactive);
+            assert_eq!(inactive.gpu_controls().1[1], 0.0);
+            assert_eq!(inactive.gpu_controls().1[3], 0.0);
+        }
     }
 
     #[test]

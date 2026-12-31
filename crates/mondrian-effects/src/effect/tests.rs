@@ -18806,6 +18806,52 @@ fn cineon_converter_defaults_match_the_dump() {
 }
 
 #[test]
+fn cineon_converter_requires_all_controls_and_animates_the_shoulder() {
+    let ty = EffectType::CineonConverter;
+    let mut node = author_cineon_converter(&[]);
+    for (frame, width) in [(0, 0.), (5, 20.), (10, 150.)] {
+        node.properties
+            .set_keyframe(
+                &ty.property_path("highlight"),
+                Keyframe::linear(tt(frame), PropertyValue::Float(width)),
+            )
+            .unwrap();
+    }
+    let reopened: EffectNode = serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+    assert_eq!(node, reopened);
+    let definition = effect_definition(&ty).unwrap();
+    crate::prepared::validate_effect_schema_in_project(&reopened, &definition, None).unwrap();
+    let mut signatures = std::collections::HashSet::new();
+    for (frame, width) in [(0, 0.), (5, 20.), (10, 150.)] {
+        let graph = build_effect_render_graph(
+            std::slice::from_ref(&reopened),
+            tt(frame),
+            TEST_WORKING_SPACE,
+        )
+        .unwrap();
+        let grade = cineon_converter_op(&graph).unwrap();
+        assert_eq!(grade.parameters().highlight, width);
+        assert_eq!(grade.gpu_controls().1[1], width / 590.);
+        let compiled = crate::compile_reference_render_graph(graph).unwrap();
+        assert!(signatures.insert(compiled.signature_hash()));
+    }
+    for (_, absent) in node.properties.iter() {
+        let mut malformed = node.clone();
+        malformed.properties = Default::default();
+        for (_, property) in node.properties.iter() {
+            if property.descriptor.parameter_id() != absent.descriptor.parameter_id() {
+                malformed.properties.upsert(property.clone());
+            }
+        }
+        assert!(
+            crate::prepared::validate_effect_schema_in_project(&malformed, &definition, None)
+                .is_err()
+        );
+        assert!(build_effect_render_graph(&[malformed], tt(0), TEST_WORKING_SPACE).is_err());
+    }
+}
+
+#[test]
 fn cineon_converter_defaults_build_one_point_op_without_scratch() {
     let effect = instantiate_effect_node(EffectType::CineonConverter)
         .expect("the Cineon converter should instantiate");

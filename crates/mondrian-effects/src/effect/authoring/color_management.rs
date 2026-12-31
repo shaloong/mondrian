@@ -596,52 +596,29 @@ pub(super) static CINEON_CONVERTER: Builtin = Builtin {
                 effect_id: effect.id,
                 reason,
             };
-            fn read(
-                effect: &EffectNode,
-                context: EffectEvalContext,
-                invalid: &dyn Fn(String) -> EffectGraphBuildError,
-                parameter: &str,
-                fallback: f32,
-            ) -> Result<f32, EffectGraphBuildError> {
+            let number = |parameter: &str| {
                 let id = builtin_parameter_id(&effect.effect_type, parameter);
                 match effect.evaluate_parameter(&id, context.time) {
                     Some(PropertyValue::Float(value)) => Ok(value),
                     Some(PropertyValue::Int(value)) => Ok(value as f32),
-                    Some(_) => Err(invalid(format!("对数转换的参数 {parameter} 必须是数值"))),
-                    None => Ok(fallback),
+                    _ => Err(invalid(format!("对数转换的参数 {parameter} 必须是数值"))),
                 }
-            }
-            let defaults = crate::CineonConverterParameters::default();
-            let mut parameters = defaults;
-            match effect.evaluate_parameter(&conversion_id, context.time) {
-                Some(PropertyValue::Enum(key)) => match crate::CineonConversion::from_key(&key) {
-                    Some(conversion) => parameters.conversion = conversion,
-                    None => {
-                        return Err(invalid(format!("对数转换的转换类型没有对应的菜单项 {key}")))
-                    }
-                },
-                Some(_) => return Err(invalid("对数转换的转换类型必须是菜单项".to_string())),
-                None => {}
-            }
-            for (parameter, fallback) in [
-                ("black_point", defaults.black_point),
-                ("internal_black", defaults.internal_black),
-                ("white_point", defaults.white_point),
-                ("internal_white", defaults.internal_white),
-                ("gamma", defaults.gamma),
-                ("highlight", defaults.highlight),
-            ] {
-                let value = read(effect, context, &invalid, parameter, fallback)?;
-                match parameter {
-                    "black_point" => parameters.black_point = value,
-                    "internal_black" => parameters.internal_black = value,
-                    "white_point" => parameters.white_point = value,
-                    "internal_white" => parameters.internal_white = value,
-                    "gamma" => parameters.gamma = value,
-                    "highlight" => parameters.highlight = value,
-                    _ => {}
-                }
-            }
+            };
+            let Some(PropertyValue::Enum(key)) =
+                effect.evaluate_parameter(&conversion_id, context.time)
+            else {
+                return Err(invalid("对数转换的转换类型必须是菜单项".to_string()));
+            };
+            let parameters = crate::CineonConverterParameters {
+                conversion: crate::CineonConversion::from_key(&key)
+                    .ok_or_else(|| invalid(format!("对数转换的转换类型没有对应的菜单项 {key}")))?,
+                black_point: number("black_point")?,
+                internal_black: number("internal_black")?,
+                white_point: number("white_point")?,
+                internal_white: number("internal_white")?,
+                gamma: number("gamma")?,
+                highlight: number("highlight")?,
+            };
             let grade = crate::CineonConverterGrade::new(parameters)
                 .map_err(|error| invalid(error.to_string()))?;
             if !grade.is_identity() {

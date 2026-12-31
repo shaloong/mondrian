@@ -7012,6 +7012,20 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
 }
 
 #[test]
+fn cineon_converter_localizes_the_animated_highlight_width() {
+    let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
+    let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let ty = mondrian_effects::EffectType::CineonConverter;
+    let effect = mondrian_effects::instantiate_effect_node(ty.clone()).unwrap();
+    assert_eq!(effect.properties.iter().count(), 7);
+    let width = effect.properties.property(&ty.property_path("highlight")).unwrap();
+    assert!(width.descriptor.schema.is_animatable);
+    let address = &width.descriptor.schema.message_id;
+    assert_eq!(zh.parameter_text(address, "missing"), "高光滤除");
+    assert_eq!(en.parameter_text(address, "missing"), "Highlight roll-off");
+}
+
+#[test]
 fn cmt07_gamut_mapping_localization_covers_title_group_labels_and_options_in_both_locales() {
     use std::collections::BTreeSet;
 
