@@ -10,6 +10,9 @@ const BLEND_CHECKPOINT_PIXELS: usize = 4096;
 /// Failure to materialize or consume one exact Float image representation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EffectFloatFrameError {
+    /// A temporal node cannot run with only the present picture.
+    #[error("motion layers require a time-expanded input window")]
+    TemporalWindowRequired,
     /// Raw depth can only be read from a complete, untransformed data plane.
     #[error("missing or misaligned native depth grid")]
     InvalidNativeDepthGrid,

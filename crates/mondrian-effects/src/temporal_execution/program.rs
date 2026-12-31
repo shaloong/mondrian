@@ -59,14 +59,11 @@ pub(super) enum TemporalReads {
 }
 
 impl TemporalReads {
-    pub(super) fn motion_frames(
-        self,
-        window: &crate::motion_window::MotionWindow,
-    ) -> Option<Arc<[TemporalValueAddress]>> {
+    pub(super) fn motion_frames(self, inputs: usize) -> Option<Arc<[TemporalValueAddress]>> {
         let Self::Motion(frames) = self else {
             return None;
         };
-        (frames.len() == window.shifts().len()).then_some(frames)
+        (frames.len() == inputs).then_some(frames)
     }
     pub(super) fn values(&self) -> impl Iterator<Item = TemporalValueAddress> {
         let motion: &[TemporalValueAddress] = if let Self::Motion(values) = self {
@@ -345,6 +342,60 @@ impl TemporalProgramBuilder<'_> {
                 self.add_use(input_address)?;
                 self.add_use(auxiliary_address)?;
             }
+            EffectGraphNodeKind::MultiSource {
+                input,
+                effect: crate::MultiSourceEffect::GuidedMotion(grade),
+                ..
+            } => {
+                let stage = self.temporal_owner_stage(context, node_id, input)?;
+                let shifts = grade.window().shifts();
+                let mut neighbors = Vec::with_capacity(
+                    crate::motion_window::MotionFilter::Interpolate(&grade).input_count(),
+                );
+                let mut lanes = [Vec::new(), Vec::new()];
+                for &shift in shifts {
+                    neighbors.push(self.visit_sample(context, stage, input, shift)?);
+                    // Resolve the same author stage again at the source time.
+                    // Upstream identity folds may change both node IDs and slot numbers.
+                    let time = temporal_sample_time(self.contexts[context].time, shift)?;
+                    let tap = self.context_for_sample(time)?;
+                    let graph = &self.contexts[tap].graph;
+                    let invalid = || EffectTemporalExecutionError::SampledStageContractChanged {
+                        stage_index: stage,
+                    };
+                    let binding = graph
+                        .stage_bindings()
+                        .get(stage)
+                        .filter(|b| b.stage_index() == stage)
+                        .ok_or_else(invalid)?;
+                    let ports = binding
+                        .emitted_nodes()
+                        .iter()
+                        .find_map(|id| match &graph.graph().node(*id)?.kind {
+                            EffectGraphNodeKind::MultiSource {
+                                effect: crate::MultiSourceEffect::GuidedMotion(g),
+                                sources,
+                                ..
+                            } if g.layers == grade.layers => Some(sources),
+                            _ => None,
+                        })
+                        .ok_or_else(invalid)?;
+                    for (lane, source) in lanes.iter_mut().zip(ports.iter()) {
+                        if let Some(id) = source {
+                            let EffectGraphNodeKind::ExternalInput { slot, .. } =
+                                graph.graph().node(*id).ok_or_else(invalid)?.kind
+                            else {
+                                return Err(invalid());
+                            };
+                            lane.push((tap, slot));
+                        }
+                    }
+                }
+                for (tap, slot) in lanes.into_iter().flatten() {
+                    neighbors.push(self.visit_auxiliary(tap, slot)?);
+                }
+                self.register_reads(address, TemporalReads::Motion(neighbors.into()))?;
+            }
             EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                 // Historical values execute before compositor placement. Check the
                 // exact tap before admitting any source leases on either backend.
@@ -503,19 +554,7 @@ impl TemporalProgramBuilder<'_> {
                     _ => None,
                 };
                 if let Some(reads) = reads {
-                    self.temporal_nodes = self.temporal_nodes.checked_add(1).ok_or(
-                        EffectTemporalExecutionError::InvalidGraphLiveness {
-                            reason: "temporal node count overflowed",
-                        },
-                    )?;
-                    for sample in reads.values() {
-                        self.add_use(sample)?;
-                    }
-                    if self.temporal_samples.insert(address, reads).is_some() {
-                        return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
-                            reason: "temporal graph value received duplicate sample bindings",
-                        });
-                    }
+                    self.register_reads(address, reads)?;
                 }
             }
             EffectGraphNodeKind::Blend { base, overlay, .. } => {
@@ -574,6 +613,28 @@ impl TemporalProgramBuilder<'_> {
         self.visit.insert(address, VisitState::Complete);
         self.ordered_values.push(address);
         Ok(address)
+    }
+
+    fn register_reads(
+        &mut self,
+        address: TemporalValueAddress,
+        reads: TemporalReads,
+    ) -> Result<(), EffectTemporalExecutionError> {
+        self.temporal_nodes = self.temporal_nodes.checked_add(1).ok_or(
+            EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "temporal node count overflowed",
+            },
+        )?;
+        for sample in reads.values() {
+            self.add_use(sample)?;
+        }
+        if self.temporal_samples.insert(address, reads).is_some() {
+            return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "temporal graph value received duplicate sample bindings",
+            });
+        }
+
+        Ok(())
     }
 
     fn visit_source(

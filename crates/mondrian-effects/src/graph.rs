@@ -41,6 +41,8 @@ pub enum AuxiliaryRole {
     Map,
     /// A complete picture composited as a layer.
     Layer,
+    /// A picture projected once onto the primary grid before analysis or reconstruction.
+    RegisteredLayer,
 }
 
 impl AuxiliaryRole {
@@ -50,6 +52,15 @@ impl AuxiliaryRole {
             Self::Matte => 0,
             Self::Map => 1,
             Self::Layer => 2,
+            Self::RegisteredLayer => 3,
+        }
+    }
+
+    /// Registration is shared by host demand accounting and materialization.
+    pub const fn registers_on_primary(self) -> bool {
+        match self {
+            Self::Matte | Self::RegisteredLayer => true,
+            Self::Map | Self::Layer => false,
         }
     }
 
@@ -57,7 +68,7 @@ impl AuxiliaryRole {
     pub const fn default_sampling(self) -> AuxiliarySampling {
         match self {
             Self::Matte | Self::Layer => AuxiliarySampling::PRIMARY_GRID_LINEAR_CLAMP,
-            Self::Map => AuxiliarySampling::PRIMARY_GRID_NEAREST_CLAMP,
+            Self::Map | Self::RegisteredLayer => AuxiliarySampling::PRIMARY_GRID_NEAREST_CLAMP,
         }
     }
 
@@ -65,7 +76,7 @@ impl AuxiliaryRole {
     pub const fn roi_requirement(self) -> EffectRoiPropagation {
         match self {
             Self::Matte | Self::Layer => EffectRoiPropagation::PixelLocal,
-            Self::Map => EffectRoiPropagation::FullFrame,
+            Self::Map | Self::RegisteredLayer => EffectRoiPropagation::FullFrame,
         }
     }
 }
@@ -2129,6 +2140,10 @@ impl CompiledEffectGraph {
                     ) && raw_render_op_execution_requirements(op).temporal_input
                         == EffectTemporalInputExtent::CURRENT_FRAME;
                 }
+                EffectGraphNodeKind::MultiSource {
+                    effect: crate::MultiSourceEffect::GuidedMotion(_),
+                    ..
+                } => temporal_kernel = true,
                 EffectGraphNodeKind::Source
                 | EffectGraphNodeKind::Blend { .. }
                 | EffectGraphNodeKind::Mask { .. }
@@ -5820,6 +5835,12 @@ fn auxiliary_slot_declarations(
             EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                 let invalid = effect.invalid_sources(node.id);
                 let ports = effect.ports();
+                if let crate::MultiSourceEffect::GuidedMotion(g) = effect
+                    && (g.layers == Default::default()
+                        || !matches!(&**sources,[a,b] if a.is_some()==g.layers.warp && b.is_some()==g.layers.mask.is_some()))
+                {
+                    return Err(invalid);
+                }
                 if sources.len() != ports.len()
                     || matches!(
                         graph.node(*input).map(|node| &node.kind),

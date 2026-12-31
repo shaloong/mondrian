@@ -221,7 +221,9 @@ pub(super) fn associated([r, g, b, a]: Pixel) -> Pixel {
     [r * alpha, g * alpha, b * alpha, alpha]
 }
 
-pub(super) struct ShutterPixel {
+pub(super) struct ShutterPixel<'a> {
+    pub pictures: [&'a [Pixel]; 2],
+    pub mask: Option<[f32; 2]>,
     pub base: Pixel,
     pub end: Pixel,
     pub origin: Option<Pixel>,
@@ -231,7 +233,7 @@ pub(super) fn integrate(
     pair: &FlowPair<'_>,
     p: [u32; 2],
     phases: &[f32],
-    ShutterPixel { base, end, origin }: ShutterPixel,
+    ShutterPixel { base, end, origin, pictures, mask }: ShutterPixel<'_>,
     warp: crate::motion_window::WarpWindow,
     accum: &mut Pixel,
 ) {
@@ -261,8 +263,8 @@ pub(super) fn integrate(
         let mut weighted = [0.; 4];
         let mut weight = 0.;
         for (flow, offset, source) in [
-            (start, phase, Direction::Backward),
-            (finish, 1. - phase, Direction::Forward),
+            (start, phase, pictures[0]),
+            (finish, 1. - phase, pictures[1]),
         ] {
             if let Some(motion) = flow {
                 let [dx, dy] = motion.displacement;
@@ -279,7 +281,7 @@ pub(super) fn integrate(
                     }
                     location = location.map(|v| (v + 0.5).floor());
                 }
-                if let Ok(sample) = pair.sample(source, location) {
+                if let Ok(sample) = pair.sample_picture(source, location) {
                     let factor = (1. - offset) * motion.confidence;
                     let color = associated(sample);
                     for k in 0..4 {
@@ -304,8 +306,16 @@ pub(super) fn integrate(
         // Fade a single poorly supported observation into the center rather
         // than amplifying arbitrarily weak matches to full coverage.
         let divisor = weight.max(0.25);
+        let influence = mask.map(|[a, b]| a * (1. - phase) + b * phase);
         for k in 0..4 {
-            accum[k] += weighted[k] / divisor;
+            let projected = weighted[k] / divisor;
+            accum[k] += if let (Some(mix), Some(near)) = (influence, origin) {
+                let linear =
+                    (near[k] - base[k]) * (1. - phase) + (associated(end)[k] - base[k]) * phase;
+                linear * (1. - mix) + projected * mix
+            } else {
+                projected
+            };
         }
     }
 }

@@ -65,6 +65,16 @@ impl FlowPair<'_> {
     /// extension, color clamp or assumption that hidden RGB is black.
     pub fn sample(&self, direction: Direction, position: [f32; 2]) -> Result<Pixel, Unavailable> {
         let frame = self.frames[usize::from(direction == Direction::Forward)];
+        self.sample_picture(frame, position)
+    }
+
+    /// The caller has checked all lanes of the motion window for equal extents.
+    pub(crate) fn sample_picture(
+        &self,
+        frame: &[Pixel],
+        position: [f32; 2],
+    ) -> Result<Pixel, Unavailable> {
+        debug_assert_eq!(frame.len(), self.frames[0].len());
         bilinear(self.level, frame, position)
     }
 }

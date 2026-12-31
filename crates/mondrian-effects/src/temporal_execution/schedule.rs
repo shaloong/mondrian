@@ -117,6 +117,31 @@ pub(super) fn temporal_scalar_required_bytes(
                         }
                         working.release_bytes(bytes)?;
                     }
+                    kind if let Some(grade) = kind.motion_grade() => {
+                        let filter = grade.filter();
+                        let inputs = temporal_program
+                            .temporal_reads(*address)
+                            .and_then(|r| r.motion_frames(filter.input_count()))
+                            .ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+                                reason: "motion window missing from the temporal schedule",
+                            })?;
+                        for &sample in inputs.iter() {
+                            if auxiliary_bytes.get(&sample).is_some_and(|size| *size != frame_bytes)
+                            {
+                                return Err(
+                                    EffectTemporalExecutionError::InvalidTemporalOperation {
+                                        reason: "motion layers require the primary image grid",
+                                    },
+                                );
+                            }
+                            plan_take_value(sample, &mut live, &mut remaining_uses, &mut working)?;
+                        }
+                        let roi = demand.input_roi().region();
+                        working.reserve_motion(filter, [roi.width(), roi.height()])?;
+                        for _ in 1..inputs.len() {
+                            working.release_frame()?;
+                        }
+                    }
                     EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                         let input = temporal_program.address_for_input(context, *input)?;
                         plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
@@ -156,9 +181,6 @@ pub(super) fn temporal_scalar_required_bytes(
                             crate::EffectRenderOp::TemporalFrameBlend { .. }
                                 | crate::EffectRenderOp::TemporalFrameResample { .. }
                                 | crate::EffectRenderOp::TemporalGrain { .. }
-                                | crate::EffectRenderOp::MotionBlur { .. }
-                                | crate::EffectRenderOp::MotionDeblur { .. }
-                                | crate::EffectRenderOp::MotionInterpolate { .. }
                                 | crate::EffectRenderOp::Deflicker { .. }
                                 | crate::EffectRenderOp::SimpleWireRemoval {
                                     frame_shift: Some(_),
@@ -179,10 +201,6 @@ pub(super) fn temporal_scalar_required_bytes(
                                     &mut remaining_uses,
                                     &mut working,
                                 )?;
-                            }
-                            if let Some(grade) = op.motion_filter() {
-                                let roi = demand.input_roi().region();
-                                working.reserve_motion(grade, [roi.width(), roi.height()])?;
                             }
                             // Deflicker assembles its output from a complete
                             // current/reference pair, so the caller's budget

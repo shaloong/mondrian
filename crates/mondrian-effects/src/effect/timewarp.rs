@@ -24,7 +24,32 @@ const WEIGHTS: [(&str, &str, f32); 3] = [
 ];
 
 pub(super) fn define_properties(properties: &mut PropertyBag) {
+    for (key, label) in [("warp_source", "变形图层"), ("mask_source", "运动遮罩图层")] {
+        define_builtin_property(
+            properties,
+            &EffectType::Timewarp,
+            key,
+            GROUP,
+            label,
+            PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Unbound),
+            None,
+            None,
+            None,
+        );
+    }
     for (key, label, default, options) in [
+        (
+            "mask_channel",
+            "运动遮罩通道",
+            "alpha",
+            &[
+                ("alpha", "Alpha"),
+                ("red", "红色"),
+                ("green", "绿色"),
+                ("blue", "蓝色"),
+                ("luma", "亮度"),
+            ][..],
+        ),
         (
             "method",
             "方法",
@@ -284,6 +309,27 @@ impl Method {
     }
 }
 
+pub(crate) fn layer_references(
+    effect: &EffectNode,
+) -> impl Iterator<Item = mondrian_core::VisualSourceReference> + '_ {
+    ["warp_source", "mask_source"]
+        .into_iter()
+        .filter_map(|key| {
+            effect
+                .evaluate_visual_source_parameter(&builtin_parameter_id(&EffectType::Timewarp, key))
+        })
+        .filter(|v| *v != mondrian_core::VisualSourceReference::Unbound)
+}
+
+fn guided(effect: &EffectNode, method: Method) -> bool {
+    matches!(method, Method::Motion(_, FlowView::Result))
+        && layer_references(effect).next().is_some()
+}
+
+pub(crate) fn uses_layers(effect: &EffectNode) -> bool {
+    selection(effect).is_ok_and(|(method, _)| guided(effect, method))
+}
+
 pub(crate) fn requires_full_frame(effect: &EffectNode) -> bool {
     let id = builtin_parameter_id(&EffectType::Timewarp, "method");
     let blur = builtin_parameter_id(&EffectType::Timewarp, "motion_blur");
@@ -535,6 +581,7 @@ pub(super) fn prepare(
             if use_speed
                 && curve.is_none()
                 && !method.diagnostic()
+                && !guided(effect, method)
                 && constant == 100.0
                 && exposure.samples == 1
                 && exposure.offset(0) == 0.
@@ -713,6 +760,7 @@ fn append_samples(
     let (first, following, weight) = samples[0];
     let repeated = samples.iter().all(|v| *v == samples[0]);
     if repeated
+        && !guided(effect, method)
         && !method.diagnostic()
         && (following.is_none() || !matches!(method, Method::Motion(..)))
     {
@@ -756,7 +804,45 @@ fn append_samples(
     } else {
         grade
     };
-    graph.append_unary(EffectRenderOp::MotionInterpolate { grade: Arc::new(grade) });
+    if guided(effect, method) {
+        use crate::motion_window::{MaskChannel, MotionLayers};
+        let mut grade = grade;
+        let ids = ["warp_source", "mask_source"]
+            .map(|key| builtin_parameter_id(&EffectType::Timewarp, key));
+        let [warp, mask] = ids.each_ref().map(|id| {
+            effect
+                .evaluate_visual_source_parameter(id)
+                .is_some_and(|r| r != mondrian_core::VisualSourceReference::Unbound)
+        });
+        grade.layers = MotionLayers {
+            warp,
+            mask: if mask {
+                Some(
+                    match effect
+                        .evaluate_enum_parameter(
+                            &builtin_parameter_id(&EffectType::Timewarp, "mask_channel"),
+                            context.time,
+                        )
+                        .as_deref()
+                    {
+                        Some("alpha") => MaskChannel::Alpha,
+                        Some("red") => MaskChannel::Red,
+                        Some("green") => MaskChannel::Green,
+                        Some("blue") => MaskChannel::Blue,
+                        Some("luma") => MaskChannel::Luma,
+                        _ => return Err(invalid(effect, "unknown motion mask channel")),
+                    },
+                )
+            } else {
+                None
+            },
+        };
+        let op = crate::MultiSourceEffect::GuidedMotion(Arc::new(grade));
+        let ports = super::visual_source_ports(graph, effect, &op, ids.each_ref())?;
+        graph.append_multi_source(op, ports);
+    } else {
+        graph.append_unary(EffectRenderOp::MotionInterpolate { grade: Arc::new(grade) });
+    }
     Ok(())
 }
 
@@ -1013,6 +1099,57 @@ mod tests {
             TemporalGpuStepOperation::TemporalBlend { input, sample, mix }
                 if input != sample && *mix == 0.25
         ));
+    }
+
+    #[test]
+    fn timewarp_pins_the_mask_and_picture_to_each_real_guide_instant() {
+        use mondrian_core::{SequenceId, VisualSourceReference};
+        let layer = || {
+            PropertyValue::VisualSource(VisualSourceReference::Sequence {
+                sequence_id: SequenceId::new(),
+                retime: Default::default(),
+            })
+        };
+        let at = |i| TimelineTime::new(i, 25).unwrap();
+        for (speed, taps) in [(50., vec![4, 5]), (100., vec![9]), (0., vec![0])] {
+            let node = authored(&[
+                ("method", PropertyValue::Enum("pixel_motion".into())),
+                ("speed", PropertyValue::Float(speed)),
+                ("warp_source", layer()),
+                ("mask_source", layer()),
+            ]);
+            let p = program(&[node], Rational::FPS_25, TimelineTime::ZERO);
+            let now = at(9);
+            let mut ranges = vec![];
+            p.visit_visual_source_windows_in_range(Some((now, now)), |_, _, _, _, range| {
+                ranges.push(range)
+            })
+            .unwrap();
+            assert_eq!(
+                ranges,
+                vec![Some((at(taps[0]), at(*taps.last().unwrap()))); 2]
+            );
+            let e = frozen(&p, now);
+            let mut aux = e
+                .auxiliary_demands()
+                .demands()
+                .iter()
+                .map(|d| (d.context_time(), d.slot()))
+                .collect::<Vec<_>>();
+            aux.sort();
+            assert_eq!(
+                aux,
+                taps.iter().flat_map(|&n| [(at(n), 0), (at(n), 1)]).collect::<Vec<_>>()
+            );
+            let gpu = e.plan_gpu_execution().unwrap();
+            let TemporalGpuStepOperation::Motion { inputs, grade } = gpu.steps()[0].operation()
+            else {
+                panic!("missing guided timewarp")
+            };
+            assert_eq!(inputs.len(), taps.len() * 3);
+            assert_eq!(grade.filter().picture_index(0), taps.len());
+            assert_eq!(grade.filter().mask_index(0), Some(2 * taps.len()));
+        }
     }
 
     #[test]

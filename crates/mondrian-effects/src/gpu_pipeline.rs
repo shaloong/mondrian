@@ -2056,15 +2056,20 @@ pub fn lower_effect_graph_to_gpu_pipeline(
             }
             EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                 require_gpu_f32(compiled, node_id)?;
-                let pass = effect.gpu_pass(sources, |source| {
-                    match compiled.graph().node(source).map(|node| &node.kind) {
+                let pass = effect.gpu_pass(
+                    sources,
+                    |source| match compiled.graph().node(source).map(|node| &node.kind) {
                         Some(EffectGraphNodeKind::ExternalInput { slot, .. }) => Ok(*slot),
                         _ => Err(EffectGpuPlanBlocker::UnsupportedTopology {
                             node_id,
                             kind: "multi_source_input",
                         }),
-                    }
-                })?;
+                    },
+                    || EffectGpuPlanBlocker::UnsupportedTopology {
+                        node_id,
+                        kind: "temporal_motion_window",
+                    },
+                )?;
                 (*input, None, EffectColorDomain::SceneLinearRgb, Some(pass))
             }
             kind => {

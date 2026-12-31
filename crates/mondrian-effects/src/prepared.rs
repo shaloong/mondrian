@@ -1953,6 +1953,11 @@ impl PreparedEffectProgram {
                 } else {
                     window = window.max(EffectVisualSourceWindow::WholeClip);
                 }
+                if crate::effect::timewarp::uses_layers(effect) {
+                    for reference in crate::effect::timewarp::layer_references(effect) {
+                        visit(reference, downstream, echo, window, selected);
+                    }
+                }
                 continue;
             }
             if matches!(

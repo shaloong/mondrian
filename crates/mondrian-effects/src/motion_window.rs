@@ -77,9 +77,35 @@ pub enum IntegrationError<E> {
     InvalidWindow,
 }
 
-/// A shutter over the time-mapped input. Only actual source instants enter
-/// the window. All samples of a given adjacent pair reuse one motion solve.
-#[derive(Clone, Debug)]
+/// Optional contributions at each exact owner time. The guide always comes
+/// from the stage input, never from the image being warped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub(crate) struct MotionLayers {
+    pub warp: bool,
+    pub mask: Option<MaskChannel>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub(crate) enum MaskChannel {
+    Red = 1,
+    Green,
+    Blue,
+    Alpha,
+    Luma,
+}
+impl MaskChannel {
+    fn coverage(self, p: Pixel, y: [f32; 3]) -> f32 {
+        let v = match self {
+            Self::Luma => p[0] * y[0] + p[1] * y[1] + p[2] * y[2],
+            _ => p[self as usize - 1],
+        };
+        v.clamp(0., 1.)
+    }
+}
+
+/// A shutter over actual mapped instants, with one solve per adjacent pair.
+#[derive(Clone, Debug, PartialEq)]
 pub struct InterpolationGrade {
     window: MotionWindow,
     segments: Box<[ExposureSegment]>,
@@ -88,11 +114,12 @@ pub struct InterpolationGrade {
     smoothing: crate::dense_flow::FlowSmoothing,
     detail: u8,
     warp: WarpPolicy,
+    pub(crate) layers: MotionLayers,
     space: mondrian_core::WorkingColorSpace,
     weights: [f32; 3],
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ExposureSegment {
     from: usize,
     to: usize,
@@ -110,7 +137,7 @@ pub(crate) enum FlowView {
     Confidence,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WarpPolicy {
     pub view: FlowView,
     pub support: crate::dense_flow::MatchSupport,
@@ -243,6 +270,7 @@ impl InterpolationGrade {
             algorithm,
             smoothing,
             warp: WarpPolicy::default(),
+            layers: MotionLayers::default(),
             detail,
             space,
             weights,
@@ -263,6 +291,7 @@ impl InterpolationGrade {
     pub(crate) fn hash_controls(&self, state: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         self.window.hash(state);
+        self.layers.hash(state);
         self.samples.hash(state);
         self.smoothing.hash(state);
         self.warp.bounds.map(f32::to_bits).hash(state);
@@ -344,6 +373,30 @@ impl Pair<'_> {
 }
 
 impl<'a> MotionFilter<'a> {
+    fn layers(self) -> MotionLayers {
+        if let Self::Interpolate(g) = self {
+            g.layers
+        } else {
+            MotionLayers::default()
+        }
+    }
+    /// Within a temporal step each lane follows the same sorted shift list.
+    pub fn input_count(self) -> usize {
+        let layers = self.layers();
+        self.window().shifts().len()
+            * (1 + usize::from(layers.warp) + usize::from(layers.mask.is_some()))
+    }
+    pub fn picture_index(self, tap: usize) -> usize {
+        tap + usize::from(self.layers().warp) * self.window().shifts().len()
+    }
+    pub fn mask_index(self, tap: usize) -> Option<usize> {
+        self.layers()
+            .mask
+            .map(|_| self.picture_index(tap) + self.window().shifts().len())
+    }
+    pub fn mask_code(self) -> u32 {
+        self.layers().mask.map_or(0, |c| c as u32)
+    }
     fn projection(self, extent: [u32; 2]) -> WarpWindow {
         match self {
             Self::Interpolate(grade) => grade.warp,
@@ -489,12 +542,12 @@ impl<'a> MotionFilter<'a> {
             return Err(Analysis(FlowError::Budget { required, available: budget }));
         }
         let len = (extent[0] as usize).checked_mul(extent[1] as usize).ok_or(InvalidWindow)?;
-        if frames.len() != self.window().shifts().len() || frames.iter().any(|f| f.len() != len) {
+        if frames.len() != self.input_count() || frames.iter().any(|f| f.len() != len) {
             return Err(InvalidWindow);
         }
         checkpoint().map_err(Checkpoint)?;
         let warp = self.projection(extent);
-        let current = frames[self.window().current()];
+        let current = frames[self.picture_index(self.window().current())];
         let mut delta = Vec::new();
         delta.try_reserve_exact(len).map_err(|_| Analysis(FlowError::Allocation))?;
         for row in current.chunks(4096) {
@@ -508,8 +561,15 @@ impl<'a> MotionFilter<'a> {
                 continue;
             }
             let mut cancel = None;
-            let endpoint = frames[segment.to];
-            let origin = frames[segment.from];
+            let endpoint = frames[self.picture_index(segment.to)];
+            let origin = frames[self.picture_index(segment.from)];
+            let masks = self.layers().mask.map(|channel| {
+                (
+                    channel,
+                    [segment.from, segment.to]
+                        .map(|i| frames[self.mask_index(i).expect("mask lane")]),
+                )
+            });
             if !self.needs_flow(&segment) {
                 if warp.view != FlowView::Result {
                     let empty = if warp.view == FlowView::Confidence {
@@ -534,10 +594,16 @@ impl<'a> MotionFilter<'a> {
                 continue;
             }
             let plan = plan.as_ref().ok_or(InvalidWindow)?;
-            let flow = plan.estimate(origin, endpoint, self.luma(), plan.peak_bytes(), || {
-                cancel = checkpoint().err();
-                cancel.is_some()
-            });
+            let flow = plan.estimate(
+                frames[segment.from],
+                frames[segment.to],
+                self.luma(),
+                plan.peak_bytes(),
+                || {
+                    cancel = checkpoint().err();
+                    cancel.is_some()
+                },
+            );
             if let Some(e) = cancel {
                 return Err(Checkpoint(e));
             }
@@ -595,6 +661,10 @@ impl<'a> MotionFilter<'a> {
                         segment.phases,
                         crate::motion_blur::ShutterPixel {
                             base: crate::motion_blur::associated(current[i]),
+                            pictures: [origin, endpoint],
+                            mask: masks.map(|(channel, layers)| {
+                                layers.map(|src| channel.coverage(src[i], self.luma()))
+                            }),
                             end: endpoint[i],
                             origin: matches!(self, Self::Interpolate(_))
                                 .then(|| crate::motion_blur::associated(origin[i])),
@@ -659,6 +729,18 @@ fn accumulate_linear<E>(
         }
     }
     Ok(())
+}
+
+impl crate::EffectGraphNodeKind {
+    pub(crate) fn motion_grade(&self) -> Option<MotionGrade> {
+        match self {
+            Self::MultiSource {
+                effect: crate::MultiSourceEffect::GuidedMotion(g), ..
+            } => Some(MotionGrade::Interpolate(g.clone())),
+            Self::UnaryEffect { op, .. } | Self::DomainEffect { op, .. } => op.motion_grade(),
+            _ => None,
+        }
+    }
 }
 
 impl crate::EffectRenderOp {

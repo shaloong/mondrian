@@ -3485,6 +3485,9 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                             self.working.release_bytes(self.auxiliary_bytes[&auxiliary])?;
                             output
                         }
+                        kind if let Some(grade) = kind.motion_grade() => {
+                            self.temporal_motion(address, grade.filter(), control)?
+                        }
                         EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                             self.multi_source(context, input, &sources, &effect, control)?
                         }
@@ -3536,9 +3539,6 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                     );
                                 };
                                 self.temporal_grain(input, neighbors, grade, control)?
-                            }
-                            _ if let Some(grade) = op.motion_filter() => {
-                                self.temporal_motion(address, grade, control)?
                             }
                             crate::EffectRenderOp::Deflicker { grade } => {
                                 let input =
@@ -4519,10 +4519,20 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
         let addresses = self
             .temporal_program
             .temporal_reads(address)
-            .and_then(|reads| reads.motion_frames(grade.window()))
+            .and_then(|reads| reads.motion_frames(grade.input_count()))
             .ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
                 reason: "motion filter lost its temporal neighbors",
             })?;
+        for &input in addresses.iter() {
+            if matches!(input, TemporalValueAddress::Auxiliary { .. }) {
+                let (grid, _, _) = self.auxiliary_image(input)?;
+                if grid.width() != extent[0] || grid.height() != extent[1] {
+                    return Err(EffectTemporalExecutionError::InvalidTemporalOperation {
+                        reason: "motion layers require the primary image grid",
+                    });
+                }
+            }
+        }
         let frames =
             addresses.iter().map(|&a| self.take_value(a)).collect::<Result<Vec<_>, _>>()?;
         let budget = self.working.reserve_motion(grade, extent)?;

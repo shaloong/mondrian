@@ -5718,7 +5718,7 @@ fn prepare_gpu_suffix(
                             };
                             let auxiliary_format = match role {
                                 crate::AuxiliaryRole::Matte => exact(EffectColorDomain::AlphaMask),
-                                crate::AuxiliaryRole::Layer | crate::AuxiliaryRole::Map => {
+                                crate::AuxiliaryRole::RegisteredLayer | crate::AuxiliaryRole::Layer | crate::AuxiliaryRole::Map => {
                                     scene_linear
                                 }
                             };

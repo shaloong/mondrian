@@ -1,4 +1,4 @@
-//! Spatial effects with an ordered list of optional, independently sampled images.
+//! Effects with an ordered list of optional, independently sampled images.
 //!
 //! The primary value always determines the output grid. A missing port has
 //! kernel-defined semantics. A present port must resolve to an external leaf,
@@ -14,6 +14,8 @@ use std::sync::Arc;
 /// The underlying render operation owns its existing semantic identity and cost.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MultiSourceEffect {
+    /// Motion guide in the primary lane, with a separate warped picture or coverage.
+    GuidedMotion(Arc<crate::motion_window::InterpolationGrade>),
     /// One optional image per cell, in row-major order.
     VideoCollage(crate::VideoCollageGrade),
     /// Bottom image, water height field and sky image.
@@ -66,6 +68,7 @@ impl MultiSourcePort {
 impl MultiSourceEffect {
     pub(crate) fn render_op(&self) -> EffectRenderOp {
         match self {
+            Self::GuidedMotion(g) => EffectRenderOp::MotionInterpolate { grade: g.clone() },
             Self::VideoCollage(grade) => EffectRenderOp::VideoCollage { grade: *grade },
             Self::Caustics(grade) => EffectRenderOp::Caustics { grade: Arc::clone(grade) },
             Self::TimeDisplacement(grade) => EffectRenderOp::TimeDisplacement { grade: *grade },
@@ -84,6 +87,7 @@ impl MultiSourceEffect {
 
     pub(crate) fn name(&self) -> &'static str {
         match self {
+            Self::GuidedMotion(_) => "guided_motion",
             Self::VideoCollage(_) => "video_collage",
             Self::Caustics(_) => "caustics",
             Self::CardField(_) => "card_field",
@@ -106,6 +110,7 @@ impl MultiSourceEffect {
             | Self::TexturedParticles(_)
             | Self::WaveWorld(_)
             | Self::TimeDisplacement(_)
+            | Self::GuidedMotion(_)
             | Self::Fog3D(_) => "multi_source_requires_primary_raster",
         }
     }
@@ -120,6 +125,7 @@ impl MultiSourceEffect {
             | Self::TexturedParticles(_)
             | Self::WaveWorld(_)
             | Self::TimeDisplacement(_)
+            | Self::GuidedMotion(_)
             | Self::Fog3D(_) => "multi-source kernels require the full input grid",
         }
     }
@@ -131,7 +137,7 @@ impl MultiSourceEffect {
         use MultiSourcePort::{Native, Visual};
         let count = match self {
             Self::WaveWorld(_) | Self::TexturedParticles(_) => 1,
-            Self::TimeDisplacement(_) | Self::Fog3D(_) => 2,
+            Self::GuidedMotion(_) | Self::TimeDisplacement(_) | Self::Fog3D(_) => 2,
             Self::VideoCollage(grade) => grade.tile_count(),
             Self::Caustics(_) => CausticsSource::ALL.len(),
             Self::Foam(_) => 3,
@@ -139,6 +145,21 @@ impl MultiSourceEffect {
             Self::Shatter(_) => crate::ShatterSource::ALL.len(),
         };
         (0..count).map(move |index| match self {
+            Self::GuidedMotion(g) => {
+                let (active, role) = if index == 0 {
+                    (g.layers.warp, AuxiliaryRole::RegisteredLayer)
+                } else {
+                    (g.layers.mask.is_some(), AuxiliaryRole::Matte)
+                };
+                if active {
+                    MultiSourcePort::RequiredVisual(
+                        role,
+                        crate::AuxiliarySampling::PRIMARY_GRID_NEAREST_CLAMP,
+                    )
+                } else {
+                    Visual(role)
+                }
+            }
             Self::TimeDisplacement(grade) => [
                 MultiSourcePort::RequiredVisual(AuxiliaryRole::Map, grade.sampling()),
                 MultiSourcePort::TimeResult,
@@ -210,6 +231,7 @@ impl MultiSourceEffect {
             Self::VideoCollage(_)
             | Self::TimeDisplacement(_)
             | Self::WaveWorld(_)
+            | Self::GuidedMotion(_)
             | Self::Fog3D(_) => Ok(0),
             Self::Caustics(grade) => {
                 // Validate the raster ceiling even for the flat-water path.
@@ -239,6 +261,7 @@ impl MultiSourceEffect {
             | Self::TexturedParticles(_)
             | Self::WaveWorld(_)
             | Self::TimeDisplacement(_)
+            | Self::GuidedMotion(_)
             | Self::Fog3D(_) => EffectGraphError::InvalidMultiSourceInputs { node },
         }
     }
@@ -263,6 +286,7 @@ impl MultiSourceEffect {
             + From<EffectFloatFrameError>,
     {
         match self {
+            Self::GuidedMotion(_) => Err(EffectFloatFrameError::TemporalWindowRequired.into()),
             Self::TexturedParticles(p) => p.apply(primary, sources, checkpoint),
             Self::TimeDisplacement(grade) => {
                 crate::time_displacement::publish(primary, sources, *grade, checkpoint)
@@ -303,9 +327,11 @@ impl MultiSourceEffect {
         &self,
         sources: &[Option<EffectGraphNodeId>],
         resolve: impl FnMut(EffectGraphNodeId) -> Result<u32, E>,
+        temporal_only: impl FnOnce() -> E,
     ) -> Result<EffectGpuSpatialPass, E> {
         let slots: Arc<[Option<u32>]> = Arc::from(resolve_sources(sources, resolve)?);
         Ok(match self {
+            Self::GuidedMotion(_) => return Err(temporal_only()),
             Self::TimeDisplacement(_) => {
                 EffectGpuSpatialPass::TimeDisplacement { slots, sampling: None }
             }

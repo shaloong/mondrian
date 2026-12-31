@@ -636,10 +636,7 @@ impl PreparedEffectTemporalExecution {
                                 TemporalGpuStepOperation::TemporalHold { input }
                             }
                         }
-                        EffectGraphNodeKind::UnaryEffect { op, .. }
-                        | EffectGraphNodeKind::DomainEffect { op, .. }
-                            if let Some(grade) = op.motion_grade() =>
-                        {
+                        kind if let Some(grade) = kind.motion_grade() => {
                             if matches!(&node.kind,EffectGraphNodeKind::DomainEffect{domain_contract,..}
                                     if *domain_contract!=crate::EffectColorDomainContract::SCENE_LINEAR)
                             {
@@ -652,7 +649,7 @@ impl PreparedEffectTemporalExecution {
                                 || EffectTemporalGpuPlanBlocker::MissingSampleEdge { node_id };
                             let values = program
                                 .temporal_reads(*address)
-                                .and_then(|reads| reads.motion_frames(grade.filter().window()))
+                                .and_then(|reads| reads.motion_frames(grade.filter().input_count()))
                                 .ok_or_else(missing)?
                                 .iter()
                                 .copied()
@@ -962,20 +959,29 @@ impl PreparedEffectTemporalExecution {
                         }
                         EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                             let mut bindings = Vec::new();
-                            let pass = effect.gpu_pass(sources, |source| {
-                                let leaf =
-                                    gpu_value(program, node_input(program, context, source)?)?;
-                                let TemporalGpuValue::Auxiliary { slot, .. } = leaf else {
-                                    return Err(EffectTemporalGpuPlanBlocker::UnsupportedNode {
-                                        node_id,
-                                        kind: "multi-source input is not an auxiliary leaf",
-                                    });
-                                };
-                                if !bindings.iter().any(|(bound_slot, _)| *bound_slot == slot) {
-                                    bindings.push((slot, leaf));
-                                }
-                                Ok(slot)
-                            })?;
+                            let pass = effect.gpu_pass(
+                                sources,
+                                |source| {
+                                    let leaf =
+                                        gpu_value(program, node_input(program, context, source)?)?;
+                                    let TemporalGpuValue::Auxiliary { slot, .. } = leaf else {
+                                        return Err(
+                                            EffectTemporalGpuPlanBlocker::UnsupportedNode {
+                                                node_id,
+                                                kind: "multi-source input is not an auxiliary leaf",
+                                            },
+                                        );
+                                    };
+                                    if !bindings.iter().any(|(bound_slot, _)| *bound_slot == slot) {
+                                        bindings.push((slot, leaf));
+                                    }
+                                    Ok(slot)
+                                },
+                                || EffectTemporalGpuPlanBlocker::UnsupportedNode {
+                                    node_id,
+                                    kind: "missing motion window",
+                                },
+                            )?;
                             let plan = CompiledEffectGpuPipeline::temporal_spatial_stage(
                                 &frozen.graph,
                                 *input,
