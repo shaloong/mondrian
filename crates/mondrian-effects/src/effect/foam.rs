@@ -343,7 +343,7 @@ impl ControlCurves {
         }
         Ok(())
     }
-    fn new(node: &EffectNode) -> Result<Self, EvalError> {
+    fn new(node: &EffectNode, mut digest: Option<&mut Sha256>) -> Result<Self, EvalError> {
         let mut result = Self { base: Controls::default(), animated: Vec::new() };
         for (key, _, input) in INPUTS {
             if matches!(input, Choice(_) | Picture) {
@@ -356,6 +356,12 @@ impl ControlCurves {
                 .map(|(_, p)| p)
                 .find(|p| p.descriptor.parameter_id() == &id)
                 .ok_or(EvalError::Invalid(key))?;
+            if let Some(digest) = digest.as_deref_mut() {
+                let payload = serde_json::to_vec(&(property.static_value(), property.channels()))
+                    .map_err(|_| EvalError::Invalid(key))?;
+                digest.update((payload.len() as u64).to_le_bytes());
+                digest.update(payload);
+            }
             let query = PreparedPropertyQuery::prepare(property, TimeScale::ONE)?;
             if query.key_times().is_empty() {
                 Self::assign(
@@ -384,7 +390,12 @@ impl ControlCurves {
 
 pub(super) fn prepare(node: &EffectNode) -> Result<PreparedEffectEvaluator, EffectGraphBuildError> {
     let appearance = appearance(node).map_err(|e| invalid(node, e))?;
-    let curves = Arc::new(ControlCurves::new(node).map_err(|e| invalid(node, e))?);
+    let ports = PORTS.map(|key| builtin_parameter_id(&EffectType::Foam, key));
+    let mut digest = node
+        .evaluate_visual_source_parameter(&ports[2])
+        .filter(|reference| *reference != VisualSourceReference::Unbound)
+        .map(|_| Sha256::new().chain_update(b"mondrian.foam-flow.v1"));
+    let curves = Arc::new(ControlCurves::new(node, digest.as_mut()).map_err(|e| invalid(node, e))?);
     let bank = Cache::new(2 * 1024 * 1024);
     let curve_bytes = size_of::<ControlCurves>()
         + size_of::<[usize; 2]>()
@@ -394,38 +405,14 @@ pub(super) fn prepare(node: &EffectNode) -> Result<PreparedEffectEvaluator, Effe
             .iter()
             .map(|(_, _, q)| q.retained_bytes_estimate())
             .sum::<usize>();
-    let ports = PORTS.map(|key| builtin_parameter_id(&EffectType::Foam, key));
-    let flow = if node
-        .evaluate_visual_source_parameter(&ports[2])
-        .is_some_and(|reference| reference != VisualSourceReference::Unbound)
-    {
-        let mut digest = Sha256::new();
-        digest.update(b"mondrian.foam-flow.v1");
-        for (key, _, input) in INPUTS {
-            if matches!(input, Picture | Choice(_)) {
-                continue;
-            }
-            let id = builtin_parameter_id(&EffectType::Foam, key);
-            let property = node
-                .properties
-                .iter()
-                .map(|(_, p)| p)
-                .find(|p| p.descriptor.parameter_id() == &id)
-                .ok_or_else(|| invalid(node, EvalError::Invalid(key)))?;
-            let payload = serde_json::to_vec(&(property.static_value(), property.channels()))
-                .map_err(|_| invalid(node, EvalError::Invalid(key)))?;
-            digest.update((payload.len() as u64).to_le_bytes());
-            digest.update(payload);
-        }
+    let flow = digest.map(|digest| {
         let frozen = curves.clone();
-        Some(Arc::new(FlowProgram::new(
+        Arc::new(FlowProgram::new(
             move |time| frozen.evaluate(time).map_err(|e| e.to_string()),
             digest.finalize().into(),
             curve_bytes,
-        )))
-    } else {
-        None
-    };
+        ))
+    });
     let retained = bank.capacity_bytes()
         + curve_bytes
         + flow.as_ref().map_or(0, |p| p.bank_bytes() + size_of::<[usize; 2]>());

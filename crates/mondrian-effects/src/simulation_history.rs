@@ -13,6 +13,7 @@ pub(crate) fn observes_history(
 ) -> bool {
     let is = |key| kind.parameter_id(key).is_ok_and(|id| &id == parameter);
     match kind {
+        crate::EffectType::Shatter => is("custom_map") || is("gradient_layer"),
         crate::EffectType::WaveWorld => is("ground"),
         crate::EffectType::Foam => is("flow_map"),
         _ => false,

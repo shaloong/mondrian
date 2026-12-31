@@ -31,18 +31,42 @@ pub(super) fn components<E: From<EffectFloatFrameError>>(
     custom: Option<AuxiliaryFloatFrame<'_>>,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<Group>, E> {
-    let n = c.words[0][3] as usize;
-    let mut groups = scene::reserve(n * n)?;
-    if n == 0 {
-        return Ok(groups);
+    if c.words[0][3] == 0 {
+        return Ok(Vec::new());
     }
-    let map = custom.expect("validated custom fracture input");
+    components_for(
+        grade,
+        custom.expect("validated custom fracture input"),
+        c.row(8),
+        &[],
+        checkpoint,
+    )
+}
+
+pub(super) fn components_for<E: From<EffectFloatFrameError>>(
+    grade: &ShatterGrade,
+    map: AuxiliaryFloatFrame<'_>,
+    mapping: [f32; 4],
+    frozen: &[Event],
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Vec<Group>, E> {
+    let n = grade.partition.resolution as usize;
+    let mut groups = scene::reserve(n * n)?;
     let size = map.frame.extent();
     let dims = Vec2::new(size.width() as f32, size.height() as f32);
-    let [x, y, cos, sin] = c.row(8);
+    let [x, y, cos, sin] = mapping;
     for (i, t) in grade.tiles().iter().enumerate() {
         if i.is_multiple_of(512) {
             checkpoint()?;
+        }
+        if frozen.get(i).is_some_and(|packet| packet[0][3] != 0.) {
+            // Detached cells are holes, never candidates for a new union.
+            groups.push(Group {
+                parent: i as u32,
+                label: u32::MAX,
+                ..Default::default()
+            });
+            continue;
         }
         let d = Vec2::from_slice(&t[0]) - Vec2::new(x, y);
         let uv = Vec2::new(d.x * cos + d.y * sin, d.y * cos - d.x * sin) + Vec2::splat(0.5);
@@ -167,7 +191,7 @@ fn seed(mut n: u32) -> f32 {
     ((n ^ (n >> 16)) & 65535) as f32 * (1. / 32768.) - 1.
 }
 
-fn impact(e: &Event, uv: Vec2, aspect: f32, luma: Option<f32>) -> Option<Vec3> {
+pub(super) fn impact(e: &Event, uv: Vec2, aspect: f32, luma: Option<f32>) -> Option<Vec3> {
     if let Some(m) = luma
         && (if e[2][3] == 0. { m } else { 1. - m }) > e[2][2]
     {
@@ -192,22 +216,20 @@ fn impact(e: &Event, uv: Vec2, aspect: f32, luma: Option<f32>) -> Option<Vec3> {
     applied.then_some(v)
 }
 
-pub(super) fn body(
-    c: &ShatterControls,
+pub(super) fn piece(
     grade: &ShatterGrade,
     index: usize,
     groups: &[Group],
-    gradient: Option<AuxiliaryFloatFrame<'_>>,
-) -> Option<Body> {
-    let [_, _, aspect, depth] = c.row(2);
-    let n = c.words[0][3] as usize;
-    let (uv, id, pinned, internal) = if n > 0 {
+    fixed_white: bool,
+) -> (Vec2, u32, bool, u32) {
+    let n = grade.partition.resolution as usize;
+    if !groups.is_empty() {
         let id = groups[index].parent;
         let g = groups[id as usize];
         let inv = scene::reciprocal(g.count as f32);
         let uv = (Vec2::new(g.x as f32, g.y as f32) * inv + Vec2::splat(0.5))
             * scene::reciprocal(n as f32);
-        let pinned = g.label == 0x1000000 || (g.label == 0xffffff && grade.settings.fixed_white);
+        let pinned = g.label == 0x1000000 || (g.label == 0xffffff && fixed_white);
         let mut hidden = 0;
         for (bit, (valid, j)) in [
             (index >= n, index.wrapping_sub(n)),
@@ -230,15 +252,38 @@ pub(super) fn body(
             false,
             0,
         )
-    };
-    let luma = gradient.map(|g| {
-        let pixel = sample(g.frame, affine(g.transform, uv), false);
-        pixel.truncate().dot(c.vector(4)).clamp(0., 1.)
-    });
-    let release = if pinned {
-        None
+    }
+}
+
+pub(super) fn body(
+    c: &ShatterControls,
+    grade: &ShatterGrade,
+    index: usize,
+    groups: &[Group],
+    gradient: Option<AuxiliaryFloatFrame<'_>>,
+) -> Option<Body> {
+    let [_, _, aspect, depth] = c.row(2);
+    let (uv, id, internal, release) = if let Some(frozen) = grade.frozen_releases() {
+        let [impulse, [x, y, id, mask], _, time] = frozen[index];
+        (
+            Vec2::new(x, y),
+            id as u32,
+            mask as u32,
+            (impulse[3] != 0.).then(|| (Vec3::from_slice(&impulse), time)),
+        )
     } else {
-        grade.events.iter().find_map(|e| impact(e, uv, aspect, luma).map(|v| (v, e[3])))
+        let (uv, id, pinned, internal) = piece(grade, index, groups, grade.settings.fixed_white);
+        let luma = gradient.map(|g| {
+            let pixel = sample(g.frame, affine(g.transform, uv), false);
+            pixel.truncate().dot(c.vector(4)).clamp(0., 1.)
+        });
+        let release = if pinned {
+            None
+        } else {
+            grade.events.iter().find_map(|e| impact(e, uv, aspect, luma).map(|v| (v, e[3])))
+        };
+
+        (uv, id, internal, release)
     };
     if matches!(
         (grade.settings.render, release.is_some()),

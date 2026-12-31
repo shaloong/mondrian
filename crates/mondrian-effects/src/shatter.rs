@@ -13,6 +13,7 @@ use std::{
 };
 
 mod controls;
+pub(crate) mod history;
 mod raster;
 mod solids;
 #[cfg(test)]
@@ -186,6 +187,7 @@ pub struct ShatterGrade {
     partition: Partition,
     settings: ShatterSettings,
     events: Vec<Event>,
+    pub(crate) fracture: history::FractureHistory,
 }
 
 impl ShatterGrade {
@@ -260,7 +262,12 @@ impl ShatterGrade {
             packet[3] = [travel as f32, fall as f32, 0., 0.];
             events.push(packet);
         }
-        Ok(Self { partition, settings, events })
+        Ok(Self {
+            partition,
+            settings,
+            events,
+            fracture: history::FractureHistory::Current,
+        })
     }
 
     pub fn settings(&self) -> &ShatterSettings {
@@ -272,6 +279,18 @@ impl ShatterGrade {
     pub fn history(&self) -> &[[[f32; 4]; 4]] {
         &self.events
     }
+    /// Per-cell immutable first release, present only after the host has
+    /// supplied history. Replaces the event scan on both executors.
+    pub fn frozen_releases(&self) -> Option<&[[[f32; 4]; 4]]> {
+        match &self.fracture {
+            history::FractureHistory::Frozen { releases, .. } => Some(releases.as_slice()),
+            _ => None,
+        }
+    }
+    /// One shared storage binding holds either authored or resolved events.
+    pub fn device_events(&self) -> &[[[f32; 4]; 4]] {
+        self.frozen_releases().unwrap_or(&self.events)
+    }
     pub fn custom(&self) -> bool {
         self.partition.pattern == Pattern::Custom
     }
@@ -279,11 +298,12 @@ impl ShatterGrade {
         size_of::<Self>()
             + self.partition.retained_bytes()
             + self.events.capacity() * size_of::<Event>()
+            + self.fracture.retained_bytes()
     }
     pub fn scratch_bytes(&self, extent: EffectFrameExtent) -> Option<usize> {
         let bins = scene::head_count([extent.width(), extent.height()])? as usize;
         let per = size_of::<solids::Body>()
-            + if self.custom() {
+            + if self.custom() && self.frozen_releases().is_none() {
                 size_of::<solids::Group>()
             } else {
                 0
@@ -307,6 +327,7 @@ impl ShatterGrade {
         )
             .hash(state);
         self.partition.hash_state(state);
+        self.fracture.hash_state(state);
         for v in [
             s.extrusion,
             s.rotation_speed,

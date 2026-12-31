@@ -54,7 +54,7 @@ impl ShatterGrade {
             return Err(ShatterError::Sources);
         }
         let mut words = [[0u32; 4]; 32];
-        let n = if self.custom() {
+        let n = if self.custom() && self.frozen_releases().is_none() {
             self.partition.resolution
         } else {
             0
@@ -127,10 +127,14 @@ impl ShatterGrade {
                 words[21 + i * 2] = [d, e, f, 0.].map(f32::to_bits);
             }
         }
-        let stationary = self
-            .events
-            .iter()
-            .all(|e| e[3][0] == 0. || (0..2).all(|i| e[i][3] == 0. || e[2][i] == 0.));
+        let stationary = if let Some(releases) = self.frozen_releases() {
+            words[31][2] = 1;
+            releases.iter().all(|row| row[0][3] == 0. || row[3][0] == 0.)
+        } else {
+            self.events
+                .iter()
+                .all(|e| e[3][0] == 0. || (0..2).all(|i| e[i][3] == 0. || e[2][i] == 0.))
+        };
         words[31][1] = stationary as u32;
         words[31][0] = u32::from(
             stationary

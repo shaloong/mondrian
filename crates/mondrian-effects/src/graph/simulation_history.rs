@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     foam::history::{FlowHistory, FlowReplay},
+    shatter::history::{FractureHistory, FractureReplay},
     simulation_history::{
         SimulationHistoryBudget, SimulationHistoryError, SimulationHistoryReader,
         SimulationOccurrence, SimulationSource,
@@ -23,7 +24,7 @@ struct Request {
 }
 
 enum Publication {
-    Terrain(crate::wave_world::history::Publication),
+    Terrain(Box<crate::wave_world::history::Publication>),
     Foam(Box<crate::foam::history::Publication>),
 }
 
@@ -44,6 +45,7 @@ struct Update {
 
 enum Replay<'a> {
     Bound,
+    Fracture(&'a crate::ShatterGrade, &'a FractureReplay),
     Terrain(&'a WaveWorldGrade, &'a TerrainReplay),
     Foam(&'a crate::FoamGrade, &'a FlowReplay),
 }
@@ -51,6 +53,11 @@ enum Replay<'a> {
 impl<'a> Replay<'a> {
     fn from_effect(effect: &'a MultiSourceEffect) -> Option<Self> {
         match effect {
+            MultiSourceEffect::Shatter(grade) => match &grade.fracture {
+                FractureHistory::Current => None,
+                FractureHistory::Pending(replay) => Some(Self::Fracture(grade, replay)),
+                FractureHistory::Frozen { .. } => Some(Self::Bound),
+            },
             MultiSourceEffect::WaveWorld(grade) => match &grade.history {
                 TerrainHistory::Procedural => None,
                 TerrainHistory::Pending(replay) => Some(Self::Terrain(grade, replay)),
@@ -68,6 +75,11 @@ impl<'a> Replay<'a> {
     fn request(&self) -> Option<Request> {
         match self {
             Self::Bound => None,
+            Self::Fracture(grade, replay) => Some(Request {
+                origin: replay.origin,
+                now: replay.now,
+                ports: usize::from(!grade.custom())..2,
+            }),
             Self::Terrain(_, replay) => Some(Request {
                 origin: replay.basin.origin,
                 now: replay.now,
@@ -90,6 +102,16 @@ impl<'a> Replay<'a> {
         use SimulationHistoryError::{Binding, Budget};
         match self {
             Self::Bound => Err(Binding),
+            Self::Fracture(grade, replay) => {
+                let resolved =
+                    replay.bind(grade, [source(0), source(1)], reader, available_bytes)?;
+                let held_bytes = resolved.retained_bytes();
+                Ok(Update {
+                    effect: MultiSourceEffect::Shatter(Arc::new(resolved)),
+                    publication: None,
+                    held_bytes,
+                })
+            }
             Self::Terrain(grade, replay) => {
                 let grant = available_bytes.checked_sub(replay.workspace()).ok_or(Budget)?;
                 let (resolved, publication) =
@@ -99,7 +121,7 @@ impl<'a> Replay<'a> {
                     .saturating_add(publication.as_ref().map_or(0, |_| replay.snapshot_bytes()));
                 Ok(Update {
                     effect: MultiSourceEffect::WaveWorld(Arc::new(resolved)),
-                    publication: publication.map(Publication::Terrain),
+                    publication: publication.map(|p| Publication::Terrain(Box::new(p))),
                     held_bytes,
                 })
             }
@@ -207,15 +229,25 @@ impl CompiledEffectGraph {
         reader: &mut R,
     ) -> Result<Arc<Self>, SimulationHistoryError<R::Error>> {
         use SimulationHistoryError::{Binding, Budget};
-        if self.simulation_consumers().next().is_none() {
+        let count = self.simulation_consumers().count();
+        if count == 0 {
             return Ok(self.clone());
         }
-        let mut updates = Vec::new();
-        let available_bytes = budget.remaining();
+        // Reserve the transaction itself before calling into the host. The
+        // private graph can be discarded on any error, so only unpublished
+        // snapshots need a side list, not another copy of all effects.
+        let publication_bytes = count.checked_mul(size_of::<Publication>()).ok_or(Budget)?;
+        let available_bytes = budget.remaining().checked_sub(publication_bytes).ok_or(Budget)?;
         let mut held =
             self.simulation_consumers().fold(self.retained_bytes_estimate(), |total, c| {
                 total.saturating_sub(render_op_retained_bytes_estimate(&c.effect.render_op()))
             });
+        if held > available_bytes {
+            return Err(Budget);
+        }
+        let mut publications = Vec::new();
+        publications.try_reserve_exact(count).map_err(|_| Budget)?;
+        let mut graph = self.graph.clone();
         for consumer in self.simulation_consumers() {
             let grant = available_bytes.checked_sub(held).ok_or(Budget)?;
             let update = consumer.replay.bind(
@@ -227,23 +259,19 @@ impl CompiledEffectGraph {
                 .checked_add(update.held_bytes)
                 .filter(|v| *v <= available_bytes)
                 .ok_or(Budget)?;
-            updates.try_reserve(1).map_err(|_| Budget)?;
-            updates.push((consumer.id, update));
-        }
-        let mut graph = self.graph.clone();
-        for (id, update) in &updates {
-            let node = graph.nodes.iter_mut().find(|node| node.id == *id).ok_or(Binding)?;
+            let node = graph.nodes.iter_mut().find(|node| node.id == consumer.id).ok_or(Binding)?;
             let EffectGraphNodeKind::MultiSource { effect, .. } = &mut node.kind else {
                 return Err(Binding);
             };
-            *effect = update.effect.clone();
+            *effect = update.effect;
+            if let Some(snapshot) = update.publication {
+                publications.push(snapshot);
+            }
         }
         let graph = self.with_bound_graph(graph);
         budget.retain(graph.retained_bytes_estimate())?;
-        for (_, update) in updates {
-            if let Some(snapshot) = update.publication {
-                snapshot.publish();
-            }
+        for snapshot in publications {
+            snapshot.publish();
         }
         Ok(graph)
     }

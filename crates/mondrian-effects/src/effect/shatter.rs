@@ -18,6 +18,8 @@ use mondrian_core::{
 };
 use std::sync::Arc;
 
+mod history;
+
 const RENDER: MenuOptions = &[
     ("all", "全部"),
     ("fixed", "固定块"),
@@ -212,9 +214,41 @@ const KEYS: [&str; 10] = [
     "threshold",
     "invert_gradient",
 ];
+fn sample_impact(
+    frame: &Frame<'_>,
+    queries: &[PreparedPropertyQuery],
+    t: f64,
+    age: f64,
+) -> Result<Impact, EffectGraphBuildError> {
+    let at = AutomationQueryTime::new(t).map_err(|_| frame.invalid("impact time"))?;
+    let value = |i: usize| queries[i].evaluate(at).map_err(|_| frame.invalid(KEYS[i]));
+    let number = |i: usize| value(i)?.as_f32().ok_or_else(|| frame.invalid(KEYS[i]));
+    let force = |i: usize| -> Result<Force, EffectGraphBuildError> {
+        let PropertyValue::Vec2(position) = value(i)? else {
+            return Err(frame.invalid(KEYS[i]));
+        };
+        Ok(Force {
+            center: position.to_array(),
+            depth: number(i + 1)?,
+            radius: number(i + 2)?,
+            strength: number(i + 3)?,
+        })
+    };
+    let PropertyValue::Bool(inverted) = value(9)? else {
+        return Err(frame.invalid(KEYS[9]));
+    };
+    let event = Impact {
+        age,
+        forces: [force(0)?, force(4)?],
+        threshold: number(8)?,
+        inverted,
+    };
+    Ok(event)
+}
+
 /// One tick means 1/60 of an author second, regardless of output rate.
 /// Retained key instants additionally preserve contacts shorter than a tick.
-fn history(
+fn control_history(
     frame: &Frame<'_>,
     queries: &[PreparedPropertyQuery],
     origin: TimelineTime,
@@ -272,29 +306,7 @@ fn history(
     }
     let mut impacts = Vec::<Impact>::with_capacity(times.len());
     for t in times {
-        let at = AutomationQueryTime::new(t).map_err(|_| frame.invalid("impact time"))?;
-        let value = |i: usize| queries[i].evaluate(at).map_err(|_| frame.invalid(KEYS[i]));
-        let number = |i: usize| value(i)?.as_f32().ok_or_else(|| frame.invalid(KEYS[i]));
-        let force = |i: usize| -> Result<Force, EffectGraphBuildError> {
-            let PropertyValue::Vec2(position) = value(i)? else {
-                return Err(frame.invalid(KEYS[i]));
-            };
-            Ok(Force {
-                center: position.to_array(),
-                depth: number(i + 1)?,
-                radius: number(i + 2)?,
-                strength: number(i + 3)?,
-            })
-        };
-        let PropertyValue::Bool(inverted) = value(9)? else {
-            return Err(frame.invalid(KEYS[9]));
-        };
-        let event = Impact {
-            age: now - t,
-            forces: [force(0)?, force(4)?],
-            threshold: number(8)?,
-            inverted,
-        };
+        let event = sample_impact(frame, queries, t, now - t)?;
         if impacts.last().is_none_or(|old| Impact { age: event.age, ..*old } != event) {
             impacts.push(event);
         }
@@ -344,10 +356,10 @@ pub(super) fn prepare(
                 None => partition(&frame)?,
             };
             let p = settings(&frame, context.working_color_space.luminance_coefficients())?;
-            let events = history(&frame, &queries, origin)?;
+            let events = control_history(&frame, &queries, origin)?;
             let grade =
                 ShatterGrade::new(grid, p, &events).map_err(|e| frame.invalid(&e.to_string()))?;
-            let op = crate::MultiSourceEffect::Shatter(Arc::new(grade));
+            let mut op = crate::MultiSourceEffect::Shatter(Arc::new(grade));
             let ports = super::visual_source_ports(
                 graph,
                 effect,
@@ -362,6 +374,15 @@ pub(super) fn prepare(
                 {
                     return Err(frame.invalid(ShatterSource::ALL[i].key()));
                 }
+            }
+            if let Some(context) = context.frame_context
+                && let crate::MultiSourceEffect::Shatter(grade) = &mut op
+                && (grade.custom() || ports[1].is_some())
+            {
+                let replay =
+                    history::prepare_replay(&frame, &queries, context, grade, ports[1].is_some())?;
+                Arc::make_mut(grade).fracture =
+                    crate::shatter::history::FractureHistory::Pending(Arc::new(replay));
             }
             graph.append_multi_source(op, ports);
             Ok(())
