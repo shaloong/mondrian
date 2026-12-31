@@ -6287,6 +6287,7 @@ parameter-mondrian-effect-builtin-integrated-color-highlights-label = Highlights
 parameter-mondrian-effect-builtin-integrated-color-shadows-label = Shadows
 parameter-mondrian-effect-builtin-integrated-color-whites-label = Whites
 parameter-mondrian-effect-builtin-integrated-color-blacks-label = Blacks
+parameter-mondrian-effect-builtin-integrated-color-auto-balance-label = Auto Levels
 parameter-mondrian-effect-builtin-integrated-color-hdr-specular-label = HDR Specular
 parameter-group-integrated-creative = Creative
 parameter-mondrian-effect-builtin-integrated-color-look-label = Look

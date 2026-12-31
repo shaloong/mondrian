@@ -6215,6 +6215,7 @@ parameter-mondrian-effect-builtin-integrated-color-highlights-label = 高光
 parameter-mondrian-effect-builtin-integrated-color-shadows-label = 阴影
 parameter-mondrian-effect-builtin-integrated-color-whites-label = 白色
 parameter-mondrian-effect-builtin-integrated-color-blacks-label = 黑色
+parameter-mondrian-effect-builtin-integrated-color-auto-balance-label = 自动色阶
 parameter-mondrian-effect-builtin-integrated-color-hdr-specular-label = HDR 高光
 parameter-group-integrated-creative = 创意
 parameter-mondrian-effect-builtin-integrated-color-look-label = Look

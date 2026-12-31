@@ -101,6 +101,31 @@ fn spatial_chain_integrated_color_allocates_only_the_active_stages() {
             },
         );
     }
+    let mut balanced = authored(Grade::Basic);
+    balanced
+        .set_static_value_by_parameter(
+            &EffectType::IntegratedColor.parameter_id("auto_balance").unwrap(),
+            PropertyValue::Bool(true),
+        )
+        .unwrap();
+    let graph = compile_clip_effect_graph(
+        &[balanced],
+        &[],
+        TimelineTime::ZERO,
+        WorkingColorSpace::LinearRec709,
+    )
+    .unwrap();
+    super::spatial_parity::compare_compiled(
+        &context,
+        EffectFrameExtent::new(127, 73),
+        &graph,
+        4,
+        true,
+        |plan| {
+            assert_eq!(plan.spatial_passes, 4);
+            assert_eq!(plan.point_stages, 0);
+        },
+    );
     compare_expanded(&context, false);
     compare_expanded(&context, true);
 }

@@ -1308,7 +1308,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6938;
+    const EXPECTED_MESSAGE_COUNT: usize = 6939;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -5650,8 +5650,8 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
         .expect("Integrated Color definition");
     assert_eq!(
         effect.properties.iter().count(),
-        43,
-        "fresh Integrated Color carries exactly the forty-three Stage A+B+C workbook controls"
+        44,
+        "fresh Integrated Color carries exactly the forty-four Stage A+B+C workbook controls"
     );
     assert_eq!(effect_type.key(), "builtin.integrated_color");
     assert_eq!(effect_type.display_name(), "综合调色");
@@ -5776,7 +5776,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
         &str,
         mondrian_core::automation::PropertyValue,
         bool,
-    ); 43] = [
+    ); 44] = [
         (
             "input_lut",
             "输入 LUT",
@@ -5888,6 +5888,13 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             "HDR Specular",
             mondrian_core::automation::PropertyValue::Float(0.0),
             true,
+        ),
+        (
+            "auto_balance",
+            "自动色阶",
+            "Auto Levels",
+            mondrian_core::automation::PropertyValue::Bool(false),
+            false,
         ),
         (
             "look",
@@ -6101,7 +6108,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             true,
         ),
     ];
-    assert_eq!(labels.len(), 43);
+    assert_eq!(labels.len(), 44);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _, _)| *parameter).collect::<Vec<_>>(),
         mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS.to_vec()
@@ -6110,13 +6117,13 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
     for (index, (parameter, zh_label, en_label, default, animatable)) in
         labels.into_iter().enumerate()
     {
-        let expected_group = if index < 15 {
+        let expected_group = if index < 16 {
             "基本校正"
-        } else if index < 22 {
+        } else if index < 23 {
             "创意"
-        } else if index < 27 {
+        } else if index < 28 {
             "曲线"
-        } else if index < 39 {
+        } else if index < 40 {
             "HSL 辅助"
         } else {
             "晕影"
@@ -6168,7 +6175,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             "{parameter} animation flag"
         );
     }
-    assert_eq!(label_keys.len(), 43, "forty-three label ids");
+    assert_eq!(label_keys.len(), 44, "forty-four label ids");
 
     // The eight clean-room Look options: stable key order, message ids, FTL
     // copy and Pseudo coverage in both locales.
@@ -6312,8 +6319,8 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
     }
     assert_eq!(
         new_keys.len(),
-        57,
-        "title + 5 groups + 43 labels + 8 Look options"
+        58,
+        "title + 5 groups + 44 labels + 8 Look options"
     );
     let mut catalog_key_sets = Vec::new();
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
