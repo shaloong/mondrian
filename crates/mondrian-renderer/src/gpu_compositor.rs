@@ -27635,7 +27635,7 @@ colorspaces:
 
         // None selects the single path, Some controls progress over all paths.
         let mut sequential_output = None;
-        for (kind, style, sequence, spacing, end) in [
+        for ((kind, style, sequence, spacing, end), [overlap, variation]) in [
             (
                 EffectType::MaskPathStroke,
                 StrokePaintStyle::OnOriginal,
@@ -27699,7 +27699,41 @@ colorspaces:
                 7.0,
                 52.0,
             ),
-        ] {
+        ]
+        .into_iter()
+        .map(|case| (case, [0., 0.]))
+        .chain([
+            (
+                (
+                    EffectType::Scribble,
+                    StrokePaintStyle::OnTransparent,
+                    None,
+                    7.,
+                    89.,
+                ),
+                [0., 5.],
+            ),
+            (
+                (
+                    EffectType::Scribble,
+                    StrokePaintStyle::OnOriginal,
+                    None,
+                    7.,
+                    96.,
+                ),
+                [7.25, 1.5],
+            ),
+            (
+                (
+                    EffectType::Scribble,
+                    StrokePaintStyle::RevealOriginal,
+                    None,
+                    7.,
+                    73.,
+                ),
+                [-4., 1.25],
+            ),
+        ]) {
             let mut clip =
                 Clip::new(AssetId::new(), TimelineTime::ZERO, TimelineTime::ONE).unwrap();
             clip.masks.push(first.clone());
@@ -27741,6 +27775,8 @@ colorspaces:
                 vec![
                     ("width", PropertyValue::Float(3.5)),
                     ("curvature", PropertyValue::Float(0.72)),
+                    ("path_overlap", PropertyValue::Float(overlap)),
+                    ("path_overlap_variation", PropertyValue::Float(variation)),
                     ("spacing_variation", PropertyValue::Float(2.0)),
                     ("angle", PropertyValue::Float(36.0)),
                 ]
@@ -27808,7 +27844,7 @@ colorspaces:
                 }
             }
             let error = max_spatial_float_error(expected.pixels(), &actual);
-            eprintln!("authored {kind:?} {style:?} sequence={sequence:?} end={end}, Float32 absolute error {error:.9e}");
+            eprintln!("authored {kind:?} {style:?} sequence={sequence:?} end={end} overlap={overlap} variation={variation}, Float32 absolute error {error:.9e}");
             assert!(error <= 1.0e-4);
         }
     }
