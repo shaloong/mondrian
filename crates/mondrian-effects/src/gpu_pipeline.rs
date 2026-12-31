@@ -210,7 +210,9 @@ pub enum EffectGpuSpatialPass {
     /// Four procedural radial fields evaluated at the actual raster size.
     Plasma {
         /// Validated circle geometry, profiles and phase controls.
-        controls: crate::plasma::PlasmaGpuControls,
+        controls: Box<crate::plasma::PlasmaGpuControls>,
+        /// Actual image sampling, bound when materializing the pipeline.
+        sampling: Option<mondrian_core::ImageSampling>,
     },
     /// Tapered elliptical magnification.
     Bulge {
@@ -1700,6 +1702,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::CameraLensBlur { .. }
                         | EffectGpuSpatialPass::AdvancedLightning { .. }
                         | EffectGpuSpatialPass::Paint { .. }
+                        | EffectGpuSpatialPass::Plasma { .. }
                         | EffectGpuSpatialPass::Liquify { .. }
                         | EffectGpuSpatialPass::DeadPixelFixer { .. }
                         | EffectGpuSpatialPass::FilmDamage { .. }
@@ -1736,6 +1739,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::CameraLensBlur { sampling: value, .. }
                     | EffectGpuSpatialPass::AdvancedLightning { sampling: value, .. }
                     | EffectGpuSpatialPass::Paint { sampling: value, .. }
+                    | EffectGpuSpatialPass::Plasma { sampling: value, .. }
                     | EffectGpuSpatialPass::Liquify { sampling: value, .. }
                     | EffectGpuSpatialPass::DeadPixelFixer { sampling: value, .. }
                     | EffectGpuSpatialPass::FilmDamage { sampling: value, .. }
@@ -2189,9 +2193,10 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }
         EffectRenderOp::Offset { grade } => Some(EffectGpuSpatialPass::Offset { grade: *grade }),
         EffectRenderOp::Bulge { grade } => Some(EffectGpuSpatialPass::Bulge { grade: *grade }),
-        EffectRenderOp::Plasma { grade } => {
-            Some(EffectGpuSpatialPass::Plasma { controls: grade.gpu_controls() })
-        }
+        EffectRenderOp::Plasma { grade } => Some(EffectGpuSpatialPass::Plasma {
+            controls: Box::new(grade.gpu_controls()),
+            sampling: None,
+        }),
         EffectRenderOp::Twirl { grade } => Some(EffectGpuSpatialPass::Twirl { grade: *grade }),
         EffectRenderOp::Spherize { grade } => {
             Some(EffectGpuSpatialPass::Spherize { grade: *grade })

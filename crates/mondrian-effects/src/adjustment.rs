@@ -2723,10 +2723,13 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             if !region.is_complete_image() {
                 return Ok(false);
             }
+            let actual = crate::EffectFrameExtent::new(region.width, region.height);
+            let stage = region.stage_bounds.unwrap_or_else(|| {
+                crate::EffectRasterBounds::placed(actual, [region.x as i32, region.y as i32])
+            });
             let changed = crate::plasma::apply_plasma_f32_controlled(
                 working.as_mut_slice(),
-                region.width as usize,
-                region.height as usize,
+                crate::plasma::PlasmaGrid::new(extent, stage, sampling),
                 grade,
                 checkpoint,
             )

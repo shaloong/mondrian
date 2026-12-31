@@ -6,6 +6,8 @@
 mod gpu;
 pub use gpu::PlasmaGpuControls;
 
+use crate::{EffectFrameExtent, EffectRasterBounds};
+use mondrian_core::ImageSampling;
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 
@@ -807,18 +809,70 @@ struct Geometry {
     inverse_radius: [f64; 4],
 }
 
-impl Geometry {
-    fn projected(self, width: usize, height: usize) -> Self {
+/// Keep the authoring aperture separate from the current allocation. A
+/// preceding bounds operation may translate the raster by half a pixel.
+#[derive(Clone, Copy)]
+pub(crate) struct PlasmaGrid {
+    size: [usize; 2],
+    aperture: [f64; 2],
+    origin: [f64; 2],
+    sampling: ImageSampling,
+}
+
+impl PlasmaGrid {
+    pub(crate) fn new(
+        primary: EffectFrameExtent,
+        stage: EffectRasterBounds,
+        sampling: ImageSampling,
+    ) -> Self {
         Self {
-            centre: self.centre.map(|[x, y]| [x * width as f64, y * height as f64]),
-            inverse_radius: self.inverse_radius.map(|r| r / width.min(height) as f64),
+            size: [
+                stage.extent().width() as usize,
+                stage.extent().height() as usize,
+            ],
+            aperture: [f64::from(primary.width()), f64::from(primary.height())],
+            origin: stage.origin_half_pixels().map(|v| v as f64 * 0.5),
+            sampling,
         }
     }
 
+    fn unit(width: usize, height: usize) -> Self {
+        Self {
+            size: [width, height],
+            aperture: [width as f64, height as f64],
+            origin: [0.; 2],
+            sampling: ImageSampling::UNIT_SQUARE,
+        }
+    }
+
+    fn project(self, geometry: Geometry) -> ProjectedGeometry {
+        let [sx, sy] = self.sampling.render_scale();
+        let par = self.sampling.sample_aspect_ratio();
+        let pitch = [
+            f64::from(par.numerator()) / f64::from(par.denominator()) / sx.to_f64(),
+            1. / sy.to_f64(),
+        ];
+        let short_side = (self.aperture[0] * pitch[0]).min(self.aperture[1] * pitch[1]);
+        ProjectedGeometry {
+            centre: geometry.centre.map(|center| {
+                std::array::from_fn(|i| center[i] * self.aperture[i] - self.origin[i])
+            }),
+            inverse_radius: pitch
+                .map(|step| geometry.inverse_radius.map(|r| r * step / short_side)),
+        }
+    }
+}
+
+struct ProjectedGeometry {
+    centre: [[f64; 2]; 4],
+    inverse_radius: [[f64; 4]; 2],
+}
+
+impl ProjectedGeometry {
     #[inline]
     fn squared(&self, axis: usize, index: usize) -> [f64; 4] {
         std::array::from_fn(|i| {
-            let d = (index as f64 + 0.5 - self.centre[i][axis]) * self.inverse_radius[i];
+            let d = (index as f64 + 0.5 - self.centre[i][axis]) * self.inverse_radius[axis][i];
             d * d
         })
     }
@@ -835,11 +889,11 @@ impl Geometry {
 /// dispatcher adapter publishes only a fully successful frame.
 fn render_plasma_into<E>(
     output: &mut [[f32; 4]],
-    width: usize,
-    height: usize,
+    grid: PlasmaGrid,
     grade: &PlasmaGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, PlasmaControlledError<E>> {
+    let [width, height] = grid.size;
     if width == 0 || height == 0 {
         return Ok(false);
     }
@@ -849,7 +903,7 @@ fn render_plasma_into<E>(
     }
     checkpoint().map_err(PlasmaControlledError::Checkpoint)?;
 
-    let field = grade.geometry().projected(width, height);
+    let field = grid.project(grade.geometry());
     // The four channels differ only by a fixed phase. Rotate the shared
     // oscillator once per pixel, retaining f64 up to the final store.
     let rotations = grade.channel_phases().map(|phase| (TAU * phase).sin_cos());
@@ -917,7 +971,7 @@ pub fn plasma_frame_f32(
     grade: &PlasmaGrade,
     output: &mut [[f32; 4]],
 ) -> Result<bool, PlasmaError> {
-    match render_plasma_into(output, width, height, grade, &mut || {
+    match render_plasma_into(output, PlasmaGrid::unit(width, height), grade, &mut || {
         Ok::<(), Infallible>(())
     }) {
         Ok(changed) => Ok(changed),
@@ -933,11 +987,11 @@ pub fn plasma_frame_f32(
 /// allocation failure therefore leaves the transaction's output untouched.
 pub(crate) fn apply_plasma_f32_controlled<E>(
     pixels: &mut [[f32; 4]],
-    width: usize,
-    height: usize,
+    grid: PlasmaGrid,
     grade: &PlasmaGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, PlasmaControlledError<E>> {
+    let [width, height] = grid.size;
     if width == 0 || height == 0 {
         return Ok(false);
     }
@@ -948,7 +1002,7 @@ pub(crate) fn apply_plasma_f32_controlled<E>(
     let mut output: Vec<[f32; 4]> = Vec::new();
     output.try_reserve_exact(total).map_err(|_| PlasmaError::AllocationFailed)?;
     output.resize(total, [0.0_f32; 4]);
-    let changed = render_plasma_into(&mut output, width, height, grade, checkpoint)?;
+    let changed = render_plasma_into(&mut output, grid, grade, checkpoint)?;
     pixels.copy_from_slice(&output);
     Ok(changed)
 }

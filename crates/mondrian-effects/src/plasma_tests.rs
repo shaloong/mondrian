@@ -697,13 +697,16 @@ fn extents_empty_buffers_and_checked_overflow_have_bounded_contract() {
 
     let mut empty = [[4.0_f32, 5.0, 6.0, 7.0]; 2];
     let mut checkpoints = 0;
-    assert!(
-        !apply_plasma_f32_controlled::<()>(&mut empty, 0, 2, &grade, &mut || {
+    assert!(!apply_plasma_f32_controlled::<()>(
+        &mut empty,
+        PlasmaGrid::unit(0, 2),
+        &grade,
+        &mut || {
             checkpoints += 1;
             Ok(())
-        })
-        .unwrap()
-    );
+        }
+    )
+    .unwrap());
     assert_eq!(checkpoints, 0);
     assert_eq!(empty, [[4.0, 5.0, 6.0, 7.0]; 2]);
 }
@@ -719,16 +722,21 @@ fn controlled_renderer_cancels_before_and_after_stride_without_committing_partia
     let mut output = vec![[91.0_f32, 92.0, 93.0, 94.0]; width * height];
     let mut checkpoints = 0;
     assert_eq!(
-        apply_plasma_f32_controlled::<()>(&mut output, width, height, &grade, &mut || {
-            checkpoints += 1;
-            // Cancelling on the second call happens after all pixels were
-            // rendered into the private plane, so publication must not occur.
-            if checkpoints == 2 {
-                Err(())
-            } else {
-                Ok(())
+        apply_plasma_f32_controlled::<()>(
+            &mut output,
+            PlasmaGrid::unit(width, height),
+            &grade,
+            &mut || {
+                checkpoints += 1;
+                // Cancelling on the second call happens after all pixels were
+                // rendered into the private plane, so publication must not occur.
+                if checkpoints == 2 {
+                    Err(())
+                } else {
+                    Ok(())
+                }
             }
-        })
+        )
         .map_err(|_| ()),
         Err(())
     );
@@ -737,13 +745,16 @@ fn controlled_renderer_cancels_before_and_after_stride_without_committing_partia
 
     let mut output = vec![[91.0_f32, 92.0, 93.0, 94.0]; width * height];
     let mut checkpoints = 0;
-    assert!(
-        apply_plasma_f32_controlled::<()>(&mut output, width, height, &grade, &mut || {
+    assert!(apply_plasma_f32_controlled::<()>(
+        &mut output,
+        PlasmaGrid::unit(width, height),
+        &grade,
+        &mut || {
             checkpoints += 1;
             Ok(())
-        })
-        .unwrap()
-    );
+        }
+    )
+    .unwrap());
     assert_eq!(checkpoints, 2);
     assert!(output.iter().any(|pixel| *pixel != [91.0, 92.0, 93.0, 94.0]));
     let mut raw = vec![[0.0_f32; 4]; width * height];
@@ -754,13 +765,16 @@ fn controlled_renderer_cancels_before_and_after_stride_without_committing_partia
     // pre-cancelled empty frame.
     let mut output = vec![[91.0_f32; 4]; 2];
     let mut abandoned = 0;
-    assert!(
-        !apply_plasma_f32_controlled::<&str>(&mut output, 0, 7, &grade, &mut || {
+    assert!(!apply_plasma_f32_controlled::<&str>(
+        &mut output,
+        PlasmaGrid::unit(0, 7),
+        &grade,
+        &mut || {
             abandoned += 1;
             Err("stop")
-        })
-        .unwrap()
-    );
+        }
+    )
+    .unwrap());
     assert_eq!(abandoned, 0);
     assert_eq!(output, [[91.0; 4]; 2]);
 }
@@ -772,14 +786,19 @@ fn plasma_preserves_atomic_publication_across_parallel_strides_and_a_short_tail(
     let original = [-1., 4., 1., 0.3];
     let mut pixels = vec![original; width * height];
     let mut calls = 0;
-    let result = apply_plasma_f32_controlled(&mut pixels, width, height, &grade(), &mut || {
-        calls += 1;
-        if calls == 4 {
-            Err("stop")
-        } else {
-            Ok(())
-        }
-    });
+    let result = apply_plasma_f32_controlled(
+        &mut pixels,
+        PlasmaGrid::unit(width, height),
+        &grade(),
+        &mut || {
+            calls += 1;
+            if calls == 4 {
+                Err("stop")
+            } else {
+                Ok(())
+            }
+        },
+    );
     assert!(matches!(
         result,
         Err(PlasmaControlledError::Checkpoint("stop"))
@@ -787,10 +806,15 @@ fn plasma_preserves_atomic_publication_across_parallel_strides_and_a_short_tail(
     assert_eq!(calls, 4);
     assert!(pixels.iter().all(|p| *p == original));
     calls = 0;
-    apply_plasma_f32_controlled(&mut pixels, width, height, &grade(), &mut || {
-        calls += 1;
-        Ok::<_, ()>(())
-    })
+    apply_plasma_f32_controlled(
+        &mut pixels,
+        PlasmaGrid::unit(width, height),
+        &grade(),
+        &mut || {
+            calls += 1;
+            Ok::<_, ()>(())
+        },
+    )
     .unwrap();
     assert_eq!(calls, chunks + 1);
     for (i, pixel) in pixels.iter().enumerate() {
@@ -812,10 +836,10 @@ fn plasma_packs_the_projected_axes_without_a_per_pixel_map() {
         p.circles[0].scale = PLASMA_MIN_SCALE;
     });
     let controls = grade.gpu_controls();
-    assert!(controls.gpu_words(0, 1).is_none());
-    assert!(controls.gpu_words(u32::MAX, 1).is_none());
+    assert!(controls.gpu_words(0, 1, ImageSampling::UNIT_SQUARE).is_none());
+    assert!(controls.gpu_words(u32::MAX, 1, ImageSampling::UNIT_SQUARE).is_none());
     assert_eq!(PlasmaGpuControls::gpu_upload_bytes(4096, 2160), 300_352);
-    let words = controls.gpu_words(8192, 1).unwrap();
+    let words = controls.gpu_words(8192, 1, ImageSampling::UNIT_SQUARE).unwrap();
     assert_eq!(words.len(), 16 + 12 * 8193);
     assert_eq!(&words[14..16], &[8192, 1]);
     let i = 16 + 12 * 8191;
@@ -834,9 +858,13 @@ fn raw_renderer_is_deterministic_and_controlled_render_matches_it_bitwise() {
     assert!(plasma_frame_f32(80, 45, &grade(), &mut second).unwrap());
     assert_eq!(first, second);
     let mut third = vec![[3.0_f32; 4]; first.len()];
-    assert!(
-        apply_plasma_f32_controlled::<()>(&mut third, 80, 45, &grade(), &mut || Ok(())).unwrap()
-    );
+    assert!(apply_plasma_f32_controlled::<()>(
+        &mut third,
+        PlasmaGrid::unit(80, 45),
+        &grade(),
+        &mut || Ok(())
+    )
+    .unwrap());
     assert_eq!(first, third);
 }
 
@@ -876,7 +904,10 @@ fn graph_emits_one_full_frame_plasma_pass_on_both_backends_and_overwrites_input(
     assert_eq!(*node_id, node.id);
     assert_eq!(
         pass,
-        &crate::EffectGpuSpatialPass::Plasma { controls: grade().gpu_controls() }
+        &crate::EffectGpuSpatialPass::Plasma {
+            controls: Box::new(grade().gpu_controls()),
+            sampling: None
+        }
     );
     assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (0, 0));
     match &node.kind {
@@ -908,6 +939,51 @@ fn graph_emits_one_full_frame_plasma_pass_on_both_backends_and_overwrites_input(
         .expect("execute Plasma graph");
     let raw = frame(&grade(), width as usize, height as usize).unwrap().1;
     assert_eq!(output.pixels(), raw.as_slice());
+    assert!(pipeline.requires_image_sampling());
+    let sampling = ImageSampling::new(
+        mondrian_core::SampleAspectRatio::new(3, 2).unwrap(),
+        [
+            mondrian_core::Rational::new(1, 2),
+            mondrian_core::Rational::new(1, 1),
+        ],
+    )
+    .unwrap();
+    let view = crate::EffectFloatFrameView::new(
+        EffectFrameExtent::new(width, height),
+        format,
+        sampling,
+        &input,
+    );
+    let physical = crate::apply_compiled_effect_graph_rgba_f32(view, &compiled, 0).unwrap();
+    let expanded = frame(&grade(), 3 * width as usize, height as usize).unwrap().1;
+    assert_ne!(physical.pixels(), raw.as_slice());
+    for (actual, reference) in physical.pixels().iter().zip(expanded.chunks_exact(3)) {
+        for (&a, b) in actual.iter().zip(reference[1]) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn plasma_projection_uses_the_primary_aperture_and_half_pixel_stage_origin() {
+    let primary = EffectFrameExtent::new(11, 13);
+    let stage = EffectRasterBounds::centered_on(primary, EffectFrameExtent::new(14, 10)).unwrap();
+    assert_eq!(stage.origin_half_pixels(), [-3, 3]);
+    let grid = PlasmaGrid::new(primary, stage, ImageSampling::UNIT_SQUARE);
+    let geometry = grade().geometry();
+    let field = grid.project(geometry);
+    for axis in 0..2 {
+        let position = [3., 6.][axis];
+        let aperture = [11., 13.][axis];
+        for (i, term) in field.squared(axis, 4).into_iter().enumerate() {
+            let d =
+                (position - geometry.centre[i][axis] * aperture) * geometry.inverse_radius[i] / 11.;
+            assert!((term - d * d).abs() < 1e-12);
+        }
+    }
+    let controls = grade().gpu_controls().with_stage(primary, stage);
+    assert!(controls.gpu_words(11, 13, ImageSampling::UNIT_SQUARE).is_none());
+    assert!(controls.gpu_words(14, 10, ImageSampling::UNIT_SQUARE).is_some());
 }
 
 #[test]
