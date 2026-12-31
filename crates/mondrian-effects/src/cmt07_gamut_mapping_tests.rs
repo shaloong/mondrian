@@ -20,9 +20,8 @@ use crate::{
     EffectGraphNodeId, EffectGraphNodeKind, EffectNode, EffectNodeExt, EffectProcessingBackend,
     EffectRenderGraph, EffectRenderOp, EffectResourceLifetime, EffectRoiPropagation,
     EffectTemporalInputExtent, EffectType, EffectValueFormat, EffectWorkingPrecision,
-    GamutMappingDynamicRange, GamutMappingEffectError, GamutMappingGamma, GamutMappingGrade,
-    GamutMappingMethod, GamutMappingParameters, GamutMappingToneMapping,
-    GAMUT_MAPPING_PARAMETER_IDS,
+    GamutMappingDynamicRange, GamutMappingEffectError, GamutMappingGrade, GamutMappingMethod,
+    GamutMappingParameters, GamutMappingToneMapping, GamutTransfer, GAMUT_MAPPING_PARAMETER_IDS,
 };
 use mondrian_core::{
     automation::Keyframe, ColorFrameAlpha, ImageSampling, ParameterInvalidValuePolicy,
@@ -69,7 +68,7 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
 fn active_node() -> EffectNode {
     fresh_node(&[
         ("gamma", menu("srgb")),
-        ("tone_mapping_method", menu("davinci")),
+        ("tone_mapping_method", menu("adaptive_chroma")),
         ("max_input_luminance", float(1000.0)),
         ("max_output_luminance", float(100.0)),
         ("average_input_luminance", float(18.0)),
@@ -444,7 +443,7 @@ fn fresh_schema_has_exactly_fourteen_workbook_controls_in_order() {
             .map(|(_, property)| property.descriptor.schema.enum_options.len())
             .filter(|count| *count > 0)
             .collect::<Vec<_>>(),
-        [11, 6, 2, 3],
+        [14, 6, 2, 3],
         "menu option counts in workbook order"
     );
 
@@ -463,19 +462,22 @@ fn fresh_schema_has_exactly_fourteen_workbook_controls_in_order() {
                 ("gamma_2_6", "Gamma 2.6"),
                 ("gamma_2_5", "Gamma 2.5"),
                 ("acescct", "ACEScct"),
+                ("davinci_intermediate", "DaVinci Intermediate"),
                 ("st2084", "ST2084"),
                 ("rec2100_hlg", "Rec.2100 HLG"),
+                ("arri_logc3", "ARRI LogC3"),
+                ("arri_logc4", "ARRI LogC4"),
             ],
         ),
         (
             "tone_mapping_method",
-            "davinci",
+            "adaptive_chroma",
             &[
                 ("none", "None"),
                 ("clip", "Clip"),
                 ("simple", "Simple"),
                 ("luminance_mapping", "Luminance Mapping"),
-                ("davinci", "Adaptive Chroma"),
+                ("adaptive_chroma", "Adaptive Chroma"),
                 ("saturation_preserving", "Saturation Preserving"),
             ],
         ),
@@ -640,10 +642,10 @@ fn fresh_schema_has_exactly_fourteen_workbook_controls_in_order() {
 
     // Schema defaults equal the documented defaults and the compiled grade.
     assert_eq!(node_grade(&fresh).parameters(), &defaults);
-    assert_eq!(defaults.gamma, GamutMappingGamma::Timeline);
+    assert_eq!(defaults.gamma, GamutTransfer::Timeline);
     assert_eq!(
         defaults.tone_mapping_method,
-        GamutMappingToneMapping::Davinci
+        GamutMappingToneMapping::AdaptiveChroma
     );
     assert_eq!(defaults.max_input_luminance, 100.0);
     assert_eq!(defaults.max_output_luminance, 100.0);
@@ -792,7 +794,7 @@ fn default_node_emits_one_op_and_identity_bag_emits_none() {
         "default graph == frame oracle"
     );
 
-    // Keep the graph emitted (default tone method davinci) but make every
+    // Keep the graph emitted (default tone method adaptive_chroma) but make every
     // non-tone stage and every non-tone numeric control choose other inert
     // values: the pixels are identical while the conservative hash differs.
     let inert_edited = fresh_node(&[
@@ -943,6 +945,9 @@ fn gamut_mapping_extended_curves_are_distinct_fused_point_programs() {
         ("acescct", 8.),
         ("st2084", 10.),
         ("rec2100_hlg", 11.),
+        ("davinci_intermediate", 9.),
+        ("arri_logc3", 12.),
+        ("arri_logc4", 13.),
     ] {
         let node = fresh_node(&[
             ("gamma", menu(key)),
@@ -1162,7 +1167,7 @@ fn placement_namespacing_keeps_parameter_ids_evaluation_and_signature() {
 #[test]
 fn working_space_state_changes_coefficients_hash_pixels_and_matches_the_oracle() {
     let node = fresh_node(&[
-        ("tone_mapping_method", menu("davinci")),
+        ("tone_mapping_method", menu("adaptive_chroma")),
         ("max_input_luminance", float(1000.0)),
         ("max_output_luminance", float(100.0)),
         ("apply_forward_ootf", float(1.0)),
@@ -1832,7 +1837,7 @@ fn gamut_limiter_color_compressor_and_color_transform_remain_distinct() {
         assert!(
             !row.descriptor.schema.enum_options.iter().any(|option| matches!(
                 option.key.as_str(),
-                "davinci" | "saturation_preserving" | "saturation_compression"
+                "adaptive_chroma" | "saturation_preserving" | "saturation_compression"
             )),
             "CMT-02 must not gain CMT-07 options"
         );

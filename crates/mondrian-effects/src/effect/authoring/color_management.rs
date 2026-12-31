@@ -29,8 +29,8 @@ pub(super) static GAMUT_COMPRESSION: Builtin = Builtin {
             "current_gamma",
             "色域限制器",
             "当前伽马",
-            crate::GamutLimiterGamma::DEFAULT.as_key(),
-            crate::GamutLimiterGamma::ALL
+            crate::GamutTransfer::DEFAULT.as_key(),
+            crate::GamutTransfer::ALL
                 .into_iter()
                 .map(|gamma| {
                     let key = gamma.as_key();
@@ -2084,8 +2084,8 @@ pub(super) static GAMUT_MAPPING: Builtin = Builtin {
             "gamma",
             GROUP,
             "伽马",
-            crate::GamutMappingGamma::DEFAULT.as_key(),
-            crate::GamutMappingGamma::ALL
+            crate::GamutTransfer::DEFAULT.as_key(),
+            crate::GamutTransfer::ALL
                 .into_iter()
                 .map(|gamma| {
                     let key = gamma.as_key();

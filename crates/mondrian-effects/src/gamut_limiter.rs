@@ -28,12 +28,14 @@ use std::hash::{Hash, Hasher};
 
 use mondrian_core::{PropertyValue, TimelineTime, WorkingColorSpace};
 
+#[cfg(test)]
+use crate::color_space_transform::ColorSpaceTransformGamma;
 use crate::color_space_transform::{
-    cat02_matrix, decode_transfer, encode_transfer, matrix3_inverse, matrix3_mul, signed_pow,
-    space_rgb_to_xyz, space_xyz_to_rgb, ColorSpaceTransformGamma, ColorSpaceTransformSpace,
-    Matrix3,
+    cat02_matrix, matrix3_inverse, matrix3_mul, space_rgb_to_xyz, space_xyz_to_rgb,
+    ColorSpaceTransformSpace, Matrix3,
 };
 use crate::coverage::has_positive_coverage;
+use crate::gamut_transfer::{clamp_code, floor_f32, GamutTransfer, ResolvedGamutTransfer};
 use crate::{EffectNode, EffectType};
 
 /// The stored control names in display and hash order.
@@ -167,154 +169,6 @@ impl GamutLimiterGamut {
     }
 }
 
-/// Current-gamma menu: `Use timeline`, the six existing SDR transfer functions,
-/// the five Stage A clean-room transfer functions and the two Stage B1 ARRI
-/// log transfer functions. `Use timeline` resolves to Linear because the
-/// Mondrian working buffer is scene-linear and carries no timeline transfer
-/// function.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GamutLimiterGamma {
-    /// Resolve to Linear (see module docs).
-    Timeline,
-    /// No transfer function at all.
-    Linear,
-    /// The piecewise sRGB curve.
-    Srgb,
-    /// The piecewise Rec.709 curve.
-    Rec709,
-    /// A pure 2.2 power curve.
-    Gamma22,
-    /// A pure 2.4 power curve.
-    Gamma24,
-    /// A pure 2.6 power curve.
-    Gamma26,
-    /// A pure 2.5 power curve (Stage A).
-    Gamma25,
-    /// The ACEScct log transfer function (Stage A).
-    Acescct,
-    /// The DaVinci Intermediate log transfer function (Stage A).
-    DavinciIntermediate,
-    /// The SMPTE ST 2084 Perceptual Quantizer EOTF (Stage A).
-    St2084,
-    /// The ITU-R BT.2100 Rec.2100 HLG OETF/OOTF (Stage A).
-    Rec2100Hlg,
-    /// The ARRI LogC3 (EI 800) log transfer function (Stage B1).
-    ArriLogc3,
-    /// The ARRI LogC4 log transfer function (Stage B1).
-    ArriLogc4,
-}
-
-impl GamutLimiterGamma {
-    /// The documented default: `Use timeline`.
-    pub const DEFAULT: Self = Self::Timeline;
-
-    /// Every gamma menu entry, in workbook order.
-    pub const ALL: [Self; 14] = [
-        Self::Timeline,
-        Self::Linear,
-        Self::Srgb,
-        Self::Rec709,
-        Self::Gamma22,
-        Self::Gamma24,
-        Self::Gamma26,
-        Self::Gamma25,
-        Self::Acescct,
-        Self::DavinciIntermediate,
-        Self::St2084,
-        Self::Rec2100Hlg,
-        Self::ArriLogc3,
-        Self::ArriLogc4,
-    ];
-
-    /// The stable menu key stored by the schema.
-    pub const fn as_key(self) -> &'static str {
-        match self {
-            Self::Timeline => "timeline",
-            Self::Linear => "linear",
-            Self::Srgb => "srgb",
-            Self::Rec709 => "rec709",
-            Self::Gamma22 => "gamma_2_2",
-            Self::Gamma24 => "gamma_2_4",
-            Self::Gamma26 => "gamma_2_6",
-            Self::Gamma25 => "gamma_2_5",
-            Self::Acescct => "acescct",
-            Self::DavinciIntermediate => "davinci_intermediate",
-            Self::St2084 => "st2084",
-            Self::Rec2100Hlg => "rec2100_hlg",
-            Self::ArriLogc3 => "arri_logc3",
-            Self::ArriLogc4 => "arri_logc4",
-        }
-    }
-
-    /// The schema-owned fallback caption (the localized copy lives in FTL).
-    pub const fn caption(self) -> &'static str {
-        match self {
-            Self::Timeline => "Use timeline",
-            Self::Linear => "Linear",
-            Self::Srgb => "sRGB",
-            Self::Rec709 => "Rec.709",
-            Self::Gamma22 => "Gamma 2.2",
-            Self::Gamma24 => "Gamma 2.4",
-            Self::Gamma26 => "Gamma 2.6",
-            Self::Gamma25 => "Gamma 2.5",
-            Self::Acescct => "ACEScct",
-            Self::DavinciIntermediate => "DaVinci Intermediate",
-            Self::St2084 => "ST2084",
-            Self::Rec2100Hlg => "Rec.2100 HLG",
-            Self::ArriLogc3 => "ARRI LogC3",
-            Self::ArriLogc4 => "ARRI LogC4",
-        }
-    }
-
-    /// The compact tag used by the hash state.
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::Timeline => 0,
-            Self::Linear => 1,
-            Self::Srgb => 2,
-            Self::Rec709 => 3,
-            Self::Gamma22 => 4,
-            Self::Gamma24 => 5,
-            Self::Gamma26 => 6,
-            Self::Gamma25 => 7,
-            Self::Acescct => 8,
-            Self::DavinciIntermediate => 9,
-            Self::St2084 => 10,
-            Self::Rec2100Hlg => 11,
-            Self::ArriLogc3 => 12,
-            Self::ArriLogc4 => 13,
-        }
-    }
-
-    /// Resolves a stored menu key.
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|gamma| gamma.as_key() == key)
-    }
-
-    /// Resolves `Use timeline` to Linear; explicit entries map to the existing
-    /// CMT-02 transfer functions, the Stage A clean-room transfer functions or
-    /// the Stage B1 ARRI log transfer functions.
-    pub const fn resolve(self) -> GamutLimiterResolvedGamma {
-        match self {
-            Self::Timeline | Self::Linear => {
-                GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
-            }
-            Self::Srgb => GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Srgb),
-            Self::Rec709 => GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Rec709),
-            Self::Gamma22 => GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma22),
-            Self::Gamma24 => GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma24),
-            Self::Gamma26 => GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma26),
-            Self::Gamma25 => GamutLimiterResolvedGamma::Gamma25,
-            Self::Acescct => GamutLimiterResolvedGamma::Acescct,
-            Self::DavinciIntermediate => GamutLimiterResolvedGamma::DavinciIntermediate,
-            Self::St2084 => GamutLimiterResolvedGamma::St2084,
-            Self::Rec2100Hlg => GamutLimiterResolvedGamma::Rec2100Hlg,
-            Self::ArriLogc3 => GamutLimiterResolvedGamma::ArriLogc3,
-            Self::ArriLogc4 => GamutLimiterResolvedGamma::ArriLogc4,
-        }
-    }
-}
-
 /// A `current_gamut` or `limiting_gamut` selection resolved to its primaries,
 /// including the Stage A DaVinci Wide Gamut entry and the Stage B1 ARRI Wide
 /// Gamut 3/4 entries that are not part of the CMT-02 space enum.
@@ -361,84 +215,6 @@ impl GamutLimiterResolvedGamut {
     }
 }
 
-/// A `current_gamma` selection resolved to its transfer function, including the
-/// five Stage A clean-room curves and the two Stage B1 ARRI log curves that are
-/// not part of the CMT-02 gamma enum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GamutLimiterResolvedGamma {
-    /// One of the existing CMT-02 transfer functions (the frozen SDR set).
-    Cmt02(ColorSpaceTransformGamma),
-    /// A pure 2.5 power curve with signed extension (Stage A).
-    Gamma25,
-    /// The ACEScct log transfer function (Stage A).
-    Acescct,
-    /// The DaVinci Intermediate log transfer function (Stage A).
-    DavinciIntermediate,
-    /// The SMPTE ST 2084 Perceptual Quantizer EOTF (Stage A).
-    St2084,
-    /// The ITU-R BT.2100 Rec.2100 HLG OETF/OOTF (Stage A).
-    Rec2100Hlg,
-    /// The ARRI LogC3 (EI 800) log transfer function (Stage B1).
-    ArriLogc3,
-    /// The ARRI LogC4 log transfer function (Stage B1).
-    ArriLogc4,
-}
-
-impl GamutLimiterResolvedGamma {
-    /// Decodes one RGB sample from the current gamma into scene-linear light.
-    pub(crate) fn decode_rgb(self, rgb: [f32; 3]) -> [f32; 3] {
-        match self {
-            Self::Cmt02(gamma) => rgb.map(|value| decode_transfer(value, gamma)),
-            Self::Gamma25 => rgb.map(|value| signed_pow(value, 2.5)),
-            Self::Acescct => rgb.map(decode_acescct),
-            Self::DavinciIntermediate => rgb.map(decode_davinci_intermediate),
-            Self::St2084 => rgb.map(decode_st2084),
-            Self::Rec2100Hlg => decode_rec2100_hlg(rgb),
-            Self::ArriLogc3 => rgb.map(decode_arri_logc3),
-            Self::ArriLogc4 => rgb.map(decode_arri_logc4),
-        }
-    }
-
-    /// Encodes one RGB sample from linear light back to the current gamma.
-    pub(crate) fn encode_rgb(self, rgb: [f32; 3]) -> [f32; 3] {
-        match self {
-            Self::Cmt02(gamma) => rgb.map(|value| encode_transfer(value, gamma)),
-            Self::Gamma25 => rgb.map(|value| signed_pow(value, 1.0 / 2.5)),
-            Self::Acescct => rgb.map(encode_acescct),
-            Self::DavinciIntermediate => rgb.map(encode_davinci_intermediate),
-            Self::St2084 => rgb.map(encode_st2084),
-            Self::Rec2100Hlg => encode_rec2100_hlg(rgb),
-            Self::ArriLogc3 => rgb.map(encode_arri_logc3),
-            Self::ArriLogc4 => rgb.map(encode_arri_logc4),
-        }
-    }
-
-    /// The target-linear clamp bounds equivalent to the encoded code domain
-    /// `[0, 1]` for a separable gamma. HLG clamps its code explicitly instead
-    /// (`uses_code_clamp`), so the returned `[0, 1]` is only its code domain.
-    pub(crate) fn clip_bounds(self) -> (f32, f32) {
-        match self {
-            Self::Cmt02(_) => (0.0, 1.0),
-            Self::Gamma25 => (signed_pow(0.0, 2.5), signed_pow(1.0, 2.5)),
-            Self::Acescct => (decode_acescct(0.0), decode_acescct(1.0)),
-            Self::DavinciIntermediate => (
-                decode_davinci_intermediate(0.0),
-                decode_davinci_intermediate(1.0),
-            ),
-            Self::St2084 => (decode_st2084(0.0), decode_st2084(1.0)),
-            Self::Rec2100Hlg => (0.0, 1.0),
-            Self::ArriLogc3 => (decode_arri_logc3(0.0), decode_arri_logc3(1.0)),
-            Self::ArriLogc4 => (decode_arri_logc4(0.0), decode_arri_logc4(1.0)),
-        }
-    }
-
-    /// True when the limiter must clamp the encoded target code directly
-    /// because the transfer function's OOTF is not separable per channel.
-    pub(crate) const fn uses_code_clamp(self) -> bool {
-        matches!(self, Self::Rec2100Hlg)
-    }
-}
-
 /// DaVinci Wide Gamut white point (D65, CIE 1931 x/y).
 const DAVINCI_WIDE_GAMUT_WHITE: (f32, f32) = (0.3127, 0.3290);
 
@@ -469,243 +245,13 @@ const ARRI_WIDE_GAMUT4_RGB_TO_XYZ: Matrix3 = [
     [0.0, 0.0, 1.089_057_8],
 ];
 
-/// ACEScct (ACES S-2016-001) curve constants.
-const ACESCCT_LINEAR_SLOPE: f64 = 10.540_237_741_654_5;
-const ACESCCT_LINEAR_OFFSET: f64 = 0.072_905_534_195_835_5;
-const ACESCCT_LOG_SCALE: f64 = 17.52;
-const ACESCCT_LOG_OFFSET: f64 = 9.72;
-const ACESCCT_LINEAR_CUT: f64 = 0.007_812_5;
-const ACESCCT_CODE_CUT: f64 = 0.155_251_141_552_511;
-
-fn decode_acescct(value: f32) -> f32 {
-    let value = f64::from(value);
-    let decoded = if value <= ACESCCT_CODE_CUT {
-        (value - ACESCCT_LINEAR_OFFSET) / ACESCCT_LINEAR_SLOPE
-    } else {
-        2.0_f64.powf(value * ACESCCT_LOG_SCALE - ACESCCT_LOG_OFFSET)
-    };
-    decoded as f32
-}
-
-fn encode_acescct(value: f32) -> f32 {
-    let value = f64::from(value);
-    let encoded = if value <= ACESCCT_LINEAR_CUT {
-        ACESCCT_LINEAR_SLOPE * value + ACESCCT_LINEAR_OFFSET
-    } else {
-        (value.log2() + ACESCCT_LOG_OFFSET) / ACESCCT_LOG_SCALE
-    };
-    encoded as f32
-}
-
-/// DaVinci Intermediate curve constants, BMD *Wide Gamut Intermediate* v1.1
-/// (2021-07-31) p.4.
-const INTERMEDIATE_A: f64 = 0.0075;
-const INTERMEDIATE_B: f64 = 7.0;
-const INTERMEDIATE_C: f64 = 0.073_292_48;
-const INTERMEDIATE_M: f64 = 10.444_268_55;
-const INTERMEDIATE_LINEAR_CUT: f64 = 0.002_624_09;
-const INTERMEDIATE_LOG_CUT: f64 = 0.027_406_68;
-
-fn decode_davinci_intermediate(value: f32) -> f32 {
-    let value = f64::from(value);
-    let decoded = if value <= INTERMEDIATE_LOG_CUT {
-        value / INTERMEDIATE_M
-    } else {
-        2.0_f64.powf(value / INTERMEDIATE_C - INTERMEDIATE_B) - INTERMEDIATE_A
-    };
-    decoded as f32
-}
-
-fn encode_davinci_intermediate(value: f32) -> f32 {
-    let value = f64::from(value);
-    let encoded = if value <= INTERMEDIATE_LINEAR_CUT {
-        value * INTERMEDIATE_M
-    } else {
-        ((value + INTERMEDIATE_A).log2() + INTERMEDIATE_B) * INTERMEDIATE_C
-    };
-    encoded as f32
-}
-
-/// SMPTE ST 2084 / ITU-R BT.2100 PQ EOTF constants (`1.0 = 10000 nits`).
-const ST2084_M1: f64 = 2610.0 / 16384.0;
-const ST2084_M2: f64 = 2523.0 / 4096.0 * 128.0;
-const ST2084_C1: f64 = 3424.0 / 4096.0;
-const ST2084_C2: f64 = 2413.0 / 4096.0 * 32.0;
-const ST2084_C3: f64 = 2392.0 / 4096.0 * 32.0;
-
-fn decode_st2084(value: f32) -> f32 {
-    let code = f64::from(clamp_code(value));
-    let p = code.powf(1.0 / ST2084_M2);
-    let numerator = (p - ST2084_C1).max(0.0);
-    let denominator = ST2084_C2 - ST2084_C3 * p;
-    ((numerator / denominator).powf(1.0 / ST2084_M1)) as f32
-}
-
-fn encode_st2084(value: f32) -> f32 {
-    let linear = f64::from(value);
-    let linear = if linear.is_nan() {
-        0.0
-    } else {
-        linear.clamp(0.0, 1.0)
-    };
-    let p = linear.powf(ST2084_M1);
-    let encoded = ((ST2084_C1 + ST2084_C2 * p) / (1.0 + ST2084_C3 * p)).powf(ST2084_M2);
-    encoded as f32
-}
-
-/// ITU-R BT.2100 Table 5 Rec.2100 HLG OETF/OOTF constants (1000-nit nominal).
-const REC2100_HLG_A: f64 = 0.178_832_77;
-const REC2100_HLG_B: f64 = 0.284_668_92;
-const REC2100_HLG_C: f64 = 0.559_910_73;
-const REC2100_HLG_RED: f64 = 0.2627;
-const REC2100_HLG_GREEN: f64 = 0.6780;
-const REC2100_HLG_BLUE: f64 = 0.0593;
-
-fn hlg_oetf(value: f64) -> f64 {
-    if value <= 1.0 / 12.0 {
-        (3.0 * value).sqrt()
-    } else {
-        REC2100_HLG_A * (12.0 * value - REC2100_HLG_B).ln() + REC2100_HLG_C
-    }
-}
-
-fn hlg_inverse_oetf(value: f64) -> f64 {
-    if value <= 0.5 {
-        value * value / 3.0
-    } else {
-        (((value - REC2100_HLG_C) / REC2100_HLG_A).exp() + REC2100_HLG_B) / 12.0
-    }
-}
-
-/// Decodes Rec.2100 HLG code to display-linear light: clamp the code to
-/// `[0, 1]`, inverse-OETF, then apply the BT.2020-luma OOTF `Ys^0.2` per
-/// channel. A zero scene luminance maps to zero display light.
-fn decode_rec2100_hlg(rgb: [f32; 3]) -> [f32; 3] {
-    let excitation = rgb.map(|value| hlg_inverse_oetf(f64::from(clamp_code(value))));
-    let luminance = REC2100_HLG_RED * excitation[0]
-        + REC2100_HLG_GREEN * excitation[1]
-        + REC2100_HLG_BLUE * excitation[2];
-    let scale = if luminance > 0.0 {
-        luminance.powf(0.2)
-    } else {
-        0.0
-    };
-    excitation.map(|value| (value * scale) as f32)
-}
-
-/// Encodes display-linear light to Rec.2100 HLG: negative channels become zero,
-/// then the inverse OOTF `L_i / Yd^(1/6)` and the OETF are applied. The code is
-/// not clamped here; the limiter clamps the target code to `[0, 1]` explicitly.
-/// A zero display luminance maps to zero code, and a non-finite luminance
-/// overflow still resolves to a finite lower/upper code.
-fn encode_rec2100_hlg(rgb: [f32; 3]) -> [f32; 3] {
-    let linear = rgb.map(|value| {
-        let value = f64::from(value);
-        if value.is_nan() || value < 0.0 {
-            0.0
-        } else {
-            value
-        }
-    });
-    let luminance =
-        REC2100_HLG_RED * linear[0] + REC2100_HLG_GREEN * linear[1] + REC2100_HLG_BLUE * linear[2];
-    let excitation = if luminance <= 0.0 {
-        [0.0; 3]
-    } else if luminance.is_infinite() {
-        linear.map(|value| if value > 0.0 { f64::INFINITY } else { 0.0 })
-    } else {
-        let scale = luminance.powf(1.0 / 6.0);
-        if scale <= 0.0 {
-            [0.0; 3]
-        } else {
-            linear.map(|value| value / scale)
-        }
-    };
-    excitation.map(|value| {
-        let code = hlg_oetf(value);
-        if code.is_nan() {
-            0.0
-        } else {
-            code as f32
-        }
-    })
-}
-
-/// ARRI LogC3 (EI 800) curve constants, ARRI *ALEXA LogC Curve – Usage in VFX*
-/// (2017-03) p.8–10 exposure-value parameterisation: `cut`, `a`, `b`, `c`, `d`,
-/// `e` and `f`. The code value of the linear cut is `e * cut + f`.
-const LOGC3_CUT: f64 = 0.010_591;
-const LOGC3_A: f64 = 5.555_556;
-const LOGC3_B: f64 = 0.052_272;
-const LOGC3_C: f64 = 0.247_190;
-const LOGC3_D: f64 = 0.385_537;
-const LOGC3_E: f64 = 5.367_655;
-const LOGC3_F: f64 = 0.092_809;
-const LOGC3_CODE_CUT: f64 = LOGC3_E * LOGC3_CUT + LOGC3_F;
-
-/// Decodes an ARRI LogC3 (EI 800) code value to scene-linear light.
-fn decode_arri_logc3(value: f32) -> f32 {
-    let value = f64::from(value);
-    let decoded = if value > LOGC3_CODE_CUT {
-        (10.0_f64.powf((value - LOGC3_D) / LOGC3_C) - LOGC3_B) / LOGC3_A
-    } else {
-        (value - LOGC3_F) / LOGC3_E
-    };
-    decoded as f32
-}
-
-/// Encodes scene-linear light to an ARRI LogC3 (EI 800) code value.
-fn encode_arri_logc3(value: f32) -> f32 {
-    let value = f64::from(value);
-    let encoded = if value > LOGC3_CUT {
-        LOGC3_C * (LOGC3_A * value + LOGC3_B).log10() + LOGC3_D
-    } else {
-        LOGC3_E * value + LOGC3_F
-    };
-    encoded as f32
-}
-
-/// ARRI LogC4 curve constants, ARRI *LogC4 Specification* (2025-01-23)
-/// §4.1–4.2, Eqs 2–6: `a = (2^18 − 16) / 117.45`, `b = (1023 − 95) / 1023`,
-/// `c = 95 / 1023`; `s` and `t` are the Eq 4/6 formulas evaluated at full f64
-/// precision.
-const LOGC4_A: f64 = 2_231.826_309_067_688_3;
-const LOGC4_B: f64 = 0.907_135_874_877_810_3;
-const LOGC4_C: f64 = 0.092_864_125_122_189_64;
-const LOGC4_S: f64 = 0.113_597_208_610_589_1;
-const LOGC4_T: f64 = -0.018_056_996_119_911_31;
-
-/// Decodes an ARRI LogC4 code value to scene-linear light. Values below code 0
-/// extend linearly with slope `s`; code 0 maps to the `t` boundary.
-fn decode_arri_logc4(value: f32) -> f32 {
-    let encoded = f64::from(value);
-    let decoded = if encoded < 0.0 {
-        encoded * LOGC4_S + LOGC4_T
-    } else {
-        (2.0_f64.powf(14.0 * (encoded - LOGC4_C) / LOGC4_B + 6.0) - 64.0) / LOGC4_A
-    };
-    decoded as f32
-}
-
-/// Encodes scene-linear light to an ARRI LogC4 code value. Linear values below
-/// `t` extend linearly with slope `s`.
-fn encode_arri_logc4(value: f32) -> f32 {
-    let linear = f64::from(value);
-    let encoded = if linear < LOGC4_T {
-        (linear - LOGC4_T) / LOGC4_S
-    } else {
-        ((LOGC4_A * linear + 64.0).log2() - 6.0) / 14.0 * LOGC4_B + LOGC4_C
-    };
-    encoded as f32
-}
-
 /// The three authored menu selections of a fresh Gamut Limiter node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GamutLimiterParameters {
     /// Input RGB gamut primaries.
     pub current_gamut: GamutLimiterGamut,
     /// Input and output transfer function.
-    pub current_gamma: GamutLimiterGamma,
+    pub current_gamma: GamutTransfer,
     /// Hard-clip target gamut primaries.
     pub limiting_gamut: GamutLimiterGamut,
 }
@@ -714,7 +260,7 @@ impl GamutLimiterParameters {
     /// Construct the three menu selections.
     pub const fn new(
         current_gamut: GamutLimiterGamut,
-        current_gamma: GamutLimiterGamma,
+        current_gamma: GamutTransfer,
         limiting_gamut: GamutLimiterGamut,
     ) -> Self {
         Self { current_gamut, current_gamma, limiting_gamut }
@@ -724,7 +270,7 @@ impl GamutLimiterParameters {
     pub const fn documented_defaults() -> Self {
         Self {
             current_gamut: GamutLimiterGamut::DEFAULT,
-            current_gamma: GamutLimiterGamma::DEFAULT,
+            current_gamma: GamutTransfer::DEFAULT,
             limiting_gamut: GamutLimiterGamut::DEFAULT,
         }
     }
@@ -791,7 +337,7 @@ pub struct GamutLimiterGrade {
     parameters: GamutLimiterParameters,
     working_color_space: WorkingColorSpace,
     resolved_current_gamut: GamutLimiterResolvedGamut,
-    resolved_current_gamma: GamutLimiterResolvedGamma,
+    resolved_current_gamma: ResolvedGamutTransfer,
     resolved_limiting_gamut: GamutLimiterResolvedGamut,
     clip_bounds: (f32, f32),
     encoded_clamp: bool,
@@ -854,7 +400,7 @@ impl GamutLimiterGrade {
     }
 
     /// `current_gamma` resolved to a transfer function (`timeline` -> Linear).
-    pub const fn resolved_current_gamma(&self) -> GamutLimiterResolvedGamma {
+    pub const fn resolved_current_gamma(&self) -> ResolvedGamutTransfer {
         self.resolved_current_gamma
     }
 
@@ -907,87 +453,17 @@ impl GamutLimiterGrade {
         // Unused matrix padding carries five split coefficients. Derive them
         // at grade precision so high-slope transfer branches retain the same
         // rounding at the subsequent Float32 matrix boundary.
-        if let Some((coefficients, knees)) = self.transfer_coefficients() {
+        if let Some((coefficients, knees)) = self.parameters.current_gamma.transfer_coefficients() {
             for (pair, value) in cells[1..].chunks_exact_mut(2).zip(coefficients) {
                 pair[0][3] = value as f32;
                 pair[1][3] = (value - f64::from(pair[0][3])) as f32;
             }
             // Preserve the scalar f64 comparison on each f32 side of a knee.
             for (cell, cut) in cells[11..].iter_mut().zip(knees) {
-                let nearest = cut as f32;
-                cell[3] = if f64::from(nearest) > cut {
-                    nearest.next_down()
-                } else {
-                    nearest
-                };
+                cell[3] = floor_f32(cut);
             }
         }
         cells
-    }
-
-    // Separable log curves have a linear toe encoded by a*x+b, and decode
-    // above the knee as exp2(c*code+d)+e. HLG instead carries its three
-    // curve coefficients and two independent luma weights.
-    fn transfer_coefficients(&self) -> Option<([f64; 5], [f64; 2])> {
-        match self.parameters.current_gamma.as_u8() {
-            8 => Some((
-                [
-                    ACESCCT_LINEAR_SLOPE,
-                    ACESCCT_LINEAR_OFFSET,
-                    ACESCCT_LOG_SCALE,
-                    -ACESCCT_LOG_OFFSET,
-                    0.,
-                ],
-                [ACESCCT_CODE_CUT, ACESCCT_LINEAR_CUT],
-            )),
-            9 => Some((
-                [
-                    INTERMEDIATE_M,
-                    0.,
-                    1. / INTERMEDIATE_C,
-                    -INTERMEDIATE_B,
-                    -INTERMEDIATE_A,
-                ],
-                [INTERMEDIATE_LOG_CUT, INTERMEDIATE_LINEAR_CUT],
-            )),
-            11 => Some((
-                [
-                    REC2100_HLG_A,
-                    REC2100_HLG_B,
-                    REC2100_HLG_C,
-                    REC2100_HLG_RED,
-                    REC2100_HLG_GREEN,
-                ],
-                [0.; 2],
-            )),
-            12 => {
-                let c = std::f64::consts::LOG2_10 / LOGC3_C;
-                Some((
-                    [
-                        LOGC3_E,
-                        LOGC3_F,
-                        c,
-                        -c * LOGC3_D - LOGC3_A.log2(),
-                        -LOGC3_B / LOGC3_A,
-                    ],
-                    [LOGC3_CODE_CUT, LOGC3_CUT],
-                ))
-            }
-            13 => {
-                let c = 14. / LOGC4_B;
-                Some((
-                    [
-                        1. / LOGC4_S,
-                        -LOGC4_T / LOGC4_S,
-                        c,
-                        6. - LOGC4_A.log2() - c * LOGC4_C,
-                        -64. / LOGC4_A,
-                    ],
-                    [0., LOGC4_T],
-                ))
-            }
-            _ => None,
-        }
     }
 
     /// Planner weight: one decode/clamp/encode pass with up to four matrices.
@@ -1019,82 +495,34 @@ impl GamutLimiterGrade {
         }
         let gamma = self.resolved_current_gamma;
         let same_gamut = self.resolved_current_gamut == self.resolved_limiting_gamut;
-        match gamma {
-            GamutLimiterResolvedGamma::Rec2100Hlg => {
-                // HLG's OOTF is not separable per channel: encode the target
-                // linear light, clamp the code to [0, 1], then decode the
-                // clamped code again.
-                if same_gamut {
-                    return rgb.map(clamp_code);
-                }
-                let mut linear = gamma.decode_rgb(rgb);
-                if let Some(matrix) = self.current_to_working {
-                    linear = mul3(matrix, linear);
-                }
-                if let Some(matrix) = self.working_to_limit {
-                    linear = mul3(matrix, linear);
-                }
-                let target_code = gamma.encode_rgb(linear).map(clamp_code);
-                linear = gamma.decode_rgb(target_code);
-                if let Some(matrix) = self.limit_to_working {
-                    linear = mul3(matrix, linear);
-                }
-                if let Some(matrix) = self.working_to_current {
-                    linear = mul3(matrix, linear);
-                }
-                gamma.encode_rgb(linear)
+        // HLG has a coupled OOTF. In the same gamut its code already is
+        // the quantity to clamp, without a lossy decode/encode round trip.
+        if same_gamut && self.encoded_clamp {
+            return rgb.map(clamp_code);
+        }
+        let mut linear = gamma.decode_rgb(rgb);
+        if !same_gamut {
+            if let Some(matrix) = self.current_to_working {
+                linear = mul3(matrix, linear);
             }
-            GamutLimiterResolvedGamma::Cmt02(cmt_gamma) => {
-                // Frozen legacy family: unchanged decode -> clamp target linear
-                // `[0, 1]` -> encode path, kept bit-identical to HEAD.
-                let decoded = rgb.map(|value| decode_transfer(value, cmt_gamma));
-                let limited = if same_gamut {
-                    decoded.map(clamp_target)
-                } else {
-                    let mut linear = decoded;
-                    if let Some(matrix) = self.current_to_working {
-                        linear = mul3(matrix, linear);
-                    }
-                    if let Some(matrix) = self.working_to_limit {
-                        linear = mul3(matrix, linear);
-                    }
-                    linear = linear.map(clamp_target);
-                    if let Some(matrix) = self.limit_to_working {
-                        linear = mul3(matrix, linear);
-                    }
-                    if let Some(matrix) = self.working_to_current {
-                        linear = mul3(matrix, linear);
-                    }
-                    linear
-                };
-                limited.map(|value| encode_transfer(value, cmt_gamma))
-            }
-            _ => {
-                // Stage A/B1 separable gammas: clamp the target linear cube to
-                // the bounds that are equivalent to encoded code [0, 1].
-                let decoded = gamma.decode_rgb(rgb);
-                let limited = if same_gamut {
-                    decoded.map(|value| clamp_bounds(value, self.clip_bounds))
-                } else {
-                    let mut linear = decoded;
-                    if let Some(matrix) = self.current_to_working {
-                        linear = mul3(matrix, linear);
-                    }
-                    if let Some(matrix) = self.working_to_limit {
-                        linear = mul3(matrix, linear);
-                    }
-                    linear = linear.map(|value| clamp_bounds(value, self.clip_bounds));
-                    if let Some(matrix) = self.limit_to_working {
-                        linear = mul3(matrix, linear);
-                    }
-                    if let Some(matrix) = self.working_to_current {
-                        linear = mul3(matrix, linear);
-                    }
-                    linear
-                };
-                gamma.encode_rgb(limited)
+            if let Some(matrix) = self.working_to_limit {
+                linear = mul3(matrix, linear);
             }
         }
+        linear = if self.encoded_clamp {
+            gamma.decode_rgb(gamma.encode_rgb(linear).map(clamp_code))
+        } else {
+            linear.map(|value| clamp_bounds(value, self.clip_bounds))
+        };
+        if !same_gamut {
+            if let Some(matrix) = self.limit_to_working {
+                linear = mul3(matrix, linear);
+            }
+            if let Some(matrix) = self.working_to_current {
+                linear = mul3(matrix, linear);
+            }
+        }
+        gamma.encode_rgb(linear)
     }
 }
 
@@ -1126,40 +554,13 @@ fn gamut_matrix(from: GamutLimiterResolvedGamut, to: GamutLimiterResolvedGamut) 
     Some(matrix3_mul(to.xyz_to_rgb(), xyz))
 }
 
-/// Hard-clips one legacy SDR target linear channel to `[0, 1]`.
-///
-/// A finite huge input can overflow opposing matrix terms to NaN; mapping that
-/// undefined value to the lower boundary keeps finite input finite instead of
-/// propagating NaN out of the clamp.
-#[inline]
-fn clamp_target(value: f32) -> f32 {
-    if value.is_nan() {
-        0.0
-    } else {
-        value.clamp(0.0, 1.0)
-    }
-}
-
-/// Hard-clips one Stage A/B1 separable target linear channel to the bounds
-/// that equal the encoded code domain `[0, 1]`. A NaN from an overflowing
-/// finite input maps to the lower boundary, matching the legacy clamp rule.
+/// Overflow from opposing matrix terms maps to the lower channel bound.
 #[inline]
 fn clamp_bounds(value: f32, bounds: (f32, f32)) -> f32 {
     if value.is_nan() {
         bounds.0
     } else {
         value.clamp(bounds.0, bounds.1)
-    }
-}
-
-/// Clamps one encoded target code channel to `[0, 1]`; NaN maps to the lower
-/// boundary so finite inputs can never leak a NaN out of the HLG code clamp.
-#[inline]
-fn clamp_code(value: f32) -> f32 {
-    if value.is_nan() {
-        0.0
-    } else {
-        value.clamp(0.0, 1.0)
     }
 }
 
@@ -1198,7 +599,7 @@ pub fn gamut_limiter_grade_from_node(
         let options =
             property.descriptor.schema.enum_options.iter().map(|option| option.key.as_str());
         let valid = if parameter == "current_gamma" {
-            options.eq(GamutLimiterGamma::ALL.map(GamutLimiterGamma::as_key))
+            options.eq(GamutTransfer::ALL.map(GamutTransfer::as_key))
         } else {
             options.eq(GamutLimiterGamut::ALL.map(GamutLimiterGamut::as_key))
         };
@@ -1215,9 +616,11 @@ pub fn gamut_limiter_grade_from_node(
         GamutLimiterError::UnknownOption { parameter: "current_gamut", key: current_gamut_key },
     )?;
     let current_gamma_key = menu_key("current_gamma")?;
-    let current_gamma = GamutLimiterGamma::from_key(&current_gamma_key).ok_or(
-        GamutLimiterError::UnknownOption { parameter: "current_gamma", key: current_gamma_key },
-    )?;
+    let current_gamma =
+        GamutTransfer::from_key(&current_gamma_key).ok_or(GamutLimiterError::UnknownOption {
+            parameter: "current_gamma",
+            key: current_gamma_key,
+        })?;
     let limiting_gamut_key = menu_key("limiting_gamut")?;
     let limiting_gamut = GamutLimiterGamut::from_key(&limiting_gamut_key).ok_or(
         GamutLimiterError::UnknownOption {
@@ -1282,7 +685,7 @@ mod tests {
     }
 
     fn linear(current: GamutLimiterGamut, limiting: GamutLimiterGamut) -> GamutLimiterParameters {
-        GamutLimiterParameters::new(current, GamutLimiterGamma::Linear, limiting)
+        GamutLimiterParameters::new(current, GamutTransfer::Linear, limiting)
     }
 
     fn assert_rgb_near(actual: [f32; 3], expected: [f32; 3], epsilon: f32) {
@@ -1306,7 +709,7 @@ mod tests {
         ] {
             for current in GamutLimiterGamut::ALL {
                 for limiting in GamutLimiterGamut::ALL {
-                    for (tag, gamma) in GamutLimiterGamma::ALL.into_iter().enumerate() {
+                    for (tag, gamma) in GamutTransfer::ALL.into_iter().enumerate() {
                         let grade =
                             grade(GamutLimiterParameters::new(current, gamma, limiting), space);
                         let cells = grade.gpu_controls();
@@ -1339,7 +742,7 @@ mod tests {
     #[test]
     fn gamut_limiter_transfer_padding_reconstructs_scalar_curves_at_the_knee() {
         for tag in [8, 9, 12, 13] {
-            let gamma = GamutLimiterGamma::ALL[tag];
+            let gamma = GamutTransfer::ALL[tag];
             let grade = grade(
                 GamutLimiterParameters::new(
                     GamutLimiterGamut::Rec709,
@@ -1378,7 +781,7 @@ mod tests {
     #[test]
     fn menus_restore_their_documented_keys_defaults_and_order() {
         assert_eq!(GamutLimiterGamut::DEFAULT, GamutLimiterGamut::Timeline);
-        assert_eq!(GamutLimiterGamma::DEFAULT, GamutLimiterGamma::Timeline);
+        assert_eq!(GamutTransfer::DEFAULT, GamutTransfer::Timeline);
         assert_eq!(
             GamutLimiterGamut::ALL.map(GamutLimiterGamut::as_key),
             [
@@ -1396,7 +799,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            GamutLimiterGamma::ALL.map(GamutLimiterGamma::as_key),
+            GamutTransfer::ALL.map(GamutTransfer::as_key),
             [
                 "timeline",
                 "linear",
@@ -1419,19 +822,19 @@ mod tests {
             assert_eq!(GamutLimiterGamut::from_key(gamut.as_key()), Some(gamut));
             assert!(!gamut.caption().is_empty());
         }
-        for (tag, gamma) in GamutLimiterGamma::ALL.into_iter().enumerate() {
+        for (tag, gamma) in GamutTransfer::ALL.into_iter().enumerate() {
             assert_eq!(gamma.as_u8() as usize, tag);
-            assert_eq!(GamutLimiterGamma::from_key(gamma.as_key()), Some(gamma));
+            assert_eq!(GamutTransfer::from_key(gamma.as_key()), Some(gamma));
             assert!(!gamma.caption().is_empty());
         }
         assert_eq!(GamutLimiterGamut::from_key("auto"), None);
         assert_eq!(GamutLimiterGamut::from_key("dwg"), None);
         assert_eq!(GamutLimiterGamut::from_key("p3d60"), None);
         assert_eq!(GamutLimiterGamut::from_key("awg3"), None);
-        assert_eq!(GamutLimiterGamma::from_key("pq"), None);
-        assert_eq!(GamutLimiterGamma::from_key("aces_cc"), None);
-        assert_eq!(GamutLimiterGamma::from_key("arib_std_b67"), None);
-        assert_eq!(GamutLimiterGamma::from_key("logc3"), None);
+        assert_eq!(GamutTransfer::from_key("pq"), None);
+        assert_eq!(GamutTransfer::from_key("aces_cc"), None);
+        assert_eq!(GamutTransfer::from_key("arib_std_b67"), None);
+        assert_eq!(GamutTransfer::from_key("logc3"), None);
         assert_eq!(
             GamutLimiterParameters::default(),
             GamutLimiterParameters::documented_defaults()
@@ -1440,7 +843,7 @@ mod tests {
             GamutLimiterParameters::default(),
             GamutLimiterParameters::new(
                 GamutLimiterGamut::Timeline,
-                GamutLimiterGamma::Timeline,
+                GamutTransfer::Timeline,
                 GamutLimiterGamut::Timeline
             )
         );
@@ -1497,35 +900,31 @@ mod tests {
             GamutLimiterGamut::ArriWideGamut4.resolve(WorkingColorSpace::LinearRec709),
             GamutLimiterResolvedGamut::ArriWideGamut4
         );
-        for gamma in GamutLimiterGamma::ALL {
+        for gamma in GamutTransfer::ALL {
             let expected = match gamma {
-                GamutLimiterGamma::Timeline | GamutLimiterGamma::Linear => {
-                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
+                GamutTransfer::Timeline | GamutTransfer::Linear => {
+                    ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Linear)
                 }
-                GamutLimiterGamma::Srgb => {
-                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Srgb)
+                GamutTransfer::Srgb => ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Srgb),
+                GamutTransfer::Rec709 => {
+                    ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Rec709)
                 }
-                GamutLimiterGamma::Rec709 => {
-                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Rec709)
+                GamutTransfer::Gamma22 => {
+                    ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Gamma22)
                 }
-                GamutLimiterGamma::Gamma22 => {
-                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma22)
+                GamutTransfer::Gamma24 => {
+                    ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Gamma24)
                 }
-                GamutLimiterGamma::Gamma24 => {
-                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma24)
+                GamutTransfer::Gamma26 => {
+                    ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Gamma26)
                 }
-                GamutLimiterGamma::Gamma26 => {
-                    GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma26)
-                }
-                GamutLimiterGamma::Gamma25 => GamutLimiterResolvedGamma::Gamma25,
-                GamutLimiterGamma::Acescct => GamutLimiterResolvedGamma::Acescct,
-                GamutLimiterGamma::DavinciIntermediate => {
-                    GamutLimiterResolvedGamma::DavinciIntermediate
-                }
-                GamutLimiterGamma::St2084 => GamutLimiterResolvedGamma::St2084,
-                GamutLimiterGamma::Rec2100Hlg => GamutLimiterResolvedGamma::Rec2100Hlg,
-                GamutLimiterGamma::ArriLogc3 => GamutLimiterResolvedGamma::ArriLogc3,
-                GamutLimiterGamma::ArriLogc4 => GamutLimiterResolvedGamma::ArriLogc4,
+                GamutTransfer::Gamma25 => ResolvedGamutTransfer::Gamma25,
+                GamutTransfer::Acescct => ResolvedGamutTransfer::Acescct,
+                GamutTransfer::DavinciIntermediate => ResolvedGamutTransfer::DavinciIntermediate,
+                GamutTransfer::St2084 => ResolvedGamutTransfer::St2084,
+                GamutTransfer::Rec2100Hlg => ResolvedGamutTransfer::Rec2100Hlg,
+                GamutTransfer::ArriLogc3 => ResolvedGamutTransfer::ArriLogc3,
+                GamutTransfer::ArriLogc4 => ResolvedGamutTransfer::ArriLogc4,
             };
             assert_eq!(gamma.resolve(), expected);
         }
@@ -1539,7 +938,7 @@ mod tests {
         );
         assert_eq!(
             default.resolved_current_gamma(),
-            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
+            ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Linear)
         );
         assert_eq!(
             default.resolved_limiting_gamut(),
@@ -1647,7 +1046,7 @@ mod tests {
 
     #[test]
     fn transfer_round_trips_in_range_and_clamps_linear_light() {
-        for gamma in GamutLimiterGamma::ALL {
+        for gamma in GamutTransfer::ALL {
             let grade = grade(
                 GamutLimiterParameters::new(
                     GamutLimiterGamut::Rec709,
@@ -1750,7 +1149,7 @@ mod tests {
             grade(
                 GamutLimiterParameters::new(
                     GamutLimiterGamut::Timeline,
-                    GamutLimiterGamma::Srgb,
+                    GamutTransfer::Srgb,
                     GamutLimiterGamut::Timeline,
                 ),
                 WorkingColorSpace::LinearRec709,
@@ -1776,7 +1175,7 @@ mod tests {
             grade(
                 GamutLimiterParameters::new(
                     GamutLimiterGamut::Timeline,
-                    GamutLimiterGamma::ArriLogc3,
+                    GamutTransfer::ArriLogc3,
                     GamutLimiterGamut::Timeline,
                 ),
                 WorkingColorSpace::LinearRec709,
@@ -1784,7 +1183,7 @@ mod tests {
             grade(
                 GamutLimiterParameters::new(
                     GamutLimiterGamut::Timeline,
-                    GamutLimiterGamma::ArriLogc4,
+                    GamutTransfer::ArriLogc4,
                     GamutLimiterGamut::Timeline,
                 ),
                 WorkingColorSpace::LinearRec709,

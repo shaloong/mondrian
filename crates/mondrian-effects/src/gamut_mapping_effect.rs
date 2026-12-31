@@ -22,7 +22,7 @@
 //! 1. Decode the selected transfer into its reference light domain.
 //!    Timeline resolves to linear.
 //! 2. tone mapping (`none`, `clip` or one of the four clean-room shoulder
-//!    methods `simple`, `luminance_mapping`, `davinci`, `saturation_preserving`);
+//!    methods `simple`, `luminance_mapping`, `adaptive_chroma`, `saturation_preserving`);
 //! 3. gamut mapping against the **working-space RGB cube** (`none`, `clip`,
 //!    `saturation_compression` HSV saturation remap preserving hue and value);
 //! 4. optional working-space OOTF (`Y^0.2` forward or inverse, gated by
@@ -41,7 +41,7 @@ use std::hash::{Hash, Hasher};
 use mondrian_core::{PropertyValue, TimelineTime, WorkingColorSpace};
 
 use crate::color_space_transform::ColorSpaceTransformGamma;
-use crate::gamut_limiter::{GamutLimiterGamma, GamutLimiterResolvedGamma};
+use crate::gamut_transfer::{GamutTransfer, ResolvedGamutTransfer};
 use crate::{EffectNode, EffectType};
 
 /// The fourteen authored property IDs in schema, workbook and hash order.
@@ -111,115 +111,6 @@ const OOTF_EXPONENT: f32 = 0.2;
 const SHADOW_DESATURATION_END: f32 = 0.02;
 const HIGHLIGHT_RAMP_MIN: f32 = 1.0;
 
-/// Authored transfer with stable SDR keys followed by extended curves.
-/// The working buffer is scene-linear, so Timeline resolves to Linear.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GamutMappingGamma {
-    /// Resolve to Linear (see module docs).
-    Timeline,
-    /// No transfer function at all.
-    Linear,
-    /// The piecewise sRGB curve.
-    Srgb,
-    /// The piecewise Rec.709 curve.
-    Rec709,
-    /// A pure 2.2 power curve.
-    Gamma22,
-    /// A pure 2.4 power curve.
-    Gamma24,
-    /// A pure 2.6 power curve.
-    Gamma26,
-    /// Signed 2.5 power curve.
-    Gamma25,
-    /// Logarithmic transfer with a linear toe.
-    Acescct,
-    /// Absolute PQ with unit light at 10000 nits.
-    St2084,
-    /// HLG with the reference display's luminance coupling.
-    Rec2100Hlg,
-}
-
-impl GamutMappingGamma {
-    /// The documented workbook default: `Use timeline`.
-    pub const DEFAULT: Self = Self::Timeline;
-
-    /// Stored order for the transfer menu.
-    pub const ALL: [Self; 11] = [
-        Self::Timeline,
-        Self::Linear,
-        Self::Srgb,
-        Self::Rec709,
-        Self::Gamma22,
-        Self::Gamma24,
-        Self::Gamma26,
-        Self::Gamma25,
-        Self::Acescct,
-        Self::St2084,
-        Self::Rec2100Hlg,
-    ];
-
-    const fn transfer(self) -> GamutLimiterGamma {
-        match self {
-            Self::Timeline => GamutLimiterGamma::Timeline,
-            Self::Linear => GamutLimiterGamma::Linear,
-            Self::Srgb => GamutLimiterGamma::Srgb,
-            Self::Rec709 => GamutLimiterGamma::Rec709,
-            Self::Gamma22 => GamutLimiterGamma::Gamma22,
-            Self::Gamma24 => GamutLimiterGamma::Gamma24,
-            Self::Gamma26 => GamutLimiterGamma::Gamma26,
-            Self::Gamma25 => GamutLimiterGamma::Gamma25,
-            Self::Acescct => GamutLimiterGamma::Acescct,
-            Self::St2084 => GamutLimiterGamma::St2084,
-            Self::Rec2100Hlg => GamutLimiterGamma::Rec2100Hlg,
-        }
-    }
-
-    /// Stable project key, shared with the limiter.
-    pub const fn as_key(self) -> &'static str {
-        self.transfer().as_key()
-    }
-
-    /// Schema caption for projects without an active translation.
-    pub const fn caption(self) -> &'static str {
-        self.transfer().caption()
-    }
-
-    /// Stable authored tag, independent of GPU dispatch.
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::Timeline => 0,
-            Self::Linear => 1,
-            Self::Srgb => 2,
-            Self::Rec709 => 3,
-            Self::Gamma22 => 4,
-            Self::Gamma24 => 5,
-            Self::Gamma26 => 6,
-            Self::Gamma25 => 7,
-            Self::Acescct => 8,
-            Self::St2084 => 9,
-            Self::Rec2100Hlg => 10,
-        }
-    }
-
-    /// Resolve one menu key without accepting limiter-only options.
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|gamma| gamma.as_key() == key)
-    }
-
-    /// SDR codes retain tags 0..5. Extended curves share limiter tags 7, 8, 10, 11.
-    const fn gpu_tag(self) -> u8 {
-        match self.resolve() {
-            GamutLimiterResolvedGamma::Cmt02(gamma) => gamma.as_u8(),
-            _ => self.transfer().as_u8(),
-        }
-    }
-
-    /// Resolve to the shared RGB transfer, including non-separable HLG.
-    pub const fn resolve(self) -> GamutLimiterResolvedGamma {
-        self.transfer().resolve()
-    }
-}
-
 /// Tone mapping method: the six workbook menu entries, in workbook order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GamutMappingToneMapping {
@@ -232,14 +123,14 @@ pub enum GamutMappingToneMapping {
     /// Pure luminance shoulder, without extra desaturation.
     LuminanceMapping,
     /// Shoulder plus clean-room highlight/shadow chroma fade (workbook default).
-    Davinci,
+    AdaptiveChroma,
     /// Shoulder plus the authored luminance-driven saturation rolloff.
     SaturationPreserving,
 }
 
 impl GamutMappingToneMapping {
-    /// The documented workbook default (`TM_DRT_V2` inferred as DaVinci).
-    pub const DEFAULT: Self = Self::Davinci;
+    /// The documented workbook default (`TM_DRT_V2` inferred as Adaptive Chroma).
+    pub const DEFAULT: Self = Self::AdaptiveChroma;
 
     /// Every tone mapping method, in workbook order.
     pub const ALL: [Self; 6] = [
@@ -247,7 +138,7 @@ impl GamutMappingToneMapping {
         Self::Clip,
         Self::Simple,
         Self::LuminanceMapping,
-        Self::Davinci,
+        Self::AdaptiveChroma,
         Self::SaturationPreserving,
     ];
 
@@ -258,7 +149,7 @@ impl GamutMappingToneMapping {
             Self::Clip => "clip",
             Self::Simple => "simple",
             Self::LuminanceMapping => "luminance_mapping",
-            Self::Davinci => "davinci",
+            Self::AdaptiveChroma => "adaptive_chroma",
             Self::SaturationPreserving => "saturation_preserving",
         }
     }
@@ -270,7 +161,7 @@ impl GamutMappingToneMapping {
             Self::Clip => "Clip",
             Self::Simple => "Simple",
             Self::LuminanceMapping => "Luminance Mapping",
-            Self::Davinci => "Adaptive Chroma",
+            Self::AdaptiveChroma => "Adaptive Chroma",
             Self::SaturationPreserving => "Saturation Preserving",
         }
     }
@@ -282,7 +173,7 @@ impl GamutMappingToneMapping {
             Self::Clip => 1,
             Self::Simple => 2,
             Self::LuminanceMapping => 3,
-            Self::Davinci => 4,
+            Self::AdaptiveChroma => 4,
             Self::SaturationPreserving => 5,
         }
     }
@@ -406,7 +297,7 @@ pub enum GamutMappingOotf {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GamutMappingParameters {
     /// Gamma transfer function used for decode and encode.
-    pub gamma: GamutMappingGamma,
+    pub gamma: GamutTransfer,
     /// Tone mapping method.
     pub tone_mapping_method: GamutMappingToneMapping,
     /// Maximum input luminance, in nits.
@@ -440,7 +331,7 @@ impl GamutMappingParameters {
     #[must_use]
     pub const fn documented_defaults() -> Self {
         Self {
-            gamma: GamutMappingGamma::DEFAULT,
+            gamma: GamutTransfer::DEFAULT,
             tone_mapping_method: GamutMappingToneMapping::DEFAULT,
             max_input_luminance: GAMUT_MAPPING_DEFAULT_MAX_INPUT_LUMINANCE,
             max_output_luminance: GAMUT_MAPPING_DEFAULT_MAX_OUTPUT_LUMINANCE,
@@ -582,7 +473,7 @@ fn luminance(rgb: [f32; 3], coefficients: [f32; 3]) -> f32 {
 pub struct GamutMappingGrade {
     parameters: GamutMappingParameters,
     working_color_space: WorkingColorSpace,
-    resolved_gamma: GamutLimiterResolvedGamma,
+    resolved_gamma: ResolvedGamutTransfer,
     luminance_coefficients: [f32; 3],
     effective_ootf: GamutMappingOotf,
 }
@@ -711,7 +602,7 @@ impl GamutMappingGrade {
 
     /// Shared RGB transfer, with Timeline resolved to linear light.
     #[must_use]
-    pub const fn resolved_gamma(&self) -> GamutLimiterResolvedGamma {
+    pub const fn resolved_gamma(&self) -> ResolvedGamutTransfer {
         self.resolved_gamma
     }
 
@@ -734,7 +625,7 @@ impl GamutMappingGrade {
     /// builder emits no op.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.resolved_gamma == GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
+        self.resolved_gamma == ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Linear)
             && self.parameters.tone_mapping_method == GamutMappingToneMapping::None
             && self.parameters.gamut_mapping_method == GamutMappingMethod::None
             && self.effective_ootf == GamutMappingOotf::None
@@ -785,8 +676,11 @@ impl GamutMappingGrade {
     pub const fn estimated_cost(&self) -> u32 {
         GAMUT_MAPPING_ESTIMATED_COST
             + match self.parameters.gamma {
-                GamutMappingGamma::St2084 | GamutMappingGamma::Rec2100Hlg => 4,
-                GamutMappingGamma::Acescct => 1,
+                GamutTransfer::St2084 | GamutTransfer::Rec2100Hlg => 4,
+                GamutTransfer::Acescct
+                | GamutTransfer::DavinciIntermediate
+                | GamutTransfer::ArriLogc3
+                | GamutTransfer::ArriLogc4 => 1,
                 _ => 0,
             }
     }
@@ -833,7 +727,7 @@ impl GamutMappingGrade {
         let linear = gamma.decode_rgb(rgb);
         // Out-of-range log codes and power curves can overflow the working
         // representation. Keep such samples out of the tone pipeline.
-        if !matches!(gamma, GamutLimiterResolvedGamma::Cmt02(_))
+        if !matches!(gamma, ResolvedGamutTransfer::Cmt02(_))
             && linear.iter().any(|v| !v.is_finite())
         {
             return rgb;
@@ -842,8 +736,7 @@ impl GamutMappingGrade {
         let mapped = self.apply_gamut_mapping(mapped);
         let mapped = self.apply_ootf(mapped);
         let encoded = gamma.encode_rgb(mapped);
-        if matches!(gamma, GamutLimiterResolvedGamma::Cmt02(_))
-            || encoded.iter().all(|v| v.is_finite())
+        if matches!(gamma, ResolvedGamutTransfer::Cmt02(_)) || encoded.iter().all(|v| v.is_finite())
         {
             encoded
         } else {
@@ -891,7 +784,7 @@ impl GamutMappingGrade {
         let scale = mapped_luminance / source_luminance;
         let mut mapped = [linear[0] * scale, linear[1] * scale, linear[2] * scale];
         let fade = match method {
-            GamutMappingToneMapping::Davinci => self.davinci_chroma_fade(x, x_max),
+            GamutMappingToneMapping::AdaptiveChroma => self.adaptive_chroma_fade(x, x_max),
             GamutMappingToneMapping::SaturationPreserving => {
                 self.saturation_preserving_fade(mapped_luminance)
             }
@@ -908,9 +801,9 @@ impl GamutMappingGrade {
         mapped
     }
 
-    /// DaVinci's built-in brightest/darkest chroma fade, in `[0, 1]`. A zero
+    /// Adaptive Chroma's built-in brightest/darkest chroma fade, in `[0, 1]`. A zero
     /// weight leaves the shoulder-scaled channels bit-identical.
-    fn davinci_chroma_fade(&self, x: f32, x_max: f32) -> f32 {
+    fn adaptive_chroma_fade(&self, x: f32, x_max: f32) -> f32 {
         let span = (x_max - 1.0).max(HIGHLIGHT_RAMP_MIN);
         let highlight = smoothstep((x - 1.0) / span);
         let shadow = if x_max > 1.0 {
@@ -1060,7 +953,7 @@ pub fn gamut_mapping_grade_from_node(
         }
     };
     let gamma_key = menu("gamma")?;
-    let gamma = GamutMappingGamma::from_key(&gamma_key)
+    let gamma = GamutTransfer::from_key(&gamma_key)
         .filter(|_| {
             let id = gamut_mapping_parameter_id("gamma");
             effect.properties.iter().any(|(_, property)| {
@@ -1071,7 +964,7 @@ pub fn gamut_mapping_grade_from_node(
                         .enum_options
                         .iter()
                         .map(|entry| entry.key.as_str())
-                        .eq(GamutMappingGamma::ALL.map(GamutMappingGamma::as_key))
+                        .eq(GamutTransfer::ALL.map(GamutTransfer::as_key))
             })
         })
         .ok_or(GamutMappingEffectError::UnknownOption { parameter: "gamma", key: gamma_key })?;
@@ -1409,7 +1302,7 @@ mod tests {
 
     fn identity_params() -> GamutMappingParameters {
         let mut parameters = params();
-        parameters.gamma = GamutMappingGamma::Linear;
+        parameters.gamma = GamutTransfer::Linear;
         parameters.tone_mapping_method = GamutMappingToneMapping::None;
         parameters.gamut_mapping_method = GamutMappingMethod::None;
         parameters
@@ -1436,12 +1329,12 @@ mod tests {
     fn extended_transfers_decouple_display_luminance_from_tone_controls() {
         let hlg_half = (1.0f32 / 12.0).powf(1.2);
         for (gamma, code, linear) in [
-            (GamutMappingGamma::Gamma25, 0.5, 0.5f32.powf(2.5)),
-            (GamutMappingGamma::Acescct, 0.155_251_15, 0.007_812_5),
-            (GamutMappingGamma::Acescct, 0.413_588_4, 0.18),
-            (GamutMappingGamma::St2084, 0.508_078_4, 0.01),
-            (GamutMappingGamma::St2084, 0.751_827_1, 0.1),
-            (GamutMappingGamma::Rec2100Hlg, 0.5, hlg_half),
+            (GamutTransfer::Gamma25, 0.5, 0.5f32.powf(2.5)),
+            (GamutTransfer::Acescct, 0.155_251_15, 0.007_812_5),
+            (GamutTransfer::Acescct, 0.413_588_4, 0.18),
+            (GamutTransfer::St2084, 0.508_078_4, 0.01),
+            (GamutTransfer::St2084, 0.751_827_1, 0.1),
+            (GamutTransfer::Rec2100Hlg, 0.5, hlg_half),
         ] {
             let transfer = gamma.resolve();
             for actual in transfer.decode_rgb([code; 3]) {
@@ -1451,15 +1344,15 @@ mod tests {
                 assert!((code - actual).abs() < 1e-6, "{gamma:?}: {actual}");
             }
         }
-        let hlg = GamutMappingGamma::Rec2100Hlg.resolve();
+        let hlg = GamutTransfer::Rec2100Hlg.resolve();
         assert!(hlg.decode_rgb([0.5; 3])[0] > hlg.decode_rgb([0.5, 0., 0.])[0]);
     }
 
     #[test]
     fn menus_restore_their_documented_keys_defaults_order_and_captions() {
-        assert_eq!(GamutMappingGamma::DEFAULT, GamutMappingGamma::Timeline);
+        assert_eq!(GamutTransfer::DEFAULT, GamutTransfer::Timeline);
         assert_eq!(
-            GamutMappingGamma::ALL.map(GamutMappingGamma::as_key),
+            GamutTransfer::ALL.map(GamutTransfer::as_key),
             [
                 "timeline",
                 "linear",
@@ -1470,12 +1363,15 @@ mod tests {
                 "gamma_2_6",
                 "gamma_2_5",
                 "acescct",
+                "davinci_intermediate",
                 "st2084",
                 "rec2100_hlg",
+                "arri_logc3",
+                "arri_logc4",
             ]
         );
         assert_eq!(
-            GamutMappingGamma::ALL.map(GamutMappingGamma::caption),
+            GamutTransfer::ALL.map(GamutTransfer::caption),
             [
                 "Use timeline",
                 "Linear",
@@ -1486,47 +1382,50 @@ mod tests {
                 "Gamma 2.6",
                 "Gamma 2.5",
                 "ACEScct",
+                "DaVinci Intermediate",
                 "ST2084",
                 "Rec.2100 HLG",
+                "ARRI LogC3",
+                "ARRI LogC4",
             ]
         );
-        for (index, gamma) in GamutMappingGamma::ALL.into_iter().enumerate() {
+        for (index, gamma) in GamutTransfer::ALL.into_iter().enumerate() {
             assert_eq!(gamma.as_u8(), index as u8);
-            assert_eq!(GamutMappingGamma::from_key(gamma.as_key()), Some(gamma));
+            assert_eq!(GamutTransfer::from_key(gamma.as_key()), Some(gamma));
         }
-        assert_eq!(GamutMappingGamma::from_key("pq"), None);
+        assert_eq!(GamutTransfer::from_key("pq"), None);
         assert_eq!(
-            GamutMappingGamma::Timeline.resolve(),
-            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
+            GamutTransfer::Timeline.resolve(),
+            ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Linear)
         );
         assert_eq!(
-            GamutMappingGamma::Linear.resolve(),
-            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
+            GamutTransfer::Linear.resolve(),
+            ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Linear)
         );
         assert_eq!(
-            GamutMappingGamma::Srgb.resolve(),
-            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Srgb)
+            GamutTransfer::Srgb.resolve(),
+            ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Srgb)
         );
         assert_eq!(
-            GamutMappingGamma::Rec709.resolve(),
-            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Rec709)
+            GamutTransfer::Rec709.resolve(),
+            ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Rec709)
         );
         assert_eq!(
-            GamutMappingGamma::Gamma22.resolve(),
-            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma22)
+            GamutTransfer::Gamma22.resolve(),
+            ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Gamma22)
         );
         assert_eq!(
-            GamutMappingGamma::Gamma24.resolve(),
-            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma24)
+            GamutTransfer::Gamma24.resolve(),
+            ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Gamma24)
         );
         assert_eq!(
-            GamutMappingGamma::Gamma26.resolve(),
-            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma26)
+            GamutTransfer::Gamma26.resolve(),
+            ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Gamma26)
         );
 
         assert_eq!(
             GamutMappingToneMapping::DEFAULT,
-            GamutMappingToneMapping::Davinci
+            GamutMappingToneMapping::AdaptiveChroma
         );
         assert_eq!(
             GamutMappingToneMapping::ALL.map(GamutMappingToneMapping::as_key),
@@ -1535,7 +1434,7 @@ mod tests {
                 "clip",
                 "simple",
                 "luminance_mapping",
-                "davinci",
+                "adaptive_chroma",
                 "saturation_preserving"
             ]
         );
@@ -1597,10 +1496,10 @@ mod tests {
 
         let defaults = GamutMappingParameters::documented_defaults();
         assert_eq!(defaults, GamutMappingParameters::default());
-        assert_eq!(defaults.gamma, GamutMappingGamma::Timeline);
+        assert_eq!(defaults.gamma, GamutTransfer::Timeline);
         assert_eq!(
             defaults.tone_mapping_method,
-            GamutMappingToneMapping::Davinci
+            GamutMappingToneMapping::AdaptiveChroma
         );
         assert_eq!(defaults.max_input_luminance, 100.0);
         assert_eq!(defaults.max_output_luminance, 100.0);
@@ -1725,21 +1624,21 @@ mod tests {
     fn identity_is_linear_gamma_none_tone_none_gamut_and_no_effective_ootf() {
         assert!(grade_in(identity_params(), WS).is_identity());
         let mut timeline_identity = identity_params();
-        timeline_identity.gamma = GamutMappingGamma::Timeline;
+        timeline_identity.gamma = GamutTransfer::Timeline;
         assert!(grade_in(timeline_identity, WS).is_identity());
 
         let default = GamutMappingGrade::default();
         assert!(!default.is_identity());
 
         let mut srgb = identity_params();
-        srgb.gamma = GamutMappingGamma::Srgb;
+        srgb.gamma = GamutTransfer::Srgb;
         assert!(!grade_in(srgb, WS).is_identity());
 
         for method in [
             GamutMappingToneMapping::Clip,
             GamutMappingToneMapping::Simple,
             GamutMappingToneMapping::LuminanceMapping,
-            GamutMappingToneMapping::Davinci,
+            GamutMappingToneMapping::AdaptiveChroma,
             GamutMappingToneMapping::SaturationPreserving,
         ] {
             let mut parameters = identity_params();
@@ -1823,7 +1722,7 @@ mod tests {
         assert_eq!(default.estimated_cost(), 4);
         assert_eq!(
             default.resolved_gamma(),
-            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
+            ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Linear)
         );
         assert_eq!(default.effective_ootf(), GamutMappingOotf::None);
         assert_eq!(default.luminance_coefficients(), [0.2126, 0.7152, 0.0722]);
@@ -1873,23 +1772,23 @@ mod tests {
                 <= 1.0e-6
         );
 
-        for gamma in [GamutMappingGamma::Timeline, GamutMappingGamma::Linear] {
+        for gamma in [GamutTransfer::Timeline, GamutTransfer::Linear] {
             let mut parameters = identity_params();
             parameters.gamma = gamma;
             let resolved = grade_in(parameters, WS);
             assert_eq!(
                 resolved.resolved_gamma(),
-                GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
+                ResolvedGamutTransfer::Cmt02(ColorSpaceTransformGamma::Linear)
             );
             assert!(resolved.is_identity(), "{gamma:?} resolves to Linear");
         }
 
         for gamma in [
-            GamutMappingGamma::Srgb,
-            GamutMappingGamma::Rec709,
-            GamutMappingGamma::Gamma22,
-            GamutMappingGamma::Gamma24,
-            GamutMappingGamma::Gamma26,
+            GamutTransfer::Srgb,
+            GamutTransfer::Rec709,
+            GamutTransfer::Gamma22,
+            GamutTransfer::Gamma24,
+            GamutTransfer::Gamma26,
         ] {
             let grade = grade_with(|parameters| {
                 parameters.gamma = gamma;
@@ -1910,7 +1809,7 @@ mod tests {
         // A non-linear gamma really changes the tone result: sRGB decode then
         // simple compress at 100 -> 200 nits is not the linear 0.25 grey.
         let srgb_simple = grade_with(|parameters| {
-            parameters.gamma = GamutMappingGamma::Srgb;
+            parameters.gamma = GamutTransfer::Srgb;
             parameters.tone_mapping_method = GamutMappingToneMapping::Simple;
             parameters.dynamic_range = GamutMappingDynamicRange::Compress;
             parameters.max_input_luminance = 100.0;
@@ -2076,7 +1975,7 @@ mod tests {
         for method in [
             GamutMappingToneMapping::Simple,
             GamutMappingToneMapping::LuminanceMapping,
-            GamutMappingToneMapping::Davinci,
+            GamutMappingToneMapping::AdaptiveChroma,
             GamutMappingToneMapping::SaturationPreserving,
         ] {
             for range in [
@@ -2100,7 +1999,7 @@ mod tests {
         // `dynamic_range` is read only for `simple`.
         for method in [
             GamutMappingToneMapping::LuminanceMapping,
-            GamutMappingToneMapping::Davinci,
+            GamutMappingToneMapping::AdaptiveChroma,
             GamutMappingToneMapping::SaturationPreserving,
         ] {
             let compress = grade_with(|parameters| {
@@ -2126,7 +2025,7 @@ mod tests {
     }
 
     #[test]
-    fn luminance_mapping_and_davinci_match_hdr_goldens_and_adaptation_knee() {
+    fn luminance_mapping_and_adaptive_chroma_match_hdr_goldens_and_adaptation_knee() {
         let hdr = |method| {
             grade_with(|parameters| {
                 parameters.tone_mapping_method = method;
@@ -2134,16 +2033,16 @@ mod tests {
                 parameters.max_output_luminance = 100.0;
             })
         };
-        let davinci = hdr(GamutMappingToneMapping::Davinci);
+        let adaptive_chroma = hdr(GamutMappingToneMapping::AdaptiveChroma);
         let luminance = hdr(GamutMappingToneMapping::LuminanceMapping);
         let rgb = [1.0, 0.2, 0.05];
-        let davinci_out = davinci.apply(rgb);
+        let adaptive_chroma_out = adaptive_chroma.apply(rgb);
         let luminance_out = luminance.apply(rgb);
         assert_rgb_close(
-            davinci_out,
+            adaptive_chroma_out,
             [2.233_493, 0.594_901, 0.287_664],
             2.0e-4,
-            "HDR DaVinci golden",
+            "HDR Adaptive Chroma golden",
         );
         assert_rgb_close(
             luminance_out,
@@ -2152,13 +2051,13 @@ mod tests {
             "HDR luminance mapping golden",
         );
         assert!(
-            spread(davinci_out) < spread(luminance_out),
-            "DaVinci fade must desaturate the highlight more than pure luminance mapping"
+            spread(adaptive_chroma_out) < spread(luminance_out),
+            "Adaptive Chroma fade must desaturate the highlight more than pure luminance mapping"
         );
         for rgb in [[0.5, 0.2, 0.05], [3.0, 2.0, 1.0]] {
             assert!(
-                spread(davinci.apply(rgb)) <= spread(luminance.apply(rgb)),
-                "DaVinci never adds chroma relative to luminance mapping"
+                spread(adaptive_chroma.apply(rgb)) <= spread(luminance.apply(rgb)),
+                "Adaptive Chroma never adds chroma relative to luminance mapping"
             );
         }
 
@@ -2166,7 +2065,7 @@ mod tests {
         // detail as the authored average increases. Default A=9, A=18, A=4.5.
         for (average, expected) in [(9.0, 0.942_607), (18.0, 0.988_377), (4.5, 0.705_577)] {
             let grade = grade_with(|parameters| {
-                parameters.tone_mapping_method = GamutMappingToneMapping::Davinci;
+                parameters.tone_mapping_method = GamutMappingToneMapping::AdaptiveChroma;
                 parameters.max_input_luminance = 1000.0;
                 parameters.max_output_luminance = 100.0;
                 parameters.average_input_luminance = average;
@@ -2175,13 +2074,13 @@ mod tests {
                 grade.apply([0.5, 0.5, 0.5]),
                 [expected; 3],
                 2.0e-4,
-                &format!("HDR DaVinci grey with A={average}"),
+                &format!("HDR Adaptive Chroma grey with A={average}"),
             );
         }
         assert!(
-            davinci.apply([0.5, 0.5, 0.5])[0]
+            adaptive_chroma.apply([0.5, 0.5, 0.5])[0]
                 < grade_with(|parameters| {
-                    parameters.tone_mapping_method = GamutMappingToneMapping::Davinci;
+                    parameters.tone_mapping_method = GamutMappingToneMapping::AdaptiveChroma;
                     parameters.max_input_luminance = 1000.0;
                     parameters.max_output_luminance = 100.0;
                     parameters.average_input_luminance = 18.0;
@@ -2222,7 +2121,7 @@ mod tests {
                 GamutMappingDynamicRange::Compress,
             ),
             (
-                GamutMappingToneMapping::Davinci,
+                GamutMappingToneMapping::AdaptiveChroma,
                 GamutMappingDynamicRange::Compress,
             ),
             (
@@ -2283,7 +2182,7 @@ mod tests {
     }
 
     #[test]
-    fn davinci_shadow_fade_and_saturation_preserving_rolloff_are_mode_scoped() {
+    fn adaptive_chroma_shadow_fade_and_saturation_preserving_rolloff_are_mode_scoped() {
         let hdr = |method| {
             grade_with(|parameters| {
                 parameters.tone_mapping_method = method;
@@ -2291,12 +2190,12 @@ mod tests {
                 parameters.max_output_luminance = 100.0;
             })
         };
-        let davinci = hdr(GamutMappingToneMapping::Davinci);
+        let adaptive_chroma = hdr(GamutMappingToneMapping::AdaptiveChroma);
         let luminance = hdr(GamutMappingToneMapping::LuminanceMapping);
-        // A very dark saturated sample sits inside the shadow fade: DaVinci
+        // A very dark saturated sample sits inside the shadow fade: Adaptive Chroma
         // fades chroma toward neutral while pure luminance mapping does not.
         let dark_saturated = [0.004, 0.0005, 0.0005];
-        let davinci_dark = davinci.apply(dark_saturated);
+        let adaptive_chroma_dark = adaptive_chroma.apply(dark_saturated);
         let luminance_dark = luminance.apply(dark_saturated);
         assert_rgb_close(
             luminance_dark,
@@ -2305,17 +2204,17 @@ mod tests {
             "luminance pure scale",
         );
         assert!(
-            spread(davinci_dark) < spread(luminance_dark),
-            "DaVinci shadow fade reduces chroma"
+            spread(adaptive_chroma_dark) < spread(luminance_dark),
+            "Adaptive Chroma shadow fade reduces chroma"
         );
-        assert!(davinci_dark.iter().all(|value| value.is_finite()));
+        assert!(adaptive_chroma_dark.iter().all(|value| value.is_finite()));
         // The fade is zero at x >= 0.02 (and below the highlight ramp): a
         // mid-bright sample equals pure luminance mapping bit-for-bit.
         let mid = [0.18, 0.08, 0.02];
         assert_rgb_bits(
-            davinci.apply(mid),
+            adaptive_chroma.apply(mid),
             luminance.apply(mid),
-            "DaVinci fade zero in mid-tones",
+            "Adaptive Chroma fade zero in mid-tones",
         );
 
         let saturation_preserving = |start: f32, limit: f32| {
@@ -2377,7 +2276,7 @@ mod tests {
         // Rolloff start/limit are read only by `saturation_preserving`.
         for (method, input) in [
             (GamutMappingToneMapping::LuminanceMapping, [1.0, 0.2, 0.05]),
-            (GamutMappingToneMapping::Davinci, [1.0, 0.2, 0.05]),
+            (GamutMappingToneMapping::AdaptiveChroma, [1.0, 0.2, 0.05]),
             (GamutMappingToneMapping::Simple, [1.0, 0.2, 0.05]),
         ] {
             let build = |start: f32, limit: f32| {
@@ -2402,24 +2301,24 @@ mod tests {
         // Y <= 0 skips tone work entirely; the decoded channels pass through
         // the rest of the pipeline. Contrast with `clip`, which clamps per
         // channel regardless of luminance.
-        let davinci = grade_with(|parameters| {
-            parameters.tone_mapping_method = GamutMappingToneMapping::Davinci;
+        let adaptive_chroma = grade_with(|parameters| {
+            parameters.tone_mapping_method = GamutMappingToneMapping::AdaptiveChroma;
         });
         let negative = [-0.2, -0.1, -0.05];
         assert_rgb_bits(
-            davinci.apply(negative),
+            adaptive_chroma.apply(negative),
             negative,
-            "Y <= 0 skips DaVinci tone work",
+            "Y <= 0 skips Adaptive Chroma tone work",
         );
         let negative_mixed = [0.5, -0.3, 0.1];
         assert!(luminance(negative_mixed, [0.2126, 0.7152, 0.0722]) < 0.0);
         assert_rgb_bits(
-            davinci.apply(negative_mixed),
+            adaptive_chroma.apply(negative_mixed),
             negative_mixed,
             "negative luminance skips shoulder/desaturation",
         );
         assert_rgb_bits(
-            davinci.apply([0.0, 0.0, 0.0]),
+            adaptive_chroma.apply([0.0, 0.0, 0.0]),
             [0.0, 0.0, 0.0],
             "Y == 0 skips",
         );
@@ -2436,7 +2335,7 @@ mod tests {
         // Shoulder bounds with I > O: values beyond x_max saturate to 1; a grey
         // at 1000 -> 100 reaches the shoulder and compresses as documented.
         let hdr = grade_with(|parameters| {
-            parameters.tone_mapping_method = GamutMappingToneMapping::Davinci;
+            parameters.tone_mapping_method = GamutMappingToneMapping::AdaptiveChroma;
             parameters.max_input_luminance = 1000.0;
             parameters.max_output_luminance = 100.0;
         });
@@ -2465,7 +2364,7 @@ mod tests {
     fn gamut_none_keeps_extended_values_and_clip_clamps_each_channel() {
         let hdr = |method| {
             grade_with(|parameters| {
-                parameters.tone_mapping_method = GamutMappingToneMapping::Davinci;
+                parameters.tone_mapping_method = GamutMappingToneMapping::AdaptiveChroma;
                 parameters.max_input_luminance = 1000.0;
                 parameters.max_output_luminance = 100.0;
                 parameters.gamut_mapping_method = method;
@@ -2960,8 +2859,8 @@ mod tests {
     #[test]
     fn hash_payload_is_tag_201_plus_schema_order_and_working_space() {
         let base_parameters = GamutMappingParameters {
-            gamma: GamutMappingGamma::Srgb,
-            tone_mapping_method: GamutMappingToneMapping::Davinci,
+            gamma: GamutTransfer::Srgb,
+            tone_mapping_method: GamutMappingToneMapping::AdaptiveChroma,
             max_input_luminance: 1000.0,
             max_output_luminance: 200.0,
             average_input_luminance: 18.0,
@@ -3002,7 +2901,7 @@ mod tests {
         for (name, mutate) in [
             (
                 "gamma",
-                (|p: &mut GamutMappingParameters| p.gamma = GamutMappingGamma::Linear)
+                (|p: &mut GamutMappingParameters| p.gamma = GamutTransfer::Linear)
                     as fn(&mut GamutMappingParameters),
             ),
             ("tone_mapping_method", |p| {

@@ -313,6 +313,8 @@ pub mod extract;
 pub mod eyedropper_fill;
 pub mod fill;
 pub mod gamut_limiter;
+mod gamut_transfer;
+pub use gamut_transfer::{GamutTransfer, ResolvedGamutTransfer};
 pub mod gamut_mapping;
 pub mod glow;
 mod gpu_matte;
@@ -845,8 +847,9 @@ pub use execution_planning::{
     EffectExecutionModeObligation, EffectExecutionObligations, EffectExecutionTransfer,
     EffectFrameExtent, EffectInputRoi, EffectLinearStagePlacement, EffectLinearStagePlacementError,
     EffectLinearStagePlacementStep, EffectPixelRoi, EffectRasterAxisSample, EffectRasterBounds,
-    EffectRasterChange, EffectRasterScale, EffectRasterUpscaleStage, EffectRoiHalo,
-    EffectTemporalBoundary, EffectTemporalDirection, EffectTemporalWindow, EffectWorkingPrecisions,
+    EffectRasterChange, EffectRasterScale, EffectRasterStage, EffectRasterUpscaleStage,
+    EffectRoiHalo, EffectTemporalBoundary, EffectTemporalDirection, EffectTemporalWindow,
+    EffectWorkingPrecisions,
 };
 pub use execution_session::{
     EffectExecutionSession, EffectExecutionSessionConfig, EffectExecutionSessionDiagnostics,
@@ -898,24 +901,23 @@ pub use film_grain::{
     FILM_GRAIN_STAGE_D_PARAMETER_IDS, FILM_GRAIN_V2_PARAMETER_IDS,
 };
 pub use gamut_limiter::{
-    gamut_limiter_frame_f32, gamut_limiter_grade_from_node, GamutLimiterError, GamutLimiterGamma,
-    GamutLimiterGamut, GamutLimiterGrade, GamutLimiterParameters, GamutLimiterResolvedGamma,
-    GamutLimiterResolvedGamut, GAMUT_LIMITER_PARAMETER_IDS,
+    gamut_limiter_frame_f32, gamut_limiter_grade_from_node, GamutLimiterError, GamutLimiterGamut,
+    GamutLimiterGrade, GamutLimiterParameters, GamutLimiterResolvedGamut,
+    GAMUT_LIMITER_PARAMETER_IDS,
 };
 pub use gamut_mapping::{GamutMappingError, HighlightRecoveryGrade};
 pub use gamut_mapping_effect::{
     gamut_mapping_frame_f32, gamut_mapping_grade_from_node, GamutMappingDynamicRange,
-    GamutMappingEffectError, GamutMappingGamma, GamutMappingGrade, GamutMappingMethod,
-    GamutMappingOotf, GamutMappingParameters, GamutMappingToneMapping,
-    GAMUT_MAPPING_DEFAULT_ADVANCED, GAMUT_MAPPING_DEFAULT_APPLY_FORWARD_OOTF,
-    GAMUT_MAPPING_DEFAULT_APPLY_INVERSE_OOTF, GAMUT_MAPPING_DEFAULT_AVERAGE_INPUT_LUMINANCE,
-    GAMUT_MAPPING_DEFAULT_MAX_INPUT_LUMINANCE, GAMUT_MAPPING_DEFAULT_MAX_OUTPUT_LUMINANCE,
-    GAMUT_MAPPING_DEFAULT_SATURATION_KNEE, GAMUT_MAPPING_DEFAULT_SATURATION_MAX,
-    GAMUT_MAPPING_DEFAULT_SATURATION_ROLLOFF_LIMIT, GAMUT_MAPPING_DEFAULT_SATURATION_ROLLOFF_START,
-    GAMUT_MAPPING_ESTIMATED_COST, GAMUT_MAPPING_MAX_AVERAGE_INPUT_LUMINANCE,
-    GAMUT_MAPPING_MAX_NITS, GAMUT_MAPPING_MAX_NORMALIZED,
-    GAMUT_MAPPING_MIN_AVERAGE_INPUT_LUMINANCE, GAMUT_MAPPING_MIN_NITS,
-    GAMUT_MAPPING_MIN_NORMALIZED, GAMUT_MAPPING_PARAMETER_IDS,
+    GamutMappingEffectError, GamutMappingGrade, GamutMappingMethod, GamutMappingOotf,
+    GamutMappingParameters, GamutMappingToneMapping, GAMUT_MAPPING_DEFAULT_ADVANCED,
+    GAMUT_MAPPING_DEFAULT_APPLY_FORWARD_OOTF, GAMUT_MAPPING_DEFAULT_APPLY_INVERSE_OOTF,
+    GAMUT_MAPPING_DEFAULT_AVERAGE_INPUT_LUMINANCE, GAMUT_MAPPING_DEFAULT_MAX_INPUT_LUMINANCE,
+    GAMUT_MAPPING_DEFAULT_MAX_OUTPUT_LUMINANCE, GAMUT_MAPPING_DEFAULT_SATURATION_KNEE,
+    GAMUT_MAPPING_DEFAULT_SATURATION_MAX, GAMUT_MAPPING_DEFAULT_SATURATION_ROLLOFF_LIMIT,
+    GAMUT_MAPPING_DEFAULT_SATURATION_ROLLOFF_START, GAMUT_MAPPING_ESTIMATED_COST,
+    GAMUT_MAPPING_MAX_AVERAGE_INPUT_LUMINANCE, GAMUT_MAPPING_MAX_NITS,
+    GAMUT_MAPPING_MAX_NORMALIZED, GAMUT_MAPPING_MIN_AVERAGE_INPUT_LUMINANCE,
+    GAMUT_MAPPING_MIN_NITS, GAMUT_MAPPING_MIN_NORMALIZED, GAMUT_MAPPING_PARAMETER_IDS,
 };
 pub use glow::{
     glow_frame_f32, GlowBasedOn, GlowColors, GlowComposite, GlowDimensions, GlowError, GlowGrade,

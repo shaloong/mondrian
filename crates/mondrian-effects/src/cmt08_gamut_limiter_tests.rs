@@ -12,9 +12,9 @@ use crate::{
     EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeId, EffectGraphNodeKind, EffectNode,
     EffectNodeExt, EffectProcessingBackend, EffectRenderGraph, EffectRenderOp, EffectRenderPlan,
     EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
-    EffectWorkingPrecision, GamutLimiterError, GamutLimiterGamma, GamutLimiterGamut,
-    GamutLimiterGrade, GamutLimiterParameters, GamutLimiterResolvedGamma,
-    GamutLimiterResolvedGamut, GAMUT_LIMITER_PARAMETER_IDS,
+    EffectWorkingPrecision, GamutLimiterError, GamutLimiterGamut, GamutLimiterGrade,
+    GamutLimiterParameters, GamutLimiterResolvedGamut, GamutTransfer, ResolvedGamutTransfer,
+    GAMUT_LIMITER_PARAMETER_IDS,
 };
 use mondrian_core::{
     ColorFrameAlpha, ImageSampling, ParameterUnit, PropertyValue, PropertyValueType, TimelineTime,
@@ -491,7 +491,7 @@ fn gamut_limiter_requires_three_non_animatable_menus() {
         36
     );
     assert_eq!(GamutLimiterGamut::ALL.len(), 11);
-    assert_eq!(GamutLimiterGamma::ALL.len(), 14);
+    assert_eq!(GamutTransfer::ALL.len(), 14);
     for (key, gamut) in [
         ("arri_wide_gamut3", GamutLimiterGamut::ArriWideGamut3),
         ("arri_wide_gamut4", GamutLimiterGamut::ArriWideGamut4),
@@ -500,10 +500,10 @@ fn gamut_limiter_requires_three_non_animatable_menus() {
         assert_eq!(gamut.as_key(), key);
     }
     for (key, gamma) in [
-        ("arri_logc3", GamutLimiterGamma::ArriLogc3),
-        ("arri_logc4", GamutLimiterGamma::ArriLogc4),
+        ("arri_logc3", GamutTransfer::ArriLogc3),
+        ("arri_logc4", GamutTransfer::ArriLogc4),
     ] {
-        assert_eq!(GamutLimiterGamma::from_key(key), Some(gamma));
+        assert_eq!(GamutTransfer::from_key(key), Some(gamma));
         assert_eq!(gamma.as_key(), key);
     }
 
@@ -886,7 +886,7 @@ fn gamut_limiter_cpu_graph_matches_numeric_reference_vectors() {
 
     // Every transfer function decodes and re-encodes in-range values within
     // f32 round-trip tolerance, and all clamp out-of-range encoded values.
-    for gamma in GamutLimiterGamma::ALL {
+    for gamma in GamutTransfer::ALL {
         let node = fresh_limiter("rec709", gamma.as_key(), "rec709");
         let grade = node_grade(&node);
         for value in [0.0, 0.02, 0.18, 0.5, 0.8, 1.0] {
@@ -1125,7 +1125,7 @@ fn gamut_limiter_authored_pipeline_retains_transfer_and_working_space() {
         WorkingColorSpace::LinearP3D65,
         WorkingColorSpace::AcesCg,
     ] {
-        for gamma in GamutLimiterGamma::ALL {
+        for gamma in GamutTransfer::ALL {
             let limiter = fresh_limiter("aces_ap0", gamma.as_key(), "rec709");
             let nodes = [
                 EffectNode::with_defaults(EffectType::Invert),
@@ -1624,8 +1624,8 @@ fn stage_a_davinci_wide_gamut_matches_whitepaper_matrices_and_reference_vectors(
 #[test]
 #[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
 fn stage_a_acescct_curve_bounds_and_reference_vectors_match_the_contract() {
-    let gamma = GamutLimiterGamma::Acescct.resolve();
-    assert_eq!(gamma, GamutLimiterResolvedGamma::Acescct);
+    let gamma = GamutTransfer::Acescct.resolve();
+    assert_eq!(gamma, ResolvedGamutTransfer::Acescct);
     let bounds = gamma.clip_bounds();
     assert!(
         (bounds.0 + 0.006_916_877_6).abs() <= 1.0e-6,
@@ -1687,8 +1687,8 @@ fn stage_a_acescct_curve_bounds_and_reference_vectors_match_the_contract() {
 #[test]
 #[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
 fn stage_a_davinci_intermediate_curve_bounds_and_reference_vectors_match_the_contract() {
-    let gamma = GamutLimiterGamma::DavinciIntermediate.resolve();
-    assert_eq!(gamma, GamutLimiterResolvedGamma::DavinciIntermediate);
+    let gamma = GamutTransfer::DavinciIntermediate.resolve();
+    assert_eq!(gamma, ResolvedGamutTransfer::DavinciIntermediate);
     let bounds = gamma.clip_bounds();
     assert_eq!(bounds.0, 0.0);
     assert!(
@@ -1760,8 +1760,8 @@ fn stage_a_davinci_intermediate_curve_bounds_and_reference_vectors_match_the_con
 #[test]
 #[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
 fn stage_a_st2084_curve_bounds_and_reference_vectors_match_the_contract() {
-    let gamma = GamutLimiterGamma::St2084.resolve();
-    assert_eq!(gamma, GamutLimiterResolvedGamma::St2084);
+    let gamma = GamutTransfer::St2084.resolve();
+    assert_eq!(gamma, ResolvedGamutTransfer::St2084);
     let bounds = gamma.clip_bounds();
     assert_eq!(bounds.0, 0.0);
     assert!((bounds.1 - 1.0).abs() <= 1.0e-7);
@@ -1824,8 +1824,8 @@ fn stage_a_st2084_curve_bounds_and_reference_vectors_match_the_contract() {
 
 #[test]
 fn stage_a_rec2100_hlg_ootf_bounds_and_reference_vectors_match_the_contract() {
-    let gamma = GamutLimiterGamma::Rec2100Hlg.resolve();
-    assert_eq!(gamma, GamutLimiterResolvedGamma::Rec2100Hlg);
+    let gamma = GamutTransfer::Rec2100Hlg.resolve();
+    assert_eq!(gamma, ResolvedGamutTransfer::Rec2100Hlg);
     assert_rgb_close(
         gamma.encode_rgb([0.5, 0.2, 0.1]),
         [0.912_078, 0.737_227, 0.593_308],
@@ -1913,8 +1913,8 @@ fn stage_a_rec2100_hlg_ootf_bounds_and_reference_vectors_match_the_contract() {
 
 #[test]
 fn stage_a_gamma_2_5_is_signed_power_with_the_frozen_endpoints() {
-    let gamma = GamutLimiterGamma::Gamma25.resolve();
-    assert_eq!(gamma, GamutLimiterResolvedGamma::Gamma25);
+    let gamma = GamutTransfer::Gamma25.resolve();
+    assert_eq!(gamma, ResolvedGamutTransfer::Gamma25);
     assert_eq!(gamma.clip_bounds(), (0.0, 1.0));
     let grade = node_grade(&fresh_limiter("rec709", "gamma_2_5", "rec709"));
     assert!(!grade.encoded_clamp());
@@ -2159,8 +2159,8 @@ fn stage_b1_arri_wide_gamut_matrices_neutrals_and_interconversion_match_the_cont
 #[test]
 #[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
 fn stage_b1_arri_logc3_ei800_curve_bounds_and_reference_vectors_match_the_contract() {
-    let gamma = GamutLimiterGamma::ArriLogc3.resolve();
-    assert_eq!(gamma, GamutLimiterResolvedGamma::ArriLogc3);
+    let gamma = GamutTransfer::ArriLogc3.resolve();
+    assert_eq!(gamma, ResolvedGamutTransfer::ArriLogc3);
     let bounds = gamma.clip_bounds();
     assert_eq!(
         bounds,
@@ -2249,8 +2249,8 @@ fn stage_b1_arri_logc3_ei800_curve_bounds_and_reference_vectors_match_the_contra
 #[test]
 #[allow(clippy::excessive_precision)] // design reference constants are quoted at full precision
 fn stage_b1_arri_logc4_curve_bounds_and_reference_vectors_match_the_contract() {
-    let gamma = GamutLimiterGamma::ArriLogc4.resolve();
-    assert_eq!(gamma, GamutLimiterResolvedGamma::ArriLogc4);
+    let gamma = GamutTransfer::ArriLogc4.resolve();
+    assert_eq!(gamma, ResolvedGamutTransfer::ArriLogc4);
     let bounds = gamma.clip_bounds();
     assert_eq!(
         bounds,
