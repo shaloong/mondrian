@@ -22,6 +22,7 @@ mod paint;
 mod radio_waves;
 mod shatter;
 mod surface_scene;
+pub(crate) use camera_lens_blur::depth::{uses_source_z, DEPTH_SOURCE_KEYS};
 pub(crate) use caustics::legacy_caustics_properties;
 pub(crate) use radio_waves::legacy_radio_waves_properties;
 mod clip_motion;
@@ -5383,9 +5384,18 @@ fn define_builtin_property(
                 effect_type.key()
             )
         });
+        // Camera Z has no fixed scene scale. Give the inspector a useful
+        // starting span without capping direct entry in physical units.
+        let soft_range = if *effect_type == EffectType::DepthBlur
+            && matches!(parameter, "source_z_focus" | "source_z_width")
+        {
+            ParameterNumericRange::new(0., 100.).expect("valid depth range")
+        } else {
+            hard_range
+        };
         let numeric = ParameterNumericContract::new(
             hard_range,
-            hard_range,
+            soft_range,
             step,
             ParameterInvalidValuePolicy::Reject,
         )
@@ -5502,6 +5512,7 @@ fn define_builtin_enum_property(
     if matches!(
         (effect_type, parameter),
         (EffectType::AmbientOcclusion, "camera" | "eye" | "output")
+            | (EffectType::DepthBlur, "depth_source")
             | (EffectType::MultiIdMatte, "mode")
             | (EffectType::VideoCollage, "playback")
             | (EffectType::IdMatte | EffectType::ChannelExtract, "channel")

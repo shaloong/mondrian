@@ -5254,6 +5254,11 @@ parameter-mondrian-effect-light-rays-composite-normal = Normal
 
 effect-depth-blur = Depth Blur
 parameter-group-depth-blur = Depth Blur
+parameter-mondrian-effect-builtin-depth-blur-depth-source-label = Depth Source
+parameter-mondrian-effect-builtin-depth-blur-source-z-focus-label = Focal Plane (Source Z Units)
+parameter-mondrian-effect-builtin-depth-blur-source-z-width-label = In-Focus Width (Source Z Units)
+parameter-mondrian-effect-depth-blur-depth-source-visual = Depth Map
+parameter-mondrian-effect-depth-blur-depth-source-native-z = Original Z Channel
 parameter-mondrian-effect-builtin-depth-blur-depth-map-label = Depth Map
 parameter-mondrian-effect-builtin-depth-blur-map-channel-label = Depth Channel
 parameter-mondrian-effect-builtin-depth-blur-map-filter-label = Depth Map Sampling

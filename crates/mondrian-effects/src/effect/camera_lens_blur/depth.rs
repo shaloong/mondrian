@@ -1,8 +1,26 @@
-//! Authoring controls for an independent scalar depth image.
+//! Authoring controls for a depth image or an original camera Z plane.
 use super::*;
 use crate::{AuxiliaryFilter, DepthBlurGrade, DepthBlurParameters};
 
 const GROUP: &str = "深度模糊";
+const SOURCES: OptionSet<()> = &[("visual", "深度图", ()), ("native_z", "原片 Z 通道", ())];
+
+pub(crate) const DEPTH_SOURCE_KEYS: [&str; 3] =
+    ["depth_source", "source_z_focus", "source_z_width"];
+
+/// The non-animated topology switch controls both source collection and
+/// lowering. Legacy descriptors have no switch and retain the image path.
+pub(crate) fn uses_source_z(effect: &EffectNode) -> bool {
+    effect.effect_type == EffectType::DepthBlur
+        && effect
+            .evaluate_enum_parameter(
+                &builtin_parameter_id(&effect.effect_type, DEPTH_SOURCE_KEYS[0]),
+                TimelineTime::ZERO,
+            )
+            .as_deref()
+            == Some("native_z")
+}
+
 const FILTERS: OptionSet<AuxiliaryFilter> = &[
     ("linear", "双线性", AuxiliaryFilter::Linear),
     ("nearest", "最近邻", AuxiliaryFilter::Nearest),
@@ -17,6 +35,8 @@ const NUMBERS: [(&str, &str, f32, f32, f64); 5] = [
 ];
 
 pub(in crate::effect) fn define_properties(bag: &mut PropertyBag, kind: &EffectType) {
+    let [mode, focus, width] = DEPTH_SOURCE_KEYS;
+    menu(bag, kind, mode, GROUP, "深度来源", "visual", SOURCES);
     define_builtin_property(
         bag,
         kind,
@@ -57,6 +77,19 @@ pub(in crate::effect) fn define_properties(bag: &mut PropertyBag, kind: &EffectT
         None,
         None,
     );
+    for (key, label) in [(focus, "原片 Z 焦平面"), (width, "原片 Z 对焦范围宽度")] {
+        define_builtin_property(
+            bag,
+            kind,
+            key,
+            GROUP,
+            label,
+            PropertyValue::Float(0.),
+            Some(0.),
+            Some(f64::from(f32::MAX)),
+            Some(0.01),
+        );
+    }
     for (key, label, default, maximum, step) in NUMBERS {
         define_builtin_property(
             bag,
@@ -74,6 +107,7 @@ pub(in crate::effect) fn define_properties(bag: &mut PropertyBag, kind: &EffectT
 
 pub(in crate::effect) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
     let numbers = NUMBERS.map(|(key, _, default, _, _)| (builtin_parameter_id(kind, key), default));
+    let [_, z_focus, z_width] = DEPTH_SOURCE_KEYS.map(|key| builtin_parameter_id(kind, key));
     let [map, channel, filter, lock] = ["depth_map", "map_channel", "map_filter", "lock_xy"]
         .map(|key| builtin_parameter_id(kind, key));
     Arc::new(move |effect, context, graph| {
@@ -85,7 +119,7 @@ pub(in crate::effect) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder 
         let Some(PropertyValue::Bool(lock_xy)) = effect.evaluate_parameter(&lock, time) else {
             return Err(invalid(effect, "invalid depth blur axis lock"));
         };
-        let grade = DepthBlurGrade::new(DepthBlurParameters {
+        let params = DepthBlurParameters {
             radius_x,
             radius_y,
             lock_xy,
@@ -95,12 +129,27 @@ pub(in crate::effect) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder 
             map_channel: read_menu(effect, time, &channel, CHANNELS)?,
             map_filter: read_menu(effect, time, &filter, FILTERS)?,
             luminance: context.working_color_space.luminance_coefficients(),
-        })
+        };
+        let grade = if uses_source_z(effect) {
+            DepthBlurGrade::from_source_z(
+                params,
+                effect.evaluate_f32_parameter(&z_focus, time, 0.),
+                effect.evaluate_f32_parameter(&z_width, time, 0.),
+            )
+        } else {
+            DepthBlurGrade::new(params)
+        }
         .map_err(|e| invalid(effect, e.to_string()))?;
+        if grade.is_identity() {
+            return Ok(());
+        }
+        if grade.uses_source_z() {
+            return graph.append_source_z_blur(grade);
+        }
         let reference = effect
             .evaluate_visual_source_parameter(&map)
             .ok_or_else(|| invalid(effect, "invalid depth map source"))?;
-        if grade.is_identity() || reference == VisualSourceReference::Unbound {
+        if reference == VisualSourceReference::Unbound {
             return Ok(());
         }
         let sampling = grade.auxiliary_sampling();

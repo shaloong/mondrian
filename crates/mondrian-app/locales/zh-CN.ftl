@@ -5182,6 +5182,11 @@ parameter-mondrian-effect-light-rays-composite-normal = 正常
 
 effect-depth-blur = 深度模糊
 parameter-group-depth-blur = 深度模糊
+parameter-mondrian-effect-builtin-depth-blur-depth-source-label = 深度来源
+parameter-mondrian-effect-builtin-depth-blur-source-z-focus-label = 原片 Z 焦平面
+parameter-mondrian-effect-builtin-depth-blur-source-z-width-label = 原片 Z 对焦范围宽度
+parameter-mondrian-effect-depth-blur-depth-source-visual = 深度图
+parameter-mondrian-effect-depth-blur-depth-source-native-z = 原片 Z 通道
 parameter-mondrian-effect-builtin-depth-blur-depth-map-label = 深度图
 parameter-mondrian-effect-builtin-depth-blur-map-channel-label = 深度通道
 parameter-mondrian-effect-builtin-depth-blur-map-filter-label = 深度图采样

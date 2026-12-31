@@ -1340,7 +1340,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6786;
+    const EXPECTED_MESSAGE_COUNT: usize = 6791;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -3048,6 +3048,31 @@ mod tests {
         for (key, zh_label, en_label) in [
             ("effect-depth-blur", "深度模糊", "Depth Blur"),
             ("parameter-group-depth-blur", "深度模糊", "Depth Blur"),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-depth-source-label",
+                "深度来源",
+                "Depth Source",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-source-z-focus-label",
+                "原片 Z 焦平面",
+                "Focal Plane (Source Z Units)",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-source-z-width-label",
+                "原片 Z 对焦范围宽度",
+                "In-Focus Width (Source Z Units)",
+            ),
+            (
+                "parameter-mondrian-effect-depth-blur-depth-source-visual",
+                "深度图",
+                "Depth Map",
+            ),
+            (
+                "parameter-mondrian-effect-depth-blur-depth-source-native-z",
+                "原片 Z 通道",
+                "Original Z Channel",
+            ),
             (
                 "parameter-mondrian-effect-builtin-depth-blur-depth-map-label",
                 "深度图",

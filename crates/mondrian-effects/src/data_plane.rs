@@ -377,6 +377,12 @@ impl<'a> NativeGrid<'a> {
         [extent.width(), extent.height()]
     }
 
+    /// Valid original camera distance, preserving unnormalized source units.
+    pub(crate) fn depth(self, x: u32, y: u32) -> Option<f32> {
+        let [z, g, b, valid] = self.sample(x, y);
+        (valid == 1. && z >= 0. && z.is_finite() && g == 0. && b == 0.).then_some(z)
+    }
+
     pub(crate) fn sample(self, x: u32, y: u32) -> [f32; 4] {
         let index = |i: u32, source: u32, dest: u32| {
             // floor((i + 0.5) * source / dest), safe even at u32::MAX.

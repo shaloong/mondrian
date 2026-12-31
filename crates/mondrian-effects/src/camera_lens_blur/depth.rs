@@ -1,4 +1,4 @@
-//! Explicit depth image profile of the scene-linear aperture integrator.
+//! Depth image and native Z profiles of the scene-linear aperture integrator.
 
 use super::*;
 use std::sync::Arc;
@@ -42,14 +42,27 @@ pub(super) struct DepthResponse {
     pub slope: f32,
     pub half_width: f32,
     pub filter: AuxiliaryFilter,
+    // A source plane stores distances in camera units. Keep the legacy
+    // normalized lens focus separate, including in its persisted signature.
+    pub source_focus: Option<f32>,
 }
 impl DepthResponse {
     pub fn radius(self, depth: f32, focus: f32, maximum: f32) -> f32 {
-        let outside = (depth.clamp(0., 1.) - focus).abs() - self.half_width;
+        let distance = match self.source_focus {
+            Some(z) => (depth - z).abs(),
+            None => (depth.clamp(0., 1.) - focus).abs(),
+        };
+        let outside = distance - self.half_width;
         if outside <= FOCUS_EPSILON {
             0.
         } else {
-            maximum * (outside * self.slope).min(1.)
+            // Large finite Z distances can overflow when amplified. Once
+            // both factors reach one the saturated response is exact.
+            if outside >= 1. && self.slope >= 1. {
+                maximum
+            } else {
+                maximum * (outside * self.slope).min(1.)
+            }
         }
     }
 
@@ -89,6 +102,44 @@ pub struct DepthBlurGrade(pub(crate) Arc<CameraLensBlurGrade>);
 impl DepthBlurGrade {
     /// Validate every stored component, including Y while the lock is active.
     pub fn new(p: DepthBlurParameters) -> Result<Self, DepthBlurError> {
+        Self::build(p, None)
+    }
+
+    /// Use the original camera's Z units. Only the aperture and Z scale
+    /// are shared with the image profile. Its channel, filter, normalized
+    /// band and working luminance never affect numeric plane samples.
+    pub fn from_source_z(
+        p: DepthBlurParameters,
+        focus: f32,
+        width: f32,
+    ) -> Result<Self, DepthBlurError> {
+        if ![focus, width].into_iter().all(|v| v.is_finite() && v >= 0.) {
+            return Err(DepthBlurError::Range);
+        }
+        Self::build(
+            DepthBlurParameters {
+                radius_x: p.radius_x,
+                radius_y: p.radius_y,
+                lock_xy: p.lock_xy,
+                z_scale: p.z_scale,
+                map_filter: AuxiliaryFilter::Nearest,
+                map_channel: LensMapChannel::Red,
+                ..Default::default()
+            },
+            Some([focus.max(0.), width.max(0.)]),
+        )
+    }
+
+    /// Whether this operation consumes an original-media data plane.
+    #[must_use]
+    pub fn uses_source_z(&self) -> bool {
+        self.0.uses_source_z()
+    }
+
+    fn build(
+        p: DepthBlurParameters,
+        source_band: Option<[f32; 2]>,
+    ) -> Result<Self, DepthBlurError> {
         if ![p.radius_x, p.radius_y].into_iter().all(|r| (0.0..=500.).contains(&r))
             || !(0.0..=1000.).contains(&p.z_scale)
             || !(0.0..=1.).contains(&p.depth_of_field)
@@ -104,10 +155,12 @@ impl DepthBlurGrade {
                 axes.map(|v| v / radius)
             },
             slope: p.z_scale * 0.01,
-            half_width: 0.5 * p.depth_of_field,
+            half_width: 0.5 * source_band.map_or(p.depth_of_field, |band| band[1]),
+            source_focus: source_band.map(|band| band[0]),
             filter: p.map_filter,
         };
-        let in_focus = p.focal_point.max(1. - p.focal_point) - response.half_width <= FOCUS_EPSILON;
+        let in_focus = source_band.is_none()
+            && p.focal_point.max(1. - p.focal_point) - response.half_width <= FOCUS_EPSILON;
         let mut kernel = CameraLensBlurGrade::new(CameraLensBlurParameters {
             radius: if response.slope == 0. || in_focus {
                 0.

@@ -10,6 +10,9 @@ const BLEND_CHECKPOINT_PIXELS: usize = 4096;
 /// Failure to materialize or consume one exact Float image representation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EffectFloatFrameError {
+    /// Raw depth can only be read from a complete, untransformed data plane.
+    #[error("missing or misaligned native depth grid")]
+    InvalidNativeDepthGrid,
     /// The supplied environment does not contain the selected chart.
     #[error("Float environment raster {actual:?} cannot represent this projection layout")]
     EnvironmentLayoutMismatch { actual: EffectFrameExtent },

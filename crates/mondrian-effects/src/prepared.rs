@@ -693,6 +693,17 @@ pub(crate) fn validate_effect_schema_in_project(
             )
         })
         .collect::<HashMap<_, _>>();
+    if effect.effect_type == crate::EffectType::DepthBlur {
+        // Stored visual-only profiles predate the full source-Z control set.
+        // A partial extension must still fail the exact descriptor check.
+        let additions = crate::effect::DEPTH_SOURCE_KEYS
+            .map(|key| effect.effect_type.parameter_id(key).expect("depth source parameter"));
+        if additions.iter().all(|id| !actual.contains_key(id)) {
+            for id in additions {
+                expected.remove(&id);
+            }
+        }
+    }
     if effect.effect_type == crate::EffectType::Scribble {
         // The original 13-key definition predates both mask controls.
         // Accept only a complete pair or neither, without rewriting the bag.
@@ -2331,6 +2342,7 @@ fn specialize_builtin_definition(
             topology: EffectGraphTopology::GeneralDag,
             ..contract
         },
+        crate::EffectType::DepthBlur if crate::effect::uses_source_z(effect) => contract,
         crate::EffectType::SetMatte
         | crate::EffectType::Glass
         | crate::EffectType::VectorBlur
@@ -3230,6 +3242,10 @@ impl PreparedEffectProgram {
         let mut echo = EffectTemporalInputExtent::CURRENT_FRAME;
         let mut window = EffectVisualSourceWindow::Selected;
         for instance in instances.into_iter().rev() {
+            // The inactive image reference remains authored for switching back.
+            if crate::effect::uses_source_z(&instance.effect) {
+                continue;
+            }
             if instance.effect.effect_type == crate::EffectType::TimeDisplacement
                 && instance.definition.execution_contract().temporal_input
                     == EffectTemporalInputExtent::CURRENT_FRAME

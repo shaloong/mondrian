@@ -159,6 +159,10 @@ impl CameraLensBlurGrade {
             d.slope.to_bits().hash(state);
             d.half_width.to_bits().hash(state);
             d.filter.identity_code().hash(state);
+            if let Some(focus) = d.source_focus {
+                SOURCE_Z_CHANNEL.hash(state);
+                focus.to_bits().hash(state);
+            }
         }
     }
 
@@ -208,7 +212,7 @@ impl CameraLensBlurGrade {
             ],
             [
                 p.radius,
-                p.focus,
+                self.depth.and_then(|d| d.source_focus).unwrap_or(p.focus),
                 self.depth.map_or(u8::from(p.invert) as f32, |d| d.half_width),
                 u8::from(map.is_some()) as f32,
             ],
@@ -227,7 +231,11 @@ impl CameraLensBlurGrade {
             *cell = value.map(f32::to_bits);
         }
         cells[7] = [
-            p.map_channel as u32,
+            if self.uses_source_z() {
+                SOURCE_Z_CHANNEL
+            } else {
+                p.map_channel as u32
+            },
             u32::from(p.repeat_edges),
             u32::from(
                 map.is_some_and(|map| map.policy.out_of_bounds == AuxiliaryOutOfBounds::Clamp),
@@ -248,8 +256,17 @@ impl CameraLensBlurGrade {
         CameraLensBlurGpuControls { cells, taps }
     }
 
+    /// Native camera data is unassociated and has no visual placement.
+    #[must_use]
+    pub fn uses_source_z(self) -> bool {
+        self.depth.is_some_and(|d| d.source_focus.is_some())
+    }
+
     /// Sampling policy for an independently supplied depth map.
     pub fn auxiliary_sampling(self) -> AuxiliarySampling {
+        if self.uses_source_z() {
+            return AuxiliarySampling::PRIMARY_GRID_NEAREST_CLAMP;
+        }
         let boundary = match self.parameters.map_placement {
             LensMapPlacement::CenterMap => AuxiliaryOutOfBounds::Transparent,
             LensMapPlacement::StretchToFit => AuxiliaryOutOfBounds::Clamp,
@@ -296,6 +313,9 @@ impl CameraLensBlurGrade {
         (sampling, self.aperture.sample(sampling.quality(p.radius)))
     }
 }
+
+// The five existing visual channels occupy codes 0 through 4.
+const SOURCE_Z_CHANNEL: u32 = 5;
 
 pub(crate) fn execute_lens_blur_node(
     primary: crate::EffectFloatFrame,
@@ -437,7 +457,23 @@ pub(crate) fn lens_blur_pixels<E: From<EffectFloatFrameError>>(
         return Ok(output);
     }
     let p = grade.parameters;
-    let transform = auxiliary.map(|(map, sampling)| {
+    let native = if grade.uses_source_z() {
+        let (plane, policy) = auxiliary.ok_or(EffectFloatFrameError::InvalidNativeDepthGrid)?;
+        if policy != grade.auxiliary_sampling()
+            || plane.frame.format().alpha() != mondrian_core::ColorFrameAlpha::StraightCoverage
+        {
+            return Err(EffectFloatFrameError::InvalidNativeDepthGrid.into());
+        }
+        let region =
+            crate::adjustment::EffectRasterRegion::full_frame(extent.width(), extent.height());
+        Some(
+            crate::data_plane::NativeGrid::new(actual, region, plane)
+                .ok_or(EffectFloatFrameError::InvalidNativeDepthGrid)?,
+        )
+    } else {
+        None
+    };
+    let transform = auxiliary.filter(|_| native.is_none()).map(|(map, sampling)| {
         lens_stage_to_map(
             primary_extent,
             stage,
@@ -475,12 +511,16 @@ pub(crate) fn lens_blur_pixels<E: From<EffectFloatFrameError>>(
             (index % w) as f32 + PIXEL_CENTRE,
             (index / w) as f32 + PIXEL_CENTRE,
         ];
-        let map = auxiliary.zip(transform).map(|((map, mut sampling), t)| {
-            sampling.mapping = AuxiliaryCoordinateMapping::PrimaryGrid;
-            let [x, y] = center;
-            let uv = [(t[0] * x + t[1] * y) + t[2], (t[3] * x + t[4] * y) + t[5]];
-            grade.channel(sample_auxiliary_f32(map, uv, sampling))
-        });
+        let map = if let Some(grid) = native {
+            grid.depth((index % w) as u32, (index / w) as u32)
+        } else {
+            auxiliary.zip(transform).map(|((map, mut sampling), t)| {
+                sampling.mapping = AuxiliaryCoordinateMapping::PrimaryGrid;
+                let [x, y] = center;
+                let uv = [(t[0] * x + t[1] * y) + t[2], (t[3] * x + t[4] * y) + t[5]];
+                grade.channel(sample_auxiliary_f32(map, uv, sampling))
+            })
+        };
         let radius = match grade.depth {
             Some(d) => map.map_or(0., |depth| d.radius(depth, p.focus, p.radius)),
             None => blur_radius(p.radius, map, p.focus, p.invert),

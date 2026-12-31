@@ -1239,6 +1239,27 @@ enum StageAuxiliary<'a> {
     Plane(crate::data_plane::PlaneKind),
 }
 
+impl EffectRenderOp {
+    /// All consumers of original numeric planes observe the source grid,
+    /// regardless of which spatial kernel processes the plane.
+    fn stage_plane(&self) -> Option<StageAuxiliary<'_>> {
+        let plane = match self {
+            Self::MultiIdMatte { grade, selection } => {
+                return Some(StageAuxiliary::Weighted(grade.plane(), selection));
+            }
+            Self::DataMatte { grade } => grade.plane(),
+            Self::ChannelExtract { grade } => grade.plane(),
+            Self::AmbientOcclusion { grade } => grade.plane(),
+            Self::FieldDepth { .. } => crate::data_plane::PlaneKind::Depth,
+            Self::DepthBlur { grade } if grade.uses_source_z() => {
+                crate::data_plane::PlaneKind::Depth
+            }
+            _ => return None,
+        };
+        Some(StageAuxiliary::Plane(plane))
+    }
+}
+
 impl CompiledEffectGraph {
     /// Test execution on independent CPU owners using the reachable IR.
     /// Planned temporal inputs are allowed. Their graphs and resources are
@@ -1957,20 +1978,7 @@ impl CompiledEffectGraph {
                 EffectGraphNodeKind::AuxiliaryEffect { auxiliary, op, .. } if owns(*auxiliary) => {
                     match op {
                         EffectRenderOp::CleanPlate { grade } => StageAuxiliary::Plate(*grade),
-                        EffectRenderOp::MultiIdMatte { grade, selection } => {
-                            StageAuxiliary::Weighted(grade.plane(), selection)
-                        }
-                        EffectRenderOp::DataMatte { grade } => StageAuxiliary::Plane(grade.plane()),
-                        EffectRenderOp::ChannelExtract { grade } => {
-                            StageAuxiliary::Plane(grade.plane())
-                        }
-                        EffectRenderOp::AmbientOcclusion { grade } => {
-                            StageAuxiliary::Plane(grade.plane())
-                        }
-                        EffectRenderOp::FieldDepth { .. } => {
-                            StageAuxiliary::Plane(crate::data_plane::PlaneKind::Depth)
-                        }
-                        _ => return None,
+                        _ => op.stage_plane()?,
                     }
                 }
                 EffectGraphNodeKind::MultiSource {
@@ -2040,15 +2048,7 @@ impl CompiledEffectGraph {
                             effect: crate::MultiSourceEffect::Fog3D(_),
                             ..
                         }
-                        | EffectGraphNodeKind::AuxiliaryEffect {
-                            op: EffectRenderOp::MultiIdMatte { .. }
-                                | EffectRenderOp::DataMatte { .. }
-                                | EffectRenderOp::AmbientOcclusion { .. }
-                                | EffectRenderOp::ChannelExtract { .. }
-                                | EffectRenderOp::FieldDepth { .. },
-                            ..
-                        }
-                )
+                ) || matches!(&node.kind, EffectGraphNodeKind::AuxiliaryEffect { op, .. } if op.stage_plane().is_some())
             })
         })
     }
@@ -3707,6 +3707,19 @@ impl EffectGraphBuilderState {
             EffectRenderOp::DataMatte { grade },
             AuxiliaryRole::Map,
             grade.sampling(),
+        )
+    }
+
+    pub(crate) fn append_source_z_blur(
+        &mut self,
+        grade: crate::DepthBlurGrade,
+    ) -> Result<(), crate::EffectGraphBuildError> {
+        debug_assert!(grade.uses_source_z());
+        let sampling = grade.auxiliary_sampling();
+        self.append_stage_auxiliary(
+            EffectRenderOp::DepthBlur { grade },
+            AuxiliaryRole::Map,
+            sampling,
         )
     }
 
@@ -5504,16 +5517,11 @@ fn compile_node_alpha_contracts(
                 | EffectGraphNodeKind::MultiSource {
                     effect: crate::MultiSourceEffect::Fog3D(_),
                     ..
-                }
-                | EffectGraphNodeKind::AuxiliaryEffect {
-                    op:
-                        EffectRenderOp::MultiIdMatte { .. }
-                        | EffectRenderOp::DataMatte { .. }
-                        | EffectRenderOp::AmbientOcclusion { .. }
-                        | EffectRenderOp::ChannelExtract { .. }
-                        | EffectRenderOp::FieldDepth { .. },
-                    ..
                 } => {
+                    image_scale_requirement = crate::EffectImageScaleRequirement::Unit;
+                    crate::EffectAlphaContract::COVERAGE_OPERATION
+                }
+                EffectGraphNodeKind::AuxiliaryEffect { op, .. } if op.stage_plane().is_some() => {
                     image_scale_requirement = crate::EffectImageScaleRequirement::Unit;
                     crate::EffectAlphaContract::COVERAGE_OPERATION
                 }
@@ -5722,6 +5730,9 @@ fn auxiliary_slot_declarations(
                     }
                     EffectRenderOp::DataMatte { grade } => {
                         Some((AuxiliaryRole::Map, grade.sampling()))
+                    }
+                    EffectRenderOp::DepthBlur { grade } if grade.uses_source_z() => {
+                        Some((AuxiliaryRole::Map, grade.auxiliary_sampling()))
                     }
                     EffectRenderOp::FieldDepth { grade } => {
                         Some((AuxiliaryRole::Map, grade.sampling()))

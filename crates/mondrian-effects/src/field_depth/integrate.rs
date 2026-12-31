@@ -88,8 +88,7 @@ impl Source<'_> {
     }
 
     fn radius(&self, x: u32, y: u32) -> Option<f32> {
-        let [z, g, b, valid] = self.grid.sample(x, y);
-        (valid == 1. && z >= 0. && z.is_finite() && g == 0. && b == 0.).then(|| self.plan.radius(z))
+        self.grid.depth(x, y).map(|z| self.plan.radius(z))
     }
 
     fn layers(&self, x: u32, y: u32, band: f32) -> Layers {
