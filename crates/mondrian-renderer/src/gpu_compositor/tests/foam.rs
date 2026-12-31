@@ -12,6 +12,36 @@ use mondrian_effects::{
 };
 
 const PORTS: [&str; 3] = ["texture_layer", "environment", "flow_map"];
+use mondrian_effects::simulation_history::{
+    SimulationHistoryBudget, SimulationHistoryReader, SimulationOccurrence, SimulationRevision,
+    SimulationSample, SimulationSource,
+};
+
+struct Flow<'a> {
+    raster: mondrian_effects::AuxiliaryFloatFrame<'a>,
+    reads: i64,
+}
+impl SimulationHistoryReader for Flow<'_> {
+    type Error = std::convert::Infallible;
+    fn revision(&mut self, _: SimulationSource) -> Result<Option<SimulationRevision>, Self::Error> {
+        Ok(None)
+    }
+    fn check(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn read(
+        &mut self,
+        request: SimulationSample,
+    ) -> Result<mondrian_effects::AuxiliaryFloatFrame<'_>, Self::Error> {
+        assert_eq!(request.time, TimelineTime::new(self.reads, 60).unwrap());
+        self.reads += 1;
+        let mut map = self.raster;
+        if request.time < TimelineTime::new(1, 4).unwrap() {
+            map.transform = [1., 0., 0., 0., -1., 1.];
+        }
+        Ok(map)
+    }
+}
 fn set(node: &mut EffectNode, key: &str, value: PropertyValue) {
     node.set_static_value_by_parameter(&EffectType::Foam.parameter_id(key).unwrap(), value)
         .unwrap();
@@ -22,6 +52,12 @@ fn tune(node: &mut EffectNode) {
     set(node, "orientation", PropertyValue::Enum("velocity".into()));
 }
 fn stage(node: &EffectNode) -> EffectGpuSpatialPass {
+    stage_with_flow(node, None)
+}
+fn stage_with_flow(
+    node: &EffectNode,
+    flow: Option<mondrian_effects::AuxiliaryFloatFrame<'_>>,
+) -> EffectGpuSpatialPass {
     let graph = compile_clip_effect_graph(
         std::slice::from_ref(node),
         &[],
@@ -29,6 +65,21 @@ fn stage(node: &EffectNode) -> EffectGpuSpatialPass {
         WorkingColorSpace::AcesCg,
     )
     .unwrap();
+    let graph = if let Some(raster) = flow {
+        let mut reader = Flow { raster, reads: 0 };
+        let resolved = graph
+            .bind_simulation_history(
+                SimulationOccurrence([2; 32]),
+                &mut SimulationHistoryBudget::new(4 << 20),
+                &mut reader,
+            )
+            .unwrap();
+        assert_eq!(reader.reads, 74);
+        assert!(!resolved.needs_simulation_history());
+        resolved
+    } else {
+        graph
+    };
     let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
         .unwrap()
         .with_image_sampling(ImageSampling::UNIT_SQUARE);
@@ -139,6 +190,7 @@ fn foam_device_raw_parity_preserves_low_alpha_and_all_materials() {
     for (case, texture) in [
         "pearl", "glass", "soap", "mist", "ice", "amber", "emerald", "sapphire", "copper", "ink",
         "chalk", "neon", "opal", "smoke", "honey", "coral", "mercury", "ring", "solid",
+        "soap", // Also compare the resolved historical flow with all current inputs present.
     ]
     .into_iter()
     .enumerate()
@@ -171,7 +223,11 @@ fn foam_device_raw_parity_preserves_low_alpha_and_all_materials() {
             "flow_fit",
             PropertyValue::Enum(if case % 2 == 0 { "center" } else { "stretch" }.into()),
         );
-        let pass = stage(&node);
+        let pass = if case == 19 {
+            stage_with_flow(&node, cpu_inputs[2])
+        } else {
+            stage(&node)
+        };
         let EffectGpuSpatialPass::Foam { grade, .. } = &pass else {
             panic!("expected foam")
         };
@@ -181,6 +237,18 @@ fn foam_device_raw_parity_preserves_low_alpha_and_all_materials() {
             grade,
         )
         .unwrap();
+        if case == 19 {
+            let without_warp = foam_frame_f32(
+                view(w, h, &source),
+                &[cpu_inputs[0], cpu_inputs[1], None],
+                grade,
+            )
+            .unwrap();
+            assert_eq!(
+                reference, without_warp,
+                "the bound trajectory already includes advection"
+            );
+        }
         assert!(reference.iter().any(|p| p[3] > 0.01), "{texture}");
         assert_ne!(reference, source);
         let mut encoder = context.device.create_command_encoder(&Default::default());
