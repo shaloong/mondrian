@@ -1,7 +1,7 @@
-//! Keylight: pulls a matte from a screen colour and despills the spill.
+//! ScreenKeyer: pulls a matte from a screen colour and despills the spill.
 //!
 //! The kernel is the whole effect; the render op only carries a validated
-//! [`KeylightGrade`]. Every stage below is straight-alpha and f32, and the CPU
+//! [`ScreenKeyerGrade`]. Every stage below is straight-alpha and f32, and the CPU
 //! kernel and the GPU shaders evaluate the same expressions in the same order so
 //! a parity test can compare them to `1e-4`.
 //!
@@ -18,7 +18,7 @@
 //!    vertical) over the matte, which erodes the foreground.
 //! 4. `edge_feather > 0`: two box-blur passes over the matte.
 //! 5. The composite reads the original source and the final matte and writes the
-//!    selected [`KeylightDisplay`] mode.
+//!    selected [`ScreenKeyerDisplay`] mode.
 //!
 //! # The key core
 //!
@@ -77,42 +77,42 @@
 use crate::box_blur::{box_blur_frame_f32, BoxBlurDirection};
 
 /// Largest authored screen gain.
-pub const KEYLIGHT_AUTHOR_MAX_SCREEN_GAIN: f32 = 10.0;
+pub const SCREEN_KEYER_AUTHOR_MAX_SCREEN_GAIN: f32 = 10.0;
 /// Largest authored despill amount.
-pub const KEYLIGHT_AUTHOR_MAX_DESPILL: f32 = 2.0;
+pub const SCREEN_KEYER_AUTHOR_MAX_DESPILL: f32 = 2.0;
 /// Largest authored matte percentage.
-pub const KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT: f32 = 100.0;
+pub const SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT: f32 = 100.0;
 /// Largest authored preblur radius in pixels.
-pub const KEYLIGHT_AUTHOR_MAX_PREBLUR_PIXELS: f32 = 20.0;
+pub const SCREEN_KEYER_AUTHOR_MAX_PREBLUR_PIXELS: f32 = 20.0;
 /// Largest authored edge shrink radius in pixels.
-pub const KEYLIGHT_AUTHOR_MAX_EDGE_SHRINK_PIXELS: f32 = 20.0;
+pub const SCREEN_KEYER_AUTHOR_MAX_EDGE_SHRINK_PIXELS: f32 = 20.0;
 /// Largest authored edge feather radius in pixels.
-pub const KEYLIGHT_AUTHOR_MAX_EDGE_FEATHER_PIXELS: f32 = 50.0;
+pub const SCREEN_KEYER_AUTHOR_MAX_EDGE_FEATHER_PIXELS: f32 = 50.0;
 
 /// Documented default screen colour: pure green.
-pub const KEYLIGHT_DEFAULT_SCREEN_COLOR: [f32; 3] = [0.0, 1.0, 0.0];
+pub const SCREEN_KEYER_DEFAULT_SCREEN_COLOR: [f32; 3] = [0.0, 1.0, 0.0];
 /// Documented default screen gain.
-pub const KEYLIGHT_DEFAULT_SCREEN_GAIN: f32 = 1.0;
+pub const SCREEN_KEYER_DEFAULT_SCREEN_GAIN: f32 = 1.0;
 /// Documented default screen balance.
-pub const KEYLIGHT_DEFAULT_SCREEN_BALANCE: f32 = 0.5;
+pub const SCREEN_KEYER_DEFAULT_SCREEN_BALANCE: f32 = 0.5;
 /// Documented default despill amount.
-pub const KEYLIGHT_DEFAULT_DESPILL: f32 = 1.0;
+pub const SCREEN_KEYER_DEFAULT_DESPILL: f32 = 1.0;
 /// Documented default despill bias: neutral.
-pub const KEYLIGHT_DEFAULT_DESPILL_BIAS: [f32; 3] = [0.5, 0.5, 0.5];
+pub const SCREEN_KEYER_DEFAULT_DESPILL_BIAS: [f32; 3] = [0.5, 0.5, 0.5];
 /// Documented default inner matte percentage.
-pub const KEYLIGHT_DEFAULT_INNER_MATTE: f32 = 0.0;
+pub const SCREEN_KEYER_DEFAULT_INNER_MATTE: f32 = 0.0;
 /// Documented default outer matte percentage.
-pub const KEYLIGHT_DEFAULT_OUTER_MATTE: f32 = 100.0;
+pub const SCREEN_KEYER_DEFAULT_OUTER_MATTE: f32 = 100.0;
 /// Documented default preblur radius in pixels.
-pub const KEYLIGHT_DEFAULT_PREBLUR_PIXELS: f32 = 0.0;
+pub const SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS: f32 = 0.0;
 /// Documented default edge shrink radius in pixels.
-pub const KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS: f32 = 0.0;
+pub const SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS: f32 = 0.0;
 /// Documented default edge feather radius in pixels.
-pub const KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS: f32 = 0.0;
+pub const SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS: f32 = 0.0;
 
-/// The output a keylight composite writes.
+/// The output a screen_keyer composite writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KeylightDisplay {
+pub enum ScreenKeyerDisplay {
     /// The despilled source over the matte.
     Final,
     /// The matte itself, opaque.
@@ -123,7 +123,7 @@ pub enum KeylightDisplay {
     Background,
 }
 
-impl KeylightDisplay {
+impl ScreenKeyerDisplay {
     /// Every display mode in authoring menu order.
     pub const ALL: [Self; 4] = [Self::Final, Self::Matte, Self::Foreground, Self::Background];
 
@@ -185,9 +185,9 @@ impl KeylightDisplay {
     }
 }
 
-/// The rejection reason of a [`KeylightGrade`] field.
+/// The rejection reason of a [`ScreenKeyerGrade`] field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KeylightError {
+pub enum ScreenKeyerError {
     /// The screen colour is not a finite RGB triple inside `[0, 1]`.
     ScreenColor,
     /// The screen gain is outside `[0, 10]` or not finite.
@@ -210,29 +210,35 @@ pub enum KeylightError {
     EdgeFeather,
 }
 
-impl std::fmt::Display for KeylightError {
+impl std::fmt::Display for ScreenKeyerError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
-            Self::ScreenColor => "keylight screen colour must be a finite rgb triple inside [0, 1]",
-            Self::ScreenGain => "keylight screen gain must be a finite value inside [0, 10]",
-            Self::ScreenBalance => "keylight screen balance must be a finite value inside [0, 1]",
-            Self::Despill => "keylight despill must be a finite value inside [0, 2]",
-            Self::DespillBias => "keylight despill bias must be a finite rgb triple inside [0, 1]",
-            Self::InnerMatte => "keylight inner matte must be a finite value inside [0, 100]",
-            Self::OuterMatte => "keylight outer matte must be a finite value inside [0, 100]",
-            Self::Preblur => "keylight preblur must be a finite value inside [0, 20]",
-            Self::EdgeShrink => "keylight edge shrink must be a finite value inside [0, 20]",
-            Self::EdgeFeather => "keylight edge feather must be a finite value inside [0, 50]",
+            Self::ScreenColor => {
+                "screen_keyer screen colour must be a finite rgb triple inside [0, 1]"
+            }
+            Self::ScreenGain => "screen_keyer screen gain must be a finite value inside [0, 10]",
+            Self::ScreenBalance => {
+                "screen_keyer screen balance must be a finite value inside [0, 1]"
+            }
+            Self::Despill => "screen_keyer despill must be a finite value inside [0, 2]",
+            Self::DespillBias => {
+                "screen_keyer despill bias must be a finite rgb triple inside [0, 1]"
+            }
+            Self::InnerMatte => "screen_keyer inner matte must be a finite value inside [0, 100]",
+            Self::OuterMatte => "screen_keyer outer matte must be a finite value inside [0, 100]",
+            Self::Preblur => "screen_keyer preblur must be a finite value inside [0, 20]",
+            Self::EdgeShrink => "screen_keyer edge shrink must be a finite value inside [0, 20]",
+            Self::EdgeFeather => "screen_keyer edge feather must be a finite value inside [0, 50]",
         };
         formatter.write_str(message)
     }
 }
 
-impl std::error::Error for KeylightError {}
+impl std::error::Error for ScreenKeyerError {}
 
 /// The two non-key channels of a key index, in ascending order.
 #[must_use]
-pub const fn keylight_other_channels(key_channel: usize) -> (usize, usize) {
+pub const fn screen_keyer_other_channels(key_channel: usize) -> (usize, usize) {
     match key_channel {
         0 => (1, 2),
         1 => (0, 2),
@@ -246,7 +252,7 @@ pub const fn keylight_other_channels(key_channel: usize) -> (usize, usize) {
 /// `[0.1, 0.5, 0.5]` keys on green. The comparison is strict so a later channel
 /// only wins when it is strictly larger.
 #[must_use]
-pub fn keylight_key_channel(screen_color: [f32; 3]) -> usize {
+pub fn screen_keyer_key_channel(screen_color: [f32; 3]) -> usize {
     let mut channel = 0;
     if screen_color[1] > screen_color[channel] {
         channel = 1;
@@ -257,9 +263,9 @@ pub fn keylight_key_channel(screen_color: [f32; 3]) -> usize {
     channel
 }
 
-/// The authored parameters of one keylight operation.
+/// The authored parameters of one screen_keyer operation.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct KeylightGrade {
+pub struct ScreenKeyerGrade {
     screen_color: [f32; 3],
     screen_gain: f32,
     screen_balance: f32,
@@ -270,16 +276,16 @@ pub struct KeylightGrade {
     preblur: f32,
     edge_shrink: f32,
     edge_feather: f32,
-    display: KeylightDisplay,
+    display: ScreenKeyerDisplay,
     key_channel: usize,
 }
 
-impl KeylightGrade {
+impl ScreenKeyerGrade {
     /// Builds a grade from authored parameters.
     ///
     /// # Errors
     ///
-    /// Returns the [`KeylightError`] of the first field outside its documented
+    /// Returns the [`ScreenKeyerError`] of the first field outside its documented
     /// range.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -293,53 +299,55 @@ impl KeylightGrade {
         preblur: f32,
         edge_shrink: f32,
         edge_feather: f32,
-        display: KeylightDisplay,
-    ) -> Result<Self, KeylightError> {
+        display: ScreenKeyerDisplay,
+    ) -> Result<Self, ScreenKeyerError> {
         if screen_color
             .iter()
             .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
         {
-            return Err(KeylightError::ScreenColor);
+            return Err(ScreenKeyerError::ScreenColor);
         }
         if !screen_gain.is_finite()
-            || !(0.0..=KEYLIGHT_AUTHOR_MAX_SCREEN_GAIN).contains(&screen_gain)
+            || !(0.0..=SCREEN_KEYER_AUTHOR_MAX_SCREEN_GAIN).contains(&screen_gain)
         {
-            return Err(KeylightError::ScreenGain);
+            return Err(ScreenKeyerError::ScreenGain);
         }
         if !screen_balance.is_finite() || !(0.0..=1.0).contains(&screen_balance) {
-            return Err(KeylightError::ScreenBalance);
+            return Err(ScreenKeyerError::ScreenBalance);
         }
-        if !despill.is_finite() || !(0.0..=KEYLIGHT_AUTHOR_MAX_DESPILL).contains(&despill) {
-            return Err(KeylightError::Despill);
+        if !despill.is_finite() || !(0.0..=SCREEN_KEYER_AUTHOR_MAX_DESPILL).contains(&despill) {
+            return Err(ScreenKeyerError::Despill);
         }
         if despill_bias
             .iter()
             .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
         {
-            return Err(KeylightError::DespillBias);
+            return Err(ScreenKeyerError::DespillBias);
         }
         if !inner_matte.is_finite()
-            || !(0.0..=KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT).contains(&inner_matte)
+            || !(0.0..=SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT).contains(&inner_matte)
         {
-            return Err(KeylightError::InnerMatte);
+            return Err(ScreenKeyerError::InnerMatte);
         }
         if !outer_matte.is_finite()
-            || !(0.0..=KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT).contains(&outer_matte)
+            || !(0.0..=SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT).contains(&outer_matte)
         {
-            return Err(KeylightError::OuterMatte);
+            return Err(ScreenKeyerError::OuterMatte);
         }
-        if !preblur.is_finite() || !(0.0..=KEYLIGHT_AUTHOR_MAX_PREBLUR_PIXELS).contains(&preblur) {
-            return Err(KeylightError::Preblur);
+        if !preblur.is_finite()
+            || !(0.0..=SCREEN_KEYER_AUTHOR_MAX_PREBLUR_PIXELS).contains(&preblur)
+        {
+            return Err(ScreenKeyerError::Preblur);
         }
         if !edge_shrink.is_finite()
-            || !(0.0..=KEYLIGHT_AUTHOR_MAX_EDGE_SHRINK_PIXELS).contains(&edge_shrink)
+            || !(0.0..=SCREEN_KEYER_AUTHOR_MAX_EDGE_SHRINK_PIXELS).contains(&edge_shrink)
         {
-            return Err(KeylightError::EdgeShrink);
+            return Err(ScreenKeyerError::EdgeShrink);
         }
         if !edge_feather.is_finite()
-            || !(0.0..=KEYLIGHT_AUTHOR_MAX_EDGE_FEATHER_PIXELS).contains(&edge_feather)
+            || !(0.0..=SCREEN_KEYER_AUTHOR_MAX_EDGE_FEATHER_PIXELS).contains(&edge_feather)
         {
-            return Err(KeylightError::EdgeFeather);
+            return Err(ScreenKeyerError::EdgeFeather);
         }
         Ok(Self {
             screen_color,
@@ -353,7 +361,7 @@ impl KeylightGrade {
             edge_shrink,
             edge_feather,
             display,
-            key_channel: keylight_key_channel(screen_color),
+            key_channel: screen_keyer_key_channel(screen_color),
         })
     }
 
@@ -363,19 +371,19 @@ impl KeylightGrade {
     ///
     /// Never fails: every documented default is inside its range. The result is
     /// propagated as a `Result` so callers can share one parsing path.
-    pub fn documented_defaults() -> Result<Self, KeylightError> {
+    pub fn documented_defaults() -> Result<Self, ScreenKeyerError> {
         Self::new(
-            KEYLIGHT_DEFAULT_SCREEN_COLOR,
-            KEYLIGHT_DEFAULT_SCREEN_GAIN,
-            KEYLIGHT_DEFAULT_SCREEN_BALANCE,
-            KEYLIGHT_DEFAULT_DESPILL,
-            KEYLIGHT_DEFAULT_DESPILL_BIAS,
-            KEYLIGHT_DEFAULT_INNER_MATTE,
-            KEYLIGHT_DEFAULT_OUTER_MATTE,
-            KEYLIGHT_DEFAULT_PREBLUR_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS,
-            KeylightDisplay::Final,
+            SCREEN_KEYER_DEFAULT_SCREEN_COLOR,
+            SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
+            SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
+            SCREEN_KEYER_DEFAULT_DESPILL,
+            SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
+            SCREEN_KEYER_DEFAULT_INNER_MATTE,
+            SCREEN_KEYER_DEFAULT_OUTER_MATTE,
+            SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS,
+            ScreenKeyerDisplay::Final,
         )
     }
 
@@ -441,7 +449,7 @@ impl KeylightGrade {
 
     /// The authored display mode.
     #[must_use]
-    pub const fn display(&self) -> KeylightDisplay {
+    pub const fn display(&self) -> ScreenKeyerDisplay {
         self.display
     }
 
@@ -463,13 +471,13 @@ impl KeylightGrade {
     /// Whether the grade is a no-op and the graph builder may elide it.
     #[must_use]
     pub const fn is_identity(&self) -> bool {
-        matches!(self.display, KeylightDisplay::Final)
+        matches!(self.display, ScreenKeyerDisplay::Final)
             && self.preblur == 0.0
             && self.edge_shrink == 0.0
             && self.edge_feather == 0.0
             && self.despill == 0.0
             && self.inner_matte == 0.0
-            && self.outer_matte == KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT
+            && self.outer_matte == SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT
             && self.screen_gain == 0.0
     }
 
@@ -479,7 +487,7 @@ impl KeylightGrade {
     /// channels plus the despill bias offset.
     #[must_use]
     pub fn reference(&self, colour: [f32; 3]) -> f32 {
-        let (other_a, other_b) = keylight_other_channels(self.key_channel);
+        let (other_a, other_b) = screen_keyer_other_channels(self.key_channel);
         let base =
             self.screen_balance * colour[other_a] + (1.0 - self.screen_balance) * colour[other_b];
         base + (self.despill_bias[self.key_channel] - 0.5)
@@ -492,8 +500,8 @@ impl KeylightGrade {
         let separation = self.screen_color[self.key_channel].max(0.01);
         let raw = (1.0 - self.screen_gain * (colour[self.key_channel] - reference) / separation)
             .clamp(0.0, 1.0);
-        let inner = self.inner_matte / KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT;
-        let outer = self.outer_matte / KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT;
+        let inner = self.inner_matte / SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT;
+        let outer = self.outer_matte / SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT;
         ((raw - inner) / (outer - inner).max(0.0001)).clamp(0.0, 1.0)
     }
 
@@ -530,16 +538,16 @@ impl KeylightGrade {
             return source;
         }
         match self.display {
-            KeylightDisplay::Final => {
+            ScreenKeyerDisplay::Final => {
                 let colour = self.despilled([source[0], source[1], source[2]]);
                 [colour[0], colour[1], colour[2], source[3] * matte]
             }
-            KeylightDisplay::Matte => [matte, matte, matte, 1.0],
-            KeylightDisplay::Foreground => {
+            ScreenKeyerDisplay::Matte => [matte, matte, matte, 1.0],
+            ScreenKeyerDisplay::Foreground => {
                 let colour = self.despilled([source[0], source[1], source[2]]);
                 [colour[0], colour[1], colour[2], 1.0]
             }
-            KeylightDisplay::Background => [source[0], source[1], source[2], 1.0 - matte],
+            ScreenKeyerDisplay::Background => [source[0], source[1], source[2], 1.0 - matte],
         }
     }
 
@@ -552,8 +560,8 @@ impl KeylightGrade {
             [
                 self.screen_gain,
                 self.screen_balance,
-                self.inner_matte / KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT,
-                self.outer_matte / KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT,
+                self.inner_matte / SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT,
+                self.outer_matte / SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT,
             ],
             [
                 self.key_channel as f32,
@@ -615,26 +623,27 @@ impl KeylightGrade {
 
 const CHECKPOINT_STRIDE: usize = 4096;
 
-/// Apply keylight to one straight-alpha rgba f32 frame.
+/// Apply screen_keyer to one straight-alpha rgba f32 frame.
 ///
 /// Returns `false` only when the frame is empty or cannot be addressed; the
 /// grade is assumed to be validated already.
-pub fn keylight_frame_f32(
+pub fn screen_keyer_frame_f32(
     pixels: &mut [[f32; 4]],
     width: usize,
     height: usize,
-    grade: &KeylightGrade,
+    grade: &ScreenKeyerGrade,
 ) -> bool {
     let mut checkpoint = || Ok::<(), std::convert::Infallible>(());
-    apply_keylight_f32_controlled(pixels, width, height, grade, &mut checkpoint).unwrap_or(false)
+    apply_screen_keyer_f32_controlled(pixels, width, height, grade, &mut checkpoint)
+        .unwrap_or(false)
 }
 
-/// The checkpointed kernel behind [`keylight_frame_f32`].
-pub(crate) fn apply_keylight_f32_controlled<E>(
+/// The checkpointed kernel behind [`screen_keyer_frame_f32`].
+pub(crate) fn apply_screen_keyer_f32_controlled<E>(
     working: &mut [[f32; 4]],
     width: usize,
     height: usize,
-    grade: &KeylightGrade,
+    grade: &ScreenKeyerGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
     let Some(pixel_count) = width.checked_mul(height) else {
@@ -752,20 +761,20 @@ fn erode_matte(matte: &mut [[f32; 4]], width: usize, height: usize, radius: usiz
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_keylight_f32_controlled, keylight_frame_f32, keylight_key_channel,
-        keylight_other_channels, KeylightDisplay, KeylightError, KeylightGrade,
-        KEYLIGHT_AUTHOR_MAX_DESPILL, KEYLIGHT_AUTHOR_MAX_EDGE_FEATHER_PIXELS,
-        KEYLIGHT_AUTHOR_MAX_EDGE_SHRINK_PIXELS, KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT,
-        KEYLIGHT_AUTHOR_MAX_PREBLUR_PIXELS, KEYLIGHT_AUTHOR_MAX_SCREEN_GAIN,
-        KEYLIGHT_DEFAULT_DESPILL, KEYLIGHT_DEFAULT_DESPILL_BIAS,
-        KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS, KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS,
-        KEYLIGHT_DEFAULT_INNER_MATTE, KEYLIGHT_DEFAULT_OUTER_MATTE,
-        KEYLIGHT_DEFAULT_PREBLUR_PIXELS, KEYLIGHT_DEFAULT_SCREEN_BALANCE,
-        KEYLIGHT_DEFAULT_SCREEN_COLOR, KEYLIGHT_DEFAULT_SCREEN_GAIN,
+        apply_screen_keyer_f32_controlled, screen_keyer_frame_f32, screen_keyer_key_channel,
+        screen_keyer_other_channels, ScreenKeyerDisplay, ScreenKeyerError, ScreenKeyerGrade,
+        SCREEN_KEYER_AUTHOR_MAX_DESPILL, SCREEN_KEYER_AUTHOR_MAX_EDGE_FEATHER_PIXELS,
+        SCREEN_KEYER_AUTHOR_MAX_EDGE_SHRINK_PIXELS, SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT,
+        SCREEN_KEYER_AUTHOR_MAX_PREBLUR_PIXELS, SCREEN_KEYER_AUTHOR_MAX_SCREEN_GAIN,
+        SCREEN_KEYER_DEFAULT_DESPILL, SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
+        SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS, SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS,
+        SCREEN_KEYER_DEFAULT_INNER_MATTE, SCREEN_KEYER_DEFAULT_OUTER_MATTE,
+        SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS, SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
+        SCREEN_KEYER_DEFAULT_SCREEN_COLOR, SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
     };
 
-    fn defaults() -> KeylightGrade {
-        KeylightGrade::documented_defaults().expect("documented defaults are valid")
+    fn defaults() -> ScreenKeyerGrade {
+        ScreenKeyerGrade::documented_defaults().expect("documented defaults are valid")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -779,10 +788,10 @@ mod tests {
         preblur: f32,
         edge_shrink: f32,
         edge_feather: f32,
-        display: KeylightDisplay,
-    ) -> KeylightGrade {
-        KeylightGrade::new(
-            KEYLIGHT_DEFAULT_SCREEN_COLOR,
+        display: ScreenKeyerDisplay,
+    ) -> ScreenKeyerGrade {
+        ScreenKeyerGrade::new(
+            SCREEN_KEYER_DEFAULT_SCREEN_COLOR,
             screen_gain,
             screen_balance,
             despill,
@@ -797,92 +806,92 @@ mod tests {
         .expect("the test grade is inside every range")
     }
 
-    fn gain(screen_gain: f32) -> KeylightGrade {
+    fn gain(screen_gain: f32) -> ScreenKeyerGrade {
         custom(
             screen_gain,
-            KEYLIGHT_DEFAULT_SCREEN_BALANCE,
-            KEYLIGHT_DEFAULT_DESPILL,
-            KEYLIGHT_DEFAULT_DESPILL_BIAS,
-            KEYLIGHT_DEFAULT_INNER_MATTE,
-            KEYLIGHT_DEFAULT_OUTER_MATTE,
-            KEYLIGHT_DEFAULT_PREBLUR_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS,
-            KeylightDisplay::Final,
+            SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
+            SCREEN_KEYER_DEFAULT_DESPILL,
+            SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
+            SCREEN_KEYER_DEFAULT_INNER_MATTE,
+            SCREEN_KEYER_DEFAULT_OUTER_MATTE,
+            SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS,
+            ScreenKeyerDisplay::Final,
         )
     }
 
-    fn balance(screen_balance: f32) -> KeylightGrade {
+    fn balance(screen_balance: f32) -> ScreenKeyerGrade {
         custom(
-            KEYLIGHT_DEFAULT_SCREEN_GAIN,
+            SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
             screen_balance,
-            KEYLIGHT_DEFAULT_DESPILL,
-            KEYLIGHT_DEFAULT_DESPILL_BIAS,
-            KEYLIGHT_DEFAULT_INNER_MATTE,
-            KEYLIGHT_DEFAULT_OUTER_MATTE,
-            KEYLIGHT_DEFAULT_PREBLUR_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS,
-            KeylightDisplay::Final,
+            SCREEN_KEYER_DEFAULT_DESPILL,
+            SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
+            SCREEN_KEYER_DEFAULT_INNER_MATTE,
+            SCREEN_KEYER_DEFAULT_OUTER_MATTE,
+            SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS,
+            ScreenKeyerDisplay::Final,
         )
     }
 
-    fn matte_range(inner_matte: f32, outer_matte: f32) -> KeylightGrade {
+    fn matte_range(inner_matte: f32, outer_matte: f32) -> ScreenKeyerGrade {
         custom(
-            KEYLIGHT_DEFAULT_SCREEN_GAIN,
-            KEYLIGHT_DEFAULT_SCREEN_BALANCE,
-            KEYLIGHT_DEFAULT_DESPILL,
-            KEYLIGHT_DEFAULT_DESPILL_BIAS,
+            SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
+            SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
+            SCREEN_KEYER_DEFAULT_DESPILL,
+            SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
             inner_matte,
             outer_matte,
-            KEYLIGHT_DEFAULT_PREBLUR_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS,
-            KeylightDisplay::Final,
+            SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS,
+            ScreenKeyerDisplay::Final,
         )
     }
 
-    fn despill_of(despill: f32, despill_bias: [f32; 3]) -> KeylightGrade {
+    fn despill_of(despill: f32, despill_bias: [f32; 3]) -> ScreenKeyerGrade {
         custom(
-            KEYLIGHT_DEFAULT_SCREEN_GAIN,
-            KEYLIGHT_DEFAULT_SCREEN_BALANCE,
+            SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
+            SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
             despill,
             despill_bias,
-            KEYLIGHT_DEFAULT_INNER_MATTE,
-            KEYLIGHT_DEFAULT_OUTER_MATTE,
-            KEYLIGHT_DEFAULT_PREBLUR_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS,
-            KeylightDisplay::Final,
+            SCREEN_KEYER_DEFAULT_INNER_MATTE,
+            SCREEN_KEYER_DEFAULT_OUTER_MATTE,
+            SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS,
+            ScreenKeyerDisplay::Final,
         )
     }
 
-    fn morphology(preblur: f32, edge_shrink: f32, edge_feather: f32) -> KeylightGrade {
+    fn morphology(preblur: f32, edge_shrink: f32, edge_feather: f32) -> ScreenKeyerGrade {
         custom(
-            KEYLIGHT_DEFAULT_SCREEN_GAIN,
-            KEYLIGHT_DEFAULT_SCREEN_BALANCE,
-            KEYLIGHT_DEFAULT_DESPILL,
-            KEYLIGHT_DEFAULT_DESPILL_BIAS,
-            KEYLIGHT_DEFAULT_INNER_MATTE,
-            KEYLIGHT_DEFAULT_OUTER_MATTE,
+            SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
+            SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
+            SCREEN_KEYER_DEFAULT_DESPILL,
+            SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
+            SCREEN_KEYER_DEFAULT_INNER_MATTE,
+            SCREEN_KEYER_DEFAULT_OUTER_MATTE,
             preblur,
             edge_shrink,
             edge_feather,
-            KeylightDisplay::Final,
+            ScreenKeyerDisplay::Final,
         )
     }
 
-    fn showing(display: KeylightDisplay) -> KeylightGrade {
+    fn showing(display: ScreenKeyerDisplay) -> ScreenKeyerGrade {
         custom(
-            KEYLIGHT_DEFAULT_SCREEN_GAIN,
-            KEYLIGHT_DEFAULT_SCREEN_BALANCE,
-            KEYLIGHT_DEFAULT_DESPILL,
-            KEYLIGHT_DEFAULT_DESPILL_BIAS,
-            KEYLIGHT_DEFAULT_INNER_MATTE,
-            KEYLIGHT_DEFAULT_OUTER_MATTE,
-            KEYLIGHT_DEFAULT_PREBLUR_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS,
-            KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS,
+            SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
+            SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
+            SCREEN_KEYER_DEFAULT_DESPILL,
+            SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
+            SCREEN_KEYER_DEFAULT_INNER_MATTE,
+            SCREEN_KEYER_DEFAULT_OUTER_MATTE,
+            SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS,
+            SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS,
             display,
         )
     }
@@ -917,7 +926,7 @@ mod tests {
         assert_eq!(grade.preblur(), 0.0);
         assert_eq!(grade.edge_shrink(), 0.0);
         assert_eq!(grade.edge_feather(), 0.0);
-        assert_eq!(grade.display(), KeylightDisplay::Final);
+        assert_eq!(grade.display(), ScreenKeyerDisplay::Final);
         assert_eq!(grade.key_channel(), 1);
         assert!(
             !grade.is_identity(),
@@ -927,18 +936,18 @@ mod tests {
 
     #[test]
     fn the_key_channel_is_the_largest_screen_component() {
-        assert_eq!(keylight_key_channel([0.0, 1.0, 0.0]), 1);
-        assert_eq!(keylight_key_channel([0.9, 0.1, 0.2]), 0);
-        assert_eq!(keylight_key_channel([0.1, 0.2, 0.9]), 2);
+        assert_eq!(screen_keyer_key_channel([0.0, 1.0, 0.0]), 1);
+        assert_eq!(screen_keyer_key_channel([0.9, 0.1, 0.2]), 0);
+        assert_eq!(screen_keyer_key_channel([0.1, 0.2, 0.9]), 2);
         // Ties resolve to the lower channel index.
-        assert_eq!(keylight_key_channel([0.5, 0.5, 0.1]), 0);
-        assert_eq!(keylight_key_channel([0.1, 0.5, 0.5]), 1);
-        assert_eq!(keylight_key_channel([0.5, 0.1, 0.5]), 0);
-        assert_eq!(keylight_key_channel([0.2, 0.2, 0.2]), 0);
+        assert_eq!(screen_keyer_key_channel([0.5, 0.5, 0.1]), 0);
+        assert_eq!(screen_keyer_key_channel([0.1, 0.5, 0.5]), 1);
+        assert_eq!(screen_keyer_key_channel([0.5, 0.1, 0.5]), 0);
+        assert_eq!(screen_keyer_key_channel([0.2, 0.2, 0.2]), 0);
 
-        assert_eq!(keylight_other_channels(0), (1, 2));
-        assert_eq!(keylight_other_channels(1), (0, 2));
-        assert_eq!(keylight_other_channels(2), (0, 1));
+        assert_eq!(screen_keyer_other_channels(0), (1, 2));
+        assert_eq!(screen_keyer_other_channels(1), (0, 2));
+        assert_eq!(screen_keyer_other_channels(2), (0, 1));
     }
 
     #[test]
@@ -946,7 +955,7 @@ mod tests {
         let grade = defaults();
         let mut pixels = vec![GREEN, GREY, TINTED];
 
-        assert!(keylight_frame_f32(&mut pixels, 3, 1, &grade));
+        assert!(screen_keyer_frame_f32(&mut pixels, 3, 1, &grade));
 
         // The pure screen colour keys to a transparent black pixel.
         assert!(close(pixels[0][0], 0.0));
@@ -1044,7 +1053,7 @@ mod tests {
         let grade = morphology(1.0, 0.0, 0.0);
         let mut pixels = vec![GREEN, GREEN, GREY, GREY, GREY];
 
-        assert!(keylight_frame_f32(&mut pixels, 5, 1, &grade));
+        assert!(screen_keyer_frame_f32(&mut pixels, 5, 1, &grade));
 
         // The blurred source spans the screen and the foreground, so the matte
         // ramps across the seam instead of snapping at it.
@@ -1062,7 +1071,7 @@ mod tests {
     fn the_edge_shrink_erodes_the_foreground() {
         let mut pixels = vec![GREEN, GREY, GREY, GREY, GREY];
 
-        assert!(keylight_frame_f32(
+        assert!(screen_keyer_frame_f32(
             &mut pixels,
             5,
             1,
@@ -1083,20 +1092,20 @@ mod tests {
     #[test]
     fn the_edge_feather_softens_the_matte() {
         let grade = custom(
-            KEYLIGHT_DEFAULT_SCREEN_GAIN,
-            KEYLIGHT_DEFAULT_SCREEN_BALANCE,
-            KEYLIGHT_DEFAULT_DESPILL,
-            KEYLIGHT_DEFAULT_DESPILL_BIAS,
-            KEYLIGHT_DEFAULT_INNER_MATTE,
-            KEYLIGHT_DEFAULT_OUTER_MATTE,
+            SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
+            SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
+            SCREEN_KEYER_DEFAULT_DESPILL,
+            SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
+            SCREEN_KEYER_DEFAULT_INNER_MATTE,
+            SCREEN_KEYER_DEFAULT_OUTER_MATTE,
             0.0,
             0.0,
             1.0,
-            KeylightDisplay::Matte,
+            ScreenKeyerDisplay::Matte,
         );
         let mut pixels = vec![GREEN, GREEN, GREY, GREY, GREY];
 
-        assert!(keylight_frame_f32(&mut pixels, 5, 1, &grade));
+        assert!(screen_keyer_frame_f32(&mut pixels, 5, 1, &grade));
 
         let expected = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0];
         for (index, value) in expected.into_iter().enumerate() {
@@ -1123,19 +1132,19 @@ mod tests {
         let matte = 0.35;
 
         assert_eq!(
-            showing(KeylightDisplay::Final).composite(source, matte),
+            showing(ScreenKeyerDisplay::Final).composite(source, matte),
             [0.2, 0.25, 0.3, 0.35]
         );
         assert_eq!(
-            showing(KeylightDisplay::Matte).composite(source, matte),
+            showing(ScreenKeyerDisplay::Matte).composite(source, matte),
             [0.35, 0.35, 0.35, 1.0]
         );
         assert_eq!(
-            showing(KeylightDisplay::Foreground).composite(source, matte),
+            showing(ScreenKeyerDisplay::Foreground).composite(source, matte),
             [0.2, 0.25, 0.3, 1.0]
         );
         assert_eq!(
-            showing(KeylightDisplay::Background).composite(source, matte),
+            showing(ScreenKeyerDisplay::Background).composite(source, matte),
             [0.2, 0.9, 0.3, 0.65]
         );
     }
@@ -1145,9 +1154,9 @@ mod tests {
         let hole = [0.4, 0.8, 0.2, 0.0];
         let mut expected = vec![hole];
 
-        for display in KeylightDisplay::ALL {
+        for display in ScreenKeyerDisplay::ALL {
             let mut pixels = vec![hole];
-            assert!(keylight_frame_f32(&mut pixels, 1, 1, &showing(display)));
+            assert!(screen_keyer_frame_f32(&mut pixels, 1, 1, &showing(display)));
             assert_eq!(
                 bits(&pixels),
                 bits(&expected),
@@ -1165,21 +1174,21 @@ mod tests {
     fn identity_is_a_disabled_key() {
         let grade = custom(
             0.0,
-            KEYLIGHT_DEFAULT_SCREEN_BALANCE,
+            SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
             0.0,
-            KEYLIGHT_DEFAULT_DESPILL_BIAS,
-            KEYLIGHT_DEFAULT_INNER_MATTE,
-            KEYLIGHT_DEFAULT_OUTER_MATTE,
+            SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
+            SCREEN_KEYER_DEFAULT_INNER_MATTE,
+            SCREEN_KEYER_DEFAULT_OUTER_MATTE,
             0.0,
             0.0,
             0.0,
-            KeylightDisplay::Final,
+            ScreenKeyerDisplay::Final,
         );
         assert!(grade.is_identity());
 
         let source = vec![GREEN, GREY, [0.0, 0.0, 0.0, 0.0]];
         let mut pixels = source.clone();
-        assert!(keylight_frame_f32(&mut pixels, 3, 1, &grade));
+        assert!(screen_keyer_frame_f32(&mut pixels, 3, 1, &grade));
         assert_eq!(bits(&pixels), bits(&source));
     }
 
@@ -1195,28 +1204,28 @@ mod tests {
         preblur: f32,
         edge_shrink: f32,
         edge_feather: f32,
-        display: KeylightDisplay,
+        display: ScreenKeyerDisplay,
     }
 
     impl Args {
         const fn valid() -> Self {
             Self {
-                screen_color: KEYLIGHT_DEFAULT_SCREEN_COLOR,
-                screen_gain: KEYLIGHT_DEFAULT_SCREEN_GAIN,
-                screen_balance: KEYLIGHT_DEFAULT_SCREEN_BALANCE,
-                despill: KEYLIGHT_DEFAULT_DESPILL,
-                despill_bias: KEYLIGHT_DEFAULT_DESPILL_BIAS,
-                inner_matte: KEYLIGHT_DEFAULT_INNER_MATTE,
-                outer_matte: KEYLIGHT_DEFAULT_OUTER_MATTE,
-                preblur: KEYLIGHT_DEFAULT_PREBLUR_PIXELS,
-                edge_shrink: KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS,
-                edge_feather: KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS,
-                display: KeylightDisplay::Final,
+                screen_color: SCREEN_KEYER_DEFAULT_SCREEN_COLOR,
+                screen_gain: SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
+                screen_balance: SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
+                despill: SCREEN_KEYER_DEFAULT_DESPILL,
+                despill_bias: SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
+                inner_matte: SCREEN_KEYER_DEFAULT_INNER_MATTE,
+                outer_matte: SCREEN_KEYER_DEFAULT_OUTER_MATTE,
+                preblur: SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS,
+                edge_shrink: SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS,
+                edge_feather: SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS,
+                display: ScreenKeyerDisplay::Final,
             }
         }
 
-        fn grade(self) -> Result<KeylightGrade, KeylightError> {
-            KeylightGrade::new(
+        fn grade(self) -> Result<ScreenKeyerGrade, ScreenKeyerError> {
+            ScreenKeyerGrade::new(
                 self.screen_color,
                 self.screen_gain,
                 self.screen_balance,
@@ -1238,58 +1247,58 @@ mod tests {
 
         let mut args = Args::valid();
         args.screen_color = [0.5, 1.5, 0.5];
-        assert_eq!(args.grade(), Err(KeylightError::ScreenColor));
+        assert_eq!(args.grade(), Err(ScreenKeyerError::ScreenColor));
 
         let mut args = Args::valid();
-        args.screen_gain = KEYLIGHT_AUTHOR_MAX_SCREEN_GAIN + 0.5;
-        assert_eq!(args.grade(), Err(KeylightError::ScreenGain));
+        args.screen_gain = SCREEN_KEYER_AUTHOR_MAX_SCREEN_GAIN + 0.5;
+        assert_eq!(args.grade(), Err(ScreenKeyerError::ScreenGain));
 
         let mut args = Args::valid();
         args.screen_balance = -0.5;
-        assert_eq!(args.grade(), Err(KeylightError::ScreenBalance));
+        assert_eq!(args.grade(), Err(ScreenKeyerError::ScreenBalance));
 
         let mut args = Args::valid();
-        args.despill = KEYLIGHT_AUTHOR_MAX_DESPILL + 0.5;
-        assert_eq!(args.grade(), Err(KeylightError::Despill));
+        args.despill = SCREEN_KEYER_AUTHOR_MAX_DESPILL + 0.5;
+        assert_eq!(args.grade(), Err(ScreenKeyerError::Despill));
 
         let mut args = Args::valid();
         args.despill_bias = [0.5, 1.5, 0.5];
-        assert_eq!(args.grade(), Err(KeylightError::DespillBias));
+        assert_eq!(args.grade(), Err(ScreenKeyerError::DespillBias));
 
         let mut args = Args::valid();
-        args.inner_matte = KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT + 1.0;
-        assert_eq!(args.grade(), Err(KeylightError::InnerMatte));
+        args.inner_matte = SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT + 1.0;
+        assert_eq!(args.grade(), Err(ScreenKeyerError::InnerMatte));
 
         let mut args = Args::valid();
-        args.outer_matte = KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT + 1.0;
-        assert_eq!(args.grade(), Err(KeylightError::OuterMatte));
+        args.outer_matte = SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT + 1.0;
+        assert_eq!(args.grade(), Err(ScreenKeyerError::OuterMatte));
 
         let mut args = Args::valid();
-        args.preblur = KEYLIGHT_AUTHOR_MAX_PREBLUR_PIXELS + 1.0;
-        assert_eq!(args.grade(), Err(KeylightError::Preblur));
+        args.preblur = SCREEN_KEYER_AUTHOR_MAX_PREBLUR_PIXELS + 1.0;
+        assert_eq!(args.grade(), Err(ScreenKeyerError::Preblur));
 
         let mut args = Args::valid();
-        args.edge_shrink = KEYLIGHT_AUTHOR_MAX_EDGE_SHRINK_PIXELS + 1.0;
-        assert_eq!(args.grade(), Err(KeylightError::EdgeShrink));
+        args.edge_shrink = SCREEN_KEYER_AUTHOR_MAX_EDGE_SHRINK_PIXELS + 1.0;
+        assert_eq!(args.grade(), Err(ScreenKeyerError::EdgeShrink));
 
         let mut args = Args::valid();
-        args.edge_feather = KEYLIGHT_AUTHOR_MAX_EDGE_FEATHER_PIXELS + 1.0;
-        assert_eq!(args.grade(), Err(KeylightError::EdgeFeather));
+        args.edge_feather = SCREEN_KEYER_AUTHOR_MAX_EDGE_FEATHER_PIXELS + 1.0;
+        assert_eq!(args.grade(), Err(ScreenKeyerError::EdgeFeather));
 
         let mut args = Args::valid();
         args.screen_color = [f32::NAN, 0.0, 0.0];
-        assert_eq!(args.grade(), Err(KeylightError::ScreenColor));
+        assert_eq!(args.grade(), Err(ScreenKeyerError::ScreenColor));
 
         let mut args = Args::valid();
         args.screen_gain = f32::INFINITY;
-        assert_eq!(args.grade(), Err(KeylightError::ScreenGain));
+        assert_eq!(args.grade(), Err(ScreenKeyerError::ScreenGain));
 
         let mut args = Args::valid();
-        args.screen_gain = KEYLIGHT_AUTHOR_MAX_SCREEN_GAIN;
+        args.screen_gain = SCREEN_KEYER_AUTHOR_MAX_SCREEN_GAIN;
         assert!(args.grade().is_ok(), "the documented maximum is inclusive");
 
         let mut args = Args::valid();
-        args.despill = KEYLIGHT_AUTHOR_MAX_DESPILL;
+        args.despill = SCREEN_KEYER_AUTHOR_MAX_DESPILL;
         assert!(args.grade().is_ok(), "the documented maximum is inclusive");
     }
 
@@ -1298,14 +1307,19 @@ mod tests {
         let grade = defaults();
 
         let mut empty: Vec<[f32; 4]> = Vec::new();
-        assert!(!keylight_frame_f32(&mut empty, 0, 4, &grade));
-        assert!(!keylight_frame_f32(&mut empty, 4, 0, &grade));
+        assert!(!screen_keyer_frame_f32(&mut empty, 0, 4, &grade));
+        assert!(!screen_keyer_frame_f32(&mut empty, 4, 0, &grade));
 
         let mut short = vec![GREY; 3];
-        assert!(!keylight_frame_f32(&mut short, 2, 2, &grade));
+        assert!(!screen_keyer_frame_f32(&mut short, 2, 2, &grade));
 
         let mut overflow = vec![GREY; 4];
-        assert!(!keylight_frame_f32(&mut overflow, usize::MAX, 2, &grade));
+        assert!(!screen_keyer_frame_f32(
+            &mut overflow,
+            usize::MAX,
+            2,
+            &grade
+        ));
     }
 
     #[test]
@@ -1320,7 +1334,7 @@ mod tests {
             3.0,
             2.0,
             4.0,
-            KeylightDisplay::Background,
+            ScreenKeyerDisplay::Background,
         );
 
         let (params, extra, aces, extra1) = grade.key_gpu_controls();
@@ -1340,7 +1354,7 @@ mod tests {
     fn a_hand_computed_two_pixel_frame_matches_the_kernel() {
         let mut pixels = vec![GREEN, TINTED];
 
-        assert!(keylight_frame_f32(&mut pixels, 2, 1, &defaults()));
+        assert!(screen_keyer_frame_f32(&mut pixels, 2, 1, &defaults()));
 
         assert_eq!(pixels[0], [0.0, 0.0, 0.0, 0.0]);
         assert!(close(pixels[1][0], 0.2));
@@ -1369,7 +1383,7 @@ mod tests {
         };
 
         assert_eq!(
-            apply_keylight_f32_controlled(&mut pixels, 8, 8, &defaults(), &mut checkpoint),
+            apply_screen_keyer_f32_controlled(&mut pixels, 8, 8, &defaults(), &mut checkpoint),
             Err("cancelled")
         );
         assert!(calls > 0);
@@ -1379,7 +1393,7 @@ mod tests {
     fn the_kernel_accepts_a_frame_wider_than_it_is_tall() {
         let mut pixels = frame(7, 3, |_| GREY);
 
-        assert!(keylight_frame_f32(
+        assert!(screen_keyer_frame_f32(
             &mut pixels,
             7,
             3,

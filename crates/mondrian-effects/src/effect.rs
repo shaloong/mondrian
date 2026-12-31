@@ -5,7 +5,7 @@ mod anaglyph_stereo;
 mod authoring;
 mod calculations;
 mod camera_lens_blur;
-mod card_dance;
+mod card_field;
 mod caustics;
 mod clean_plate;
 mod dead_pixel_fixer;
@@ -1182,9 +1182,9 @@ pub enum EffectRenderOp {
     FractalNoise {
         grade: crate::FractalNoiseGrade,
     },
-    /// Keylight: pulls a matte from a screen colour and despills the spill.
-    Keylight {
-        grade: crate::KeylightGrade,
+    /// ScreenKeyer: pulls a matte from a screen colour and despills the spill.
+    ScreenKeyer {
+        grade: crate::ScreenKeyerGrade,
     },
     /// Matte refine: softens, shifts, feathers, and cleans the carried matte.
     MatteRefine {
@@ -1520,9 +1520,9 @@ pub enum EffectRenderOp {
         geometry: Arc<crate::MaskPathStrokeGeometry>,
     },
     /// Phased dashed strokes along image contours or native mask paths.
-    Vegas {
+    ContourLights {
         /// Validated authored controls (all 26 fields, including mode-inactive ones).
-        grade: crate::VegasGrade,
+        grade: crate::ContourLightsGrade,
         /// Enabled clip mask shapes in author order for mask-path strokes.
         /// Empty for image-contour strokes.
         masks: Arc<[crate::mask::MaskShape]>,
@@ -1561,9 +1561,9 @@ pub enum EffectRenderOp {
         grade: crate::JpegDamageGrade,
     },
     /// Colour map: maps a phase derived from the pixel onto a cyclic palette.
-    Colorama {
+    PaletteMap {
         /// Authored phase, palette, write-back, match and matte controls.
-        grade: crate::ColoramaGrade,
+        grade: crate::PaletteMapGrade,
     },
     /// Channel combiner: rewrites the RGBA slots from a source template.
     ChannelCombiner {
@@ -1893,8 +1893,8 @@ pub enum EffectRenderOp {
         grade: Arc<crate::CausticsGrade>,
     },
     /// Project a two-sided card grid driven by two independent gradient maps.
-    CardDance {
-        grade: Arc<crate::CardDanceGrade>,
+    CardField {
+        grade: Arc<crate::CardFieldGrade>,
     },
     /// Project the independently released faces of a fractured sheet.
     Shatter {
@@ -1956,14 +1956,14 @@ pub enum EffectRenderOp {
         grade: crate::PaintBucketGrade,
     },
     /// Whole-frame stateless particle splatting of grid-cell tiles.
-    PixelPolly {
+    PixelBurst {
         /// The nine per-frame controls plus effect-owner time and nominal rate.
-        grade: crate::PixelPollyGrade,
+        grade: crate::PixelBurstGrade,
     },
     /// Whole-frame reconstruction of a grid of shaded textured disks.
-    BallAction {
+    SphereGrid {
         /// The twelve authored controls, stored as validated f64 values.
-        grade: crate::BallActionGrade,
+        grade: crate::SphereGridGrade,
     },
     /// Whole-frame plasma generator with independent colour and coverage phases.
     Plasma {
@@ -1990,9 +1990,9 @@ pub enum EffectRenderOp {
     },
     /// Integrated Float32 grading, secondary selection and vignette.
     /// The scalar and device kernels share the frozen 13/20/36-key grade.
-    LumetriColor {
+    IntegratedColor {
         /// Validated controls and working-space luminance.
-        grade: crate::LumetriColorGrade,
+        grade: crate::IntegratedColorGrade,
     },
 }
 
@@ -2054,8 +2054,8 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::GamutMapping { grade } => {
                 formatter.debug_struct("GamutMapping").field("grade", grade).finish()
             }
-            Self::LumetriColor { grade } => {
-                formatter.debug_struct("LumetriColor").field("grade", grade).finish()
+            Self::IntegratedColor { grade } => {
+                formatter.debug_struct("IntegratedColor").field("grade", grade).finish()
             }
             Self::ColorCurves { curves } => {
                 formatter.debug_struct("ColorCurves").field("curves", curves).finish()
@@ -2205,8 +2205,8 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::FractalNoise { grade } => {
                 formatter.debug_struct("FractalNoise").field("grade", grade).finish()
             }
-            Self::Keylight { grade } => {
-                formatter.debug_struct("Keylight").field("grade", grade).finish()
+            Self::ScreenKeyer { grade } => {
+                formatter.debug_struct("ScreenKeyer").field("grade", grade).finish()
             }
             Self::MatteRefine { grade } => {
                 formatter.debug_struct("MatteRefine").field("grade", grade).finish()
@@ -2286,8 +2286,8 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::MaskPathStroke { geometry } => {
                 formatter.debug_struct("MaskPathStroke").field("geometry", geometry).finish()
             }
-            Self::Vegas { grade, masks } => formatter
-                .debug_struct("Vegas")
+            Self::ContourLights { grade, masks } => formatter
+                .debug_struct("ContourLights")
                 .field("grade", grade)
                 .field("masks", &masks.len())
                 .finish(),
@@ -2429,8 +2429,8 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::JpegDamage { grade } => {
                 formatter.debug_struct("JpegDamage").field("grade", grade).finish()
             }
-            Self::Colorama { grade } => {
-                formatter.debug_struct("Colorama").field("grade", grade).finish()
+            Self::PaletteMap { grade } => {
+                formatter.debug_struct("PaletteMap").field("grade", grade).finish()
             }
             Self::ChannelCombiner { grade } => {
                 formatter.debug_struct("ChannelCombiner").field("grade", grade).finish()
@@ -2645,8 +2645,8 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Foam { grade } => {
                 formatter.debug_struct("Foam").field("bubbles", &grade.bubble_count()).finish()
             }
-            Self::CardDance { grade } => {
-                formatter.debug_struct("CardDance").field("grade", grade).finish()
+            Self::CardField { grade } => {
+                formatter.debug_struct("CardField").field("grade", grade).finish()
             }
             Self::Shatter { grade } => {
                 formatter.debug_struct("Shatter").field("grade", grade).finish()
@@ -2668,11 +2668,11 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::PaintBucket { grade } => {
                 formatter.debug_struct("PaintBucket").field("grade", grade).finish()
             }
-            Self::PixelPolly { grade } => {
-                formatter.debug_struct("PixelPolly").field("grade", grade).finish()
+            Self::PixelBurst { grade } => {
+                formatter.debug_struct("PixelBurst").field("grade", grade).finish()
             }
-            Self::BallAction { grade } => {
-                formatter.debug_struct("BallAction").field("grade", grade).finish()
+            Self::SphereGrid { grade } => {
+                formatter.debug_struct("SphereGrid").field("grade", grade).finish()
             }
             Self::Plasma { grade } => {
                 formatter.debug_struct("Plasma").field("grade", grade).finish()
@@ -3282,7 +3282,7 @@ impl EffectRenderOp {
             EffectRenderOp::ColorCompressor { grade } => grade.estimated_cost(),
             EffectRenderOp::GamutMapping { grade } => grade.estimated_cost(),
             EffectRenderOp::ThreeWayColor { grade } => grade.estimated_cost(),
-            EffectRenderOp::LumetriColor { grade } => grade.estimated_cost(),
+            EffectRenderOp::IntegratedColor { grade } => grade.estimated_cost(),
             EffectRenderOp::HdrGrading { .. } => 2,
             EffectRenderOp::ColorCurves { .. } => 3,
             EffectRenderOp::HueSaturationLightness { .. } => 2,
@@ -3316,14 +3316,14 @@ impl EffectRenderOp {
             EffectRenderOp::AutoCorrectTemporal { plan, .. } => 1 + u32::from(plan.len()),
             EffectRenderOp::PaintBucket { .. } => 2,
             // Each active piece evaluates sixteen subpixel contributions.
-            EffectRenderOp::PixelPolly { grade } => {
+            EffectRenderOp::PixelBurst { grade } => {
                 if grade.time_seconds() < grade.start_time() {
                     1
                 } else {
                     16
                 }
             }
-            EffectRenderOp::BallAction { .. } => 2,
+            EffectRenderOp::SphereGrid { .. } => 2,
             EffectRenderOp::Plasma { .. } => 10,
             EffectRenderOp::Tint { .. } => 1,
             EffectRenderOp::Vibrance { .. } => 1,
@@ -3343,7 +3343,7 @@ impl EffectRenderOp {
             EffectRenderOp::Ramp { .. } => 1,
             EffectRenderOp::Glow { .. } => 4,
             EffectRenderOp::FractalNoise { .. } => 5,
-            EffectRenderOp::Keylight { .. } => 5,
+            EffectRenderOp::ScreenKeyer { .. } => 5,
             EffectRenderOp::MatteRefine { .. } => 6,
             EffectRenderOp::Arithmetic { .. } => 1,
             EffectRenderOp::LeaveColor { .. } => 2,
@@ -3401,7 +3401,7 @@ impl EffectRenderOp {
             EffectRenderOp::MaskPathStroke { .. } => 8,
             // Full-frame contour tracing plus up to 250 dashed slabs; a fixed
             // planning estimate only (never a compute budget or clamp).
-            EffectRenderOp::Vegas { .. } => 16,
+            EffectRenderOp::ContourLights { .. } => 16,
             EffectRenderOp::Stroke { .. } => 5,
             EffectRenderOp::Fill { .. } => 1,
             EffectRenderOp::SetMatte { .. } => 2,
@@ -3431,7 +3431,7 @@ impl EffectRenderOp {
             EffectRenderOp::CleanPlate { .. } => 1,
             EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
             EffectRenderOp::Caustics { grade } => grade.estimated_cost(),
-            EffectRenderOp::CardDance { grade } => grade.estimated_cost(),
+            EffectRenderOp::CardField { grade } => grade.estimated_cost(),
             EffectRenderOp::Shatter { grade } => 48 + grade.tiles().len().div_ceil(128) as u32,
             EffectRenderOp::Foam { grade } => grade.estimated_cost(),
             EffectRenderOp::PointTrails { grade } => grade.estimated_cost(),
@@ -3472,7 +3472,7 @@ impl EffectRenderOp {
             EffectRenderOp::RemoveColorMatting { .. } => 1,
             EffectRenderOp::PhotoFilter { .. } => 1,
             EffectRenderOp::JpegDamage { .. } => 1,
-            EffectRenderOp::Colorama { .. } => 2,
+            EffectRenderOp::PaletteMap { .. } => 2,
             EffectRenderOp::ChannelCombiner { .. } => 1,
             EffectRenderOp::SmartBlur { .. } => 3,
             EffectRenderOp::Deinterlace { .. } => 1,
@@ -5425,7 +5425,7 @@ fn define_builtin_property(
             .with_animatable(false)
             .with_cache_impact(ParameterCacheImpact::Topology);
     }
-    if matches!(effect_type, EffectType::LumetriColor)
+    if matches!(effect_type, EffectType::IntegratedColor)
         && matches!(
             parameter,
             "high_dynamic_range" | "hsl_show_mask" | "hsl_invert_mask"
@@ -5723,21 +5723,21 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::PaintBucket, "tolerance") => ParameterUnit::Unitless,
         (EffectType::PaintBucket, "view_threshold" | "invert_fill") => ParameterUnit::Normalized,
         (EffectType::PaintBucket, "opacity") => ParameterUnit::Percent,
-        (EffectType::PixelPolly, "force" | "gravity" | "object" | "start_time") => {
+        (EffectType::PixelBurst, "force" | "gravity" | "object" | "start_time") => {
             ParameterUnit::Unitless
         }
-        (EffectType::PixelPolly, "spinning") => ParameterUnit::Degrees,
-        (EffectType::PixelPolly, "force_center" | "grid_spacing") => ParameterUnit::Pixels,
-        (EffectType::PixelPolly, "direction_randomness" | "speed_randomness") => {
+        (EffectType::PixelBurst, "spinning") => ParameterUnit::Degrees,
+        (EffectType::PixelBurst, "force_center" | "grid_spacing") => ParameterUnit::Pixels,
+        (EffectType::PixelBurst, "direction_randomness" | "speed_randomness") => {
             ParameterUnit::Normalized
         }
-        (EffectType::BallAction, "grid_spacing" | "scatter" | "displace") => ParameterUnit::Pixels,
-        (EffectType::BallAction, "ball_size") => ParameterUnit::Percent,
-        (EffectType::BallAction, "scatter_motion" | "twist_angle" | "rotation") => {
+        (EffectType::SphereGrid, "grid_spacing" | "scatter" | "displace") => ParameterUnit::Pixels,
+        (EffectType::SphereGrid, "ball_size") => ParameterUnit::Percent,
+        (EffectType::SphereGrid, "scatter_motion" | "twist_angle" | "rotation") => {
             ParameterUnit::Degrees
         }
         (
-            EffectType::BallAction,
+            EffectType::SphereGrid,
             "coloring" | "shading" | "displace_property" | "twist_property" | "rotation_axis",
         ) => ParameterUnit::Unitless,
         (
@@ -6023,8 +6023,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::FractalNoise, "rotation" | "sub_rotation" | "evolution") => {
             ParameterUnit::Degrees
         }
-        (EffectType::Keylight, "preblur" | "edge_shrink" | "edge_feather") => ParameterUnit::Pixels,
-        (EffectType::Keylight, "inner_matte" | "outer_matte") => ParameterUnit::Percent,
+        (EffectType::ScreenKeyer, "preblur" | "edge_shrink" | "edge_feather") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::ScreenKeyer, "inner_matte" | "outer_matte") => ParameterUnit::Percent,
         (
             EffectType::MatteRefine,
             "other_edge_radius" | "smooth" | "feather" | "shift_edge" | "expand_radius",
@@ -6064,15 +6066,15 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Stroke | EffectType::MaskPathStroke, "start" | "end" | "spacing") => {
             ParameterUnit::Percent
         }
-        (EffectType::Vegas, "width" | "preblur" | "tolerance") => ParameterUnit::Pixels,
-        (EffectType::Vegas, "rotation") => ParameterUnit::Degrees,
+        (EffectType::ContourLights, "width" | "preblur" | "tolerance") => ParameterUnit::Pixels,
+        (EffectType::ContourLights, "rotation") => ParameterUnit::Degrees,
         (
-            EffectType::Vegas,
+            EffectType::ContourLights,
             "hardness" | "start_opacity" | "mid_opacity" | "mid_position" | "end_opacity"
             | "length" | "random_phase",
         ) => ParameterUnit::Normalized,
         (
-            EffectType::Vegas,
+            EffectType::ContourLights,
             "threshold" | "path" | "selected_contour" | "segments" | "random_seed",
         ) => ParameterUnit::Unitless,
         (EffectType::Fill, "feather_x" | "feather_y") => ParameterUnit::Pixels,
@@ -6226,7 +6228,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             | "fork_variation",
         ) => ParameterUnit::Percent,
         (EffectType::Caustics, key) => caustics::parameter_unit(key),
-        (EffectType::CardDance, key) => card_dance::parameter_unit(key),
+        (EffectType::CardField, key) => card_field::parameter_unit(key),
         (EffectType::Shatter, key) => shatter::parameter_unit(key),
         (EffectType::Foam, key) => foam::parameter_unit(key),
         (
@@ -6246,10 +6248,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Glass, "light_intensity" | "ambient" | "diffuse" | "specular" | "metal") => {
             ParameterUnit::Percent
         }
-        (EffectType::Colorama, "phase_shift") => ParameterUnit::Degrees,
-        (EffectType::Colorama, "blend_with_original") => ParameterUnit::Percent,
+        (EffectType::PaletteMap, "phase_shift") => ParameterUnit::Degrees,
+        (EffectType::PaletteMap, "blend_with_original") => ParameterUnit::Percent,
         (
-            EffectType::Colorama,
+            EffectType::PaletteMap,
             "modify_alpha"
             | "change_empty_pixels"
             | "matching_tolerance"
@@ -6386,16 +6388,16 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         // the basic/creative/HSL-correction saturation rows are percentages; the
         // remaining Floats are plain numbers and the Bool/Color rows carry no
         // unit.
-        (EffectType::LumetriColor, "basic_hdr_white") => ParameterUnit::Nits,
-        (EffectType::LumetriColor, "exposure") => ParameterUnit::Stops,
+        (EffectType::IntegratedColor, "basic_hdr_white") => ParameterUnit::Nits,
+        (EffectType::IntegratedColor, "exposure") => ParameterUnit::Stops,
         (
-            EffectType::LumetriColor,
+            EffectType::IntegratedColor,
             "basic_saturation"
             | "look_intensity"
             | "creative_saturation"
             | "hsl_correction_saturation",
         ) => ParameterUnit::Percent,
-        (EffectType::LumetriColor, _) => ParameterUnit::Unitless,
+        (EffectType::IntegratedColor, _) => ParameterUnit::Unitless,
         _ => ParameterUnit::Unitless,
     }
 }
@@ -6765,7 +6767,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
-        EffectType::Keylight => EffectExecutionContract {
+        EffectType::ScreenKeyer => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
@@ -6835,7 +6837,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             // so the pixel-local ROI default is exact.
             ..cpu_linear
         },
-        EffectType::Colorama => EffectExecutionContract {
+        EffectType::PaletteMap => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // One sample in, one sample out: the phase, palette, match and matte
             // all read the current sample only, so the ROI stays pixel-local.
@@ -6942,7 +6944,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::LightingEffects
         | EffectType::Glass
         | EffectType::Caustics
-        | EffectType::CardDance
+        | EffectType::CardField
         | EffectType::Shatter
         | EffectType::Foam
         | EffectType::VideoCollage => EffectExecutionContract {
@@ -7006,7 +7008,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             // Brush coverage depends on authored geometry, not neighboring source pixels.
             ..cpu_linear
         },
-        EffectType::Vegas => EffectExecutionContract {
+        EffectType::ContourLights => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             // A bound input is an auxiliary picture layer, not a mask.
             topology: EffectGraphTopology::GeneralDag,
@@ -7297,13 +7299,13 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
-        EffectType::PixelPolly => EffectExecutionContract {
+        EffectType::PixelBurst => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Tiles can leave and re-enter the frame, so the complete raster is a dependency.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
-        EffectType::BallAction => EffectExecutionContract {
+        EffectType::SphereGrid => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Every cell mean and every ball's coverage is derived from the whole frame.
             roi_propagation: EffectRoiPropagation::FullFrame,
@@ -7563,7 +7565,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_linear
         },
-        EffectType::LumetriColor => EffectExecutionContract {
+        EffectType::IntegratedColor => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             topology: EffectGraphTopology::GeneralDag,

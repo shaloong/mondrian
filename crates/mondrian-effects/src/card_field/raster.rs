@@ -11,7 +11,7 @@ use crate::surface_scene::{insert, reserve};
 struct Scene<'a> {
     primary: EffectFloatFrameView<'a>,
     back: Option<AuxiliaryFloatFrame<'a>>,
-    controls: CardDanceControls,
+    controls: CardFieldControls,
     heads: Vec<u32>,
     cards: Vec<Card>,
 }
@@ -125,7 +125,7 @@ impl Scene<'_> {
 pub(super) fn render<E: From<EffectFloatFrameError>>(
     primary: EffectFloatFrameView<'_>,
     sources: [Option<AuxiliaryFloatFrame<'_>>; 3],
-    controls: CardDanceControls,
+    controls: CardFieldControls,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<[f32; 4]>, E> {
     checkpoint()?;

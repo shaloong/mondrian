@@ -130,7 +130,7 @@ fn shatter_forces_obey_phase_and_reject_impossible_work() {
         surfaces: [Surface::Layer, Surface::Solid, Surface::Original],
         ..Default::default()
     };
-    p.lighting.kind = crate::card_dance::CardLight::Unlit;
+    p.lighting.kind = crate::card_field::CardLight::Unlit;
     let tiles = Partition::new(Pattern::Bricks, 4, 0., [128.; 2]).unwrap();
     let raw = [[1.; 4]; 16 * 9];
     let layer = [[0., -0.5, 1.25, 0.7]];
@@ -192,7 +192,7 @@ fn shatter_resting_walls_are_hidden_only_when_backed_by_solid_neighbors() {
         tint: [0., 0., 1., 1.],
         ..Default::default()
     };
-    settings.lighting.kind = crate::card_dance::CardLight::Unlit;
+    settings.lighting.kind = crate::card_field::CardLight::Unlit;
     let sheet = [[1., 0., 0., 0.5]; 64 * 32];
     let mut impact = Impact { age: 0.125, threshold: 25., ..Default::default() };
     impact.forces[0].radius = 5.;

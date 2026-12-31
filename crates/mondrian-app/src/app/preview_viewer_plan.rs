@@ -2115,7 +2115,7 @@ mod heterogeneous_tests {
     fn image_contour_tracing_requires_cpu_execution() {
         // The mask-path variant can draw on device. Image contours require
         // adaptive extraction from the actual input raster before drawing.
-        let graph = single_effect_graph(EffectType::Vegas, &[]);
+        let graph = single_effect_graph(EffectType::ContourLights, &[]);
         assert!(!graph.graph().is_identity());
         let resolved = [media_at(graph, 640, 360, 2)];
         let blocked = match gpu_composite_layers_for_resolved(&resolved, WORKING_SPACE) {
@@ -2600,7 +2600,7 @@ mod heterogeneous_tests {
             })
             .expect("set Twirl angle");
         let blur = EffectNode::with_defaults(EffectType::GaussianBlur);
-        let contours = EffectNode::with_defaults(EffectType::Vegas);
+        let contours = EffectNode::with_defaults(EffectType::ContourLights);
         let graph = PreparedEffectProgram::prepare(&[twirl, blur, contours], &[], WORKING_SPACE)
             .expect("prepare mixed program")
             .evaluate(TimelineTime::ZERO)

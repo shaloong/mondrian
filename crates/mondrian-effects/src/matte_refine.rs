@@ -4,7 +4,7 @@
 //! or shrinks the matte, smooths it, feathers it, and finally recombines the
 //! optionally cleaned source with the refined matte. The alpha is refined on a
 //! matte plane that copies the value into every channel with `a = 1`, exactly
-//! like keylight, so every morphology and blur pass reads and writes only `.x`.
+//! like screen_keyer, so every morphology and blur pass reads and writes only `.x`.
 //!
 //! Stages, in graph order:
 //!

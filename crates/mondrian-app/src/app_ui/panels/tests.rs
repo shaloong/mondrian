@@ -20279,11 +20279,12 @@ fn inspector_exposes_all_three_way_and_rgb_trim_controls() {
 }
 
 #[test]
-fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_add_node_action() {
+fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_and_add_node_action()
+{
     use mondrian_timeline::GradeScope;
 
     let mut state = AppState::new();
-    let mut sequence = Sequence::new("lumetri-color-inspector");
+    let mut sequence = Sequence::new("integrated-color-inspector");
     let tb = sequence.time_base();
     let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
     let clip_id = clip.id;
@@ -20295,9 +20296,9 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
 
     state
         .dispatch_action(visual_effect_add_to_clip_action(
-            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::LumetriColor },
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::IntegratedColor },
         ))
-        .expect("add Lumetri Color");
+        .expect("add Integrated Color");
 
     let mut models = AppUiPanelModels::from_app_state(&state);
     assert_eq!(models.inspector.effects.len(), 1);
@@ -20348,7 +20349,7 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
         fresh_labels,
-        "fresh Lumetri Color shows exactly the thirty-six Stage A+B+C workbook rows in order"
+        "fresh Integrated Color shows exactly the thirty-six Stage A+B+C workbook rows in order"
     );
     assert_eq!(
         effect
@@ -20520,7 +20521,7 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
         );
     }
     for (index, parameter) in
-        mondrian_effects::LUMETRI_COLOR_STAGE_C_PARAMETER_IDS.into_iter().enumerate()
+        mondrian_effects::INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.into_iter().enumerate()
     {
         assert!(
             effect.properties[20 + index]
@@ -20678,7 +20679,7 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
         .dispatch_action(
             ProductAction::Grade(GradeProductAction::CreateDefinition(
                 GradeCreateDefinitionPayload {
-                    name: "Lumetri Color Grade".to_owned(),
+                    name: "Integrated Color Grade".to_owned(),
                     assign_to: Some(GradeScope::Clip(clip_id)),
                 },
             ))
@@ -20706,26 +20707,26 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
     // Display only persisted rows when inspecting an invalid snapshot.
     // Evaluation must reject every incomplete or extra field set.
     let layout_error = |node: &mondrian_effects::EffectNode| {
-        let error = mondrian_effects::lumetri_color_grade_from_node(
+        let error = mondrian_effects::integrated_color_grade_from_node(
             node,
             TimelineTime::ZERO,
             mondrian_core::WorkingColorSpace::LinearRec709,
         )
         .expect_err("malformed integrated color snapshot");
-        let mondrian_effects::LumetriColorError::InvalidBag { reason } = error else {
+        let mondrian_effects::IntegratedColorError::InvalidBag { reason } = error else {
             panic!("expected a layout diagnostic, got {error:?}");
         };
         reason
     };
     {
         let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::LumetriColor)
-            .expect("fresh Lumetri Color")
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
+            .expect("fresh Integrated Color")
             .properties;
-        for parameter in &mondrian_effects::LUMETRI_COLOR_PARAMETER_IDS[13..] {
+        for parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[13..] {
             assert!(
                 properties
-                    .remove_property(&EffectType::LumetriColor.property_path(parameter))
+                    .remove_property(&EffectType::IntegratedColor.property_path(parameter))
                     .is_some(),
                 "remove stored post-Stage-A row {parameter}"
             );
@@ -20772,13 +20773,13 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
     // the sixteen Stage C rows.
     {
         let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::LumetriColor)
-            .expect("fresh Lumetri Color")
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
+            .expect("fresh Integrated Color")
             .properties;
-        for parameter in mondrian_effects::LUMETRI_COLOR_STAGE_C_PARAMETER_IDS {
+        for parameter in mondrian_effects::INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS {
             assert!(
                 properties
-                    .remove_property(&EffectType::LumetriColor.property_path(parameter))
+                    .remove_property(&EffectType::IntegratedColor.property_path(parameter))
                     .is_some(),
                 "remove stored Stage C row {parameter}"
             );
@@ -20851,19 +20852,19 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
     // as a malformed/non-canonical bag.
     {
         let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::LumetriColor)
-            .expect("fresh Lumetri Color")
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
+            .expect("fresh Integrated Color")
             .properties;
-        for parameter in &mondrian_effects::LUMETRI_COLOR_PARAMETER_IDS[13..] {
+        for parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[13..] {
             assert!(
                 properties
-                    .remove_property(&EffectType::LumetriColor.property_path(parameter))
+                    .remove_property(&EffectType::IntegratedColor.property_path(parameter))
                     .is_some(),
                 "remove stored post-Stage-A row {parameter}"
             );
         }
         let stale = mondrian_core::automation::PropertyDescriptor::new(
-            EffectType::LumetriColor.property_path("input_lut"),
+            EffectType::IntegratedColor.property_path("input_lut"),
             "输入 LUT",
             PropertyValue::Float(0.0),
         );
@@ -20906,16 +20907,16 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
     // fifteen missing Stage C controls. The dialect gate names the missing keys.
     {
         let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::LumetriColor)
-            .expect("fresh Lumetri Color")
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
+            .expect("fresh Integrated Color")
             .properties;
-        for parameter in mondrian_effects::LUMETRI_COLOR_STAGE_C_PARAMETER_IDS {
+        for parameter in mondrian_effects::INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS {
             if parameter == "hsl_show_mask" {
                 continue;
             }
             assert!(
                 properties
-                    .remove_property(&EffectType::LumetriColor.property_path(parameter))
+                    .remove_property(&EffectType::IntegratedColor.property_path(parameter))
                     .is_some(),
                 "remove missing Stage C row {parameter}"
             );

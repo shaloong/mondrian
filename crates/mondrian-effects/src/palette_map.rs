@@ -33,7 +33,7 @@
 //! and value interpolate linearly, and the segment is eased by
 //! `w = f * f * (3 - 2f)`. With interpolation off the phase is quantised to
 //! `floor(t * 256) / 256` before the lookup, which is the documented 256-colour
-//! mode. Only [`ColoramaPalette::ALPHA_RAMP`] has a per-stop alpha (`t`); every
+//! mode. Only [`PaletteMapPalette::ALPHA_RAMP`] has a per-stop alpha (`t`); every
 //! other palette is opaque.
 //!
 //! # Matching and masking
@@ -64,74 +64,75 @@
 //! in the design document and are not externally anchored.
 
 /// Fused-point kind the GPU compositor uses for this effect.
-pub const COLORAMA_KIND: u32 = 46;
+pub const PALETTE_MAP_KIND: u32 = 46;
 
 /// Number of phase sources per phase menu.
-pub const COLORAMA_PHASE_SOURCE_COUNT: usize = 10;
+pub const PALETTE_MAP_PHASE_SOURCE_COUNT: usize = 10;
 
 /// Number of add modes.
-pub const COLORAMA_ADD_MODE_COUNT: usize = 4;
+pub const PALETTE_MAP_ADD_MODE_COUNT: usize = 4;
 
 /// Number of interpolation options.
-pub const COLORAMA_INTERPOLATION_COUNT: usize = 2;
+pub const PALETTE_MAP_INTERPOLATION_COUNT: usize = 2;
 
 /// Number of modify options.
-pub const COLORAMA_MODIFY_COUNT: usize = 14;
+pub const PALETTE_MAP_MODIFY_COUNT: usize = 14;
 
 /// Number of match modes.
-pub const COLORAMA_MATCH_MODE_COUNT: usize = 4;
+pub const PALETTE_MAP_MATCH_MODE_COUNT: usize = 4;
 
 /// Number of mask modes.
-pub const COLORAMA_MASK_MODE_COUNT: usize = 5;
+pub const PALETTE_MAP_MASK_MODE_COUNT: usize = 5;
 
 /// Number of preset palettes.
-pub const COLORAMA_PALETTE_COUNT: usize = 35;
+pub const PALETTE_MAP_PALETTE_COUNT: usize = 35;
 
 /// Number of stops in a preset palette.
-pub const COLORAMA_STOP_COUNT: usize = 5;
+pub const PALETTE_MAP_STOP_COUNT: usize = 5;
 
 /// Highest authored cycle count.
-pub const COLORAMA_MAX_REPETITIONS: f32 = 64.0;
+pub const PALETTE_MAP_MAX_REPETITIONS: f32 = 64.0;
 
 /// Highest authored blend percentage.
-pub const COLORAMA_MAX_BLEND: f32 = 100.0;
+pub const PALETTE_MAP_MAX_BLEND: f32 = 100.0;
 
 /// Rows per checkpoint in the streaming kernel.
 const CHECKPOINT_STRIDE: usize = 4_096;
 
 /// Default phase source.
-pub const COLORAMA_DEFAULT_PHASE_SOURCE: ColoramaPhaseSource = ColoramaPhaseSource::Intensity;
+pub const PALETTE_MAP_DEFAULT_PHASE_SOURCE: PaletteMapPhaseSource =
+    PaletteMapPhaseSource::Intensity;
 
 /// Default phase shift in degrees.
-pub const COLORAMA_DEFAULT_PHASE_SHIFT: f32 = 0.0;
+pub const PALETTE_MAP_DEFAULT_PHASE_SHIFT: f32 = 0.0;
 
 /// Default palette.
-pub const COLORAMA_DEFAULT_PALETTE: ColoramaPalette = ColoramaPalette::HUE_CYCLE;
+pub const PALETTE_MAP_DEFAULT_PALETTE: PaletteMapPalette = PaletteMapPalette::HUE_CYCLE;
 
 /// Default cycle repetitions.
-pub const COLORAMA_DEFAULT_REPETITIONS: f32 = 1.0;
+pub const PALETTE_MAP_DEFAULT_REPETITIONS: f32 = 1.0;
 
 /// Default modify target.
-pub const COLORAMA_DEFAULT_MODIFY: ColoramaModify = ColoramaModify::All;
+pub const PALETTE_MAP_DEFAULT_MODIFY: PaletteMapModify = PaletteMapModify::All;
 
 /// Default match colour.
-pub const COLORAMA_DEFAULT_MATCH_COLOR: [f32; 3] = [1.0, 0.0, 0.0];
+pub const PALETTE_MAP_DEFAULT_MATCH_COLOR: [f32; 3] = [1.0, 0.0, 0.0];
 
 /// Default match tolerance.
-pub const COLORAMA_DEFAULT_TOLERANCE: f32 = 0.5;
+pub const PALETTE_MAP_DEFAULT_TOLERANCE: f32 = 0.5;
 
 /// Default match softness.
-pub const COLORAMA_DEFAULT_SOFTNESS: f32 = 0.0;
+pub const PALETTE_MAP_DEFAULT_SOFTNESS: f32 = 0.0;
 
 /// Default mask layer gate.
-pub const COLORAMA_DEFAULT_MASK_LAYER: f32 = 0.0;
+pub const PALETTE_MAP_DEFAULT_MASK_LAYER: f32 = 0.0;
 
 /// Default blend percentage.
-pub const COLORAMA_DEFAULT_BLEND: f32 = 0.0;
+pub const PALETTE_MAP_DEFAULT_BLEND: f32 = 0.0;
 
 /// Source a phase value is derived from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColoramaPhaseSource {
+pub enum PaletteMapPhaseSource {
     /// Rec.709 luma.
     Intensity,
     /// Red channel.
@@ -154,9 +155,9 @@ pub enum ColoramaPhaseSource {
     Zero,
 }
 
-impl ColoramaPhaseSource {
+impl PaletteMapPhaseSource {
     /// Every phase source in menu order.
-    pub const ALL: [Self; COLORAMA_PHASE_SOURCE_COUNT] = [
+    pub const ALL: [Self; PALETTE_MAP_PHASE_SOURCE_COUNT] = [
         Self::Intensity,
         Self::Red,
         Self::Green,
@@ -219,19 +220,19 @@ impl ColoramaPhaseSource {
     ///
     /// # Errors
     ///
-    /// [`ColoramaError::InvalidPhaseSource`] when the code is not one of the ten
+    /// [`PaletteMapError::InvalidPhaseSource`] when the code is not one of the ten
     /// declared sources.
-    pub fn from_code(code: u32) -> Result<Self, ColoramaError> {
+    pub fn from_code(code: u32) -> Result<Self, PaletteMapError> {
         Self::ALL
             .get(code as usize)
             .copied()
-            .ok_or(ColoramaError::InvalidPhaseSource { code })
+            .ok_or(PaletteMapError::InvalidPhaseSource { code })
     }
 }
 
 /// How the two phase values are combined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColoramaAddMode {
+pub enum PaletteMapAddMode {
     /// Wrap around the wheel.
     Wrap,
     /// Clamp to one.
@@ -242,9 +243,9 @@ pub enum ColoramaAddMode {
     Screen,
 }
 
-impl ColoramaAddMode {
+impl PaletteMapAddMode {
     /// Every add mode in menu order.
-    pub const ALL: [Self; COLORAMA_ADD_MODE_COUNT] =
+    pub const ALL: [Self; PALETTE_MAP_ADD_MODE_COUNT] =
         [Self::Wrap, Self::Clamp, Self::Average, Self::Screen];
 
     /// The zero-based code the uniform carries.
@@ -284,16 +285,16 @@ impl ColoramaAddMode {
 
 /// Palette interpolation switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColoramaInterpolation {
+pub enum PaletteMapInterpolation {
     /// Blend continuously between stops.
     On,
     /// Quantise the phase to 256 steps first.
     Off,
 }
 
-impl ColoramaInterpolation {
+impl PaletteMapInterpolation {
     /// Every option in menu order.
-    pub const ALL: [Self; COLORAMA_INTERPOLATION_COUNT] = [Self::On, Self::Off];
+    pub const ALL: [Self; PALETTE_MAP_INTERPOLATION_COUNT] = [Self::On, Self::Off];
 
     /// The stable key stored by the effect list.
     #[must_use]
@@ -322,7 +323,7 @@ impl ColoramaInterpolation {
 
 /// Which components of the palette colour are written back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColoramaModify {
+pub enum PaletteMapModify {
     /// All three channels.
     All,
     /// Red only.
@@ -353,9 +354,9 @@ pub enum ColoramaModify {
     Hs,
 }
 
-impl ColoramaModify {
+impl PaletteMapModify {
     /// Every modify option in menu order.
-    pub const ALL: [Self; COLORAMA_MODIFY_COUNT] = [
+    pub const ALL: [Self; PALETTE_MAP_MODIFY_COUNT] = [
         Self::All,
         Self::Red,
         Self::Green,
@@ -430,19 +431,19 @@ impl ColoramaModify {
     ///
     /// # Errors
     ///
-    /// [`ColoramaError::InvalidModifyCode`] when the code is not one of the
+    /// [`PaletteMapError::InvalidModifyCode`] when the code is not one of the
     /// fourteen declared options.
-    pub fn from_code(code: u32) -> Result<Self, ColoramaError> {
+    pub fn from_code(code: u32) -> Result<Self, PaletteMapError> {
         Self::ALL
             .get(code as usize)
             .copied()
-            .ok_or(ColoramaError::InvalidModifyCode { code })
+            .ok_or(PaletteMapError::InvalidModifyCode { code })
     }
 }
 
 /// Distance measure used by the colour match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColoramaMatchMode {
+pub enum PaletteMapMatchMode {
     /// No restriction; the whole frame is selected.
     Off,
     /// Euclidean distance in the RGB cube.
@@ -453,9 +454,9 @@ pub enum ColoramaMatchMode {
     Chroma,
 }
 
-impl ColoramaMatchMode {
+impl PaletteMapMatchMode {
     /// Every match mode in menu order.
-    pub const ALL: [Self; COLORAMA_MATCH_MODE_COUNT] =
+    pub const ALL: [Self; PALETTE_MAP_MATCH_MODE_COUNT] =
         [Self::Off, Self::Rgb, Self::Hue, Self::Chroma];
 
     /// The zero-based code the uniform carries.
@@ -495,7 +496,7 @@ impl ColoramaMatchMode {
 
 /// Matte channel read by the mask gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColoramaMaskMode {
+pub enum PaletteMapMaskMode {
     /// No matte.
     Off,
     /// Rec.709 luma.
@@ -508,9 +509,9 @@ pub enum ColoramaMaskMode {
     InvertedAlpha,
 }
 
-impl ColoramaMaskMode {
+impl PaletteMapMaskMode {
     /// Every mask mode in menu order.
-    pub const ALL: [Self; COLORAMA_MASK_MODE_COUNT] = [
+    pub const ALL: [Self; PALETTE_MAP_MASK_MODE_COUNT] = [
         Self::Off,
         Self::Intensity,
         Self::Alpha,
@@ -561,9 +562,9 @@ impl ColoramaMaskMode {
 /// the stop table can be indexed directly; the named constants keep every call
 /// site readable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ColoramaPalette(u8);
+pub struct PaletteMapPalette(u8);
 
-impl ColoramaPalette {
+impl PaletteMapPalette {
     /// Hue cycle: black at the top, cyan at `t = 0.5`.
     pub const HUE_CYCLE: Self = Self(0);
     /// Alpha ramp: white, alpha `t`.
@@ -636,7 +637,7 @@ impl ColoramaPalette {
     pub const NONE: Self = Self(34);
 
     /// Every palette in menu order.
-    pub const ALL: [Self; COLORAMA_PALETTE_COUNT] = [
+    pub const ALL: [Self; PALETTE_MAP_PALETTE_COUNT] = [
         Self(0),
         Self(1),
         Self(2),
@@ -780,30 +781,30 @@ impl ColoramaPalette {
     ///
     /// # Errors
     ///
-    /// [`ColoramaError::InvalidPaletteCode`] when the code is outside `0..=34`.
-    pub fn from_code(code: u32) -> Result<Self, ColoramaError> {
+    /// [`PaletteMapError::InvalidPaletteCode`] when the code is outside `0..=34`.
+    pub fn from_code(code: u32) -> Result<Self, PaletteMapError> {
         Self::ALL
             .get(code as usize)
             .copied()
-            .ok_or(ColoramaError::InvalidPaletteCode { code })
+            .ok_or(PaletteMapError::InvalidPaletteCode { code })
     }
 
     /// Resolves a one-based menu number.
     ///
     /// # Errors
     ///
-    /// [`ColoramaError::InvalidPaletteCode`] when the menu number is outside
+    /// [`PaletteMapError::InvalidPaletteCode`] when the menu number is outside
     /// `1..=35`; the reported code is the corresponding zero-based code.
-    pub fn from_menu(menu: u32) -> Result<Self, ColoramaError> {
+    pub fn from_menu(menu: u32) -> Result<Self, PaletteMapError> {
         match menu.checked_sub(1) {
             Some(code) => Self::from_code(code),
-            None => Err(ColoramaError::InvalidPaletteCode { code: 0 }),
+            None => Err(PaletteMapError::InvalidPaletteCode { code: 0 }),
         }
     }
 
     /// The five `(h, s, v)` stops of this palette.
     #[must_use]
-    pub const fn stops(self) -> [[f32; 3]; COLORAMA_STOP_COUNT] {
+    pub const fn stops(self) -> [[f32; 3]; PALETTE_MAP_STOP_COUNT] {
         PALETTE_STOPS[self.0 as usize]
     }
 
@@ -815,7 +816,7 @@ impl ColoramaPalette {
 }
 
 /// The five-stop `(h, s, v)` tables, in menu order.
-const PALETTE_STOPS: [[[f32; 3]; COLORAMA_STOP_COUNT]; COLORAMA_PALETTE_COUNT] = [
+const PALETTE_STOPS: [[[f32; 3]; PALETTE_MAP_STOP_COUNT]; PALETTE_MAP_PALETTE_COUNT] = [
     // 1 hue_cycle
     [
         [0.0, 0.0, 0.0],
@@ -1100,7 +1101,7 @@ const PALETTE_STOPS: [[[f32; 3]; COLORAMA_STOP_COUNT]; COLORAMA_PALETTE_COUNT] =
 
 /// Why a colour-map grade could not be resolved.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ColoramaError {
+pub enum PaletteMapError {
     /// A numeric control is not finite.
     NonFiniteParameter {
         /// The offending parameter key.
@@ -1128,61 +1129,64 @@ pub enum ColoramaError {
     },
 }
 
-impl std::fmt::Display for ColoramaError {
+impl std::fmt::Display for PaletteMapError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NonFiniteParameter { parameter } => {
-                write!(formatter, "colorama parameter {parameter} must be finite")
+                write!(
+                    formatter,
+                    "palette_map parameter {parameter} must be finite"
+                )
             }
             Self::NegativeRepetitions { value } => write!(
                 formatter,
-                "colorama cycle repetitions must be >= 0, got {value}"
+                "palette_map cycle repetitions must be >= 0, got {value}"
             ),
             Self::InvalidPaletteCode { code } => {
                 write!(
                     formatter,
-                    "colorama palette code {code} is not a declared preset"
+                    "palette_map palette code {code} is not a declared preset"
                 )
             }
             Self::InvalidPhaseSource { code } => {
                 write!(
                     formatter,
-                    "colorama phase source code {code} is not a declared source"
+                    "palette_map phase source code {code} is not a declared source"
                 )
             }
             Self::InvalidModifyCode { code } => {
                 write!(
                     formatter,
-                    "colorama modify code {code} is not a declared option"
+                    "palette_map modify code {code} is not a declared option"
                 )
             }
         }
     }
 }
 
-impl std::error::Error for ColoramaError {}
+impl std::error::Error for PaletteMapError {}
 
 /// The nineteen authored controls.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ColoramaSettings {
+pub struct PaletteMapSettings {
     /// Primary phase source.
-    pub get_phase_from: ColoramaPhaseSource,
+    pub get_phase_from: PaletteMapPhaseSource,
     /// Weight of the secondary phase.
     pub add_phase: f32,
     /// Secondary phase source.
-    pub add_phase_from: ColoramaPhaseSource,
+    pub add_phase_from: PaletteMapPhaseSource,
     /// How the two phases are combined.
-    pub add_mode: ColoramaAddMode,
+    pub add_mode: PaletteMapAddMode,
     /// Phase shift in degrees.
     pub phase_shift: f32,
     /// Palette preset.
-    pub preset_palette: ColoramaPalette,
+    pub preset_palette: PaletteMapPalette,
     /// Number of turns over the source range.
     pub cycle_repetitions: f32,
     /// Whether the palette is interpolated continuously.
     pub interpolate: bool,
     /// Which components are written back.
-    pub modify: ColoramaModify,
+    pub modify: PaletteMapModify,
     /// Whether the palette alpha is written back.
     pub modify_alpha: f32,
     /// Whether transparent pixels are painted.
@@ -1194,44 +1198,44 @@ pub struct ColoramaSettings {
     /// Match edge softness.
     pub matching_softness: f32,
     /// Match distance measure.
-    pub matching_mode: ColoramaMatchMode,
+    pub matching_mode: PaletteMapMatchMode,
     /// Mask layer gate; only `> 0` matters.
     pub mask_layer: f32,
     /// Matte channel.
-    pub mask_mode: ColoramaMaskMode,
+    pub mask_mode: PaletteMapMaskMode,
     /// Whether the target is mixed over the source.
     pub composite_on_layer: f32,
     /// Blend-back percentage.
     pub blend_with_original: f32,
 }
 
-impl Default for ColoramaSettings {
+impl Default for PaletteMapSettings {
     fn default() -> Self {
         Self {
-            get_phase_from: COLORAMA_DEFAULT_PHASE_SOURCE,
+            get_phase_from: PALETTE_MAP_DEFAULT_PHASE_SOURCE,
             add_phase: 0.0,
-            add_phase_from: COLORAMA_DEFAULT_PHASE_SOURCE,
-            add_mode: ColoramaAddMode::Wrap,
-            phase_shift: COLORAMA_DEFAULT_PHASE_SHIFT,
-            preset_palette: COLORAMA_DEFAULT_PALETTE,
-            cycle_repetitions: COLORAMA_DEFAULT_REPETITIONS,
+            add_phase_from: PALETTE_MAP_DEFAULT_PHASE_SOURCE,
+            add_mode: PaletteMapAddMode::Wrap,
+            phase_shift: PALETTE_MAP_DEFAULT_PHASE_SHIFT,
+            preset_palette: PALETTE_MAP_DEFAULT_PALETTE,
+            cycle_repetitions: PALETTE_MAP_DEFAULT_REPETITIONS,
             interpolate: true,
-            modify: COLORAMA_DEFAULT_MODIFY,
+            modify: PALETTE_MAP_DEFAULT_MODIFY,
             modify_alpha: 1.0,
             change_empty_pixels: 0.0,
-            matching_color: COLORAMA_DEFAULT_MATCH_COLOR,
-            matching_tolerance: COLORAMA_DEFAULT_TOLERANCE,
-            matching_softness: COLORAMA_DEFAULT_SOFTNESS,
-            matching_mode: ColoramaMatchMode::Off,
-            mask_layer: COLORAMA_DEFAULT_MASK_LAYER,
-            mask_mode: ColoramaMaskMode::Off,
+            matching_color: PALETTE_MAP_DEFAULT_MATCH_COLOR,
+            matching_tolerance: PALETTE_MAP_DEFAULT_TOLERANCE,
+            matching_softness: PALETTE_MAP_DEFAULT_SOFTNESS,
+            matching_mode: PaletteMapMatchMode::Off,
+            mask_layer: PALETTE_MAP_DEFAULT_MASK_LAYER,
+            mask_mode: PaletteMapMaskMode::Off,
             composite_on_layer: 1.0,
-            blend_with_original: COLORAMA_DEFAULT_BLEND,
+            blend_with_original: PALETTE_MAP_DEFAULT_BLEND,
         }
     }
 }
 
-impl ColoramaSettings {
+impl PaletteMapSettings {
     /// The phase shift folded into turns.
     #[must_use]
     pub fn phase_shift_turns(&self) -> f32 {
@@ -1241,7 +1245,7 @@ impl ColoramaSettings {
 
 /// The seven uniform cells the fused point shader receives.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ColoramaGpuControls {
+pub struct PaletteMapGpuControls {
     /// Effect kind and the packed enums plus flags.
     pub header: [u32; 4],
     /// Cycle count, shift in turns, secondary weight and blend.
@@ -1260,39 +1264,39 @@ pub struct ColoramaGpuControls {
 
 /// A resolved colour-map grade.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ColoramaGrade {
-    get_phase_from: ColoramaPhaseSource,
+pub struct PaletteMapGrade {
+    get_phase_from: PaletteMapPhaseSource,
     add_phase: f32,
-    add_phase_from: ColoramaPhaseSource,
-    add_mode: ColoramaAddMode,
+    add_phase_from: PaletteMapPhaseSource,
+    add_mode: PaletteMapAddMode,
     phase_shift: f32,
-    preset_palette: ColoramaPalette,
+    preset_palette: PaletteMapPalette,
     cycle_repetitions: f32,
     interpolate: bool,
-    modify: ColoramaModify,
+    modify: PaletteMapModify,
     modify_alpha: f32,
     change_empty_pixels: f32,
     matching_color: [f32; 3],
     matching_tolerance: f32,
     matching_softness: f32,
-    matching_mode: ColoramaMatchMode,
+    matching_mode: PaletteMapMatchMode,
     mask_layer: f32,
-    mask_mode: ColoramaMaskMode,
+    mask_mode: PaletteMapMaskMode,
     composite_on_layer: f32,
     blend_with_original: f32,
 }
 
-impl ColoramaGrade {
+impl PaletteMapGrade {
     /// Resolves the authored controls.
     ///
     /// # Errors
     ///
-    /// [`ColoramaError::NonFiniteParameter`] when any numeric control (including
+    /// [`PaletteMapError::NonFiniteParameter`] when any numeric control (including
     /// the match colour) is not finite, and
-    /// [`ColoramaError::NegativeRepetitions`] when the cycle count is negative.
+    /// [`PaletteMapError::NegativeRepetitions`] when the cycle count is negative.
     /// Ranges are enforced by the property schema; this constructor only rejects
     /// values a kernel could not evaluate.
-    pub fn new(settings: ColoramaSettings) -> Result<Self, ColoramaError> {
+    pub fn new(settings: PaletteMapSettings) -> Result<Self, PaletteMapError> {
         for (value, parameter) in [
             (settings.add_phase, "add_phase"),
             (settings.phase_shift, "phase_shift"),
@@ -1306,14 +1310,14 @@ impl ColoramaGrade {
             (settings.blend_with_original, "blend_with_original"),
         ] {
             if !value.is_finite() {
-                return Err(ColoramaError::NonFiniteParameter { parameter });
+                return Err(PaletteMapError::NonFiniteParameter { parameter });
             }
         }
         if settings.matching_color.iter().any(|channel| !channel.is_finite()) {
-            return Err(ColoramaError::NonFiniteParameter { parameter: "matching_color" });
+            return Err(PaletteMapError::NonFiniteParameter { parameter: "matching_color" });
         }
         if settings.cycle_repetitions < 0.0 {
-            return Err(ColoramaError::NegativeRepetitions { value: settings.cycle_repetitions });
+            return Err(PaletteMapError::NegativeRepetitions { value: settings.cycle_repetitions });
         }
         Ok(Self {
             get_phase_from: settings.get_phase_from,
@@ -1340,7 +1344,7 @@ impl ColoramaGrade {
 
     /// The primary phase source.
     #[must_use]
-    pub const fn get_phase_from(&self) -> ColoramaPhaseSource {
+    pub const fn get_phase_from(&self) -> PaletteMapPhaseSource {
         self.get_phase_from
     }
 
@@ -1352,13 +1356,13 @@ impl ColoramaGrade {
 
     /// The secondary phase source.
     #[must_use]
-    pub const fn add_phase_from(&self) -> ColoramaPhaseSource {
+    pub const fn add_phase_from(&self) -> PaletteMapPhaseSource {
         self.add_phase_from
     }
 
     /// The add mode.
     #[must_use]
-    pub const fn add_mode(&self) -> ColoramaAddMode {
+    pub const fn add_mode(&self) -> PaletteMapAddMode {
         self.add_mode
     }
 
@@ -1370,7 +1374,7 @@ impl ColoramaGrade {
 
     /// The palette.
     #[must_use]
-    pub const fn preset_palette(&self) -> ColoramaPalette {
+    pub const fn preset_palette(&self) -> PaletteMapPalette {
         self.preset_palette
     }
 
@@ -1388,7 +1392,7 @@ impl ColoramaGrade {
 
     /// The modify target.
     #[must_use]
-    pub const fn modify(&self) -> ColoramaModify {
+    pub const fn modify(&self) -> PaletteMapModify {
         self.modify
     }
 
@@ -1424,7 +1428,7 @@ impl ColoramaGrade {
 
     /// The match mode.
     #[must_use]
-    pub const fn matching_mode(&self) -> ColoramaMatchMode {
+    pub const fn matching_mode(&self) -> PaletteMapMatchMode {
         self.matching_mode
     }
 
@@ -1436,7 +1440,7 @@ impl ColoramaGrade {
 
     /// The mask mode.
     #[must_use]
-    pub const fn mask_mode(&self) -> ColoramaMaskMode {
+    pub const fn mask_mode(&self) -> PaletteMapMaskMode {
         self.mask_mode
     }
 
@@ -1473,7 +1477,7 @@ impl ColoramaGrade {
     /// Whether a mask layer is selected and the matte is not off.
     #[must_use]
     pub fn mask_enabled(&self) -> bool {
-        self.mask_mode != ColoramaMaskMode::Off && self.mask_layer > 0.0
+        self.mask_mode != PaletteMapMaskMode::Off && self.mask_layer > 0.0
     }
 
     /// Whether this grade is the exact identity.
@@ -1484,26 +1488,26 @@ impl ColoramaGrade {
     #[must_use]
     pub fn is_identity(&self) -> bool {
         if self.cycle_repetitions == 0.0
-            || self.blend_with_original >= COLORAMA_MAX_BLEND
-            || self.preset_palette == ColoramaPalette::NONE
+            || self.blend_with_original >= PALETTE_MAP_MAX_BLEND
+            || self.preset_palette == PaletteMapPalette::NONE
         {
             return true;
         }
-        self.modify == ColoramaModify::None && !self.writes_alpha() && self.composites_on_layer()
+        self.modify == PaletteMapModify::None && !self.writes_alpha() && self.composites_on_layer()
     }
 
     /// The seven uniform cells, packed exactly as the design's lane table.
     #[must_use]
-    pub fn gpu_controls(&self) -> ColoramaGpuControls {
+    pub fn gpu_controls(&self) -> PaletteMapGpuControls {
         let stops = self.preset_palette.stops();
         let flags = u32::from(self.composites_on_layer())
             | (u32::from(self.writes_alpha()) << 1)
             | (u32::from(self.paints_empty_pixels()) << 2)
             | (u32::from(self.interpolate) << 3)
             | (u32::from(self.mask_enabled()) << 4);
-        ColoramaGpuControls {
+        PaletteMapGpuControls {
             header: [
-                COLORAMA_KIND,
+                PALETTE_MAP_KIND,
                 self.get_phase_from.index()
                     | (self.add_phase_from.index() << 8)
                     | (self.add_mode.index() << 16)
@@ -1541,10 +1545,12 @@ impl ColoramaGrade {
     /// Applies the grade to one straight-alpha pixel.
     #[must_use]
     pub fn apply_pixel(&self, pixel: [f32; 4]) -> [f32; 4] {
-        if self.cycle_repetitions == 0.0 || self.preset_palette == ColoramaPalette::NONE {
+        if self.cycle_repetitions == 0.0 || self.preset_palette == PaletteMapPalette::NONE {
             return pixel;
         }
-        if self.modify == ColoramaModify::None && !self.writes_alpha() && self.composites_on_layer()
+        if self.modify == PaletteMapModify::None
+            && !self.writes_alpha()
+            && self.composites_on_layer()
         {
             return pixel;
         }
@@ -1553,7 +1559,7 @@ impl ColoramaGrade {
         }
 
         let p1 = phase_of(pixel, self.get_phase_from);
-        let p = if self.add_phase_from == ColoramaPhaseSource::Zero {
+        let p = if self.add_phase_from == PaletteMapPhaseSource::Zero {
             p1
         } else {
             let p2 = self.add_phase.max(0.0) * phase_of(pixel, self.add_phase_from);
@@ -1616,22 +1622,22 @@ impl ColoramaGrade {
     }
 
     fn match_weight(&self, pixel: [f32; 4]) -> f32 {
-        if self.matching_mode == ColoramaMatchMode::Off {
+        if self.matching_mode == PaletteMapMatchMode::Off {
             return 1.0;
         }
         let distance = match self.matching_mode {
-            ColoramaMatchMode::Off => 0.0,
-            ColoramaMatchMode::Rgb => {
+            PaletteMapMatchMode::Off => 0.0,
+            PaletteMapMatchMode::Rgb => {
                 let dr = pixel[0] - self.matching_color[0];
                 let dg = pixel[1] - self.matching_color[1];
                 let db = pixel[2] - self.matching_color[2];
                 ((dr * dr + dg * dg + db * db).sqrt() / 3.0_f32.sqrt()).min(1.0)
             }
-            ColoramaMatchMode::Hue => {
+            PaletteMapMatchMode::Hue => {
                 let distance = (rgb_hue(pixel) - rgb_hue_of(self.matching_color)).abs();
                 circular_hue_distance(distance)
             }
-            ColoramaMatchMode::Chroma => {
+            PaletteMapMatchMode::Chroma => {
                 let distance = (rgb_hue(pixel) - rgb_hue_of(self.matching_color)).abs();
                 let hue_distance = circular_hue_distance(distance);
                 let saturation_distance =
@@ -1658,11 +1664,11 @@ impl ColoramaGrade {
 
     fn matte(&self, pixel: [f32; 4]) -> f32 {
         match self.mask_mode {
-            ColoramaMaskMode::Off => 1.0,
-            ColoramaMaskMode::Intensity => rec709_luma(pixel),
-            ColoramaMaskMode::Alpha => pixel[3],
-            ColoramaMaskMode::InvertedIntensity => 1.0 - rec709_luma(pixel),
-            ColoramaMaskMode::InvertedAlpha => 1.0 - pixel[3],
+            PaletteMapMaskMode::Off => 1.0,
+            PaletteMapMaskMode::Intensity => rec709_luma(pixel),
+            PaletteMapMaskMode::Alpha => pixel[3],
+            PaletteMapMaskMode::InvertedIntensity => 1.0 - rec709_luma(pixel),
+            PaletteMapMaskMode::InvertedAlpha => 1.0 - pixel[3],
         }
         .clamp(0.0, 1.0)
     }
@@ -1673,9 +1679,9 @@ impl ColoramaGrade {
 /// # Errors
 ///
 /// Forwards the checkpoint's error when it fires between chunks.
-pub(crate) fn apply_colorama_f32_controlled<E>(
+pub(crate) fn apply_palette_map_f32_controlled<E>(
     pixels: &mut [[f32; 4]],
-    grade: &ColoramaGrade,
+    grade: &PaletteMapGrade,
     mut checkpoint: impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
     let mut changed = false;
@@ -1695,7 +1701,7 @@ pub(crate) fn apply_colorama_f32_controlled<E>(
 }
 
 /// Applies a resolved grade to a whole frame.
-pub fn colorama_frame_f32(pixels: &mut [[f32; 4]], grade: &ColoramaGrade) -> bool {
+pub fn palette_map_frame_f32(pixels: &mut [[f32; 4]], grade: &PaletteMapGrade) -> bool {
     grade.apply_to_frame(pixels)
 }
 
@@ -1720,27 +1726,27 @@ fn circular_hue_distance(distance: f32) -> f32 {
     2.0 * distance.min(1.0 - distance)
 }
 
-fn phase_of(pixel: [f32; 4], source: ColoramaPhaseSource) -> f32 {
+fn phase_of(pixel: [f32; 4], source: PaletteMapPhaseSource) -> f32 {
     match source {
-        ColoramaPhaseSource::Intensity => rec709_luma(pixel),
-        ColoramaPhaseSource::Red => pixel[0],
-        ColoramaPhaseSource::Green => pixel[1],
-        ColoramaPhaseSource::Blue => pixel[2],
-        ColoramaPhaseSource::Hue => rgb_hue(pixel),
-        ColoramaPhaseSource::Lightness => rgb_lightness(pixel),
-        ColoramaPhaseSource::Saturation => rgb_saturation(pixel),
-        ColoramaPhaseSource::Value => pixel[0].max(pixel[1]).max(pixel[2]),
-        ColoramaPhaseSource::Alpha => pixel[3].clamp(0.0, 1.0),
-        ColoramaPhaseSource::Zero => 0.0,
+        PaletteMapPhaseSource::Intensity => rec709_luma(pixel),
+        PaletteMapPhaseSource::Red => pixel[0],
+        PaletteMapPhaseSource::Green => pixel[1],
+        PaletteMapPhaseSource::Blue => pixel[2],
+        PaletteMapPhaseSource::Hue => rgb_hue(pixel),
+        PaletteMapPhaseSource::Lightness => rgb_lightness(pixel),
+        PaletteMapPhaseSource::Saturation => rgb_saturation(pixel),
+        PaletteMapPhaseSource::Value => pixel[0].max(pixel[1]).max(pixel[2]),
+        PaletteMapPhaseSource::Alpha => pixel[3].clamp(0.0, 1.0),
+        PaletteMapPhaseSource::Zero => 0.0,
     }
 }
 
-fn add_phases(p1: f32, p2: f32, mode: ColoramaAddMode) -> f32 {
+fn add_phases(p1: f32, p2: f32, mode: PaletteMapAddMode) -> f32 {
     match mode {
-        ColoramaAddMode::Wrap => fract(p1 + p2),
-        ColoramaAddMode::Clamp => (p1 + p2).min(1.0),
-        ColoramaAddMode::Average => 0.5 * (p1 + p2),
-        ColoramaAddMode::Screen => 1.0 - (1.0 - p1) * (1.0 - p2),
+        PaletteMapAddMode::Wrap => fract(p1 + p2),
+        PaletteMapAddMode::Clamp => (p1 + p2).min(1.0),
+        PaletteMapAddMode::Average => 0.5 * (p1 + p2),
+        PaletteMapAddMode::Screen => 1.0 - (1.0 - p1) * (1.0 - p2),
     }
 }
 
@@ -1795,42 +1801,42 @@ fn rgb_lightness_of(rgb: [f32; 3]) -> f32 {
 }
 
 /// Writes the selected components of `palette` into `pixel`.
-fn modify_colour(pixel: [f32; 4], palette: [f32; 4], modify: ColoramaModify) -> [f32; 3] {
+fn modify_colour(pixel: [f32; 4], palette: [f32; 4], modify: PaletteMapModify) -> [f32; 3] {
     match modify {
-        ColoramaModify::All => [palette[0], palette[1], palette[2]],
-        ColoramaModify::Red => [palette[0], pixel[1], pixel[2]],
-        ColoramaModify::Green => [pixel[0], palette[1], pixel[2]],
-        ColoramaModify::Blue => [pixel[0], pixel[1], palette[2]],
-        ColoramaModify::Rg => [palette[0], palette[1], pixel[2]],
-        ColoramaModify::Gb => [pixel[0], palette[1], palette[2]],
-        ColoramaModify::Rb => [palette[0], pixel[1], palette[2]],
-        ColoramaModify::None => [pixel[0], pixel[1], pixel[2]],
-        ColoramaModify::Hue => hue_lightness_saturation_to_rgb(
+        PaletteMapModify::All => [palette[0], palette[1], palette[2]],
+        PaletteMapModify::Red => [palette[0], pixel[1], pixel[2]],
+        PaletteMapModify::Green => [pixel[0], palette[1], pixel[2]],
+        PaletteMapModify::Blue => [pixel[0], pixel[1], palette[2]],
+        PaletteMapModify::Rg => [palette[0], palette[1], pixel[2]],
+        PaletteMapModify::Gb => [pixel[0], palette[1], palette[2]],
+        PaletteMapModify::Rb => [palette[0], pixel[1], palette[2]],
+        PaletteMapModify::None => [pixel[0], pixel[1], pixel[2]],
+        PaletteMapModify::Hue => hue_lightness_saturation_to_rgb(
             rgb_hue_of([palette[0], palette[1], palette[2]]),
             rgb_saturation(pixel),
             rgb_lightness(pixel),
         ),
-        ColoramaModify::Lightness => hue_lightness_saturation_to_rgb(
+        PaletteMapModify::Lightness => hue_lightness_saturation_to_rgb(
             rgb_hue(pixel),
             rgb_saturation(pixel),
             rgb_lightness_of([palette[0], palette[1], palette[2]]),
         ),
-        ColoramaModify::Saturation => hue_lightness_saturation_to_rgb(
+        PaletteMapModify::Saturation => hue_lightness_saturation_to_rgb(
             rgb_hue(pixel),
             rgb_saturation_of([palette[0], palette[1], palette[2]]),
             rgb_lightness(pixel),
         ),
-        ColoramaModify::Hl => hue_lightness_saturation_to_rgb(
+        PaletteMapModify::Hl => hue_lightness_saturation_to_rgb(
             rgb_hue_of([palette[0], palette[1], palette[2]]),
             rgb_saturation(pixel),
             rgb_lightness_of([palette[0], palette[1], palette[2]]),
         ),
-        ColoramaModify::Ls => hue_lightness_saturation_to_rgb(
+        PaletteMapModify::Ls => hue_lightness_saturation_to_rgb(
             rgb_hue(pixel),
             rgb_saturation_of([palette[0], palette[1], palette[2]]),
             rgb_lightness_of([palette[0], palette[1], palette[2]]),
         ),
-        ColoramaModify::Hs => hue_lightness_saturation_to_rgb(
+        PaletteMapModify::Hs => hue_lightness_saturation_to_rgb(
             rgb_hue_of([palette[0], palette[1], palette[2]]),
             rgb_saturation_of([palette[0], palette[1], palette[2]]),
             rgb_lightness(pixel),
@@ -1839,13 +1845,13 @@ fn modify_colour(pixel: [f32; 4], palette: [f32; 4], modify: ColoramaModify) -> 
 }
 
 /// Evaluates a palette at `t`, returning straight-alpha `rgba`.
-fn palette_colour(palette: ColoramaPalette, t: f32) -> [f32; 4] {
+fn palette_colour(palette: PaletteMapPalette, t: f32) -> [f32; 4] {
     let stops = palette.stops();
     let x = fract(t) * 5.0;
     let index = x.floor();
     let f = x - index;
-    let first = stops[(index as usize).min(COLORAMA_STOP_COUNT - 1)];
-    let second = stops[((index as usize) + 1) % COLORAMA_STOP_COUNT];
+    let first = stops[(index as usize).min(PALETTE_MAP_STOP_COUNT - 1)];
+    let second = stops[((index as usize) + 1) % PALETTE_MAP_STOP_COUNT];
     let weight = f * f * (3.0 - 2.0 * f);
     let hue = fract(first[0] + shortest_hue_delta(first[0], second[0]) * weight);
     let saturation = mix(first[1], second[1], weight);
@@ -1938,9 +1944,9 @@ mod tests {
         left.map(f32::to_bits) == right.map(f32::to_bits)
     }
 
-    fn render(settings: ColoramaSettings, pixels: &mut [[f32; 4]]) -> ColoramaGrade {
-        let grade = ColoramaGrade::new(settings).expect("the settings are finite");
-        colorama_frame_f32(pixels, &grade);
+    fn render(settings: PaletteMapSettings, pixels: &mut [[f32; 4]]) -> PaletteMapGrade {
+        let grade = PaletteMapGrade::new(settings).expect("the settings are finite");
+        palette_map_frame_f32(pixels, &grade);
         grade
     }
 
@@ -1948,13 +1954,13 @@ mod tests {
         0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]
     }
 
-    fn reference_palette(palette: ColoramaPalette, t: f32) -> [f32; 3] {
+    fn reference_palette(palette: PaletteMapPalette, t: f32) -> [f32; 3] {
         let stops = palette.stops();
         let x = (t - t.floor()) * 5.0;
         let index = x.floor() as usize;
         let f = x - index as f32;
         let first = stops[index];
-        let second = stops[(index + 1) % COLORAMA_STOP_COUNT];
+        let second = stops[(index + 1) % PALETTE_MAP_STOP_COUNT];
         let weight = f * f * (3.0 - 2.0 * f);
         let mut delta = second[0] - first[0] + 1.5;
         delta -= delta.floor();
@@ -1992,7 +1998,7 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k1_defaults_map_each_pixel_through_the_palette() {
+    fn palette_map_k1_defaults_map_each_pixel_through_the_palette() {
         let mut pixels = frame(4, 1, |x, _| match x {
             0 => [0.0, 0.0, 0.0, 1.0],
             1 => [0.25, 0.5, 0.75, 1.0],
@@ -2000,10 +2006,10 @@ mod tests {
             _ => [0.1, 0.2, 0.3, 1.0],
         });
         let sources = pixels.clone();
-        render(ColoramaSettings::default(), &mut pixels);
+        render(PaletteMapSettings::default(), &mut pixels);
         for (source, output) in sources.iter().zip(pixels.iter()) {
             let t = fract(intensity(*source));
-            let expected = reference_palette(ColoramaPalette::HUE_CYCLE, t);
+            let expected = reference_palette(PaletteMapPalette::HUE_CYCLE, t);
             assert_eq!(output[0].to_bits(), expected[0].to_bits());
             assert_eq!(output[1].to_bits(), expected[1].to_bits());
             assert_eq!(output[2].to_bits(), expected[2].to_bits());
@@ -2012,14 +2018,14 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k2_zero_repetitions_is_a_bit_exact_passthrough() {
+    fn palette_map_k2_zero_repetitions_is_a_bit_exact_passthrough() {
         let sources = vec![
             [f32::NAN, 0.5, 0.25, 1.0],
             [f32::INFINITY, f32::NEG_INFINITY, 0.0, 1.0],
             [0.2, 0.4, 0.6, 1.0],
         ];
         let mut pixels = sources.clone();
-        let mut settings = ColoramaSettings::default();
+        let mut settings = PaletteMapSettings::default();
         settings.cycle_repetitions = 0.0;
         render(settings, &mut pixels);
         for (source, output) in sources.iter().zip(pixels.iter()) {
@@ -2029,21 +2035,21 @@ mod tests {
             );
         }
 
-        let mut invalid = ColoramaSettings::default();
+        let mut invalid = PaletteMapSettings::default();
         invalid.cycle_repetitions = -1.0;
-        let error = ColoramaGrade::new(invalid).expect_err("negative repetitions are rejected");
-        assert_eq!(error, ColoramaError::NegativeRepetitions { value: -1.0 });
+        let error = PaletteMapGrade::new(invalid).expect_err("negative repetitions are rejected");
+        assert_eq!(error, PaletteMapError::NegativeRepetitions { value: -1.0 });
         assert_eq!(
             error.to_string(),
-            "colorama cycle repetitions must be >= 0, got -1"
+            "palette_map cycle repetitions must be >= 0, got -1"
         );
     }
 
     #[test]
-    fn colorama_k3_full_blend_is_a_bit_exact_passthrough() {
+    fn palette_map_k3_full_blend_is_a_bit_exact_passthrough() {
         let sources = frame(3, 2, |x, y| [x as f32 / 4.0, y as f32 / 3.0, 0.5, 1.0]);
         let mut pixels = sources.clone();
-        let mut settings = ColoramaSettings::default();
+        let mut settings = PaletteMapSettings::default();
         settings.blend_with_original = 100.0;
         render(settings, &mut pixels);
         for (source, output) in sources.iter().zip(pixels.iter()) {
@@ -2055,11 +2061,11 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k4_disabled_modify_with_composite_is_a_bit_exact_passthrough() {
+    fn palette_map_k4_disabled_modify_with_composite_is_a_bit_exact_passthrough() {
         let sources = frame(3, 2, |x, y| [x as f32 / 5.0, y as f32 / 4.0, 0.25, 0.75]);
         let mut pixels = sources.clone();
-        let mut settings = ColoramaSettings::default();
-        settings.modify = ColoramaModify::None;
+        let mut settings = PaletteMapSettings::default();
+        settings.modify = PaletteMapModify::None;
         settings.modify_alpha = 0.0;
         settings.composite_on_layer = 1.0;
         render(settings, &mut pixels);
@@ -2072,12 +2078,12 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k5_phase_shift_is_degrees_and_a_full_turn_is_exact() {
+    fn palette_map_k5_phase_shift_is_degrees_and_a_full_turn_is_exact() {
         let sources = vec![[0.25, 0.3, 0.2, 1.0], [0.75, 0.2, 0.4, 1.0]];
         let mut zero = sources.clone();
         let mut full = sources.clone();
-        let mut settings = ColoramaSettings::default();
-        settings.get_phase_from = ColoramaPhaseSource::Red;
+        let mut settings = PaletteMapSettings::default();
+        settings.get_phase_from = PaletteMapPhaseSource::Red;
         settings.phase_shift = 0.0;
         render(settings, &mut zero);
         settings.phase_shift = 360.0;
@@ -2093,11 +2099,11 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k6_palette_seam_wraps_from_white_to_black() {
+    fn palette_map_k6_palette_seam_wraps_from_white_to_black() {
         let sources = vec![[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]];
         let mut pixels = sources.clone();
-        let mut settings = ColoramaSettings::default();
-        settings.get_phase_from = ColoramaPhaseSource::Red;
+        let mut settings = PaletteMapSettings::default();
+        settings.get_phase_from = PaletteMapPhaseSource::Red;
         render(settings, &mut pixels);
         assert!(
             same_bits(&pixels[0], &pixels[1]),
@@ -2106,26 +2112,26 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k7_add_modes_combine_the_two_phases() {
+    fn palette_map_k7_add_modes_combine_the_two_phases() {
         let source = [0.0, 1.0, 1.0, 0.8];
         let p1 = 0.8f32;
         let p2 = 0.5f32;
         let expected = [
-            (ColoramaAddMode::Wrap, fract(p1 + p2)),
-            (ColoramaAddMode::Clamp, 1.0),
-            (ColoramaAddMode::Average, 0.5 * (p1 + p2)),
-            (ColoramaAddMode::Screen, 1.0 - (1.0 - p1) * (1.0 - p2)),
+            (PaletteMapAddMode::Wrap, fract(p1 + p2)),
+            (PaletteMapAddMode::Clamp, 1.0),
+            (PaletteMapAddMode::Average, 0.5 * (p1 + p2)),
+            (PaletteMapAddMode::Screen, 1.0 - (1.0 - p1) * (1.0 - p2)),
         ];
         for (mode, combined) in expected {
             let mut pixels = vec![source];
-            let mut settings = ColoramaSettings::default();
-            settings.get_phase_from = ColoramaPhaseSource::Alpha;
-            settings.add_phase_from = ColoramaPhaseSource::Hue;
+            let mut settings = PaletteMapSettings::default();
+            settings.get_phase_from = PaletteMapPhaseSource::Alpha;
+            settings.add_phase_from = PaletteMapPhaseSource::Hue;
             settings.add_phase = 1.0;
             settings.add_mode = mode;
             render(settings, &mut pixels);
             let t = fract(combined);
-            let palette = reference_palette(ColoramaPalette::HUE_CYCLE, t);
+            let palette = reference_palette(PaletteMapPalette::HUE_CYCLE, t);
             assert_eq!(pixels[0][0].to_bits(), palette[0].to_bits(), "{mode:?}");
             assert_eq!(pixels[0][1].to_bits(), palette[1].to_bits(), "{mode:?}");
             assert_eq!(pixels[0][2].to_bits(), palette[2].to_bits(), "{mode:?}");
@@ -2133,16 +2139,16 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k8_zero_secondary_source_skips_the_combination() {
+    fn palette_map_k8_zero_secondary_source_skips_the_combination() {
         let sources = vec![[0.3, 0.6, 0.2, 0.8], [0.9, 0.1, 0.4, 0.5]];
         let mut skipped = sources.clone();
         let mut neutral = sources.clone();
-        let mut settings = ColoramaSettings::default();
-        settings.get_phase_from = ColoramaPhaseSource::Red;
-        settings.add_phase_from = ColoramaPhaseSource::Zero;
+        let mut settings = PaletteMapSettings::default();
+        settings.get_phase_from = PaletteMapPhaseSource::Red;
+        settings.add_phase_from = PaletteMapPhaseSource::Zero;
         settings.add_phase = 1.0;
         render(settings, &mut skipped);
-        settings.add_phase_from = ColoramaPhaseSource::Hue;
+        settings.add_phase_from = PaletteMapPhaseSource::Hue;
         settings.add_phase = 0.0;
         render(settings, &mut neutral);
         for (left, right) in skipped.iter().zip(neutral.iter()) {
@@ -2154,7 +2160,7 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k9_stepped_palette_uses_exactly_256_colours() {
+    fn palette_map_k9_stepped_palette_uses_exactly_256_colours() {
         let count = 1024usize;
         let sources: Vec<[f32; 4]> = (0..count)
             .map(|index| {
@@ -2163,15 +2169,15 @@ mod tests {
             })
             .collect();
         let mut pixels = sources.clone();
-        let mut settings = ColoramaSettings::default();
-        settings.get_phase_from = ColoramaPhaseSource::Red;
+        let mut settings = PaletteMapSettings::default();
+        settings.get_phase_from = PaletteMapPhaseSource::Red;
         settings.interpolate = false;
         render(settings, &mut pixels);
         let mut colours = HashSet::new();
         for (source, output) in sources.iter().zip(pixels.iter()) {
             let t = fract(fract(source[0]) * 1.0);
             let quantised = (t * 256.0).floor() / 256.0;
-            let expected = reference_palette(ColoramaPalette::HUE_CYCLE, quantised);
+            let expected = reference_palette(PaletteMapPalette::HUE_CYCLE, quantised);
             assert_eq!(output[0].to_bits(), expected[0].to_bits());
             assert_eq!(output[1].to_bits(), expected[1].to_bits());
             assert_eq!(output[2].to_bits(), expected[2].to_bits());
@@ -2185,11 +2191,11 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k10_saturation_write_back_round_trips_through_the_documented_space() {
+    fn palette_map_k10_saturation_write_back_round_trips_through_the_documented_space() {
         let mut pixels = vec![[0.5, 0.5, 0.5, 1.0]];
-        let mut settings = ColoramaSettings::default();
-        settings.get_phase_from = ColoramaPhaseSource::Red;
-        settings.modify = ColoramaModify::Saturation;
+        let mut settings = PaletteMapSettings::default();
+        settings.get_phase_from = PaletteMapPhaseSource::Red;
+        settings.modify = PaletteMapModify::Saturation;
         render(settings, &mut pixels);
         let output = pixels[0];
         assert!((output[0] - 1.0).abs() <= 1e-6);
@@ -2201,22 +2207,22 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k11_match_endpoints_select_inside_the_tolerance() {
+    fn palette_map_k11_match_endpoints_select_inside_the_tolerance() {
         let sources = vec![
             [1.0, 0.0, 0.0, 1.0],
             [0.999, 0.0, 0.0, 1.0],
             [0.0, 1.0, 0.0, 1.0],
         ];
         let mut exact = sources.clone();
-        let mut settings = ColoramaSettings::default();
-        settings.get_phase_from = ColoramaPhaseSource::Red;
-        settings.matching_mode = ColoramaMatchMode::Rgb;
+        let mut settings = PaletteMapSettings::default();
+        settings.get_phase_from = PaletteMapPhaseSource::Red;
+        settings.matching_mode = PaletteMapMatchMode::Rgb;
         settings.matching_color = [1.0, 0.0, 0.0];
         settings.matching_tolerance = 0.0;
         settings.matching_softness = 0.0;
         render(settings, &mut exact);
         let t = fract(sources[0][0]);
-        let expected = reference_palette(ColoramaPalette::HUE_CYCLE, t);
+        let expected = reference_palette(PaletteMapPalette::HUE_CYCLE, t);
         assert_eq!(exact[0][0].to_bits(), expected[0].to_bits());
         assert!(
             same_bits(&exact[1], &sources[1]),
@@ -2232,7 +2238,7 @@ mod tests {
         render(settings, &mut wide);
         for (source, output) in sources.iter().zip(wide.iter()) {
             let t = fract(source[0]);
-            let expected = reference_palette(ColoramaPalette::HUE_CYCLE, t);
+            let expected = reference_palette(PaletteMapPalette::HUE_CYCLE, t);
             assert_eq!(
                 output[0].to_bits(),
                 expected[0].to_bits(),
@@ -2244,7 +2250,7 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k12_hue_distance_takes_the_short_arc() {
+    fn palette_map_k12_hue_distance_takes_the_short_arc() {
         let match_colour = hsv_to_rgb(0.98, 1.0, 1.0);
         let pixel = hsv_to_rgb(0.02, 1.0, 1.0);
         let delta = (rgb_hue_of(pixel) - rgb_hue_of(match_colour)).abs();
@@ -2255,9 +2261,9 @@ mod tests {
         );
 
         let mut rejected = vec![[pixel[0], pixel[1], pixel[2], 1.0]];
-        let mut settings = ColoramaSettings::default();
-        settings.get_phase_from = ColoramaPhaseSource::Red;
-        settings.matching_mode = ColoramaMatchMode::Hue;
+        let mut settings = PaletteMapSettings::default();
+        settings.get_phase_from = PaletteMapPhaseSource::Red;
+        settings.matching_mode = PaletteMapMatchMode::Hue;
         settings.matching_color = match_colour;
         settings.matching_tolerance = 0.05;
         settings.matching_softness = 0.0;
@@ -2270,21 +2276,21 @@ mod tests {
         let mut accepted = vec![[pixel[0], pixel[1], pixel[2], 1.0]];
         settings.matching_tolerance = 0.10;
         render(settings, &mut accepted);
-        let expected = reference_palette(ColoramaPalette::HUE_CYCLE, fract(pixel[0]));
+        let expected = reference_palette(PaletteMapPalette::HUE_CYCLE, fract(pixel[0]));
         assert_eq!(accepted[0][0].to_bits(), expected[0].to_bits());
         assert_eq!(accepted[0][1].to_bits(), expected[1].to_bits());
         assert_eq!(accepted[0][2].to_bits(), expected[2].to_bits());
     }
 
     #[test]
-    fn colorama_k13_mask_layer_zero_is_the_same_as_a_disabled_matte() {
+    fn palette_map_k13_mask_layer_zero_is_the_same_as_a_disabled_matte() {
         let sources = frame(3, 2, |x, y| [x as f32 / 4.0, y as f32 / 3.0, 0.5, 0.8]);
         let mut disabled = sources.clone();
         let mut gated = sources.clone();
-        let mut settings = ColoramaSettings::default();
-        settings.mask_mode = ColoramaMaskMode::Off;
+        let mut settings = PaletteMapSettings::default();
+        settings.mask_mode = PaletteMapMaskMode::Off;
         render(settings, &mut disabled);
-        settings.mask_mode = ColoramaMaskMode::Intensity;
+        settings.mask_mode = PaletteMapMaskMode::Intensity;
         settings.mask_layer = 0.0;
         render(settings, &mut gated);
         for (left, right) in disabled.iter().zip(gated.iter()) {
@@ -2296,11 +2302,11 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k14_mask_intensity_keeps_dark_pixels_and_selects_bright_ones() {
+    fn palette_map_k14_mask_intensity_keeps_dark_pixels_and_selects_bright_ones() {
         let sources = vec![[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]];
         let mut pixels = sources.clone();
-        let mut settings = ColoramaSettings::default();
-        settings.mask_mode = ColoramaMaskMode::Intensity;
+        let mut settings = PaletteMapSettings::default();
+        settings.mask_mode = PaletteMapMaskMode::Intensity;
         settings.mask_layer = 1.0;
         render(settings, &mut pixels);
         assert!(
@@ -2308,24 +2314,24 @@ mod tests {
             "a zero luma selects nothing"
         );
         let t = fract(intensity(sources[1]));
-        let expected = reference_palette(ColoramaPalette::HUE_CYCLE, t);
+        let expected = reference_palette(PaletteMapPalette::HUE_CYCLE, t);
         assert_eq!(pixels[1][0].to_bits(), expected[0].to_bits());
         assert_eq!(pixels[1][1].to_bits(), expected[1].to_bits());
         assert_eq!(pixels[1][2].to_bits(), expected[2].to_bits());
     }
 
     #[test]
-    fn colorama_k15_isolated_mode_scales_alpha_by_the_selection() {
+    fn palette_map_k15_isolated_mode_scales_alpha_by_the_selection() {
         let mut pixels = vec![[0.2, 0.4, 0.6, 0.5]];
         let source = pixels[0];
-        let mut settings = ColoramaSettings::default();
-        settings.get_phase_from = ColoramaPhaseSource::Red;
+        let mut settings = PaletteMapSettings::default();
+        settings.get_phase_from = PaletteMapPhaseSource::Red;
         settings.composite_on_layer = 0.0;
-        settings.mask_mode = ColoramaMaskMode::Alpha;
+        settings.mask_mode = PaletteMapMaskMode::Alpha;
         settings.mask_layer = 1.0;
         render(settings, &mut pixels);
         let t = fract(source[0]);
-        let expected = reference_palette(ColoramaPalette::HUE_CYCLE, t);
+        let expected = reference_palette(PaletteMapPalette::HUE_CYCLE, t);
         assert_eq!(pixels[0][3].to_bits(), 0.25f32.to_bits());
         assert_eq!(pixels[0][0].to_bits(), expected[0].to_bits());
         assert_eq!(pixels[0][1].to_bits(), expected[1].to_bits());
@@ -2333,13 +2339,13 @@ mod tests {
     }
 
     #[test]
-    fn colorama_k16_alpha_ramp_and_empty_pixels() {
+    fn palette_map_k16_alpha_ramp_and_empty_pixels() {
         let source = [0.5, 0.5, 0.5, 0.0];
         let mut untouched = vec![source];
         let mut painted = vec![source];
-        let mut settings = ColoramaSettings::default();
-        settings.preset_palette = ColoramaPalette::ALPHA_RAMP;
-        settings.get_phase_from = ColoramaPhaseSource::Red;
+        let mut settings = PaletteMapSettings::default();
+        settings.preset_palette = PaletteMapPalette::ALPHA_RAMP;
+        settings.get_phase_from = PaletteMapPhaseSource::Red;
         settings.change_empty_pixels = 0.0;
         render(settings, &mut untouched);
         assert!(
@@ -2354,13 +2360,16 @@ mod tests {
         assert_eq!(painted[0][2].to_bits(), 1.0f32.to_bits());
 
         assert_eq!(
-            ColoramaPalette::from_menu(36),
-            Err(ColoramaError::InvalidPaletteCode { code: 35 })
+            PaletteMapPalette::from_menu(36),
+            Err(PaletteMapError::InvalidPaletteCode { code: 35 })
         );
         assert_eq!(
-            ColoramaPalette::from_code(35),
-            Err(ColoramaError::InvalidPaletteCode { code: 35 })
+            PaletteMapPalette::from_code(35),
+            Err(PaletteMapError::InvalidPaletteCode { code: 35 })
         );
-        assert_eq!(ColoramaPalette::from_menu(35), Ok(ColoramaPalette::NONE));
+        assert_eq!(
+            PaletteMapPalette::from_menu(35),
+            Ok(PaletteMapPalette::NONE)
+        );
     }
 }

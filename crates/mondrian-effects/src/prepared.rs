@@ -317,7 +317,7 @@ impl PreparedEffectStack {
                 fill_may_use_masks(&instance.effect)
                     || object_removal_may_use_masks(&instance.effect)
                     || mask_path_stroke_may_use_all_masks(&instance.effect)
-                    || vegas_may_use_masks(&instance.effect)
+                    || contour_lights_may_use_masks(&instance.effect)
                     || instance.effect.properties.iter().any(|(_, property)| {
                         matches!(
                             property.static_value(),
@@ -554,8 +554,8 @@ pub(crate) fn validate_effect_schema_in_project(
         } else if effect.effect_type == crate::EffectType::GamutMapping {
             crate::gamut_mapping_effect::authored_validation_reason(effect)
                 .unwrap_or_else(|| error.to_string())
-        } else if effect.effect_type == crate::EffectType::LumetriColor {
-            crate::lumetri_color::authored_validation_reason(effect)
+        } else if effect.effect_type == crate::EffectType::IntegratedColor {
+            crate::integrated_color::authored_validation_reason(effect)
                 .unwrap_or_else(|| error.to_string())
         } else {
             error.to_string()
@@ -638,8 +638,8 @@ fn validate_control_values(effect: &EffectNode) -> Result<(), String> {
             crate::shadow_highlight::shadow_highlight_grade_from_node(effect, time, space)
                 .map_err(|error| error.to_string())?;
         }
-        EffectType::LumetriColor => {
-            crate::lumetri_color::lumetri_color_grade_from_node(effect, time, space)
+        EffectType::IntegratedColor => {
+            crate::integrated_color::integrated_color_grade_from_node(effect, time, space)
                 .map_err(|error| error.to_string())?;
         }
         _ => {}
@@ -737,7 +737,9 @@ fn mask_path_stroke_may_use_all_masks(effect: &EffectNode) -> bool {
 
 /// A dynamic selector needs mask geometry retained, but does not prove
 /// that all evaluations can bypass image analysis.
-fn vegas_stroke_selection(effect: &EffectNode) -> Option<crate::VegasStrokeSource> {
+fn contour_lights_stroke_selection(
+    effect: &EffectNode,
+) -> Option<crate::ContourLightsStrokeSource> {
     let stroke = effect.effect_type.parameter_id("stroke").ok()?;
     let (_, property) =
         effect.properties.iter().find(|(_, p)| p.descriptor.parameter_id() == &stroke)?;
@@ -745,14 +747,15 @@ fn vegas_stroke_selection(effect: &EffectNode) -> Option<crate::VegasStrokeSourc
         return None;
     }
     match property.static_value() {
-        PropertyValue::Enum(value) => crate::VegasStrokeSource::from_key(value),
+        PropertyValue::Enum(value) => crate::ContourLightsStrokeSource::from_key(value),
         _ => None,
     }
 }
 
-fn vegas_may_use_masks(effect: &EffectNode) -> bool {
-    effect.effect_type == crate::EffectType::Vegas
-        && vegas_stroke_selection(effect) != Some(crate::VegasStrokeSource::ImageContours)
+fn contour_lights_may_use_masks(effect: &EffectNode) -> bool {
+    effect.effect_type == crate::EffectType::ContourLights
+        && contour_lights_stroke_selection(effect)
+            != Some(crate::ContourLightsStrokeSource::ImageContours)
 }
 
 fn fill_may_use_masks(effect: &EffectNode) -> bool {
@@ -804,8 +807,8 @@ fn specialize_builtin_definition(
 ) -> Arc<EffectDefinition> {
     let contract = definition.execution_contract();
     let specialized = match effect.effect_type {
-        crate::EffectType::Vegas
-            if vegas_stroke_selection(effect) == Some(crate::VegasStrokeSource::MaskPaths) =>
+        crate::EffectType::ContourLights
+            if contour_lights_stroke_selection(effect) == Some(crate::ContourLightsStrokeSource::MaskPaths) =>
         {
             EffectExecutionContract {
                 execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
@@ -917,7 +920,7 @@ fn specialize_builtin_definition(
         | crate::EffectType::DepthBlur
         | crate::EffectType::LightingEffects
         | crate::EffectType::Caustics
-        | crate::EffectType::CardDance
+        | crate::EffectType::CardField
         | crate::EffectType::Fog3D
         | crate::EffectType::EnvironmentMap
         | crate::EffectType::Shatter

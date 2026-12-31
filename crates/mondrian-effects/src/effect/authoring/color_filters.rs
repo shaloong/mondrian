@@ -843,7 +843,7 @@ pub(super) static PHOTO_FILTER: Builtin = Builtin {
     }),
 };
 
-pub(super) static COLORAMA: Builtin = Builtin {
+pub(super) static PALETTE_MAP: Builtin = Builtin {
     define: |properties, effect_type| {
         // The default is hue_cycle at one repetition, which is the
         // documented colour map immediately after the effect is added.
@@ -853,15 +853,15 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "get_phase_from",
             "输入相位",
             "来源",
-            crate::COLORAMA_DEFAULT_PHASE_SOURCE.as_key(),
-            crate::ColoramaPhaseSource::ALL
+            crate::PALETTE_MAP_DEFAULT_PHASE_SOURCE.as_key(),
+            crate::PaletteMapPhaseSource::ALL
                 .iter()
                 .map(|source| {
                     let key = source.as_key();
                     ParameterEnumOption::new(
                         key,
                         source.label(),
-                        format!("mondrian.effect.colorama.get_phase_from.{key}"),
+                        format!("mondrian.effect.palette_map.get_phase_from.{key}"),
                     )
                 })
                 .collect(),
@@ -883,15 +883,15 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "add_phase_from",
             "输入相位",
             "添加来源",
-            crate::COLORAMA_DEFAULT_PHASE_SOURCE.as_key(),
-            crate::ColoramaPhaseSource::ALL
+            crate::PALETTE_MAP_DEFAULT_PHASE_SOURCE.as_key(),
+            crate::PaletteMapPhaseSource::ALL
                 .iter()
                 .map(|source| {
                     let key = source.as_key();
                     ParameterEnumOption::new(
                         key,
                         source.label(),
-                        format!("mondrian.effect.colorama.add_phase_from.{key}"),
+                        format!("mondrian.effect.palette_map.add_phase_from.{key}"),
                     )
                 })
                 .collect(),
@@ -902,15 +902,15 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "add_mode",
             "输入相位",
             "添加模式",
-            crate::ColoramaAddMode::Wrap.as_key(),
-            crate::ColoramaAddMode::ALL
+            crate::PaletteMapAddMode::Wrap.as_key(),
+            crate::PaletteMapAddMode::ALL
                 .iter()
                 .map(|mode| {
                     let key = mode.as_key();
                     ParameterEnumOption::new(
                         key,
                         mode.label(),
-                        format!("mondrian.effect.colorama.add_mode.{key}"),
+                        format!("mondrian.effect.palette_map.add_mode.{key}"),
                     )
                 })
                 .collect(),
@@ -921,7 +921,7 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "phase_shift",
             "输入相位",
             "相位偏移",
-            PropertyValue::Float(crate::COLORAMA_DEFAULT_PHASE_SHIFT),
+            PropertyValue::Float(crate::PALETTE_MAP_DEFAULT_PHASE_SHIFT),
             None,
             None,
             None,
@@ -932,15 +932,15 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "preset_palette",
             "输出循环",
             "预设调色板",
-            crate::COLORAMA_DEFAULT_PALETTE.as_key(),
-            crate::ColoramaPalette::ALL
+            crate::PALETTE_MAP_DEFAULT_PALETTE.as_key(),
+            crate::PaletteMapPalette::ALL
                 .iter()
                 .map(|palette| {
                     let key = palette.as_key();
                     ParameterEnumOption::new(
                         key,
                         palette.label(),
-                        format!("mondrian.effect.colorama.preset_palette.{key}"),
+                        format!("mondrian.effect.palette_map.preset_palette.{key}"),
                     )
                 })
                 .collect(),
@@ -951,9 +951,9 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "cycle_repetitions",
             "输出循环",
             "循环次数",
-            PropertyValue::Float(crate::COLORAMA_DEFAULT_REPETITIONS),
+            PropertyValue::Float(crate::PALETTE_MAP_DEFAULT_REPETITIONS),
             Some(0.0),
-            Some(crate::COLORAMA_MAX_REPETITIONS as f64),
+            Some(crate::PALETTE_MAP_MAX_REPETITIONS as f64),
             Some(0.01),
         );
         define_builtin_enum_property(
@@ -962,15 +962,15 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "interpolate",
             "输出循环",
             "插值",
-            crate::ColoramaInterpolation::On.as_key(),
-            crate::ColoramaInterpolation::ALL
+            crate::PaletteMapInterpolation::On.as_key(),
+            crate::PaletteMapInterpolation::ALL
                 .iter()
                 .map(|mode| {
                     let key = mode.as_key();
                     ParameterEnumOption::new(
                         key,
                         mode.label(),
-                        format!("mondrian.effect.colorama.interpolate.{key}"),
+                        format!("mondrian.effect.palette_map.interpolate.{key}"),
                     )
                 })
                 .collect(),
@@ -981,15 +981,15 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "modify",
             "修改",
             "修改",
-            crate::COLORAMA_DEFAULT_MODIFY.as_key(),
-            crate::ColoramaModify::ALL
+            crate::PALETTE_MAP_DEFAULT_MODIFY.as_key(),
+            crate::PaletteMapModify::ALL
                 .iter()
                 .map(|mode| {
                     let key = mode.as_key();
                     ParameterEnumOption::new(
                         key,
                         mode.label(),
-                        format!("mondrian.effect.colorama.modify.{key}"),
+                        format!("mondrian.effect.palette_map.modify.{key}"),
                     )
                 })
                 .collect(),
@@ -1023,9 +1023,9 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "像素选择",
             "匹配颜色",
             PropertyValue::Color(Color {
-                r: crate::COLORAMA_DEFAULT_MATCH_COLOR[0],
-                g: crate::COLORAMA_DEFAULT_MATCH_COLOR[1],
-                b: crate::COLORAMA_DEFAULT_MATCH_COLOR[2],
+                r: crate::PALETTE_MAP_DEFAULT_MATCH_COLOR[0],
+                g: crate::PALETTE_MAP_DEFAULT_MATCH_COLOR[1],
+                b: crate::PALETTE_MAP_DEFAULT_MATCH_COLOR[2],
                 a: 1.0,
             }),
             None,
@@ -1038,7 +1038,7 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "matching_tolerance",
             "像素选择",
             "匹配容差",
-            PropertyValue::Float(crate::COLORAMA_DEFAULT_TOLERANCE),
+            PropertyValue::Float(crate::PALETTE_MAP_DEFAULT_TOLERANCE),
             Some(0.0),
             Some(1.0),
             Some(0.01),
@@ -1049,7 +1049,7 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "matching_softness",
             "像素选择",
             "匹配柔化",
-            PropertyValue::Float(crate::COLORAMA_DEFAULT_SOFTNESS),
+            PropertyValue::Float(crate::PALETTE_MAP_DEFAULT_SOFTNESS),
             Some(0.0),
             Some(1.0),
             Some(0.01),
@@ -1060,15 +1060,15 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "matching_mode",
             "像素选择",
             "匹配模式",
-            crate::ColoramaMatchMode::Off.as_key(),
-            crate::ColoramaMatchMode::ALL
+            crate::PaletteMapMatchMode::Off.as_key(),
+            crate::PaletteMapMatchMode::ALL
                 .iter()
                 .map(|mode| {
                     let key = mode.as_key();
                     ParameterEnumOption::new(
                         key,
                         mode.label(),
-                        format!("mondrian.effect.colorama.matching_mode.{key}"),
+                        format!("mondrian.effect.palette_map.matching_mode.{key}"),
                     )
                 })
                 .collect(),
@@ -1079,7 +1079,7 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "mask_layer",
             "遮罩",
             "蒙版图层",
-            PropertyValue::Float(crate::COLORAMA_DEFAULT_MASK_LAYER),
+            PropertyValue::Float(crate::PALETTE_MAP_DEFAULT_MASK_LAYER),
             None,
             None,
             None,
@@ -1090,15 +1090,15 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "mask_mode",
             "遮罩",
             "蒙版模式",
-            crate::ColoramaMaskMode::Off.as_key(),
-            crate::ColoramaMaskMode::ALL
+            crate::PaletteMapMaskMode::Off.as_key(),
+            crate::PaletteMapMaskMode::ALL
                 .iter()
                 .map(|mode| {
                     let key = mode.as_key();
                     ParameterEnumOption::new(
                         key,
                         mode.label(),
-                        format!("mondrian.effect.colorama.mask_mode.{key}"),
+                        format!("mondrian.effect.palette_map.mask_mode.{key}"),
                     )
                 })
                 .collect(),
@@ -1120,9 +1120,9 @@ pub(super) static COLORAMA: Builtin = Builtin {
             "blend_with_original",
             "修改",
             "与原图混合",
-            PropertyValue::Float(crate::COLORAMA_DEFAULT_BLEND),
+            PropertyValue::Float(crate::PALETTE_MAP_DEFAULT_BLEND),
             Some(0.0),
-            Some(crate::COLORAMA_MAX_BLEND as f64),
+            Some(crate::PALETTE_MAP_MAX_BLEND as f64),
             Some(0.1),
         );
     },
@@ -1159,7 +1159,7 @@ pub(super) static COLORAMA: Builtin = Builtin {
                 match effect.evaluate_parameter(id, context.time) {
                     Some(PropertyValue::Float(value)) => Ok(value),
                     Some(PropertyValue::Int(value)) => Ok(value as f32),
-                    Some(_) => Err(invalid(format!("colorama {name} must be a number"))),
+                    Some(_) => Err(invalid(format!("palette_map {name} must be a number"))),
                     None => Ok(fallback),
                 }
             };
@@ -1169,105 +1169,108 @@ pub(super) static COLORAMA: Builtin = Builtin {
              -> Result<String, EffectGraphBuildError> {
                 match effect.evaluate_parameter(id, context.time) {
                     Some(PropertyValue::Enum(key)) => Ok(key),
-                    Some(_) => Err(invalid(format!("colorama {name} must be an enumeration"))),
+                    Some(_) => Err(invalid(format!(
+                        "palette_map {name} must be an enumeration"
+                    ))),
                     None => Ok(fallback.to_owned()),
                 }
             };
             let get_phase_from_key = option(
                 &get_phase_from_id,
                 "get phase from",
-                crate::COLORAMA_DEFAULT_PHASE_SOURCE.as_key(),
+                crate::PALETTE_MAP_DEFAULT_PHASE_SOURCE.as_key(),
             )?;
-            let get_phase_from = crate::ColoramaPhaseSource::from_key(&get_phase_from_key)
+            let get_phase_from = crate::PaletteMapPhaseSource::from_key(&get_phase_from_key)
                 .ok_or_else(|| {
                     invalid(format!(
-                        "colorama get phase from {get_phase_from_key} is not a declared option"
+                        "palette_map get phase from {get_phase_from_key} is not a declared option"
                     ))
                 })?;
             let add_phase_from_key = option(
                 &add_phase_from_id,
                 "add phase from",
-                crate::COLORAMA_DEFAULT_PHASE_SOURCE.as_key(),
+                crate::PALETTE_MAP_DEFAULT_PHASE_SOURCE.as_key(),
             )?;
-            let add_phase_from = crate::ColoramaPhaseSource::from_key(&add_phase_from_key)
+            let add_phase_from = crate::PaletteMapPhaseSource::from_key(&add_phase_from_key)
                 .ok_or_else(|| {
                     invalid(format!(
-                        "colorama add phase from {add_phase_from_key} is not a declared option"
+                        "palette_map add phase from {add_phase_from_key} is not a declared option"
                     ))
                 })?;
             let add_mode_key = option(
                 &add_mode_id,
                 "add mode",
-                crate::ColoramaAddMode::Wrap.as_key(),
+                crate::PaletteMapAddMode::Wrap.as_key(),
             )?;
-            let add_mode = crate::ColoramaAddMode::from_key(&add_mode_key).ok_or_else(|| {
+            let add_mode = crate::PaletteMapAddMode::from_key(&add_mode_key).ok_or_else(|| {
                 invalid(format!(
-                    "colorama add mode {add_mode_key} is not a declared option"
+                    "palette_map add mode {add_mode_key} is not a declared option"
                 ))
             })?;
             let preset_key = option(
                 &preset_palette_id,
                 "preset palette",
-                crate::COLORAMA_DEFAULT_PALETTE.as_key(),
+                crate::PALETTE_MAP_DEFAULT_PALETTE.as_key(),
             )?;
             let preset_palette =
-                crate::ColoramaPalette::from_key(&preset_key).ok_or_else(|| {
+                crate::PaletteMapPalette::from_key(&preset_key).ok_or_else(|| {
                     invalid(format!(
-                        "colorama preset palette {preset_key} is not a declared option"
+                        "palette_map preset palette {preset_key} is not a declared option"
                     ))
                 })?;
             let interpolate_key = option(
                 &interpolate_id,
                 "interpolate",
-                crate::ColoramaInterpolation::On.as_key(),
+                crate::PaletteMapInterpolation::On.as_key(),
             )?;
-            let interpolate =
-                crate::ColoramaInterpolation::from_key(&interpolate_key).ok_or_else(|| {
+            let interpolate = crate::PaletteMapInterpolation::from_key(&interpolate_key)
+                .ok_or_else(|| {
                     invalid(format!(
-                        "colorama interpolate {interpolate_key} is not a declared option"
+                        "palette_map interpolate {interpolate_key} is not a declared option"
                     ))
                 })?;
             let modify_key = option(
                 &modify_id,
                 "modify",
-                crate::COLORAMA_DEFAULT_MODIFY.as_key(),
+                crate::PALETTE_MAP_DEFAULT_MODIFY.as_key(),
             )?;
-            let modify = crate::ColoramaModify::from_key(&modify_key).ok_or_else(|| {
+            let modify = crate::PaletteMapModify::from_key(&modify_key).ok_or_else(|| {
                 invalid(format!(
-                    "colorama modify {modify_key} is not a declared option"
+                    "palette_map modify {modify_key} is not a declared option"
                 ))
             })?;
             let matching_mode_key = option(
                 &matching_mode_id,
                 "matching mode",
-                crate::ColoramaMatchMode::Off.as_key(),
+                crate::PaletteMapMatchMode::Off.as_key(),
             )?;
-            let matching_mode =
-                crate::ColoramaMatchMode::from_key(&matching_mode_key).ok_or_else(|| {
+            let matching_mode = crate::PaletteMapMatchMode::from_key(&matching_mode_key)
+                .ok_or_else(|| {
                     invalid(format!(
-                        "colorama matching mode {matching_mode_key} is not a declared option"
+                        "palette_map matching mode {matching_mode_key} is not a declared option"
                     ))
                 })?;
             let mask_mode_key = option(
                 &mask_mode_id,
                 "mask mode",
-                crate::ColoramaMaskMode::Off.as_key(),
+                crate::PaletteMapMaskMode::Off.as_key(),
             )?;
-            let mask_mode = crate::ColoramaMaskMode::from_key(&mask_mode_key).ok_or_else(|| {
-                invalid(format!(
-                    "colorama mask mode {mask_mode_key} is not a declared option"
-                ))
-            })?;
+            let mask_mode =
+                crate::PaletteMapMaskMode::from_key(&mask_mode_key).ok_or_else(|| {
+                    invalid(format!(
+                        "palette_map mask mode {mask_mode_key} is not a declared option"
+                    ))
+                })?;
             let matching_color = match effect.evaluate_parameter(&matching_color_id, context.time) {
                 Some(PropertyValue::Color(color)) => [color.r, color.g, color.b],
                 Some(_) => {
                     return Err(invalid(
-                        "colorama matching colour must be a colour".to_owned(),
+                        "palette_map matching colour must be a colour".to_owned(),
                     ));
                 }
-                None => crate::COLORAMA_DEFAULT_MATCH_COLOR,
+                None => crate::PALETTE_MAP_DEFAULT_MATCH_COLOR,
             };
-            let settings = crate::ColoramaSettings {
+            let settings = crate::PaletteMapSettings {
                 get_phase_from,
                 add_phase: number(&add_phase_id, "add phase", 0.0)?,
                 add_phase_from,
@@ -1275,15 +1278,15 @@ pub(super) static COLORAMA: Builtin = Builtin {
                 phase_shift: number(
                     &phase_shift_id,
                     "phase shift",
-                    crate::COLORAMA_DEFAULT_PHASE_SHIFT,
+                    crate::PALETTE_MAP_DEFAULT_PHASE_SHIFT,
                 )?,
                 preset_palette,
                 cycle_repetitions: number(
                     &cycle_repetitions_id,
                     "cycle repetitions",
-                    crate::COLORAMA_DEFAULT_REPETITIONS,
+                    crate::PALETTE_MAP_DEFAULT_REPETITIONS,
                 )?,
-                interpolate: interpolate == crate::ColoramaInterpolation::On,
+                interpolate: interpolate == crate::PaletteMapInterpolation::On,
                 modify,
                 modify_alpha: number(&modify_alpha_id, "modify alpha", 1.0)?,
                 change_empty_pixels: number(&change_empty_pixels_id, "change empty pixels", 0.0)?,
@@ -1291,33 +1294,33 @@ pub(super) static COLORAMA: Builtin = Builtin {
                 matching_tolerance: number(
                     &matching_tolerance_id,
                     "matching tolerance",
-                    crate::COLORAMA_DEFAULT_TOLERANCE,
+                    crate::PALETTE_MAP_DEFAULT_TOLERANCE,
                 )?,
                 matching_softness: number(
                     &matching_softness_id,
                     "matching softness",
-                    crate::COLORAMA_DEFAULT_SOFTNESS,
+                    crate::PALETTE_MAP_DEFAULT_SOFTNESS,
                 )?,
                 matching_mode,
                 mask_layer: number(
                     &mask_layer_id,
                     "mask layer",
-                    crate::COLORAMA_DEFAULT_MASK_LAYER,
+                    crate::PALETTE_MAP_DEFAULT_MASK_LAYER,
                 )?,
                 mask_mode,
                 composite_on_layer: number(&composite_on_layer_id, "composite on layer", 1.0)?,
                 blend_with_original: number(
                     &blend_with_original_id,
                     "blend with original",
-                    crate::COLORAMA_DEFAULT_BLEND,
+                    crate::PALETTE_MAP_DEFAULT_BLEND,
                 )?,
             };
-            let grade =
-                crate::ColoramaGrade::new(settings).map_err(|error| invalid(error.to_string()))?;
+            let grade = crate::PaletteMapGrade::new(settings)
+                .map_err(|error| invalid(error.to_string()))?;
             // The default is not the identity, so the node is appended
             // unless every control has been pulled back to a neutral value.
             if !grade.is_identity() {
-                graph.append_unary(EffectRenderOp::Colorama { grade });
+                graph.append_unary(EffectRenderOp::PaletteMap { grade });
             }
             Ok(())
         })

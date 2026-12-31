@@ -139,7 +139,7 @@ impl ScalarSpatial<'_> {
 }
 
 /// Map kernels own their finite-coverage conversion and can bypass it for
-/// identity grades. In-place kernels (including Vegas) require straight
+/// identity grades. In-place kernels (including ContourLights) require straight
 /// coverage before accessing samples. An empty image carries no new pixels.
 pub(super) fn auxiliary_layout(
     node: &EffectGraphNode,

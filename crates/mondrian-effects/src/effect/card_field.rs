@@ -4,7 +4,7 @@ use super::{
     EffectGraphBuilder,
 };
 use crate::{
-    card_dance::{CardDanceGrade, CardDanceParameters, CardDanceSource, CardDriver},
+    card_field::{CardDriver, CardFieldGrade, CardFieldParameters, CardFieldSource},
     EffectType,
 };
 use mondrian_core::automation::{ParameterUnit, PropertyBag};
@@ -44,9 +44,9 @@ const FIELDS: [Field; 32] = [
     ("grid_mode", "网格布局", Menu(GRIDS)),
     ("rows", "行数", Count(9, 1000.)),
     ("columns", "列数", Count(12, 1000.)),
-    (CardDanceSource::Back.key(), "背面图层", Source),
-    (CardDanceSource::Gradient1.key(), "渐变图层 1", Source),
-    (CardDanceSource::Gradient2.key(), "渐变图层 2", Source),
+    (CardFieldSource::Back.key(), "背面图层", Source),
+    (CardFieldSource::Gradient1.key(), "渐变图层 1", Source),
+    (CardFieldSource::Gradient2.key(), "渐变图层 2", Source),
     ("rotation_order", "旋转顺序", Menu(ROTATIONS)),
     ("transform_order", "变换顺序", Menu(TRANSFORMS)),
     ("position_x_driver", "X 位置 · 驱动", Menu(DRIVERS)),
@@ -172,7 +172,7 @@ pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
     Arc::new(move |effect, context, graph| {
         let frame = Frame { effect, ids: &ids, time: context.time };
         let (camera, lighting) = frame.scene()?;
-        let mut parameters = CardDanceParameters {
+        let mut parameters = CardFieldParameters {
             rows: frame.count("rows")?,
             columns: frame.count("columns")?,
             square_cards: frame.choose("grid_mode")? == 1,
@@ -222,13 +222,13 @@ pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
             axis.multiplier = frame.number(gain)?;
             axis.offset = frame.number(offset)?;
         }
-        let grade = CardDanceGrade::new(parameters).map_err(|e| frame.invalid(&e.to_string()))?;
-        let op = crate::MultiSourceEffect::CardDance(Arc::new(grade));
+        let grade = CardFieldGrade::new(parameters).map_err(|e| frame.invalid(&e.to_string()))?;
+        let op = crate::MultiSourceEffect::CardField(Arc::new(grade));
         let sources = super::visual_source_ports(
             graph,
             effect,
             &op,
-            CardDanceSource::ALL.map(|role| &ids[role.key()].0),
+            CardFieldSource::ALL.map(|role| &ids[role.key()].0),
         )?;
         graph.append_multi_source(op, sources);
         Ok(())

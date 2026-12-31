@@ -3,7 +3,7 @@ use super::{
     builtin_parameter_id, define_builtin_enum_property, define_builtin_property,
     EffectGraphBuildError,
 };
-use crate::card_dance::{CardCamera, CardLight, CardLighting, CardOrder, CardProjection};
+use crate::card_field::{CardCamera, CardLight, CardLighting, CardOrder, CardProjection};
 use crate::{EffectNode, EffectType};
 use mondrian_core::{
     automation::{ParameterEnumOption, PropertyBag, PropertyValue},
@@ -166,7 +166,7 @@ impl Frame<'_> {
             effect_id: self.effect.id,
             reason: format!(
                 "invalid {} parameter: {key}",
-                if self.effect.effect_type == EffectType::CardDance {
+                if self.effect.effect_type == EffectType::CardField {
                     "card animation"
                 } else {
                     "shatter"

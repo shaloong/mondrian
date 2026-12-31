@@ -209,8 +209,8 @@ pub enum EffectGpuPointOp {
         grade: crate::JpegDamageGrade,
     },
     /// Colour map: maps a phase derived from the pixel onto a cyclic palette.
-    Colorama {
-        grade: crate::ColoramaGrade,
+    PaletteMap {
+        grade: crate::PaletteMapGrade,
     },
     /// Channel combiner: rewrites the RGBA slots from a source template.
     ChannelCombiner {
@@ -1081,7 +1081,7 @@ pub(crate) fn lower_point_op(
             Ok(EffectGpuPointOp::PhotoFilter { grade: *grade })
         }
         EffectRenderOp::JpegDamage { grade } => Ok(EffectGpuPointOp::JpegDamage { grade: *grade }),
-        EffectRenderOp::Colorama { grade } => Ok(EffectGpuPointOp::Colorama { grade: *grade }),
+        EffectRenderOp::PaletteMap { grade } => Ok(EffectGpuPointOp::PaletteMap { grade: *grade }),
         EffectRenderOp::ChannelCombiner { grade } => {
             Ok(EffectGpuPointOp::ChannelCombiner { grade: *grade })
         }

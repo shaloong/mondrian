@@ -1,5 +1,5 @@
 //! Screen-space geometry only. The source image stays on the device.
-use super::{PixelPollyGrade, Scene};
+use super::{PixelBurstGrade, Scene};
 use crate::{EffectFrameExtent, OrderedTileIndex};
 
 const HEADER: usize = 44;
@@ -7,7 +7,7 @@ const MAX_CANDIDATES: u32 = 1024;
 
 /// Immutable, extent-specific data shared by planning, costing and recording.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PixelPollyPacket {
+pub struct PixelBurstPacket {
     words: Vec<u32>,
     candidates: u64,
     samples: u64,
@@ -23,12 +23,12 @@ fn packed(x: usize, y: usize) -> u32 {
     x as u32 | ((y as u32) << 16)
 }
 
-impl PixelPollyPacket {
+impl PixelBurstPacket {
     /// Prepare a bounded read-only storage binding. Empty rectangles never
     /// produce a candidate, and excessive crowding rejects the complete pass.
     /// `limit` is the smaller of device binding and remaining chain budgets.
     #[must_use]
-    pub fn prepare(grade: &PixelPollyGrade, extent: EffectFrameExtent, limit: u64) -> Option<Self> {
+    pub fn prepare(grade: &PixelBurstGrade, extent: EffectFrameExtent, limit: u64) -> Option<Self> {
         let width = extent.width();
         let height = extent.height();
         let limit = (limit / 4).min(u64::from(u32::MAX)) as usize;

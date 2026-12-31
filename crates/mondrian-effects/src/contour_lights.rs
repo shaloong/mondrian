@@ -1,4 +1,4 @@
-//! Full-frame Float32 contour strokes (`builtin.vegas`, GEN-16).
+//! Full-frame Float32 contour strokes (`builtin.contour_lights`, GEN-16).
 //!
 //! Image analysis uses the scalar path. Native masks additionally support
 //! device rasterization from the exact same ordered dash geometry.
@@ -29,94 +29,94 @@ use crate::mask_path_stroke::{ControlledMaskPathStrokeError, MaskPathStrokeError
 use crate::AuxiliarySampling;
 
 mod path_layout;
-pub use path_layout::VegasPathLayout;
+pub use path_layout::ContourLightsPathLayout;
 
 // ---------------------------------------------------------------------------
 // Authored defaults, ranges and units
 // ---------------------------------------------------------------------------
 
 /// Default `invert_input`: do not invert the scalar field.
-pub const VEGAS_DEFAULT_INVERT_INPUT: bool = false;
+pub const CONTOUR_LIGHTS_DEFAULT_INVERT_INPUT: bool = false;
 /// Default `stroke` key: image contour strokes.
-pub const VEGAS_DEFAULT_STROKE: &str = "1";
+pub const CONTOUR_LIGHTS_DEFAULT_STROKE: &str = "1";
 /// Default `if_layer_size_differs` key: stretch.
-pub const VEGAS_DEFAULT_IF_LAYER_SIZE_DIFFERS: &str = "1";
+pub const CONTOUR_LIGHTS_DEFAULT_IF_LAYER_SIZE_DIFFERS: &str = "1";
 /// Default `channel` key: luminance.
-pub const VEGAS_DEFAULT_CHANNEL: &str = "1";
+pub const CONTOUR_LIGHTS_DEFAULT_CHANNEL: &str = "1";
 /// Default threshold, raw 8-bit code.
-pub const VEGAS_DEFAULT_THRESHOLD: f64 = 127.0;
+pub const CONTOUR_LIGHTS_DEFAULT_THRESHOLD: f64 = 127.0;
 /// Lowest threshold.
-pub const VEGAS_MIN_THRESHOLD: f64 = 0.0;
+pub const CONTOUR_LIGHTS_MIN_THRESHOLD: f64 = 0.0;
 /// Highest threshold.
-pub const VEGAS_MAX_THRESHOLD: f64 = 255.0;
+pub const CONTOUR_LIGHTS_MAX_THRESHOLD: f64 = 255.0;
 /// Default pre-blur sigma in pixels.
-pub const VEGAS_DEFAULT_PREBLUR: f64 = 0.0;
+pub const CONTOUR_LIGHTS_DEFAULT_PREBLUR: f64 = 0.0;
 /// Highest pre-blur sigma in pixels.
-pub const VEGAS_MAX_PREBLUR: f64 = 50.0;
+pub const CONTOUR_LIGHTS_MAX_PREBLUR: f64 = 50.0;
 /// Default simplification tolerance in pixels.
-pub const VEGAS_DEFAULT_TOLERANCE: f64 = 0.5;
+pub const CONTOUR_LIGHTS_DEFAULT_TOLERANCE: f64 = 0.5;
 /// Highest simplification tolerance in pixels.
-pub const VEGAS_MAX_TOLERANCE: f64 = 5.0;
+pub const CONTOUR_LIGHTS_MAX_TOLERANCE: f64 = 5.0;
 /// Default `render` key: selected contour.
-pub const VEGAS_DEFAULT_RENDER: &str = "1";
+pub const CONTOUR_LIGHTS_DEFAULT_RENDER: &str = "1";
 /// Default `selected_contour`, 1-based.
-pub const VEGAS_DEFAULT_SELECTED_CONTOUR: u32 = 1;
+pub const CONTOUR_LIGHTS_DEFAULT_SELECTED_CONTOUR: u32 = 1;
 /// Highest `selected_contour`.
-pub const VEGAS_MAX_SELECTED_CONTOUR: u32 = 1_000;
+pub const CONTOUR_LIGHTS_MAX_SELECTED_CONTOUR: u32 = 1_000;
 /// Default `if_shorter_contour` key: reduce segment count.
-pub const VEGAS_DEFAULT_IF_SHORTER_CONTOUR: &str = "1";
+pub const CONTOUR_LIGHTS_DEFAULT_IF_SHORTER_CONTOUR: &str = "1";
 /// Default `segments`.
-pub const VEGAS_DEFAULT_SEGMENTS: u32 = 32;
+pub const CONTOUR_LIGHTS_DEFAULT_SEGMENTS: u32 = 32;
 /// Highest `segments`.
-pub const VEGAS_MAX_SEGMENTS: u32 = 250;
+pub const CONTOUR_LIGHTS_MAX_SEGMENTS: u32 = 250;
 /// Default `length` fraction.
-pub const VEGAS_DEFAULT_LENGTH: f64 = 1.0;
+pub const CONTOUR_LIGHTS_DEFAULT_LENGTH: f64 = 1.0;
 /// Default `segment_distribution` key: random slots.
-pub const VEGAS_DEFAULT_SEGMENT_DISTRIBUTION: &str = "2";
+pub const CONTOUR_LIGHTS_DEFAULT_SEGMENT_DISTRIBUTION: &str = "2";
 /// Default `random_phase` bound.
-pub const VEGAS_DEFAULT_RANDOM_PHASE: f64 = 0.0;
+pub const CONTOUR_LIGHTS_DEFAULT_RANDOM_PHASE: f64 = 0.0;
 /// Highest `random_phase`.
-pub const VEGAS_MAX_RANDOM_PHASE: f64 = 1.0;
+pub const CONTOUR_LIGHTS_MAX_RANDOM_PHASE: f64 = 1.0;
 /// Default `random_seed`.
-pub const VEGAS_DEFAULT_RANDOM_SEED: u32 = 1;
+pub const CONTOUR_LIGHTS_DEFAULT_RANDOM_SEED: u32 = 1;
 /// Highest `random_seed`.
-pub const VEGAS_MAX_RANDOM_SEED: u32 = 1_000;
+pub const CONTOUR_LIGHTS_MAX_RANDOM_SEED: u32 = 1_000;
 /// Default `blend_mode` key: Add.
-pub const VEGAS_DEFAULT_BLEND_MODE: &str = "2";
+pub const CONTOUR_LIGHTS_DEFAULT_BLEND_MODE: &str = "2";
 /// Default ink RGB, its alpha slot is ignored.
-pub const VEGAS_DEFAULT_COLOR: [f32; 3] = [1.0, 1.0, 0.0];
+pub const CONTOUR_LIGHTS_DEFAULT_COLOR: [f32; 3] = [1.0, 1.0, 0.0];
 /// Default stroke width in pixels.
-pub const VEGAS_DEFAULT_WIDTH: f64 = 2.0;
+pub const CONTOUR_LIGHTS_DEFAULT_WIDTH: f64 = 2.0;
 /// Lowest stroke width in pixels.
-pub const VEGAS_MIN_WIDTH: f64 = 0.5;
+pub const CONTOUR_LIGHTS_MIN_WIDTH: f64 = 0.5;
 /// Highest stroke width in pixels.
-pub const VEGAS_MAX_WIDTH: f64 = 100.0;
+pub const CONTOUR_LIGHTS_MAX_WIDTH: f64 = 100.0;
 /// Default hardness.
-pub const VEGAS_DEFAULT_HARDNESS: f64 = 0.0;
+pub const CONTOUR_LIGHTS_DEFAULT_HARDNESS: f64 = 0.0;
 /// Highest hardness.
-pub const VEGAS_MAX_HARDNESS: f64 = 1.0;
+pub const CONTOUR_LIGHTS_MAX_HARDNESS: f64 = 1.0;
 /// Default start opacity.
-pub const VEGAS_DEFAULT_START_OPACITY: f64 = 1.0;
+pub const CONTOUR_LIGHTS_DEFAULT_START_OPACITY: f64 = 1.0;
 /// Default midpoint opacity (raw range is -1..=1).
-pub const VEGAS_DEFAULT_MID_OPACITY: f64 = 0.0;
+pub const CONTOUR_LIGHTS_DEFAULT_MID_OPACITY: f64 = 0.0;
 /// Default midpoint position.
-pub const VEGAS_DEFAULT_MID_POSITION: f64 = 0.5;
+pub const CONTOUR_LIGHTS_DEFAULT_MID_POSITION: f64 = 0.5;
 /// Lowest midpoint position: the dump-rounded envelope lower bound.
-pub const VEGAS_MIN_MID_POSITION: f64 = 0.0009918;
+pub const CONTOUR_LIGHTS_MIN_MID_POSITION: f64 = 0.0009918;
 /// Highest midpoint position.
-pub const VEGAS_MAX_MID_POSITION: f64 = 0.999;
+pub const CONTOUR_LIGHTS_MAX_MID_POSITION: f64 = 0.999;
 /// Default end opacity.
-pub const VEGAS_DEFAULT_END_OPACITY: f64 = 0.0;
+pub const CONTOUR_LIGHTS_DEFAULT_END_OPACITY: f64 = 0.0;
 
-/// Fixed deterministic salt for per-slot weights, ASCII "VEGASLOT".
-const VEGAS_SLOT_SALT: u64 = 0x5645_4741_534C_4F54;
-/// Fixed deterministic salt for per-dash phase jitter, ASCII "VEGASPHAS".
-const VEGAS_PHASE_SALT: u64 = 0x5645_4741_5048_4153;
+/// Fixed deterministic salt for per-slot weights, ASCII "CONTOUR_LIGHTSLOT".
+const CONTOUR_LIGHTS_SLOT_SALT: u64 = 0x5645_4741_534C_4F54;
+/// Fixed deterministic salt for per-dash phase jitter, ASCII "CONTOUR_LIGHTSPHAS".
+const CONTOUR_LIGHTS_PHASE_SALT: u64 = 0x5645_4741_5048_4153;
 
 /// Checked scalar pass stride in pixels/edges.
-const VEGAS_SCALAR_CHECKPOINT_STRIDE: usize = 4_096;
+const CONTOUR_LIGHTS_SCALAR_CHECKPOINT_STRIDE: usize = 4_096;
 /// Checked dash candidate stride.
-const VEGAS_DASH_CANDIDATE_CHECKPOINT_STRIDE: usize = 64;
+const CONTOUR_LIGHTS_DASH_CANDIDATE_CHECKPOINT_STRIDE: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Option tables and typed enums
@@ -124,7 +124,7 @@ const VEGAS_DASH_CANDIDATE_CHECKPOINT_STRIDE: usize = 64;
 
 /// One bilingual enum option in authoritative code order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VegasOption {
+pub struct ContourLightsOption {
     /// Stable schema code (and enum key) for this option, 1-based.
     pub code: u8,
     /// Chinese display label.
@@ -134,13 +134,13 @@ pub struct VegasOption {
 }
 
 /// `stroke` options: where contours come from.
-pub const VEGAS_STROKE_OPTIONS: [VegasOption; 2] = [
-    VegasOption {
+pub const CONTOUR_LIGHTS_STROKE_OPTIONS: [ContourLightsOption; 2] = [
+    ContourLightsOption {
         code: 1,
         zh: "等高线描边",
         en: "Image contour strokes",
     },
-    VegasOption {
+    ContourLightsOption {
         code: 2,
         zh: "蒙版路径描边",
         en: "Mask-path strokes",
@@ -148,57 +148,57 @@ pub const VEGAS_STROKE_OPTIONS: [VegasOption; 2] = [
 ];
 
 /// `if_layer_size_differs` options: auxiliary sampling transform.
-pub const VEGAS_SIZE_OPTIONS: [VegasOption; 2] = [
-    VegasOption { code: 1, zh: "拉伸适配", en: "Stretch" },
-    VegasOption { code: 2, zh: "中心裁剪", en: "Center crop" },
+pub const CONTOUR_LIGHTS_SIZE_OPTIONS: [ContourLightsOption; 2] = [
+    ContourLightsOption { code: 1, zh: "拉伸适配", en: "Stretch" },
+    ContourLightsOption { code: 2, zh: "中心裁剪", en: "Center crop" },
 ];
 
 /// `channel` options: scalar selector in image mode.
-pub const VEGAS_CHANNEL_OPTIONS: [VegasOption; 9] = [
-    VegasOption { code: 1, zh: "亮度", en: "Luminance" },
-    VegasOption { code: 2, zh: "红", en: "Red" },
-    VegasOption { code: 3, zh: "绿", en: "Green" },
-    VegasOption { code: 4, zh: "蓝", en: "Blue" },
-    VegasOption { code: 5, zh: "透明度", en: "Alpha" },
-    VegasOption { code: 6, zh: "最大通道", en: "Max RGB" },
-    VegasOption { code: 7, zh: "最小通道", en: "Min RGB" },
-    VegasOption { code: 8, zh: "平均通道", en: "Mean RGB" },
-    VegasOption { code: 9, zh: "饱和度", en: "Saturation" },
+pub const CONTOUR_LIGHTS_CHANNEL_OPTIONS: [ContourLightsOption; 9] = [
+    ContourLightsOption { code: 1, zh: "亮度", en: "Luminance" },
+    ContourLightsOption { code: 2, zh: "红", en: "Red" },
+    ContourLightsOption { code: 3, zh: "绿", en: "Green" },
+    ContourLightsOption { code: 4, zh: "蓝", en: "Blue" },
+    ContourLightsOption { code: 5, zh: "透明度", en: "Alpha" },
+    ContourLightsOption { code: 6, zh: "最大通道", en: "Max RGB" },
+    ContourLightsOption { code: 7, zh: "最小通道", en: "Min RGB" },
+    ContourLightsOption { code: 8, zh: "平均通道", en: "Mean RGB" },
+    ContourLightsOption { code: 9, zh: "饱和度", en: "Saturation" },
 ];
 
 /// `render` options.
-pub const VEGAS_RENDER_OPTIONS: [VegasOption; 2] = [
-    VegasOption {
+pub const CONTOUR_LIGHTS_RENDER_OPTIONS: [ContourLightsOption; 2] = [
+    ContourLightsOption {
         code: 1, zh: "选定等高线", en: "Selected contour"
     },
-    VegasOption { code: 2, zh: "所有等高线", en: "All contours" },
+    ContourLightsOption { code: 2, zh: "所有等高线", en: "All contours" },
 ];
 
 /// `if_shorter_contour` options.
-pub const VEGAS_SHORTER_OPTIONS: [VegasOption; 2] = [
-    VegasOption {
+pub const CONTOUR_LIGHTS_SHORTER_OPTIONS: [ContourLightsOption; 2] = [
+    ContourLightsOption {
         code: 1,
         zh: "缩减片段数",
         en: "Reduce segment count",
     },
-    VegasOption { code: 2, zh: "跳过", en: "Skip" },
+    ContourLightsOption { code: 2, zh: "跳过", en: "Skip" },
 ];
 
 /// `segment_distribution` options.
-pub const VEGAS_DISTRIBUTION_OPTIONS: [VegasOption; 2] = [
-    VegasOption { code: 1, zh: "等长", en: "Even slots" },
-    VegasOption { code: 2, zh: "随机", en: "Random slots" },
+pub const CONTOUR_LIGHTS_DISTRIBUTION_OPTIONS: [ContourLightsOption; 2] = [
+    ContourLightsOption { code: 1, zh: "等长", en: "Even slots" },
+    ContourLightsOption { code: 2, zh: "随机", en: "Random slots" },
 ];
 
 /// `blend_mode` options.
-pub const VEGAS_BLEND_OPTIONS: [VegasOption; 4] = [
-    VegasOption { code: 1, zh: "正常", en: "Normal" },
-    VegasOption { code: 2, zh: "添加", en: "Add" },
-    VegasOption { code: 3, zh: "屏幕", en: "Screen" },
-    VegasOption { code: 4, zh: "叠加", en: "Overlay" },
+pub const CONTOUR_LIGHTS_BLEND_OPTIONS: [ContourLightsOption; 4] = [
+    ContourLightsOption { code: 1, zh: "正常", en: "Normal" },
+    ContourLightsOption { code: 2, zh: "添加", en: "Add" },
+    ContourLightsOption { code: 3, zh: "屏幕", en: "Screen" },
+    ContourLightsOption { code: 4, zh: "叠加", en: "Overlay" },
 ];
 
-macro_rules! vegas_enum {
+macro_rules! contour_lights_enum {
     ($(#[$doc:meta])* $name:ident { $(($variant:ident, $code:literal, $key:literal)),+ $(,)? }) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -231,25 +231,25 @@ macro_rules! vegas_enum {
     };
 }
 
-vegas_enum! {
-    /// Source of contour geometry for the Vegas effect.
-    VegasStrokeSource {
+contour_lights_enum! {
+    /// Source of contour geometry for the ContourLights effect.
+    ContourLightsStrokeSource {
         (ImageContours, 1, "1"),
         (MaskPaths, 2, "2"),
     }
 }
 
-vegas_enum! {
+contour_lights_enum! {
     /// Auxiliary frame normalization when layer sizes differ.
-    VegasSizeFit {
+    ContourLightsSizeFit {
         (Stretch, 1, "1"),
         (CenterCrop, 2, "2"),
     }
 }
 
-vegas_enum! {
+contour_lights_enum! {
     /// Scalar selector used to build the image-mode field.
-    VegasChannel {
+    ContourLightsChannel {
         (Luminance, 1, "1"),
         (Red, 2, "2"),
         (Green, 3, "3"),
@@ -262,33 +262,33 @@ vegas_enum! {
     }
 }
 
-vegas_enum! {
+contour_lights_enum! {
     /// Which canonical contours are painted.
-    VegasRender {
+    ContourLightsRender {
         (Selected, 1, "1"),
         (All, 2, "2"),
     }
 }
 
-vegas_enum! {
+contour_lights_enum! {
     /// Behavior for a contour whose mean slot is shorter than the stroke width.
-    VegasShortRule {
+    ContourLightsShortRule {
         (Reduce, 1, "1"),
         (Skip, 2, "2"),
     }
 }
 
-vegas_enum! {
+contour_lights_enum! {
     /// Slot weight distribution.
-    VegasDistribution {
+    ContourLightsDistribution {
         (Even, 1, "1"),
         (Random, 2, "2"),
     }
 }
 
-vegas_enum! {
+contour_lights_enum! {
     /// Project-defined dash compositing blend modes.
-    VegasBlend {
+    ContourLightsBlend {
         (Normal, 1, "1"),
         (Add, 2, "2"),
         (Screen, 3, "3"),
@@ -300,38 +300,38 @@ vegas_enum! {
 // Errors
 // ---------------------------------------------------------------------------
 
-/// Why a [`VegasGrade`] or one Vegas execution was rejected.
+/// Why a [`ContourLightsGrade`] or one ContourLights execution was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum VegasError {
+pub enum ContourLightsError {
     /// A named authored field is not finite.
-    #[error("vegas {0} must be finite")]
+    #[error("contour_lights {0} must be finite")]
     NonFinite(&'static str),
     /// A named authored field is outside its inclusive authored range.
-    #[error("vegas {0} is outside its authored range")]
+    #[error("contour_lights {0} is outside its authored range")]
     OutOfRange(&'static str),
     /// A frame's pixel slice does not have exactly `width * height` samples.
-    #[error("vegas pixel buffer does not match the frame extent")]
+    #[error("contour_lights pixel buffer does not match the frame extent")]
     InvalidPixelBuffer,
     /// The frame extent overflows the addressable u32 pixel range.
-    #[error("vegas frame extent overflows the addressable range")]
+    #[error("contour_lights frame extent overflows the addressable range")]
     ExtentOverflow,
     /// A bounded kernel allocation could not be made.
-    #[error("vegas could not allocate {resource}")]
+    #[error("contour_lights could not allocate {resource}")]
     AllocationFailed {
         /// The allocation that failed.
         resource: &'static str,
     },
     /// A source, auxiliary or canvas sample contains a non-finite channel.
-    #[error("vegas source pixel contains a non-finite channel")]
+    #[error("contour_lights source pixel contains a non-finite channel")]
     NonFiniteInput,
     /// The grade binds an analysis source but the graph supplied no auxiliary frame.
-    #[error("vegas auxiliary frame is missing for its bound input layer")]
+    #[error("contour_lights auxiliary frame is missing for its bound input layer")]
     MissingAuxiliary,
     /// The mask flattener rejected one shape's geometry.
-    #[error("vegas invalid mask geometry: {0}")]
+    #[error("contour_lights invalid mask geometry: {0}")]
     InvalidMaskGeometry(MaskPathStrokeError),
     /// A fixed flattener budget was exceeded.
-    #[error("vegas {resource} exceeded the fixed limit of {limit}")]
+    #[error("contour_lights {resource} exceeded the fixed limit of {limit}")]
     BudgetExceeded {
         /// The exhausted resource.
         resource: &'static str,
@@ -339,22 +339,22 @@ pub enum VegasError {
         limit: usize,
     },
     /// A traced boundary did not produce a closed cycle (invariant failure).
-    #[error("vegas boundary traversal did not close")]
+    #[error("contour_lights boundary traversal did not close")]
     InvalidBoundary,
 }
 
-/// Error from the cancellable Vegas adapter, preserving the caller's checkpoint error.
+/// Error from the cancellable ContourLights adapter, preserving the caller's checkpoint error.
 #[derive(Debug)]
-pub enum VegasControlledError<E> {
+pub enum ContourLightsControlledError<E> {
     /// Domain, geometry or frame validation failed.
-    Vegas(VegasError),
+    ContourLights(ContourLightsError),
     /// The caller's cancellation/deadline checkpoint returned its own error.
     Checkpoint(E),
 }
 
-impl<E> From<VegasError> for VegasControlledError<E> {
-    fn from(error: VegasError) -> Self {
-        Self::Vegas(error)
+impl<E> From<ContourLightsError> for ContourLightsControlledError<E> {
+    fn from(error: ContourLightsError) -> Self {
+        Self::ContourLights(error)
     }
 }
 
@@ -364,17 +364,17 @@ impl<E> From<VegasError> for VegasControlledError<E> {
 
 /// Contour source, detection and selection in author units.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct VegasContours {
+pub struct ContourLightsContours {
     /// Source of contours (image threshold or native mask paths).
-    pub stroke: VegasStrokeSource,
+    pub stroke: ContourLightsStrokeSource,
     /// Authored analysis source binding; only meaningful in image mode.
     pub input_layer: VisualSourceReference,
     /// Whether the scalar field is inverted before the threshold.
     pub invert_input: bool,
     /// How a bound auxiliary frame is normalized to the primary extent.
-    pub if_layer_size_differs: VegasSizeFit,
+    pub if_layer_size_differs: ContourLightsSizeFit,
     /// Scalar channel selector.
-    pub channel: VegasChannel,
+    pub channel: ContourLightsChannel,
     /// Raw threshold code, `0..=255`.
     pub threshold: f64,
     /// Scalar Gaussian pre-blur sigma in pixels.
@@ -382,34 +382,34 @@ pub struct VegasContours {
     /// Closed-loop RDP tolerance in pixels.
     pub tolerance: f64,
     /// Selected/all canonical contour rendering.
-    pub render: VegasRender,
+    pub render: ContourLightsRender,
     /// 1-based selected canonical contour index.
     pub selected_contour: u32,
     /// Short-contour policy.
-    pub if_shorter_contour: VegasShortRule,
+    pub if_shorter_contour: ContourLightsShortRule,
 }
 
-impl Default for VegasContours {
+impl Default for ContourLightsContours {
     fn default() -> Self {
         Self {
-            stroke: VegasStrokeSource::ImageContours,
+            stroke: ContourLightsStrokeSource::ImageContours,
             input_layer: VisualSourceReference::Unbound,
-            invert_input: VEGAS_DEFAULT_INVERT_INPUT,
-            if_layer_size_differs: VegasSizeFit::Stretch,
-            channel: VegasChannel::Luminance,
-            threshold: VEGAS_DEFAULT_THRESHOLD,
-            preblur: VEGAS_DEFAULT_PREBLUR,
-            tolerance: VEGAS_DEFAULT_TOLERANCE,
-            render: VegasRender::Selected,
-            selected_contour: VEGAS_DEFAULT_SELECTED_CONTOUR,
-            if_shorter_contour: VegasShortRule::Reduce,
+            invert_input: CONTOUR_LIGHTS_DEFAULT_INVERT_INPUT,
+            if_layer_size_differs: ContourLightsSizeFit::Stretch,
+            channel: ContourLightsChannel::Luminance,
+            threshold: CONTOUR_LIGHTS_DEFAULT_THRESHOLD,
+            preblur: CONTOUR_LIGHTS_DEFAULT_PREBLUR,
+            tolerance: CONTOUR_LIGHTS_DEFAULT_TOLERANCE,
+            render: ContourLightsRender::Selected,
+            selected_contour: CONTOUR_LIGHTS_DEFAULT_SELECTED_CONTOUR,
+            if_shorter_contour: ContourLightsShortRule::Reduce,
         }
     }
 }
 
 /// Dash distribution along a contour, including deterministic jitter.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct VegasDashes {
+pub struct ContourLightsDashes {
     /// Signed cyclic phase in turns.
     pub path: f64,
     /// Authored segments before short-contour adaptation.
@@ -417,7 +417,7 @@ pub struct VegasDashes {
     /// Fraction of each slot occupied by its dash.
     pub length: f64,
     /// Slot weight distribution.
-    pub segment_distribution: VegasDistribution,
+    pub segment_distribution: ContourLightsDistribution,
     /// Dash rotation in degrees, positive clockwise.
     pub rotation: f64,
     /// Bounded per-dash arclength jitter amount.
@@ -426,25 +426,25 @@ pub struct VegasDashes {
     pub random_seed: u32,
 }
 
-impl Default for VegasDashes {
+impl Default for ContourLightsDashes {
     fn default() -> Self {
         Self {
             path: 0.0,
-            segments: VEGAS_DEFAULT_SEGMENTS,
-            length: VEGAS_DEFAULT_LENGTH,
-            segment_distribution: VegasDistribution::Random,
+            segments: CONTOUR_LIGHTS_DEFAULT_SEGMENTS,
+            length: CONTOUR_LIGHTS_DEFAULT_LENGTH,
+            segment_distribution: ContourLightsDistribution::Random,
             rotation: 0.0,
-            random_phase: VEGAS_DEFAULT_RANDOM_PHASE,
-            random_seed: VEGAS_DEFAULT_RANDOM_SEED,
+            random_phase: CONTOUR_LIGHTS_DEFAULT_RANDOM_PHASE,
+            random_seed: CONTOUR_LIGHTS_DEFAULT_RANDOM_SEED,
         }
     }
 }
 
 /// Stroke color, opacity profile and compositing.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct VegasInk {
+pub struct ContourLightsInk {
     /// Dash blend mode.
-    pub blend_mode: VegasBlend,
+    pub blend_mode: ContourLightsBlend,
     /// Ink RGB, unbounded finite HDR values in authored order.
     pub ink_rgb: [f32; 3],
     /// Full stroke width in pixels.
@@ -461,58 +461,58 @@ pub struct VegasInk {
     pub end_opacity: f64,
 }
 
-impl Default for VegasInk {
+impl Default for ContourLightsInk {
     fn default() -> Self {
         Self {
-            blend_mode: VegasBlend::Add,
-            ink_rgb: VEGAS_DEFAULT_COLOR,
-            width: VEGAS_DEFAULT_WIDTH,
-            hardness: VEGAS_DEFAULT_HARDNESS,
-            start_opacity: VEGAS_DEFAULT_START_OPACITY,
-            mid_opacity: VEGAS_DEFAULT_MID_OPACITY,
-            mid_position: VEGAS_DEFAULT_MID_POSITION,
-            end_opacity: VEGAS_DEFAULT_END_OPACITY,
+            blend_mode: ContourLightsBlend::Add,
+            ink_rgb: CONTOUR_LIGHTS_DEFAULT_COLOR,
+            width: CONTOUR_LIGHTS_DEFAULT_WIDTH,
+            hardness: CONTOUR_LIGHTS_DEFAULT_HARDNESS,
+            start_opacity: CONTOUR_LIGHTS_DEFAULT_START_OPACITY,
+            mid_opacity: CONTOUR_LIGHTS_DEFAULT_MID_OPACITY,
+            mid_position: CONTOUR_LIGHTS_DEFAULT_MID_POSITION,
+            end_opacity: CONTOUR_LIGHTS_DEFAULT_END_OPACITY,
         }
     }
 }
 
-/// Vegas controls. Inactive contour and stroke fields also participate in identity.
+/// ContourLights controls. Inactive contour and stroke fields also participate in identity.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct VegasParameters {
+pub struct ContourLightsParameters {
     /// Input and contour extraction.
-    pub contours: VegasContours,
+    pub contours: ContourLightsContours,
     /// Placement, phasing and distribution.
-    pub dashes: VegasDashes,
+    pub dashes: ContourLightsDashes,
     /// Stroke appearance.
-    pub ink: VegasInk,
+    pub ink: ContourLightsInk,
 }
 
-/// Validated authored parameters of one `builtin.vegas` node.
+/// Validated authored parameters of one `builtin.contour_lights` node.
 ///
 /// Fields are private so only a fully validated value can reach the kernel.
 /// Validation never clamps authored values. All authored doubles are stored as
 /// canonical f64 bits (`-0` becomes `+0`); enum fields are typed.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct VegasGrade {
-    stroke: VegasStrokeSource,
+pub struct ContourLightsGrade {
+    stroke: ContourLightsStrokeSource,
     input_layer: VisualSourceReference,
     invert_input: bool,
-    if_layer_size_differs: VegasSizeFit,
-    channel: VegasChannel,
+    if_layer_size_differs: ContourLightsSizeFit,
+    channel: ContourLightsChannel,
     threshold: f64,
     preblur: f64,
     tolerance: f64,
-    render: VegasRender,
+    render: ContourLightsRender,
     selected_contour: u32,
-    if_shorter_contour: VegasShortRule,
+    if_shorter_contour: ContourLightsShortRule,
     path: f64,
     segments: u32,
     length: f64,
-    segment_distribution: VegasDistribution,
+    segment_distribution: ContourLightsDistribution,
     rotation: f64,
     random_phase: f64,
     random_seed: u32,
-    blend_mode: VegasBlend,
+    blend_mode: ContourLightsBlend,
     ink_rgb: [f64; 3],
     width: f64,
     hardness: f64,
@@ -522,9 +522,9 @@ pub struct VegasGrade {
     end_opacity: f64,
 }
 
-fn validate_finite(value: f64, field: &'static str) -> Result<f64, VegasError> {
+fn validate_finite(value: f64, field: &'static str) -> Result<f64, ContourLightsError> {
     if !value.is_finite() {
-        return Err(VegasError::NonFinite(field));
+        return Err(ContourLightsError::NonFinite(field));
     }
     // Make +0 and -0 one content identity as well as one physical value.
     Ok(if value == 0.0 { 0.0 } else { value })
@@ -535,24 +535,24 @@ fn validate_bounded(
     field: &'static str,
     min: f64,
     max: f64,
-) -> Result<f64, VegasError> {
+) -> Result<f64, ContourLightsError> {
     let value = validate_finite(value, field)?;
     if !(min..=max).contains(&value) {
-        return Err(VegasError::OutOfRange(field));
+        return Err(ContourLightsError::OutOfRange(field));
     }
     Ok(value)
 }
 
-impl VegasGrade {
+impl ContourLightsGrade {
     /// Validate all controls, retaining the original precision of the authored geometry.
     ///
     /// `ink_rgb` is the ink color's RGB triplet; its alpha slot is ignored and
     /// cannot be passed here. Integers are validated against the schema's
     /// inclusive domains. No authored value is clamped.
-    pub fn new(parameters: VegasParameters) -> Result<Self, VegasError> {
-        let VegasParameters {
+    pub fn new(parameters: ContourLightsParameters) -> Result<Self, ContourLightsError> {
+        let ContourLightsParameters {
             contours:
-                VegasContours {
+                ContourLightsContours {
                     stroke,
                     input_layer,
                     invert_input,
@@ -566,7 +566,7 @@ impl VegasGrade {
                     if_shorter_contour,
                 },
             dashes:
-                VegasDashes {
+                ContourLightsDashes {
                     path,
                     segments,
                     length,
@@ -576,7 +576,7 @@ impl VegasGrade {
                     random_seed,
                 },
             ink:
-                VegasInk {
+                ContourLightsInk {
                     blend_mode,
                     ink_rgb,
                     width,
@@ -590,40 +590,46 @@ impl VegasGrade {
         let threshold = validate_bounded(
             threshold,
             "threshold",
-            VEGAS_MIN_THRESHOLD,
-            VEGAS_MAX_THRESHOLD,
+            CONTOUR_LIGHTS_MIN_THRESHOLD,
+            CONTOUR_LIGHTS_MAX_THRESHOLD,
         )?;
-        let preblur = validate_bounded(preblur, "preblur", 0.0, VEGAS_MAX_PREBLUR)?;
-        let tolerance = validate_bounded(tolerance, "tolerance", 0.0, VEGAS_MAX_TOLERANCE)?;
+        let preblur = validate_bounded(preblur, "preblur", 0.0, CONTOUR_LIGHTS_MAX_PREBLUR)?;
+        let tolerance =
+            validate_bounded(tolerance, "tolerance", 0.0, CONTOUR_LIGHTS_MAX_TOLERANCE)?;
         let length = validate_bounded(length, "length", 0.0, 1.0)?;
-        let width = validate_bounded(width, "width", VEGAS_MIN_WIDTH, VEGAS_MAX_WIDTH)?;
-        let hardness = validate_bounded(hardness, "hardness", 0.0, VEGAS_MAX_HARDNESS)?;
+        let width = validate_bounded(
+            width,
+            "width",
+            CONTOUR_LIGHTS_MIN_WIDTH,
+            CONTOUR_LIGHTS_MAX_WIDTH,
+        )?;
+        let hardness = validate_bounded(hardness, "hardness", 0.0, CONTOUR_LIGHTS_MAX_HARDNESS)?;
         let start_opacity = validate_bounded(start_opacity, "start_opacity", 0.0, 1.0)?;
         let mid_opacity = validate_bounded(mid_opacity, "mid_opacity", -1.0, 1.0)?;
         let mid_position = validate_bounded(
             mid_position,
             "mid_position",
-            VEGAS_MIN_MID_POSITION,
-            VEGAS_MAX_MID_POSITION,
+            CONTOUR_LIGHTS_MIN_MID_POSITION,
+            CONTOUR_LIGHTS_MAX_MID_POSITION,
         )?;
         let end_opacity = validate_bounded(end_opacity, "end_opacity", 0.0, 1.0)?;
         let path = validate_finite(path, "path")?;
         let rotation = validate_finite(rotation, "rotation")?;
         let random_phase = validate_bounded(random_phase, "random_phase", 0.0, 1.0)?;
-        if selected_contour == 0 || selected_contour > VEGAS_MAX_SELECTED_CONTOUR {
-            return Err(VegasError::OutOfRange("selected_contour"));
+        if selected_contour == 0 || selected_contour > CONTOUR_LIGHTS_MAX_SELECTED_CONTOUR {
+            return Err(ContourLightsError::OutOfRange("selected_contour"));
         }
-        if segments == 0 || segments > VEGAS_MAX_SEGMENTS {
-            return Err(VegasError::OutOfRange("segments"));
+        if segments == 0 || segments > CONTOUR_LIGHTS_MAX_SEGMENTS {
+            return Err(ContourLightsError::OutOfRange("segments"));
         }
-        if random_seed == 0 || random_seed > VEGAS_MAX_RANDOM_SEED {
-            return Err(VegasError::OutOfRange("random_seed"));
+        if random_seed == 0 || random_seed > CONTOUR_LIGHTS_MAX_RANDOM_SEED {
+            return Err(ContourLightsError::OutOfRange("random_seed"));
         }
         let mut ink = [0.0_f64; 3];
         for (index, slot) in ink.iter_mut().enumerate() {
             let channel = ink_rgb[index];
             if !channel.is_finite() {
-                return Err(VegasError::NonFinite("color"));
+                return Err(ContourLightsError::NonFinite("color"));
             }
             *slot = f64::from(channel);
             if *slot == 0.0 {
@@ -662,7 +668,7 @@ impl VegasGrade {
 
     /// Source of contours (image threshold or native mask paths).
     #[must_use]
-    pub const fn stroke(&self) -> VegasStrokeSource {
+    pub const fn stroke(&self) -> ContourLightsStrokeSource {
         self.stroke
     }
     /// Authored analysis source binding; only meaningful in image mode.
@@ -677,12 +683,12 @@ impl VegasGrade {
     }
     /// How a bound auxiliary frame is normalized to the primary extent.
     #[must_use]
-    pub const fn if_layer_size_differs(&self) -> VegasSizeFit {
+    pub const fn if_layer_size_differs(&self) -> ContourLightsSizeFit {
         self.if_layer_size_differs
     }
     /// Scalar channel selector.
     #[must_use]
-    pub const fn channel(&self) -> VegasChannel {
+    pub const fn channel(&self) -> ContourLightsChannel {
         self.channel
     }
     /// Raw threshold code, `0..=255`.
@@ -702,7 +708,7 @@ impl VegasGrade {
     }
     /// Selected/all canonical contour rendering.
     #[must_use]
-    pub const fn render(&self) -> VegasRender {
+    pub const fn render(&self) -> ContourLightsRender {
         self.render
     }
     /// 1-based selected canonical contour index.
@@ -712,7 +718,7 @@ impl VegasGrade {
     }
     /// Short-contour policy.
     #[must_use]
-    pub const fn if_shorter_contour(&self) -> VegasShortRule {
+    pub const fn if_shorter_contour(&self) -> ContourLightsShortRule {
         self.if_shorter_contour
     }
     /// Signed cyclic phase in turns.
@@ -732,7 +738,7 @@ impl VegasGrade {
     }
     /// Slot weight distribution.
     #[must_use]
-    pub const fn segment_distribution(&self) -> VegasDistribution {
+    pub const fn segment_distribution(&self) -> ContourLightsDistribution {
         self.segment_distribution
     }
     /// Dash rotation in degrees, positive clockwise.
@@ -752,7 +758,7 @@ impl VegasGrade {
     }
     /// Dash blend mode.
     #[must_use]
-    pub const fn blend_mode(&self) -> VegasBlend {
+    pub const fn blend_mode(&self) -> ContourLightsBlend {
         self.blend_mode
     }
     /// Ink RGB, unbounded finite HDR values in authored order.
@@ -857,15 +863,17 @@ impl VegasGrade {
 // Frame extents, deterministic PRNG, geometry containers
 // ---------------------------------------------------------------------------
 
-fn frame_pixel_count(width: usize, height: usize) -> Result<usize, VegasError> {
+fn frame_pixel_count(width: usize, height: usize) -> Result<usize, ContourLightsError> {
     if width > u32::MAX as usize || height > u32::MAX as usize {
-        return Err(VegasError::ExtentOverflow);
+        return Err(ContourLightsError::ExtentOverflow);
     }
-    let total = (width as u64).checked_mul(height as u64).ok_or(VegasError::ExtentOverflow)?;
+    let total = (width as u64)
+        .checked_mul(height as u64)
+        .ok_or(ContourLightsError::ExtentOverflow)?;
     if total > u64::from(u32::MAX) {
-        return Err(VegasError::ExtentOverflow);
+        return Err(ContourLightsError::ExtentOverflow);
     }
-    usize::try_from(total).map_err(|_| VegasError::ExtentOverflow)
+    usize::try_from(total).map_err(|_| ContourLightsError::ExtentOverflow)
 }
 
 /// The SplitMix64 finalizer used for every one-shot deterministic draw.
@@ -919,12 +927,16 @@ struct Contour {
     ordinal: usize,
 }
 
-fn make_contour(points: Vec<DVec2>, closed: bool, ordinal: usize) -> Result<Contour, VegasError> {
+fn make_contour(
+    points: Vec<DVec2>,
+    closed: bool,
+    ordinal: usize,
+) -> Result<Contour, ContourLightsError> {
     let n = points.len();
     let mut prefix: Vec<f64> = Vec::new();
-    prefix
-        .try_reserve_exact(n)
-        .map_err(|_| VegasError::AllocationFailed { resource: "contour arclength prefix" })?;
+    prefix.try_reserve_exact(n).map_err(|_| ContourLightsError::AllocationFailed {
+        resource: "contour arclength prefix",
+    })?;
     if n > 0 {
         prefix.push(0.0);
     }
@@ -991,21 +1003,21 @@ impl Contour {
 // ---------------------------------------------------------------------------
 
 /// Compute the chosen scalar channel, in f64, from one straight RGBA sample.
-fn scalar_channel(sample: [f32; 4], channel: VegasChannel) -> f64 {
+fn scalar_channel(sample: [f32; 4], channel: ContourLightsChannel) -> f64 {
     let r = f64::from(sample[0]);
     let g = f64::from(sample[1]);
     let b = f64::from(sample[2]);
     let a = f64::from(sample[3]);
     match channel {
-        VegasChannel::Luminance => 0.2126 * r + 0.7152 * g + 0.0722 * b,
-        VegasChannel::Red => r,
-        VegasChannel::Green => g,
-        VegasChannel::Blue => b,
-        VegasChannel::Alpha => a,
-        VegasChannel::MaxRgb => r.max(g).max(b),
-        VegasChannel::MinRgb => r.min(g).min(b),
-        VegasChannel::MeanRgb => (r + g + b) / 3.0,
-        VegasChannel::Saturation => {
+        ContourLightsChannel::Luminance => 0.2126 * r + 0.7152 * g + 0.0722 * b,
+        ContourLightsChannel::Red => r,
+        ContourLightsChannel::Green => g,
+        ContourLightsChannel::Blue => b,
+        ContourLightsChannel::Alpha => a,
+        ContourLightsChannel::MaxRgb => r.max(g).max(b),
+        ContourLightsChannel::MinRgb => r.min(g).min(b),
+        ContourLightsChannel::MeanRgb => (r + g + b) / 3.0,
+        ContourLightsChannel::Saturation => {
             let max = r.max(g).max(b);
             let min = r.min(g).min(b);
             if max > 0.0 {
@@ -1022,15 +1034,15 @@ fn validate_frame_finite<E>(
     frame: &[[f32; 4]],
     strided_tick: &mut usize,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), VegasControlledError<E>> {
+) -> Result<(), ContourLightsControlledError<E>> {
     for pixel in frame {
         *strided_tick += 1;
-        if *strided_tick >= VEGAS_SCALAR_CHECKPOINT_STRIDE {
+        if *strided_tick >= CONTOUR_LIGHTS_SCALAR_CHECKPOINT_STRIDE {
             *strided_tick = 0;
-            checkpoint().map_err(VegasControlledError::Checkpoint)?;
+            checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
         }
         if !pixel.iter().all(|value| value.is_finite()) {
-            return Err(VegasError::NonFiniteInput.into());
+            return Err(ContourLightsError::NonFiniteInput.into());
         }
     }
     Ok(())
@@ -1041,16 +1053,16 @@ fn build_high_field<E>(
     analysis: &[[f32; 4]],
     width: usize,
     height: usize,
-    grade: &VegasGrade,
+    grade: &ContourLightsGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Vec<bool>, VegasControlledError<E>> {
+) -> Result<Vec<bool>, ContourLightsControlledError<E>> {
     let total = width * height;
     let mut field: Vec<f64> = Vec::new();
     field
         .try_reserve_exact(total)
-        .map_err(|_| VegasError::AllocationFailed { resource: "scalar field" })?;
-    for chunk in analysis.chunks(VEGAS_SCALAR_CHECKPOINT_STRIDE) {
-        checkpoint().map_err(VegasControlledError::Checkpoint)?;
+        .map_err(|_| ContourLightsError::AllocationFailed { resource: "scalar field" })?;
+    for chunk in analysis.chunks(CONTOUR_LIGHTS_SCALAR_CHECKPOINT_STRIDE) {
+        checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
         field.extend(chunk.iter().map(|pixel| scalar_channel(*pixel, grade.channel())));
     }
 
@@ -1061,7 +1073,7 @@ fn build_high_field<E>(
         let mut weights: Vec<f64> = Vec::new();
         weights
             .try_reserve_exact(support)
-            .map_err(|_| VegasError::AllocationFailed { resource: "pre-blur weights" })?;
+            .map_err(|_| ContourLightsError::AllocationFailed { resource: "pre-blur weights" })?;
         let mut sum = 0.0_f64;
         for offset in 0..support {
             let d = offset as f64 - radius as f64;
@@ -1075,7 +1087,7 @@ fn build_high_field<E>(
         let mut temporary: Vec<f64> = Vec::new();
         temporary
             .try_reserve_exact(total)
-            .map_err(|_| VegasError::AllocationFailed { resource: "pre-blur temporary" })?;
+            .map_err(|_| ContourLightsError::AllocationFailed { resource: "pre-blur temporary" })?;
         temporary.resize(total, 0.0);
         // Horizontal pass: one checkpoint per output row.
         for y in 0..height {
@@ -1089,7 +1101,7 @@ fn build_high_field<E>(
                 }
                 temporary[row + x] = accumulated;
             }
-            checkpoint().map_err(VegasControlledError::Checkpoint)?;
+            checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
         }
         // Vertical pass: one checkpoint per output row.
         for y in 0..height {
@@ -1102,7 +1114,7 @@ fn build_high_field<E>(
                 }
                 field[y * width + x] = accumulated;
             }
-            checkpoint().map_err(VegasControlledError::Checkpoint)?;
+            checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
         }
     }
 
@@ -1110,10 +1122,10 @@ fn build_high_field<E>(
     let invert = grade.invert_input();
     let mut high: Vec<bool> = Vec::new();
     high.try_reserve_exact(total)
-        .map_err(|_| VegasError::AllocationFailed { resource: "threshold mask" })?;
+        .map_err(|_| ContourLightsError::AllocationFailed { resource: "threshold mask" })?;
     for (index, &sample) in field.iter().enumerate() {
-        if index % VEGAS_SCALAR_CHECKPOINT_STRIDE == 0 {
-            checkpoint().map_err(VegasControlledError::Checkpoint)?;
+        if index % CONTOUR_LIGHTS_SCALAR_CHECKPOINT_STRIDE == 0 {
+            checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
         }
         let mut value = sample;
         if invert {
@@ -1210,7 +1222,7 @@ fn rdp_chain<E>(
     tolerance: f64,
     keep: &mut [bool],
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), VegasControlledError<E>> {
+) -> Result<(), ContourLightsControlledError<E>> {
     let n = chain.len();
     if n < 2 || keep.len() != n {
         return Ok(());
@@ -1221,7 +1233,7 @@ fn rdp_chain<E>(
     if n > 2 {
         stack
             .try_reserve_exact(1)
-            .map_err(|_| VegasError::AllocationFailed { resource: "RDP stack" })?;
+            .map_err(|_| ContourLightsError::AllocationFailed { resource: "RDP stack" })?;
         stack.push((0, n - 1));
     }
     while let Some((start, end)) = stack.pop() {
@@ -1242,10 +1254,10 @@ fn rdp_chain<E>(
         }
         if max_distance > tolerance {
             keep[max_index] = true;
-            checkpoint().map_err(VegasControlledError::Checkpoint)?;
+            checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
             stack
                 .try_reserve(2)
-                .map_err(|_| VegasError::AllocationFailed { resource: "RDP stack" })?;
+                .map_err(|_| ContourLightsError::AllocationFailed { resource: "RDP stack" })?;
             // Process the left chain before the right chain in a deterministic order.
             stack.push((max_index, end));
             stack.push((start, max_index));
@@ -1259,12 +1271,12 @@ fn simplify_loop<E>(
     vertices: &[(u32, u32)],
     tolerance: f64,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Option<Vec<(u32, u32)>>, VegasControlledError<E>> {
+) -> Result<Option<Vec<(u32, u32)>>, ContourLightsControlledError<E>> {
     let n = vertices.len();
     if n < 3 {
         return Ok(None);
     }
-    let allocate = |resource: &'static str| VegasError::AllocationFailed { resource };
+    let allocate = |resource: &'static str| ContourLightsError::AllocationFailed { resource };
     if tolerance == 0.0 {
         let mut simplified: Vec<(u32, u32)> = Vec::new();
         simplified.try_reserve_exact(n).map_err(|_| allocate("simplified loop"))?;
@@ -1370,7 +1382,7 @@ fn simplify_loop<E>(
     keep_b.resize(chain_b.len(), false);
     rdp_chain(&chain_a, tolerance, &mut keep_a, checkpoint)?;
     rdp_chain(&chain_b, tolerance, &mut keep_b, checkpoint)?;
-    checkpoint().map_err(VegasControlledError::Checkpoint)?;
+    checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
 
     let mut joined: Vec<(u32, u32)> = Vec::new();
     joined.try_reserve_exact(n).map_err(|_| allocate("simplified loop"))?;
@@ -1405,18 +1417,19 @@ fn trace_image_contours<E>(
     height: usize,
     tolerance: f64,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Vec<Contour>, VegasControlledError<E>> {
+) -> Result<Vec<Contour>, ContourLightsControlledError<E>> {
     let vertex_width = width + 1;
     let vertex_height = height + 1;
     let visited_len_u64 = (vertex_width as u64)
         .checked_mul(vertex_height as u64)
         .and_then(|value| value.checked_mul(4))
-        .ok_or(VegasError::ExtentOverflow)?;
-    let visited_len = usize::try_from(visited_len_u64).map_err(|_| VegasError::ExtentOverflow)?;
+        .ok_or(ContourLightsError::ExtentOverflow)?;
+    let visited_len =
+        usize::try_from(visited_len_u64).map_err(|_| ContourLightsError::ExtentOverflow)?;
     let mut visited: Vec<bool> = Vec::new();
     visited
         .try_reserve_exact(visited_len)
-        .map_err(|_| VegasError::AllocationFailed { resource: "boundary edge visits" })?;
+        .map_err(|_| ContourLightsError::AllocationFailed { resource: "boundary edge visits" })?;
     visited.resize(visited_len, false);
 
     let mut loops: Vec<Vec<(u32, u32)>> = Vec::new();
@@ -1455,17 +1468,17 @@ fn trace_image_contours<E>(
                 loop {
                     let index = (vy as usize * vertex_width + vx as usize) * 4 + dir as usize;
                     if visited[index] {
-                        return Err(VegasError::InvalidBoundary.into());
+                        return Err(ContourLightsError::InvalidBoundary.into());
                     }
                     visited[index] = true;
                     loop_vertices.push((vx, vy));
                     edge_ticks += 1;
-                    if edge_ticks >= VEGAS_SCALAR_CHECKPOINT_STRIDE {
+                    if edge_ticks >= CONTOUR_LIGHTS_SCALAR_CHECKPOINT_STRIDE {
                         edge_ticks = 0;
-                        checkpoint().map_err(VegasControlledError::Checkpoint)?;
+                        checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
                     }
                     if loop_vertices.len() > visited_len {
-                        return Err(VegasError::InvalidBoundary.into());
+                        return Err(ContourLightsError::InvalidBoundary.into());
                     }
                     match dir {
                         0 => vx += 1,
@@ -1484,7 +1497,7 @@ fn trace_image_contours<E>(
                         }
                     }
                     if next == u32::MAX {
-                        return Err(VegasError::InvalidBoundary.into());
+                        return Err(ContourLightsError::InvalidBoundary.into());
                     }
                     dir = next;
                     if vx == start_x && vy == start_y && dir == start_dir {
@@ -1504,12 +1517,12 @@ fn trace_image_contours<E>(
     let mut contours: Vec<Contour> = Vec::new();
     contours
         .try_reserve_exact(loops.len())
-        .map_err(|_| VegasError::AllocationFailed { resource: "contour list" })?;
+        .map_err(|_| ContourLightsError::AllocationFailed { resource: "contour list" })?;
     for (ordinal, loop_vertices) in loops.into_iter().enumerate() {
         let mut points: Vec<DVec2> = Vec::new();
         points
             .try_reserve_exact(loop_vertices.len())
-            .map_err(|_| VegasError::AllocationFailed { resource: "contour points" })?;
+            .map_err(|_| ContourLightsError::AllocationFailed { resource: "contour points" })?;
         for vertex in loop_vertices {
             points.push(vertex_dvec(vertex));
         }
@@ -1525,21 +1538,25 @@ fn trace_image_contours<E>(
 // Mask-mode flattening reuse
 // ---------------------------------------------------------------------------
 
-fn map_flatten_error<E>(error: ControlledMaskPathStrokeError<E>) -> VegasControlledError<E> {
+fn map_flatten_error<E>(
+    error: ControlledMaskPathStrokeError<E>,
+) -> ContourLightsControlledError<E> {
     match error {
         ControlledMaskPathStrokeError::Layout(error) => {
             let mapped = match error {
                 MaskPathStrokeError::BudgetExceeded { resource, limit } => {
-                    VegasError::BudgetExceeded { resource, limit }
+                    ContourLightsError::BudgetExceeded { resource, limit }
                 }
                 MaskPathStrokeError::AllocationFailed { resource } => {
-                    VegasError::AllocationFailed { resource }
+                    ContourLightsError::AllocationFailed { resource }
                 }
-                other => VegasError::InvalidMaskGeometry(other),
+                other => ContourLightsError::InvalidMaskGeometry(other),
             };
-            VegasControlledError::Vegas(mapped)
+            ContourLightsControlledError::ContourLights(mapped)
         }
-        ControlledMaskPathStrokeError::Checkpoint(error) => VegasControlledError::Checkpoint(error),
+        ControlledMaskPathStrokeError::Checkpoint(error) => {
+            ContourLightsControlledError::Checkpoint(error)
+        }
     }
 }
 
@@ -1548,9 +1565,9 @@ fn flatten_mask_path<E>(
     extent: DVec2,
     ordinal: usize,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Contour, VegasControlledError<E>> {
+) -> Result<Contour, ContourLightsControlledError<E>> {
     use crate::mask_path_stroke::{flatten_shape, Vertex, Work};
-    checkpoint().map_err(VegasControlledError::Checkpoint)?;
+    checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut work = Work::new(checkpoint);
     let flat = flatten_shape(shape, extent, &mut vertices, &mut work).map_err(map_flatten_error)?;
@@ -1559,7 +1576,7 @@ fn flatten_mask_path<E>(
     let mut points: Vec<DVec2> = Vec::new();
     points
         .try_reserve_exact(vertices.len())
-        .map_err(|_| VegasError::AllocationFailed { resource: "mask contour points" })?;
+        .map_err(|_| ContourLightsError::AllocationFailed { resource: "mask contour points" })?;
     for vertex in &vertices {
         points.push(vertex.point);
     }
@@ -1577,12 +1594,12 @@ fn flatten_mask_contours<E>(
     width: usize,
     height: usize,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Vec<Contour>, VegasControlledError<E>> {
+) -> Result<Vec<Contour>, ContourLightsControlledError<E>> {
     let extent = DVec2::new(width as f64, height as f64);
     let mut contours: Vec<Contour> = Vec::new();
     contours
         .try_reserve_exact(masks.len())
-        .map_err(|_| VegasError::AllocationFailed { resource: "contour list" })?;
+        .map_err(|_| ContourLightsError::AllocationFailed { resource: "contour list" })?;
     for (ordinal, shape) in masks.iter().enumerate() {
         let contour = flatten_mask_path(shape, extent, ordinal, checkpoint)?;
         contours.push(contour);
@@ -1631,7 +1648,12 @@ fn candidate_bounds(min: f64, max: f64, extent: usize) -> Option<(usize, usize)>
     }
 }
 
-fn composite_pixel(destination: &mut [f32; 4], ink: [f64; 3], alpha: f64, blend: VegasBlend) {
+fn composite_pixel(
+    destination: &mut [f32; 4],
+    ink: [f64; 3],
+    alpha: f64,
+    blend: ContourLightsBlend,
+) {
     let behind = f64::from(destination[3]);
     let premultiplied_behind = behind * (1.0 - alpha);
     let out_alpha = alpha + premultiplied_behind;
@@ -1643,10 +1665,10 @@ fn composite_pixel(destination: &mut [f32; 4], ink: [f64; 3], alpha: f64, blend:
         let d = f64::from(destination[channel]);
         let s = ink[channel];
         let blended = match blend {
-            VegasBlend::Normal => s,
-            VegasBlend::Add => d + s,
-            VegasBlend::Screen => d + s - d * s,
-            VegasBlend::Overlay => {
+            ContourLightsBlend::Normal => s,
+            ContourLightsBlend::Add => d + s,
+            ContourLightsBlend::Screen => d + s - d * s,
+            ContourLightsBlend::Overlay => {
                 if d <= 0.5 {
                     2.0 * d * s
                 } else {
@@ -1672,11 +1694,11 @@ fn append_piece<E>(
     dash_length: f64,
     vertices_tick: &mut usize,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), VegasControlledError<E>> {
+) -> Result<(), ContourLightsControlledError<E>> {
     if hi <= lo {
         return Ok(());
     }
-    let allocate = |resource: &'static str| VegasError::AllocationFailed { resource };
+    let allocate = |resource: &'static str| ContourLightsError::AllocationFailed { resource };
     let prefix = &contour.prefix;
     let start_index = prefix.partition_point(|&p| p <= lo);
     let end_index = prefix.partition_point(|&p| p < hi);
@@ -1693,9 +1715,9 @@ fn append_piece<E>(
         }
         tips.push(Tip { point, t: (prefix - t_origin) / dash_length });
         *vertices_tick += 1;
-        if *vertices_tick >= VEGAS_SCALAR_CHECKPOINT_STRIDE {
+        if *vertices_tick >= CONTOUR_LIGHTS_SCALAR_CHECKPOINT_STRIDE {
             *vertices_tick = 0;
-            checkpoint().map_err(VegasControlledError::Checkpoint)?;
+            checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
         }
     }
     if tips.len() == tips.capacity() {
@@ -1712,10 +1734,10 @@ fn append_piece<E>(
 /// the device layout. The visitor only borrows a single polyline at a time.
 fn visit_dashes<E, F>(
     contour: &Contour,
-    grade: &VegasGrade,
+    grade: &ContourLightsGrade,
     checkpoint: &mut F,
-    mut visit: impl FnMut(&[Tip], &mut F) -> Result<(), VegasControlledError<E>>,
-) -> Result<(), VegasControlledError<E>>
+    mut visit: impl FnMut(&[Tip], &mut F) -> Result<(), ContourLightsControlledError<E>>,
+) -> Result<(), ContourLightsControlledError<E>>
 where
     F: FnMut() -> Result<(), E>,
 {
@@ -1727,7 +1749,7 @@ where
     let width_f64 = grade.width();
     let mut effective_segments = authored_segments;
     if total_arc / (authored_segments as f64) < width_f64 {
-        if grade.if_shorter_contour() == VegasShortRule::Skip {
+        if grade.if_shorter_contour() == ContourLightsShortRule::Skip {
             return Ok(());
         }
         // N_eff = max(1, floor(S / width)); the formula is guaranteed < N
@@ -1738,8 +1760,8 @@ where
     let mut weights: Vec<f64> = Vec::new();
     weights
         .try_reserve_exact(effective_segments)
-        .map_err(|_| VegasError::AllocationFailed { resource: "slot weights" })?;
-    if grade.segment_distribution() == VegasDistribution::Even {
+        .map_err(|_| ContourLightsError::AllocationFailed { resource: "slot weights" })?;
+    if grade.segment_distribution() == ContourLightsDistribution::Even {
         let each = total_arc / effective_segments as f64;
         for _ in 0..effective_segments {
             weights.push(each);
@@ -1751,7 +1773,7 @@ where
                 grade.random_seed(),
                 contour.ordinal as u32,
                 index as u32,
-                VEGAS_SLOT_SALT,
+                CONTOUR_LIGHTS_SLOT_SALT,
             );
             let g = 1.0 + u;
             sum += g;
@@ -1774,7 +1796,7 @@ where
     let mut tips: Vec<Tip> = Vec::new();
 
     for (index, &slot_weight) in weights.iter().enumerate() {
-        checkpoint().map_err(VegasControlledError::Checkpoint)?;
+        checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
         let dash_length = length_fraction * slot_weight;
         let slot_origin = cumulative;
         cumulative += slot_weight;
@@ -1788,7 +1810,7 @@ where
                 grade.random_seed(),
                 contour.ordinal as u32,
                 index as u32,
-                VEGAS_PHASE_SALT,
+                CONTOUR_LIGHTS_PHASE_SALT,
             )
         } else {
             0.5
@@ -1921,7 +1943,7 @@ where
         visit(&tips, checkpoint)?;
     }
     // Once per contour after trace/simplify/schedule/raster.
-    checkpoint().map_err(VegasControlledError::Checkpoint)?;
+    checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
     Ok(())
 }
 
@@ -1931,9 +1953,9 @@ fn paint_contour<E>(
     width: usize,
     height: usize,
     contour: &Contour,
-    grade: &VegasGrade,
+    grade: &ContourLightsGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), VegasControlledError<E>> {
+) -> Result<(), ContourLightsControlledError<E>> {
     let width_f64 = grade.width();
     let support = width_f64 * 0.5 + 0.5;
     let ink = grade.ink_rgb();
@@ -1941,7 +1963,7 @@ fn paint_contour<E>(
     let mut candidate_tick = 0usize;
     visit_dashes(contour, grade, checkpoint, |tips, checkpoint| {
         let Some((min_x, max_x, min_y, max_y)) = contour_point_count_bounds(tips, support) else {
-            return Err(VegasError::NonFiniteInput.into());
+            return Err(ContourLightsError::NonFiniteInput.into());
         };
         let Some((low_x, high_x)) = candidate_bounds(min_x, max_x, width) else {
             return Ok(());
@@ -1956,9 +1978,9 @@ fn paint_contour<E>(
             let center_y = pixel_y as f64 + 0.5;
             for pixel_x in low_x..=high_x {
                 candidate_tick += 1;
-                if candidate_tick >= VEGAS_DASH_CANDIDATE_CHECKPOINT_STRIDE {
+                if candidate_tick >= CONTOUR_LIGHTS_DASH_CANDIDATE_CHECKPOINT_STRIDE {
                     candidate_tick = 0;
-                    checkpoint().map_err(VegasControlledError::Checkpoint)?;
+                    checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
                 }
                 let p = DVec2::new(pixel_x as f64 + 0.5, center_y);
                 let mut best_distance_squared = f64::INFINITY;
@@ -2011,30 +2033,30 @@ fn paint_contour<E>(
 /// Returns `false` only for a valid empty extent; every non-empty valid call
 /// returns `true` (a fresh output buffer was produced).
 #[allow(clippy::too_many_arguments)]
-pub fn apply_vegas_f32_controlled<E>(
+pub fn apply_contour_lights_f32_controlled<E>(
     output: &mut [[f32; 4]],
     input: &[[f32; 4]],
     width: usize,
     height: usize,
     auxiliary: Option<&[[f32; 4]]>,
-    grade: &VegasGrade,
+    grade: &ContourLightsGrade,
     masks: &[MaskShape],
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<bool, VegasControlledError<E>> {
+) -> Result<bool, ContourLightsControlledError<E>> {
     if width == 0 || height == 0 {
         return Ok(false);
     }
     let total = frame_pixel_count(width, height)?;
     if input.len() != total || output.len() != total {
-        return Err(VegasError::InvalidPixelBuffer.into());
+        return Err(ContourLightsError::InvalidPixelBuffer.into());
     }
-    checkpoint().map_err(VegasControlledError::Checkpoint)?;
+    checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
     let mut tick = 0usize;
     validate_frame_finite(input, &mut tick, checkpoint)?;
     if let Some(aux) = auxiliary
         && aux.len() != total
     {
-        return Err(VegasError::InvalidPixelBuffer.into());
+        return Err(ContourLightsError::InvalidPixelBuffer.into());
     }
     output.copy_from_slice(input);
     if grade.is_identity() {
@@ -2042,10 +2064,10 @@ pub fn apply_vegas_f32_controlled<E>(
     }
 
     let contours = match grade.stroke() {
-        VegasStrokeSource::ImageContours => {
+        ContourLightsStrokeSource::ImageContours => {
             let bound = grade.input_layer() != VisualSourceReference::Unbound;
             let analysis: &[[f32; 4]] = if bound {
-                let aux = auxiliary.ok_or(VegasError::MissingAuxiliary)?;
+                let aux = auxiliary.ok_or(ContourLightsError::MissingAuxiliary)?;
                 let mut aux_tick = 0usize;
                 validate_frame_finite(aux, &mut aux_tick, checkpoint)?;
                 aux
@@ -2055,19 +2077,21 @@ pub fn apply_vegas_f32_controlled<E>(
             let high = build_high_field(analysis, width, height, grade, checkpoint)?;
             trace_image_contours(&high, width, height, grade.tolerance(), checkpoint)?
         }
-        VegasStrokeSource::MaskPaths => flatten_mask_contours(masks, width, height, checkpoint)?,
+        ContourLightsStrokeSource::MaskPaths => {
+            flatten_mask_contours(masks, width, height, checkpoint)?
+        }
     };
     if contours.is_empty() {
         return Ok(true);
     }
     match grade.render() {
-        VegasRender::Selected => {
+        ContourLightsRender::Selected => {
             let selected = (grade.selected_contour() - 1) as usize;
             if let Some(contour) = contours.get(selected) {
                 paint_contour(output, width, height, contour, grade, checkpoint)?;
             }
         }
-        VegasRender::All => {
+        ContourLightsRender::All => {
             for contour in &contours {
                 paint_contour(output, width, height, contour, grade, checkpoint)?;
             }
@@ -2082,29 +2106,29 @@ pub fn apply_vegas_f32_controlled<E>(
 /// partial frame: the caller's frame is replaced only after the whole pipeline
 /// succeeded.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_vegas_f32_controlled<E>(
+pub(crate) fn execute_contour_lights_f32_controlled<E>(
     pixels: &mut [[f32; 4]],
     width: usize,
     height: usize,
     auxiliary: Option<&[[f32; 4]]>,
-    grade: &VegasGrade,
+    grade: &ContourLightsGrade,
     masks: &[MaskShape],
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<bool, VegasControlledError<E>> {
+) -> Result<bool, ContourLightsControlledError<E>> {
     if width == 0 || height == 0 {
         return Ok(false);
     }
     let total = frame_pixel_count(width, height)?;
     if pixels.len() != total {
-        return Err(VegasError::InvalidPixelBuffer.into());
+        return Err(ContourLightsError::InvalidPixelBuffer.into());
     }
     // Keep the caller's immutable source until the staged result succeeds.
     let mut output: Vec<[f32; 4]> = Vec::new();
     output
         .try_reserve_exact(total)
-        .map_err(|_| VegasError::AllocationFailed { resource: "output staging" })?;
+        .map_err(|_| ContourLightsError::AllocationFailed { resource: "output staging" })?;
     output.resize(total, [0.0; 4]);
-    let changed = apply_vegas_f32_controlled(
+    let changed = apply_contour_lights_f32_controlled(
         &mut output,
         pixels,
         width,
@@ -2122,32 +2146,34 @@ pub(crate) fn execute_vegas_f32_controlled<E>(
 /// auxiliary raster at primary pixel centers with the authored sampling, then
 /// runs the same staged pipeline with the primary frame as the canvas.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_vegas_auxiliary_controlled<E>(
+pub(crate) fn execute_contour_lights_auxiliary_controlled<E>(
     pixels: &mut [[f32; 4]],
     width: usize,
     height: usize,
     raster: AuxiliaryFloatFrame<'_>,
     sampling: AuxiliarySampling,
-    grade: &VegasGrade,
+    grade: &ContourLightsGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<bool, VegasControlledError<E>> {
+) -> Result<bool, ContourLightsControlledError<E>> {
     if width == 0 || height == 0 {
         return Ok(false);
     }
     let total = frame_pixel_count(width, height)?;
     if pixels.len() != total {
-        return Err(VegasError::InvalidPixelBuffer.into());
+        return Err(ContourLightsError::InvalidPixelBuffer.into());
     }
-    checkpoint().map_err(VegasControlledError::Checkpoint)?;
+    checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
     let mut auxiliary: Vec<[f32; 4]> = Vec::new();
     auxiliary
         .try_reserve_exact(total)
-        .map_err(|_| VegasError::AllocationFailed { resource: "sampled auxiliary frame" })?;
+        .map_err(|_| ContourLightsError::AllocationFailed {
+            resource: "sampled auxiliary frame",
+        })?;
     let inverse_width = 1.0_f32 / width as f32;
     let inverse_height = 1.0_f32 / height as f32;
     let extent = raster.frame.extent();
     let (crop_width, crop_height) = match grade.if_layer_size_differs() {
-        VegasSizeFit::CenterCrop if !extent.is_empty() => {
+        ContourLightsSizeFit::CenterCrop if !extent.is_empty() => {
             let primary_aspect = width as f32 / height as f32;
             let reference_aspect = extent.width() as f32 / extent.height() as f32;
             (
@@ -2169,9 +2195,9 @@ pub(crate) fn execute_vegas_auxiliary_controlled<E>(
             }
             auxiliary.push(sample_auxiliary_f32(raster, uv, sampling));
         }
-        checkpoint().map_err(VegasControlledError::Checkpoint)?;
+        checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
     }
-    execute_vegas_f32_controlled(
+    execute_contour_lights_f32_controlled(
         pixels,
         width,
         height,
@@ -2183,5 +2209,5 @@ pub(crate) fn execute_vegas_auxiliary_controlled<E>(
 }
 
 #[cfg(test)]
-#[path = "vegas_tests.rs"]
+#[path = "contour_lights_tests.rs"]
 mod tests;

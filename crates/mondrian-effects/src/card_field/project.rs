@@ -1,6 +1,6 @@
 //! Plane equations and acceleration structure. Keep the arithmetic tree
 //! shared with the compute kernel, including angle reduction and ties.
-use super::CardDanceControls;
+use super::CardFieldControls;
 use glam::{Vec2, Vec3};
 
 pub(super) use crate::surface_scene::reciprocal;
@@ -19,7 +19,7 @@ const _: () = assert!(size_of::<Card>() as u64 == super::CARD_BYTES);
 
 /// Inclusive pixel rectangle. A plane crossing the near clip is assigned
 /// conservatively to the root. Inverse sampling clips fragments exactly.
-fn bounds(c: &CardDanceControls, a: Vec3, b: Vec3, p: Vec3) -> Option<[u32; 4]> {
+fn bounds(c: &CardFieldControls, a: Vec3, b: Vec3, p: Vec3) -> Option<[u32; 4]> {
     let [w, h, ..] = c.words[0];
     let d = Vec2::new(w as f32, h as f32);
     let mut lo = Vec2::splat(f32::MAX);
@@ -55,7 +55,7 @@ fn bounds(c: &CardDanceControls, a: Vec3, b: Vec3, p: Vec3) -> Option<[u32; 4]> 
 }
 
 pub(super) fn project(
-    c: &CardDanceControls,
+    c: &CardFieldControls,
     uv: Vec2,
     inputs: [[f32; 4]; 2],
 ) -> Option<(Card, [u32; 4])> {

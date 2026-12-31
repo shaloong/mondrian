@@ -1,11 +1,11 @@
-//! COL-01 Lumetri Color Stage A+B+C integration tests.
+//! COL-01 Integrated Color Stage A+B+C integration tests.
 //!
-//! Covers the fresh 36-key schema and workbook order, the new `builtin.lumetri_color`
+//! Covers the fresh 36-key schema and workbook order, the new `builtin.integrated_color`
 //! registry identity, hash/shape tag 204, cost 12, the reserved scratch ceiling,
 //! Float32 FullFrame admission, authored animation/placement, fail-closed
-//! validation, the four groups, the 13-key Stage A and 20-key Stage A+B prefix
-//! compatibility, every Stage B/C control and graph-vs-kernel parity.
-//! Kernel-level unit oracles live in `lumetri_color.rs`; the oracle below is an
+//! validation, the four groups, rejection of incomplete 13- and 20-key
+//! layouts, every Stage B/C control and graph-vs-kernel parity.
+//! Kernel-level unit oracles live in `integrated_color.rs`; the oracle below is an
 //! independent f64 transcription of the disclosed Mondrian clean-room contract in
 //! `.work/archive/designs/col01-design.md` §4, not an Adobe/Resolve parity
 //! reference.
@@ -20,28 +20,29 @@ use mondrian_core::{
 
 use crate::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_rgba_f32,
-    apply_lumetri_color_rgba_f32_controlled, build_effect_render_graph, compile_clip_effect_graph,
-    compiled_effect_graph_supports_rgba_f32, effect_definition, effect_library_types,
-    instantiate_effect_node, lower_effect_graph_to_gpu_plan, lumetri_color_frame_f32,
-    lumetri_color_grade_from_node, EffectColorDomain, EffectDeterminism, EffectExecutionModes,
-    EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeId,
-    EffectGraphNodeKind, EffectGraphTopology, EffectNode, EffectNodeExt, EffectProcessingBackend,
-    EffectRenderGraph, EffectRenderOp, EffectResourceLifetime, EffectRoiPropagation,
-    EffectTemporalInputExtent, EffectType, EffectValueFormat, EffectWorkingPrecision,
-    LumetriColorError, LumetriColorExecutionError, LumetriColorGrade, LumetriColorLook,
-    LumetriColorParameters, ThreeWayColorGrade, LUMETRI_COLOR_DEFAULT_GRAY,
-    LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER, LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT,
-    LUMETRI_COLOR_ESTIMATED_COST, LUMETRI_COLOR_GROUP_BASIC, LUMETRI_COLOR_GROUP_CREATIVE,
-    LUMETRI_COLOR_GROUP_HSL, LUMETRI_COLOR_GROUP_VIGNETTE, LUMETRI_COLOR_LOOK_KEYS,
-    LUMETRI_COLOR_LOOK_PROFILES, LUMETRI_COLOR_MAX_HSL_BLUR, LUMETRI_COLOR_MAX_HSL_DENOISE,
-    LUMETRI_COLOR_MAX_SCRATCH_FRAMES, LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT,
-    LUMETRI_COLOR_MAX_VIGNETTE_FEATHER, LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT,
-    LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS, LUMETRI_COLOR_MIN_HSL_BLUR,
-    LUMETRI_COLOR_MIN_HSL_DENOISE, LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT,
-    LUMETRI_COLOR_MIN_VIGNETTE_FEATHER, LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT,
-    LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS, LUMETRI_COLOR_PARAMETER_IDS,
-    LUMETRI_COLOR_STAGE_A_PARAMETER_IDS, LUMETRI_COLOR_STAGE_B_PARAMETER_IDS,
-    LUMETRI_COLOR_STAGE_C_PARAMETER_IDS,
+    apply_integrated_color_rgba_f32_controlled, build_effect_render_graph,
+    compile_clip_effect_graph, compiled_effect_graph_supports_rgba_f32, effect_definition,
+    effect_library_types, instantiate_effect_node, integrated_color_frame_f32,
+    integrated_color_grade_from_node, lower_effect_graph_to_gpu_plan, EffectColorDomain,
+    EffectDeterminism, EffectExecutionModes, EffectFloatFrameView, EffectFrameExtent,
+    EffectGraphBuildError, EffectGraphNodeId, EffectGraphNodeKind, EffectGraphTopology, EffectNode,
+    EffectNodeExt, EffectProcessingBackend, EffectRenderGraph, EffectRenderOp,
+    EffectResourceLifetime, EffectRoiPropagation, EffectTemporalInputExtent, EffectType,
+    EffectValueFormat, EffectWorkingPrecision, IntegratedColorError, IntegratedColorExecutionError,
+    IntegratedColorGrade, IntegratedColorLook, IntegratedColorParameters, ThreeWayColorGrade,
+    INTEGRATED_COLOR_DEFAULT_GRAY, INTEGRATED_COLOR_DEFAULT_VIGNETTE_FEATHER,
+    INTEGRATED_COLOR_DEFAULT_VIGNETTE_MIDPOINT, INTEGRATED_COLOR_ESTIMATED_COST,
+    INTEGRATED_COLOR_GROUP_BASIC, INTEGRATED_COLOR_GROUP_CREATIVE, INTEGRATED_COLOR_GROUP_HSL,
+    INTEGRATED_COLOR_GROUP_VIGNETTE, INTEGRATED_COLOR_LOOK_KEYS, INTEGRATED_COLOR_LOOK_PROFILES,
+    INTEGRATED_COLOR_MAX_HSL_BLUR, INTEGRATED_COLOR_MAX_HSL_DENOISE,
+    INTEGRATED_COLOR_MAX_SCRATCH_FRAMES, INTEGRATED_COLOR_MAX_VIGNETTE_AMOUNT,
+    INTEGRATED_COLOR_MAX_VIGNETTE_FEATHER, INTEGRATED_COLOR_MAX_VIGNETTE_MIDPOINT,
+    INTEGRATED_COLOR_MAX_VIGNETTE_ROUNDNESS, INTEGRATED_COLOR_MIN_HSL_BLUR,
+    INTEGRATED_COLOR_MIN_HSL_DENOISE, INTEGRATED_COLOR_MIN_VIGNETTE_AMOUNT,
+    INTEGRATED_COLOR_MIN_VIGNETTE_FEATHER, INTEGRATED_COLOR_MIN_VIGNETTE_MIDPOINT,
+    INTEGRATED_COLOR_MIN_VIGNETTE_ROUNDNESS, INTEGRATED_COLOR_PARAMETER_IDS,
+    INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS, INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS,
+    INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS,
 };
 
 const WS: WorkingColorSpace = WorkingColorSpace::LinearRec709;
@@ -52,20 +53,20 @@ const WORKING_SPACES: [WorkingColorSpace; 4] = [
     WorkingColorSpace::AcesCg,
 ];
 
-type ControlMutation = fn(&mut LumetriColorParameters);
+type ControlMutation = fn(&mut IntegratedColorParameters);
 
 fn tt(frame: i64) -> TimelineTime {
     TimelineTime::new(frame, 25).expect("valid test time")
 }
 
 fn path(parameter: &str) -> String {
-    EffectType::LumetriColor.property_path(parameter)
+    EffectType::IntegratedColor.property_path(parameter)
 }
 
 fn id(parameter: &str) -> mondrian_core::ParameterId {
-    EffectType::LumetriColor
+    EffectType::IntegratedColor
         .parameter_id(parameter)
-        .expect("Lumetri Color parameter id")
+        .expect("Integrated Color parameter id")
 }
 
 fn float(value: f32) -> PropertyValue {
@@ -77,7 +78,7 @@ fn color(r: f32, g: f32, b: f32, a: f32) -> PropertyValue {
 }
 
 fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::LumetriColor);
+    let mut effect = EffectNode::with_defaults(EffectType::IntegratedColor);
     for (parameter, value) in params {
         effect
             .set_static_value_by_parameter(&id(parameter), value.clone())
@@ -106,7 +107,7 @@ fn remove(effect: &EffectNode, parameter: &str) -> EffectNode {
 /// descriptors and values. Used to build Stage A prefix and partial bags.
 fn retain_parameters(effect: &EffectNode, keep: &[&str]) -> EffectNode {
     let mut node = effect.clone();
-    for parameter in LUMETRI_COLOR_PARAMETER_IDS {
+    for parameter in INTEGRATED_COLOR_PARAMETER_IDS {
         if !keep.contains(&parameter) {
             assert!(
                 node.properties.remove_property(&path(parameter)).is_some(),
@@ -169,26 +170,28 @@ fn build_at(
     build_effect_render_graph(std::slice::from_ref(effect), time, WS)
 }
 
-fn lumetri_op(graph: &EffectRenderGraph) -> Option<LumetriColorGrade> {
+fn integrated_op(graph: &EffectRenderGraph) -> Option<IntegratedColorGrade> {
     graph.nodes.iter().find_map(|node| match &node.kind {
-        EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::LumetriColor { grade }, .. }
+        EffectGraphNodeKind::UnaryEffect {
+            op: EffectRenderOp::IntegratedColor { grade }, ..
+        }
         | EffectGraphNodeKind::DomainEffect {
-            op: EffectRenderOp::LumetriColor { grade }, ..
+            op: EffectRenderOp::IntegratedColor { grade }, ..
         } => Some(*grade),
         _ => None,
     })
 }
 
-fn lumetri_op_count(graph: &EffectRenderGraph) -> usize {
+fn integrated_op_count(graph: &EffectRenderGraph) -> usize {
     graph
         .nodes
         .iter()
         .filter(|node| {
             matches!(
                 &node.kind,
-                EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::LumetriColor { .. }, .. }
+                EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::IntegratedColor { .. }, .. }
                     | EffectGraphNodeKind::DomainEffect {
-                        op: EffectRenderOp::LumetriColor { .. },
+                        op: EffectRenderOp::IntegratedColor { .. },
                         ..
                     }
             )
@@ -196,33 +199,35 @@ fn lumetri_op_count(graph: &EffectRenderGraph) -> usize {
         .count()
 }
 
-fn node_grade(effect: &EffectNode) -> LumetriColorGrade {
-    lumetri_color_grade_from_node(effect, tt(0), WS).expect("Lumetri Color grade at t=0")
+fn node_grade(effect: &EffectNode) -> IntegratedColorGrade {
+    integrated_color_grade_from_node(effect, tt(0), WS).expect("Integrated Color grade at t=0")
 }
 
-fn node_grade_at(effect: &EffectNode, time: TimelineTime) -> LumetriColorGrade {
-    lumetri_color_grade_from_node(effect, time, WS).expect("Lumetri Color grade at time")
+fn node_grade_at(effect: &EffectNode, time: TimelineTime) -> IntegratedColorGrade {
+    integrated_color_grade_from_node(effect, time, WS).expect("Integrated Color grade at time")
 }
 
-fn node_grade_in(effect: &EffectNode, space: WorkingColorSpace) -> LumetriColorGrade {
-    lumetri_color_grade_from_node(effect, tt(0), space).expect("Lumetri Color grade in space")
+fn node_grade_in(effect: &EffectNode, space: WorkingColorSpace) -> IntegratedColorGrade {
+    integrated_color_grade_from_node(effect, tt(0), space).expect("Integrated Color grade in space")
 }
 
-fn grade_with(mutate: impl FnOnce(&mut LumetriColorParameters)) -> LumetriColorGrade {
-    LumetriColorGrade::new(parameters_with(mutate), WS).expect("valid test grade")
+fn grade_with(mutate: impl FnOnce(&mut IntegratedColorParameters)) -> IntegratedColorGrade {
+    IntegratedColorGrade::new(parameters_with(mutate), WS).expect("valid test grade")
 }
 
-fn parameters_with(mutate: impl FnOnce(&mut LumetriColorParameters)) -> LumetriColorParameters {
-    let mut parameters = LumetriColorParameters::default();
+fn parameters_with(
+    mutate: impl FnOnce(&mut IntegratedColorParameters),
+) -> IntegratedColorParameters {
+    let mut parameters = IntegratedColorParameters::default();
     mutate(&mut parameters);
     parameters
 }
 
 fn grade_in(
     space: WorkingColorSpace,
-    mutate: impl FnOnce(&mut LumetriColorParameters),
-) -> LumetriColorGrade {
-    LumetriColorGrade::new(parameters_with(mutate), space).expect("valid test grade")
+    mutate: impl FnOnce(&mut IntegratedColorParameters),
+) -> IntegratedColorGrade {
+    IntegratedColorGrade::new(parameters_with(mutate), space).expect("valid test grade")
 }
 
 /// Recorder for the exact bytes written by `hash_signature`/`hash_state`.
@@ -257,7 +262,7 @@ fn op_hash_bytes(op: &EffectRenderOp) -> Vec<u8> {
     hasher.bytes
 }
 
-fn grade_hash_bytes(grade: &LumetriColorGrade) -> Vec<u8> {
+fn grade_hash_bytes(grade: &IntegratedColorGrade) -> Vec<u8> {
     let mut hasher = RecordingHasher::default();
     grade.hash_state(&mut hasher);
     hasher.bytes
@@ -284,7 +289,7 @@ fn invalid(error: &EffectGraphBuildError, needle: &str) {
 }
 
 fn validate_prepared(effect: &EffectNode) -> Result<(), EffectGraphBuildError> {
-    let definition = effect_definition(&EffectType::LumetriColor).expect("definition");
+    let definition = effect_definition(&EffectType::IntegratedColor).expect("definition");
     crate::prepared::validate_effect_schema_in_project(effect, &definition, None)
 }
 
@@ -345,7 +350,7 @@ fn test_frame(width: usize, height: usize) -> Vec<[f32; 4]> {
 }
 
 fn default_grouped_schema() -> Vec<(String, String, String)> {
-    let fresh = EffectNode::with_defaults(EffectType::LumetriColor);
+    let fresh = EffectNode::with_defaults(EffectType::IntegratedColor);
     let mut ordered = fresh.properties.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|(_, p)| p.descriptor.ui_metadata.display_order.unwrap_or(u32::MAX));
     ordered
@@ -372,8 +377,8 @@ fn ref_smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn ref_identity(p: &LumetriColorParameters) -> bool {
-    let g0 = f64::from(LUMETRI_COLOR_DEFAULT_GRAY);
+fn ref_identity(p: &IntegratedColorParameters) -> bool {
+    let g0 = f64::from(INTEGRATED_COLOR_DEFAULT_GRAY);
     let wb = [
         f64::from(p.white_balance[0]),
         f64::from(p.white_balance[1]),
@@ -393,7 +398,7 @@ fn ref_identity(p: &LumetriColorParameters) -> bool {
 }
 
 fn ref_rgb(
-    p: &LumetriColorParameters,
+    p: &IntegratedColorParameters,
     space: WorkingColorSpace,
     rgb: [f32; 3],
 ) -> Option<[f64; 3]> {
@@ -404,10 +409,10 @@ fn ref_rgb(
         return Some(rgb.map(f64::from));
     }
     let mut x = rgb.map(f64::from);
-    let g0 = f64::from(LUMETRI_COLOR_DEFAULT_GRAY);
-    let wb_default = p.white_balance[0] == LUMETRI_COLOR_DEFAULT_GRAY
-        && p.white_balance[1] == LUMETRI_COLOR_DEFAULT_GRAY
-        && p.white_balance[2] == LUMETRI_COLOR_DEFAULT_GRAY;
+    let g0 = f64::from(INTEGRATED_COLOR_DEFAULT_GRAY);
+    let wb_default = p.white_balance[0] == INTEGRATED_COLOR_DEFAULT_GRAY
+        && p.white_balance[1] == INTEGRATED_COLOR_DEFAULT_GRAY
+        && p.white_balance[2] == INTEGRATED_COLOR_DEFAULT_GRAY;
     if !wb_default {
         for (channel, value) in x.iter_mut().enumerate() {
             let sample = f64::from(p.white_balance[channel]).max(1.0 / 255.0);
@@ -495,19 +500,19 @@ fn ref_bounded(rgb: [f64; 3]) -> Option<[f64; 3]> {
     rgb.iter().all(|value| ref_f32_bounded(*value)).then_some(rgb)
 }
 
-fn ref_profile(look: LumetriColorLook) -> [f64; 8] {
+fn ref_profile(look: IntegratedColorLook) -> [f64; 8] {
     // exposure, temperature, tint, contrast, vibrance, saturation, faded_film,
     // tint_balance -- transcribed from the design table, independent of the
     // production constant table.
     match look {
-        LumetriColorLook::None => [0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0],
-        LumetriColorLook::WarmFilm => [0.10, 30.0, 6.0, 15.0, 8.0, 106.0, 10.0, 6.0],
-        LumetriColorLook::CoolFilm => [0.05, -30.0, -4.0, 10.0, 0.0, 96.0, 8.0, -6.0],
-        LumetriColorLook::FadedMatte => [-0.05, 8.0, 0.0, -22.0, -8.0, 84.0, 45.0, 0.0],
-        LumetriColorLook::HighContrast => [0.0, 0.0, 0.0, 45.0, 6.0, 108.0, 0.0, 0.0],
-        LumetriColorLook::BleachBypass => [0.05, -4.0, 0.0, 32.0, -5.0, 38.0, 6.0, 0.0],
-        LumetriColorLook::Monochrome => [0.0, 0.0, 0.0, 15.0, 0.0, 0.0, 10.0, 0.0],
-        LumetriColorLook::TealOrange => [0.0, 10.0, -6.0, 12.0, 12.0, 108.0, 6.0, -5.0],
+        IntegratedColorLook::None => [0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0],
+        IntegratedColorLook::WarmFilm => [0.10, 30.0, 6.0, 15.0, 8.0, 106.0, 10.0, 6.0],
+        IntegratedColorLook::CoolFilm => [0.05, -30.0, -4.0, 10.0, 0.0, 96.0, 8.0, -6.0],
+        IntegratedColorLook::FadedMatte => [-0.05, 8.0, 0.0, -22.0, -8.0, 84.0, 45.0, 0.0],
+        IntegratedColorLook::HighContrast => [0.0, 0.0, 0.0, 45.0, 6.0, 108.0, 0.0, 0.0],
+        IntegratedColorLook::BleachBypass => [0.05, -4.0, 0.0, 32.0, -5.0, 38.0, 6.0, 0.0],
+        IntegratedColorLook::Monochrome => [0.0, 0.0, 0.0, 15.0, 0.0, 0.0, 10.0, 0.0],
+        IntegratedColorLook::TealOrange => [0.0, 10.0, -6.0, 12.0, 12.0, 108.0, 6.0, -5.0],
     }
 }
 
@@ -575,7 +580,11 @@ fn ref_tint_balance(rgb: [f64; 3], tint: f64) -> Option<[f64; 3]> {
     ])
 }
 
-fn ref_look_graded(rgb: [f64; 3], look: LumetriColorLook, luminance: [f64; 3]) -> Option<[f64; 3]> {
+fn ref_look_graded(
+    rgb: [f64; 3],
+    look: IntegratedColorLook,
+    luminance: [f64; 3],
+) -> Option<[f64; 3]> {
     let [exposure, temperature, tint, contrast, vibrance, saturation, faded, balance] =
         ref_profile(look);
     let mut x = rgb;
@@ -609,9 +618,9 @@ fn ref_look_graded(rgb: [f64; 3], look: LumetriColorLook, luminance: [f64; 3]) -
     ref_tint_balance(x, balance)
 }
 
-fn ref_full_identity(p: &LumetriColorParameters) -> bool {
+fn ref_full_identity(p: &IntegratedColorParameters) -> bool {
     ref_identity(p)
-        && (p.look == LumetriColorLook::None || p.look_intensity == 0.0)
+        && (p.look == IntegratedColorLook::None || p.look_intensity == 0.0)
         && p.faded_film == 0.0
         && p.creative_sharpen == 0.0
         && p.vibrance == 0.0
@@ -628,7 +637,7 @@ fn ref_full_identity(p: &LumetriColorParameters) -> bool {
 
 /// Stage A plus Look mix plus faded film: the pre-sharpen intermediate.
 fn ref_before_sharpen(
-    p: &LumetriColorParameters,
+    p: &IntegratedColorParameters,
     space: WorkingColorSpace,
     rgb: [f32; 3],
 ) -> Option<[f64; 3]> {
@@ -637,10 +646,10 @@ fn ref_before_sharpen(
     }
     let luminance = space.luminance_coefficients().map(f64::from);
     let mut x = rgb.map(f64::from);
-    let g0 = f64::from(LUMETRI_COLOR_DEFAULT_GRAY);
-    let wb_default = p.white_balance[0] == LUMETRI_COLOR_DEFAULT_GRAY
-        && p.white_balance[1] == LUMETRI_COLOR_DEFAULT_GRAY
-        && p.white_balance[2] == LUMETRI_COLOR_DEFAULT_GRAY;
+    let g0 = f64::from(INTEGRATED_COLOR_DEFAULT_GRAY);
+    let wb_default = p.white_balance[0] == INTEGRATED_COLOR_DEFAULT_GRAY
+        && p.white_balance[1] == INTEGRATED_COLOR_DEFAULT_GRAY
+        && p.white_balance[2] == INTEGRATED_COLOR_DEFAULT_GRAY;
     if !wb_default {
         for (channel, value) in x.iter_mut().enumerate() {
             let sample = f64::from(p.white_balance[channel]).max(1.0 / 255.0);
@@ -707,7 +716,7 @@ fn ref_before_sharpen(
             y + (x[2] - y) * scale,
         ])?;
     }
-    if p.look != LumetriColorLook::None && p.look_intensity != 0.0 {
+    if p.look != IntegratedColorLook::None && p.look_intensity != 0.0 {
         let graded = ref_look_graded(x, p.look, luminance)?;
         let k = f64::from(p.look_intensity) / 100.0;
         x = ref_bounded([
@@ -720,7 +729,7 @@ fn ref_before_sharpen(
 }
 
 fn ref_after_sharpen(
-    p: &LumetriColorParameters,
+    p: &IntegratedColorParameters,
     space: WorkingColorSpace,
     pre: [f64; 3],
     mean: [f64; 3],
@@ -806,7 +815,7 @@ fn ref_key(sample: [f64; 3], anchor: [f32; 4]) -> f64 {
     hue_key * saturation_key * lightness_key
 }
 
-fn ref_key_mask(p: &LumetriColorParameters, rgb: [f64; 3]) -> f64 {
+fn ref_key_mask(p: &IntegratedColorParameters, rgb: [f64; 3]) -> f64 {
     let set_active = ref_anchor_active(p.hsl_set_color);
     let add_active = ref_anchor_active(p.hsl_add_color);
     let remove_active = ref_anchor_active(p.hsl_remove_color);
@@ -835,7 +844,7 @@ fn ref_key_mask(p: &LumetriColorParameters, rgb: [f64; 3]) -> f64 {
     }
 }
 
-fn ref_correction_active(p: &LumetriColorParameters) -> bool {
+fn ref_correction_active(p: &IntegratedColorParameters) -> bool {
     p.hsl_correction_temperature != 0.0
         || p.hsl_correction_tint != 0.0
         || p.hsl_correction_contrast != 0.0
@@ -848,7 +857,7 @@ fn ref_blur_radius(hsl_blur: f64) -> usize {
 }
 
 fn ref_local_pre(
-    p: &LumetriColorParameters,
+    p: &IntegratedColorParameters,
     space: WorkingColorSpace,
     rgb: [f64; 3],
 ) -> Option<[f64; 3]> {
@@ -882,7 +891,7 @@ fn ref_local_pre(
 }
 
 fn ref_local_after(
-    p: &LumetriColorParameters,
+    p: &IntegratedColorParameters,
     space: WorkingColorSpace,
     q: [f64; 3],
     mean: [f64; 3],
@@ -913,7 +922,7 @@ fn ref_local_after(
 }
 
 fn ref_vignette(
-    p: &LumetriColorParameters,
+    p: &IntegratedColorParameters,
     rgb: [f64; 3],
     column: usize,
     row: usize,
@@ -958,7 +967,7 @@ fn ref_vignette(
 /// vignette and non-finite fallbacks. Every intermediate stage that the kernel
 /// checks for f32 finiteness is checked against the f32 range here as well.
 fn ref_frame_oracle(
-    p: &LumetriColorParameters,
+    p: &IntegratedColorParameters,
     space: WorkingColorSpace,
     input: &[[f32; 4]],
     width: usize,
@@ -1303,7 +1312,7 @@ fn assert_close(actual: f32, expected: f64, context: &str) {
 }
 
 fn assert_pixels_match_oracle(
-    p: &LumetriColorParameters,
+    p: &IntegratedColorParameters,
     space: WorkingColorSpace,
     input: &[[f32; 4]],
     output: &[[f32; 4]],
@@ -1313,7 +1322,7 @@ fn assert_pixels_match_oracle(
 }
 
 fn assert_frame_matches_oracle(
-    p: &LumetriColorParameters,
+    p: &IntegratedColorParameters,
     space: WorkingColorSpace,
     input: &[[f32; 4]],
     width: usize,
@@ -1351,7 +1360,7 @@ fn default_grouped_rows() -> Vec<(String, String, String)> {
 
 #[test]
 fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
-    let fresh = EffectNode::with_defaults(EffectType::LumetriColor);
+    let fresh = EffectNode::with_defaults(EffectType::IntegratedColor);
     let ordered = default_grouped_rows();
     let labels = [
         ("high_dynamic_range", "高动态范围"),
@@ -1393,13 +1402,13 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
     ];
     let expected_group = |index: usize| {
         if index < 13 {
-            LUMETRI_COLOR_GROUP_BASIC
+            INTEGRATED_COLOR_GROUP_BASIC
         } else if index < 20 {
-            LUMETRI_COLOR_GROUP_CREATIVE
+            INTEGRATED_COLOR_GROUP_CREATIVE
         } else if index < 32 {
-            LUMETRI_COLOR_GROUP_HSL
+            INTEGRATED_COLOR_GROUP_HSL
         } else {
-            LUMETRI_COLOR_GROUP_VIGNETTE
+            INTEGRATED_COLOR_GROUP_VIGNETTE
         }
     };
     assert_eq!(
@@ -1420,7 +1429,7 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
     assert_eq!(ordered.len(), 36);
     assert_eq!(fresh.properties.iter().count(), 36);
     assert_eq!(
-        instantiate_effect_node(EffectType::LumetriColor)
+        instantiate_effect_node(EffectType::IntegratedColor)
             .expect("instantiate")
             .properties
             .iter()
@@ -1429,40 +1438,46 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
     );
     assert_eq!(
         labels.iter().map(|(parameter, _)| *parameter).collect::<Vec<_>>(),
-        LUMETRI_COLOR_PARAMETER_IDS.to_vec(),
+        INTEGRATED_COLOR_PARAMETER_IDS.to_vec(),
         "fresh/schema order matches the exported parameter id list"
     );
     assert_eq!(
-        &LUMETRI_COLOR_PARAMETER_IDS[..13],
-        &LUMETRI_COLOR_STAGE_A_PARAMETER_IDS[..],
+        &INTEGRATED_COLOR_PARAMETER_IDS[..13],
+        &INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS[..],
         "the first thirteen keys are the frozen Stage A prefix"
     );
     assert_eq!(
-        &LUMETRI_COLOR_PARAMETER_IDS[13..20],
-        &LUMETRI_COLOR_STAGE_B_PARAMETER_IDS[..],
+        &INTEGRATED_COLOR_PARAMETER_IDS[13..20],
+        &INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS[..],
         "the next seven keys are the frozen Stage B Creative prefix"
     );
     assert_eq!(
-        &LUMETRI_COLOR_PARAMETER_IDS[20..],
-        &LUMETRI_COLOR_STAGE_C_PARAMETER_IDS[..],
+        &INTEGRATED_COLOR_PARAMETER_IDS[20..],
+        &INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS[..],
         "the final sixteen keys are the Stage C HSL Secondary + Vignette controls"
     );
 
     // A new effect key with its own namespace/category and no legacy alias.
-    assert_eq!(EffectType::LumetriColor.key(), "builtin.lumetri_color");
     assert_eq!(
-        EffectType::from_key("builtin.lumetri_color"),
-        EffectType::LumetriColor
+        EffectType::IntegratedColor.key(),
+        "builtin.integrated_color"
     );
-    assert_eq!(EffectType::LumetriColor.display_name(), "综合调色");
     assert_eq!(
-        EffectType::LumetriColor.property_namespace(),
-        "lumetri_color"
+        EffectType::from_key("builtin.integrated_color"),
+        EffectType::IntegratedColor
     );
-    assert_eq!(EffectType::LumetriColor.category_path(), ["颜色", "调色"]);
+    assert_eq!(EffectType::IntegratedColor.display_name(), "综合调色");
+    assert_eq!(
+        EffectType::IntegratedColor.property_namespace(),
+        "integrated_color"
+    );
+    assert_eq!(
+        EffectType::IntegratedColor.category_path(),
+        ["颜色", "调色"]
+    );
     assert_ne!(
-        EffectType::from_key("builtin.lumetri"),
-        EffectType::LumetriColor,
+        EffectType::from_key("builtin.integrated"),
+        EffectType::IntegratedColor,
         "no short alias is registered"
     );
 
@@ -1645,12 +1660,12 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
         );
         assert_eq!(
             schema.parameter_id.as_str(),
-            format!("mondrian.effect.builtin.lumetri_color.{parameter}"),
+            format!("mondrian.effect.builtin.integrated_color.{parameter}"),
             "{parameter} definition-stable identity"
         );
         assert_eq!(
             schema.message_id,
-            format!("mondrian.effect.builtin.lumetri_color.{parameter}.label"),
+            format!("mondrian.effect.builtin.integrated_color.{parameter}.label"),
             "{parameter} message id"
         );
         assert_eq!(schema.value_type, PropertyValueType::Float, "{parameter}");
@@ -1707,9 +1722,9 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
             "白平衡",
             "基本校正",
             color(
-                LUMETRI_COLOR_DEFAULT_GRAY,
-                LUMETRI_COLOR_DEFAULT_GRAY,
-                LUMETRI_COLOR_DEFAULT_GRAY,
+                INTEGRATED_COLOR_DEFAULT_GRAY,
+                INTEGRATED_COLOR_DEFAULT_GRAY,
+                INTEGRATED_COLOR_DEFAULT_GRAY,
                 1.0,
             ),
         ),
@@ -1747,7 +1762,7 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
         );
         assert_eq!(
             row.descriptor.schema.message_id,
-            format!("mondrian.effect.builtin.lumetri_color.{parameter}.label")
+            format!("mondrian.effect.builtin.integrated_color.{parameter}.label")
         );
         assert_eq!(row.descriptor.schema.value_type, PropertyValueType::Color);
         assert_eq!(row.descriptor.schema.default_value, default);
@@ -1772,7 +1787,7 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
     );
     assert_eq!(
         look_row.descriptor.schema.message_id,
-        "mondrian.effect.builtin.lumetri_color.look.label"
+        "mondrian.effect.builtin.integrated_color.look.label"
     );
     assert_eq!(
         look_row.descriptor.schema.value_type,
@@ -1792,7 +1807,7 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
     assert_eq!(look_options.len(), 8);
     assert_eq!(
         look_options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>(),
-        LUMETRI_COLOR_LOOK_KEYS.to_vec(),
+        INTEGRATED_COLOR_LOOK_KEYS.to_vec(),
         "the eight clean-room look options in menu order"
     );
     let look_labels = [
@@ -1810,35 +1825,35 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
         assert_eq!(
             option.message_id,
             format!(
-                "builtin.lumetri_color.look.{}",
-                LUMETRI_COLOR_LOOK_KEYS[index]
+                "builtin.integrated_color.look.{}",
+                INTEGRATED_COLOR_LOOK_KEYS[index]
             ),
             "look option message id"
         );
     }
     assert_eq!(
-        LumetriColorLook::from_key("none"),
-        Some(LumetriColorLook::None)
+        IntegratedColorLook::from_key("none"),
+        Some(IntegratedColorLook::None)
     );
     assert_eq!(
-        LumetriColorLook::from_key("warm_film"),
-        Some(LumetriColorLook::WarmFilm)
+        IntegratedColorLook::from_key("warm_film"),
+        Some(IntegratedColorLook::WarmFilm)
     );
-    assert_eq!(LumetriColorLook::from_key("adobe_noir"), None);
+    assert_eq!(IntegratedColorLook::from_key("adobe_noir"), None);
     for (look, key) in [
-        (LumetriColorLook::None, "none"),
-        (LumetriColorLook::WarmFilm, "warm_film"),
-        (LumetriColorLook::CoolFilm, "cool_film"),
-        (LumetriColorLook::FadedMatte, "faded_matte"),
-        (LumetriColorLook::HighContrast, "high_contrast"),
-        (LumetriColorLook::BleachBypass, "bleach_bypass"),
-        (LumetriColorLook::Monochrome, "monochrome"),
-        (LumetriColorLook::TealOrange, "teal_orange"),
+        (IntegratedColorLook::None, "none"),
+        (IntegratedColorLook::WarmFilm, "warm_film"),
+        (IntegratedColorLook::CoolFilm, "cool_film"),
+        (IntegratedColorLook::FadedMatte, "faded_matte"),
+        (IntegratedColorLook::HighContrast, "high_contrast"),
+        (IntegratedColorLook::BleachBypass, "bleach_bypass"),
+        (IntegratedColorLook::Monochrome, "monochrome"),
+        (IntegratedColorLook::TealOrange, "teal_orange"),
     ] {
         assert_eq!(look.key(), key);
         assert_eq!(
             look.profile(),
-            LUMETRI_COLOR_LOOK_PROFILES[look.index() as usize]
+            INTEGRATED_COLOR_LOOK_PROFILES[look.index() as usize]
         );
     }
 
@@ -1871,20 +1886,20 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
     assert_eq!(
         groups,
         BTreeSet::from([
-            LUMETRI_COLOR_GROUP_BASIC,
-            LUMETRI_COLOR_GROUP_CREATIVE,
-            LUMETRI_COLOR_GROUP_HSL,
-            LUMETRI_COLOR_GROUP_VIGNETTE,
+            INTEGRATED_COLOR_GROUP_BASIC,
+            INTEGRATED_COLOR_GROUP_CREATIVE,
+            INTEGRATED_COLOR_GROUP_HSL,
+            INTEGRATED_COLOR_GROUP_VIGNETTE,
         ]),
         "the four COL-01 groups"
     );
-    assert_eq!(LUMETRI_COLOR_GROUP_HSL, "HSL 辅助");
-    assert_eq!(LUMETRI_COLOR_GROUP_VIGNETTE, "晕影");
-    assert_eq!(LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT, 50.0);
-    assert_eq!(LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER, 50.0);
+    assert_eq!(INTEGRATED_COLOR_GROUP_HSL, "HSL 辅助");
+    assert_eq!(INTEGRATED_COLOR_GROUP_VIGNETTE, "晕影");
+    assert_eq!(INTEGRATED_COLOR_DEFAULT_VIGNETTE_MIDPOINT, 50.0);
+    assert_eq!(INTEGRATED_COLOR_DEFAULT_VIGNETTE_FEATHER, 50.0);
 
-    let definition = effect_definition(&EffectType::LumetriColor).expect("definition");
-    assert_eq!(definition.key(), "builtin.lumetri_color");
+    let definition = effect_definition(&EffectType::IntegratedColor).expect("definition");
+    assert_eq!(definition.key(), "builtin.integrated_color");
     assert_eq!(definition.display_name(), "综合调色");
     assert_eq!(definition.category_path(), ["颜色", "调色"]);
     assert!(definition.supports_visual_evaluation());
@@ -1894,7 +1909,7 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
     let reopened: EffectNode = serde_json::from_value(serialized).expect("reopen fresh");
     assert_eq!(reopened, fresh);
     validate_prepared(&reopened).expect("reopened fresh validates");
-    assert_eq!(node_grade(&reopened), LumetriColorGrade::default());
+    assert_eq!(node_grade(&reopened), IntegratedColorGrade::default());
 }
 
 #[test]
@@ -1909,7 +1924,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
         crate::EXPECTED_BUILTIN_COUNT,
         "COL-01 adds the 191st builtin effect (previous tree: 190)"
     );
-    assert!(builtins.contains("builtin.lumetri_color"));
+    assert!(builtins.contains("builtin.integrated_color"));
     assert!(builtins.contains("builtin.color_compressor"));
     assert!(builtins.contains("builtin.gamut_mapping"));
     assert_eq!(
@@ -1923,13 +1938,13 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
     assert_eq!(
         effect_library_types()
             .into_iter()
-            .filter(|kind| *kind == EffectType::LumetriColor)
+            .filter(|kind| *kind == EffectType::IntegratedColor)
             .count(),
         1,
-        "Lumetri Color is registered exactly once"
+        "Integrated Color is registered exactly once"
     );
     assert_eq!(
-        instantiate_effect_node(EffectType::LumetriColor)
+        instantiate_effect_node(EffectType::IntegratedColor)
             .expect("instantiate")
             .properties
             .iter()
@@ -1944,15 +1959,19 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
         .iter()
         .find(|node| node.name == "调色")
         .expect("颜色 / 调色 category");
-    assert!(grading.effects.contains(&EffectType::LumetriColor));
+    assert!(grading.effects.contains(&EffectType::IntegratedColor));
     assert_eq!(
-        grading.effects.iter().filter(|kind| **kind == EffectType::LumetriColor).count(),
+        grading
+            .effects
+            .iter()
+            .filter(|kind| **kind == EffectType::IntegratedColor)
+            .count(),
         1,
-        "Lumetri Color appears once in its existing category"
+        "Integrated Color appears once in its existing category"
     );
 
-    let default_grade = LumetriColorGrade::default();
-    let op = EffectRenderOp::LumetriColor { grade: default_grade };
+    let default_grade = IntegratedColorGrade::default();
+    let op = EffectRenderOp::IntegratedColor { grade: default_grade };
     assert_eq!(
         hash_tag(&op),
         204,
@@ -1983,7 +2002,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
             "shape tag {consumed} is already used"
         );
     }
-    assert_eq!(op.estimated_cost(), LUMETRI_COLOR_ESTIMATED_COST);
+    assert_eq!(op.estimated_cost(), INTEGRATED_COLOR_ESTIMATED_COST);
     assert_eq!(op.estimated_cost(), 12);
     assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 2);
     assert_eq!(
@@ -1992,7 +2011,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
     );
     assert_eq!(
         crate::adjustment::render_op_f32_scratch_frame_upper_bound(&op),
-        LUMETRI_COLOR_MAX_SCRATCH_FRAMES
+        INTEGRATED_COLOR_MAX_SCRATCH_FRAMES
     );
     assert_eq!(
         crate::adjustment::render_op_tile_scratch_bytes(&op, 16, 9),
@@ -2025,7 +2044,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
         EffectResourceLifetime::Frame
     );
 
-    let definition = effect_definition(&EffectType::LumetriColor).expect("definition");
+    let definition = effect_definition(&EffectType::IntegratedColor).expect("definition");
     let contract = definition.execution_contract();
     assert_eq!(
         contract.execution_modes,
@@ -2044,9 +2063,9 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
 
 #[test]
 fn excluded_fourteen_never_enter_schema_and_stage_c_controls_are_present() {
-    let fresh = EffectNode::with_defaults(EffectType::LumetriColor);
-    let stage_b = LUMETRI_COLOR_STAGE_B_PARAMETER_IDS;
-    let stage_c = LUMETRI_COLOR_STAGE_C_PARAMETER_IDS;
+    let fresh = EffectNode::with_defaults(EffectType::IntegratedColor);
+    let stage_b = INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS;
+    let stage_c = INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS;
     // Plausible parameter spellings for the fourteen workbook rows that are
     // intentionally excluded (no schema, no inert placeholder, no coverage).
     let excluded = [
@@ -2103,7 +2122,7 @@ fn excluded_fourteen_never_enter_schema_and_stage_c_controls_are_present() {
     for key in excluded {
         assert!(
             fresh.properties.property(&path(key)).is_none(),
-            "excluded key {key} must not be in the Lumetri Color Stage A+B+C schema"
+            "excluded key {key} must not be in the Integrated Color Stage A+B+C schema"
         );
     }
     assert_eq!(
@@ -2185,8 +2204,8 @@ fn excluded_fourteen_never_enter_schema_and_stage_c_controls_are_present() {
 fn default_and_inert_configurations_emit_no_op_and_preserve_pixels_bitwise() {
     let fresh = fresh_node(&[]);
     let graph = build(&fresh).expect("default builds");
-    assert_eq!(lumetri_op_count(&graph), 0, "default node emits no op");
-    assert_eq!(lumetri_op(&graph), None);
+    assert_eq!(integrated_op_count(&graph), 0, "default node emits no op");
+    assert_eq!(integrated_op(&graph), None);
     validate_prepared(&fresh).expect("default prepared");
 
     let width = 7usize;
@@ -2229,9 +2248,9 @@ fn default_and_inert_configurations_emit_no_op_and_preserve_pixels_bitwise() {
             vec![(
                 "white_balance",
                 color(
-                    LUMETRI_COLOR_DEFAULT_GRAY,
-                    LUMETRI_COLOR_DEFAULT_GRAY,
-                    LUMETRI_COLOR_DEFAULT_GRAY,
+                    INTEGRATED_COLOR_DEFAULT_GRAY,
+                    INTEGRATED_COLOR_DEFAULT_GRAY,
+                    INTEGRATED_COLOR_DEFAULT_GRAY,
                     0.25,
                 ),
             )],
@@ -2293,7 +2312,7 @@ fn default_and_inert_configurations_emit_no_op_and_preserve_pixels_bitwise() {
         let grade = node_grade(&inert);
         assert!(grade.is_identity(), "{name} must be the exact identity");
         let built = build(&inert).unwrap_or_else(|error| panic!("{name} build: {error:?}"));
-        assert_eq!(lumetri_op_count(&built), 0, "{name} emits no op");
+        assert_eq!(integrated_op_count(&built), 0, "{name} emits no op");
         assert_eq!(
             signature(&inert),
             signature(&fresh),
@@ -2403,11 +2422,15 @@ fn default_and_inert_configurations_emit_no_op_and_preserve_pixels_bitwise() {
         assert!(!grade.is_identity(), "{name} must not be identity");
         let built = build(&active).unwrap_or_else(|error| panic!("{name} build: {error:?}"));
         assert_eq!(
-            lumetri_op(&built),
+            integrated_op(&built),
             Some(grade),
             "{name} grade reaches one op"
         );
-        assert_eq!(lumetri_op_count(&built), 1, "{name} emits exactly one op");
+        assert_eq!(
+            integrated_op_count(&built),
+            1,
+            "{name} emits exactly one op"
+        );
         assert_ne!(
             signature(&active),
             signature(&fresh),
@@ -2416,7 +2439,7 @@ fn default_and_inert_configurations_emit_no_op_and_preserve_pixels_bitwise() {
     }
 }
 
-fn node_from_params(p: &LumetriColorParameters) -> EffectNode {
+fn node_from_params(p: &IntegratedColorParameters) -> EffectNode {
     fresh_node(&[
         (
             "high_dynamic_range",
@@ -2523,8 +2546,8 @@ fn bits4(pixel: [f32; 4]) -> [u32; 4] {
     pixel.map(f32::to_bits)
 }
 
-fn all_active_parameters() -> LumetriColorParameters {
-    LumetriColorParameters {
+fn all_active_parameters() -> IntegratedColorParameters {
+    IntegratedColorParameters {
         high_dynamic_range: true,
         basic_hdr_white: 200.0,
         white_balance: [0.9, 0.85, 0.75, 1.0],
@@ -2538,7 +2561,7 @@ fn all_active_parameters() -> LumetriColorParameters {
         whites: 15.0,
         blacks: -12.0,
         hdr_specular: 40.0,
-        look: LumetriColorLook::WarmFilm,
+        look: IntegratedColorLook::WarmFilm,
         look_intensity: 120.0,
         faded_film: 20.0,
         creative_sharpen: 35.0,
@@ -2577,13 +2600,16 @@ fn white_balance_reference_gains_match_oracle_and_clamp_at_the_bounds() {
     let grade = node_grade(&node);
     assert_eq!(grade.parameters().white_balance, [0.9, 0.85, 0.75, 0.25]);
     assert!(!grade.is_identity());
-    assert_eq!(lumetri_op(&build(&node).expect("wb builds")), Some(grade));
+    assert_eq!(
+        integrated_op(&build(&node).expect("wb builds")),
+        Some(grade)
+    );
     let actual = run_frame(&node, &pixels, 4, 1, tt(0));
     assert_pixels_match_oracle(grade.parameters(), WS, &pixels, &actual, "white balance");
 
     let gain = |sample: f32| -> f64 {
         let sample = f64::from(sample).max(1.0 / 255.0);
-        (f64::from(LUMETRI_COLOR_DEFAULT_GRAY) / sample).clamp(0.25, 4.0)
+        (f64::from(INTEGRATED_COLOR_DEFAULT_GRAY) / sample).clamp(0.25, 4.0)
     };
     for (index, pixel) in pixels.iter().enumerate() {
         for channel in 0..3 {
@@ -2614,7 +2640,7 @@ fn white_balance_reference_gains_match_oracle_and_clamp_at_the_bounds() {
     // validated Color samples in [0, 1]). A G0 channel keeps gain exactly 1.0.
     let low = grade_with(|p| p.white_balance = [0.0, 0.5, 1.0, 1.0]);
     let out = low.apply_rgb([0.2, 0.4, 0.8]);
-    let g0 = f64::from(LUMETRI_COLOR_DEFAULT_GRAY);
+    let g0 = f64::from(INTEGRATED_COLOR_DEFAULT_GRAY);
     assert_close(out[0], 0.2 * 4.0, "low WB clamp 4x");
     assert_close(out[1], 0.4 * (g0 / 0.5), "WB 0.5 sample gain");
     assert_close(out[2], 0.8 * g0, "WB 1.0 sample gives gain G0/1.0");
@@ -2628,9 +2654,9 @@ fn white_balance_reference_gains_match_oracle_and_clamp_at_the_bounds() {
     );
     let middle = grade_with(|p| {
         p.white_balance = [
-            LUMETRI_COLOR_DEFAULT_GRAY,
+            INTEGRATED_COLOR_DEFAULT_GRAY,
             0.5,
-            LUMETRI_COLOR_DEFAULT_GRAY,
+            INTEGRATED_COLOR_DEFAULT_GRAY,
             1.0,
         ]
     });
@@ -2756,7 +2782,7 @@ fn temperature_tint_and_exposure_match_oracle_directions_and_endpoints() {
         [1.6, 0.2, -0.05, 1.0],
     ];
     let mut combined_frame = combined_pixels;
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut combined_frame,
         3,
         1,
@@ -2869,7 +2895,7 @@ fn contrast_tonal_weights_oracle_pivot_endpoints_and_nonpositive_luma_skip() {
     ] {
         let pixels = vec![pivot, bright, bright_full, dark, near_black];
         let mut frame = pixels.clone();
-        assert!(lumetri_color_frame_f32(&mut frame, 5, 1, grade));
+        assert!(integrated_color_frame_f32(&mut frame, 5, 1, grade));
         assert_pixels_match_oracle(grade.parameters(), WS, &pixels, &frame, name);
     }
 
@@ -2886,7 +2912,7 @@ fn contrast_tonal_weights_oracle_pivot_endpoints_and_nonpositive_luma_skip() {
         ("blacks", 150.0_f32, near_black, true, bright),
         ("blacks", -150.0_f32, near_black, false, bright),
     ] {
-        let grade = LumetriColorGrade::new(
+        let grade = IntegratedColorGrade::new(
             parameters_with(|parameters| match parameter {
                 "highlights" => parameters.highlights = positive,
                 "shadows" => parameters.shadows = positive,
@@ -2917,7 +2943,7 @@ fn contrast_tonal_weights_oracle_pivot_endpoints_and_nonpositive_luma_skip() {
         );
         let pixels = vec![bright, bright_full, dark, near_black];
         let mut frame = pixels.clone();
-        assert!(lumetri_color_frame_f32(&mut frame, 4, 1, &grade));
+        assert!(integrated_color_frame_f32(&mut frame, 4, 1, &grade));
         assert_pixels_match_oracle(
             grade.parameters(),
             WS,
@@ -3060,7 +3086,7 @@ fn hdr_switch_white_and_specular_match_oracle_and_follow_the_gating_contract() {
             [0.5, 0.5, 0.5, 1.0],
         ];
         let mut frame = pixels.clone();
-        assert!(lumetri_color_frame_f32(&mut frame, 4, 1, grade));
+        assert!(integrated_color_frame_f32(&mut frame, 4, 1, grade));
         assert_pixels_match_oracle(grade.parameters(), WS, &pixels, &frame, name);
     }
 
@@ -3107,7 +3133,7 @@ fn hdr_switch_white_and_specular_match_oracle_and_follow_the_gating_contract() {
             [2.5, 2.5, 2.5, 1.0],
         ];
         let mut frame = pixels.clone();
-        assert!(lumetri_color_frame_f32(&mut frame, 4, 1, grade));
+        assert!(integrated_color_frame_f32(&mut frame, 4, 1, grade));
         assert_pixels_match_oracle(grade.parameters(), WS, &pixels, &frame, name);
     }
 
@@ -3223,7 +3249,7 @@ fn basic_saturation_matches_oracle_directions_and_endpoints_without_output_clamp
         ("saturation 100 with other stages", &neutral_100),
     ] {
         let mut frame = pixels.clone();
-        assert!(lumetri_color_frame_f32(&mut frame, 3, 1, grade));
+        assert!(integrated_color_frame_f32(&mut frame, 3, 1, grade));
         assert_pixels_match_oracle(grade.parameters(), WS, &pixels, &frame, name);
     }
 }
@@ -3235,8 +3261,8 @@ fn all_controls_combined_follow_the_fixed_pipeline_order_and_match_the_oracle() 
     let grade = node_grade(&node);
     assert_eq!(grade.parameters(), &params);
     let graph = build(&node).expect("all-active builds");
-    assert_eq!(lumetri_op(&graph), Some(grade));
-    assert_eq!(lumetri_op_count(&graph), 1);
+    assert_eq!(integrated_op(&graph), Some(grade));
+    assert_eq!(integrated_op_count(&graph), 1);
 
     let width = 7usize;
     let height = 5usize;
@@ -3252,7 +3278,7 @@ fn all_controls_combined_follow_the_fixed_pipeline_order_and_match_the_oracle() 
         "all controls combined",
     );
     let mut reference = pixels.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut reference,
         width,
         height,
@@ -3380,9 +3406,14 @@ fn working_space_luminance_changes_pixels_grade_and_hash() {
     }
 }
 
-fn assert_bad_bag(effect: &EffectNode, expected: LumetriColorError, needle: &str, context: &str) {
+fn assert_bad_bag(
+    effect: &EffectNode,
+    expected: IntegratedColorError,
+    needle: &str,
+    context: &str,
+) {
     assert_eq!(
-        lumetri_color_grade_from_node(effect, tt(0), WS),
+        integrated_color_grade_from_node(effect, tt(0), WS),
         Err(expected),
         "{context}: direct grade reader"
     );
@@ -3395,9 +3426,9 @@ fn assert_bad_bag(effect: &EffectNode, expected: LumetriColorError, needle: &str
 #[test]
 fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six_controls() {
     let base = all_active_parameters();
-    let base_grade = LumetriColorGrade::new(base, WS).expect("valid base grade");
+    let base_grade = IntegratedColorGrade::new(base, WS).expect("valid base grade");
     let base_node = node_from_params(&base);
-    let base_op = EffectRenderOp::LumetriColor { grade: base_grade };
+    let base_op = EffectRenderOp::IntegratedColor { grade: base_grade };
     let bytes = op_hash_bytes(&base_op);
     assert_eq!(
         bytes.len(),
@@ -3484,7 +3515,7 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six
     );
     let base_signature = signature_in(&base_node, tt(0), WS);
     assert_eq!(
-        lumetri_op(&build(&base_node).expect("base builds")),
+        integrated_op(&build(&base_node).expect("base builds")),
         Some(base_grade)
     );
 
@@ -3507,7 +3538,7 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six
         ("whites", |p| p.whites = 25.0),
         ("blacks", |p| p.blacks = 0.0),
         ("hdr_specular", |p| p.hdr_specular = 70.0),
-        ("look", |p| p.look = LumetriColorLook::TealOrange),
+        ("look", |p| p.look = IntegratedColorLook::TealOrange),
         ("look_intensity", |p| p.look_intensity = 50.0),
         ("faded_film", |p| p.faded_film = 30.0),
         ("creative_sharpen", |p| p.creative_sharpen = 60.0),
@@ -3548,14 +3579,14 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six
     for (name, mutate) in variants {
         let mut variant = base;
         mutate(&mut variant);
-        let grade = LumetriColorGrade::new(variant, WS).expect("valid variant grade");
+        let grade = IntegratedColorGrade::new(variant, WS).expect("valid variant grade");
         assert_ne!(
             grade_hash_bytes(&grade),
             grade_bytes,
             "{name} must change the grade hash stream"
         );
         assert_ne!(
-            op_hash_bytes(&EffectRenderOp::LumetriColor { grade }),
+            op_hash_bytes(&EffectRenderOp::IntegratedColor { grade }),
             bytes,
             "{name} must change the op hash payload"
         );
@@ -3566,7 +3597,7 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six
             "{name} must change the active compiled signature"
         );
         assert_eq!(
-            lumetri_op(&build(&node).expect("variant builds")),
+            integrated_op(&build(&node).expect("variant builds")),
             Some(grade),
             "{name} must reach the emitted op"
         );
@@ -3584,17 +3615,17 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six
         variants.iter().map(|(name, _)| name.split('.').next().unwrap()).collect();
     assert_eq!(
         covered,
-        LUMETRI_COLOR_PARAMETER_IDS.into_iter().collect::<BTreeSet<_>>()
+        INTEGRATED_COLOR_PARAMETER_IDS.into_iter().collect::<BTreeSet<_>>()
     );
     // Every one of the eight Look option indices changes the hash stream and
     // fingerprint; all eight are distinct from each other.
     let mut look_streams = Vec::new();
     let mut look_fingerprints = Vec::new();
-    for key in LUMETRI_COLOR_LOOK_KEYS {
-        let look = LumetriColorLook::from_key(key).expect("known look key");
+    for key in INTEGRATED_COLOR_LOOK_KEYS {
+        let look = IntegratedColorLook::from_key(key).expect("known look key");
         let mut variant = base;
         variant.look = look;
-        let grade = LumetriColorGrade::new(variant, WS).expect("valid look variant");
+        let grade = IntegratedColorGrade::new(variant, WS).expect("valid look variant");
         let stream = grade_hash_bytes(&grade);
         let fingerprint = grade.semantic_fingerprint();
         assert!(
@@ -3619,14 +3650,14 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six
     alpha_variant.hsl_set_color[3] = 0.25;
     alpha_variant.hsl_add_color[3] = 0.25;
     alpha_variant.hsl_remove_color[3] = 0.25;
-    let alpha_grade = LumetriColorGrade::new(alpha_variant, WS).expect("alpha variant grade");
+    let alpha_grade = IntegratedColorGrade::new(alpha_variant, WS).expect("alpha variant grade");
     assert_eq!(
         grade_hash_bytes(&alpha_grade),
         grade_bytes,
         "white_balance alpha must not enter the hash"
     );
     assert_eq!(
-        op_hash_bytes(&EffectRenderOp::LumetriColor { grade: alpha_grade }),
+        op_hash_bytes(&EffectRenderOp::IntegratedColor { grade: alpha_grade }),
         bytes,
         "white_balance alpha must not enter the op payload"
     );
@@ -3656,14 +3687,14 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six
     // Working-space luminance coefficients enter both the grade hashes and the
     // compiled signature (same authored controls, different working space).
     for space in WORKING_SPACES.into_iter().skip(1) {
-        let grade = LumetriColorGrade::new(base, space).expect("valid workspace grade");
+        let grade = IntegratedColorGrade::new(base, space).expect("valid workspace grade");
         assert_ne!(
             grade_hash_bytes(&grade),
             grade_bytes,
             "luminance coefficients for {space:?} must change the grade hash"
         );
         assert_ne!(
-            op_hash_bytes(&EffectRenderOp::LumetriColor { grade }),
+            op_hash_bytes(&EffectRenderOp::IntegratedColor { grade }),
             bytes,
             "luminance coefficients for {space:?} must change the op payload"
         );
@@ -3739,8 +3770,8 @@ fn negative_zero_is_canonicalized_before_validation_hashing_and_pixels() {
     assert!(negative.white_balance[0].is_sign_negative());
     assert!(!positive.temperature.is_sign_negative());
 
-    let positive_grade = LumetriColorGrade::new(positive, WS).expect("positive zero grade");
-    let negative_grade = LumetriColorGrade::new(negative, WS).expect("negative zero grade");
+    let positive_grade = IntegratedColorGrade::new(positive, WS).expect("positive zero grade");
+    let negative_grade = IntegratedColorGrade::new(negative, WS).expect("negative zero grade");
     assert_eq!(
         positive_grade, negative_grade,
         "negative zero must canonicalise to the same grade"
@@ -3751,7 +3782,7 @@ fn negative_zero_is_canonicalized_before_validation_hashing_and_pixels() {
         "negative zero must hash identically"
     );
     assert_eq!(
-        op_hash_bytes(&EffectRenderOp::LumetriColor { grade: positive_grade })[0],
+        op_hash_bytes(&EffectRenderOp::IntegratedColor { grade: positive_grade })[0],
         204
     );
     assert_eq!(
@@ -3877,7 +3908,7 @@ fn negative_zero_is_canonicalized_before_validation_hashing_and_pixels() {
 
     // Negative zero on default-valued controls canonicalises to the default
     // identity as well, without changing hash or pixels.
-    let default_grade = LumetriColorGrade::default();
+    let default_grade = IntegratedColorGrade::default();
     let neg_default = grade_with(|p| {
         p.temperature = -0.0;
         p.tint = -0.0;
@@ -3920,9 +3951,9 @@ fn negative_zero_is_canonicalized_before_validation_hashing_and_pixels() {
 fn animation_reaches_pixels_at_exact_times_and_invalid_keyframes_fail_closed() {
     let mut node = fresh_node(&[]);
     let start_wb = [
-        LUMETRI_COLOR_DEFAULT_GRAY,
-        LUMETRI_COLOR_DEFAULT_GRAY,
-        LUMETRI_COLOR_DEFAULT_GRAY,
+        INTEGRATED_COLOR_DEFAULT_GRAY,
+        INTEGRATED_COLOR_DEFAULT_GRAY,
+        INTEGRATED_COLOR_DEFAULT_GRAY,
         1.0,
     ];
     let end_wb = [0.9_f32, 0.8, 0.8, 1.0];
@@ -4024,7 +4055,7 @@ fn animation_reaches_pixels_at_exact_times_and_invalid_keyframes_fail_closed() {
     let at0 = node_grade_at(&node, tt(0));
     assert!(at0.is_identity(), "animated start is the default identity");
     assert_eq!(
-        lumetri_op_count(&build_at(&node, tt(0)).expect("t0 builds")),
+        integrated_op_count(&build_at(&node, tt(0)).expect("t0 builds")),
         0
     );
     let at10 = node_grade_at(&node, tt(10));
@@ -4036,7 +4067,7 @@ fn animation_reaches_pixels_at_exact_times_and_invalid_keyframes_fail_closed() {
     assert_eq!(p10.basic_saturation, 50.0);
     assert!(!p10.high_dynamic_range);
     assert_eq!(p10.hdr_specular, 0.0);
-    assert_eq!(p10.look, LumetriColorLook::None);
+    assert_eq!(p10.look, IntegratedColorLook::None);
     assert_eq!(p10.look_intensity, 50.0);
     assert_eq!(p10.faded_film, 30.0);
     assert_eq!(p10.creative_sharpen, 40.0);
@@ -4095,7 +4126,7 @@ fn animation_reaches_pixels_at_exact_times_and_invalid_keyframes_fail_closed() {
     assert_eq!(mid.parameters().vignette_roundness, 10.0);
     assert_eq!(mid.parameters().vignette_feather, 40.0);
     assert!(
-        mid.parameters().white_balance[0] > LUMETRI_COLOR_DEFAULT_GRAY
+        mid.parameters().white_balance[0] > INTEGRATED_COLOR_DEFAULT_GRAY
             && mid.parameters().white_balance[0] < end_wb[0]
     );
 
@@ -4113,7 +4144,7 @@ fn animation_reaches_pixels_at_exact_times_and_invalid_keyframes_fail_closed() {
         signature_in(&node, tt(10), WS)
     );
     assert_eq!(
-        lumetri_op(&build_at(&node, tt(10)).expect("t10 builds")),
+        integrated_op(&build_at(&node, tt(10)).expect("t10 builds")),
         Some(at10)
     );
 
@@ -4133,11 +4164,11 @@ fn animation_reaches_pixels_at_exact_times_and_invalid_keyframes_fail_closed() {
             width,
             height,
             &frame,
-            &format!("animated Lumetri Color at {time:?}"),
+            &format!("animated Integrated Color at {time:?}"),
         );
         let graph = build_at(&node, time).expect("animated build");
-        assert_eq!(lumetri_op_count(&graph), usize::from(expect_op));
-        assert_eq!(lumetri_op(&graph), expect_op.then_some(expected_grade));
+        assert_eq!(integrated_op_count(&graph), usize::from(expect_op));
+        assert_eq!(integrated_op(&graph), expect_op.then_some(expected_grade));
     }
     let frame0 = run_frame(&node, &pixels, width as u32, height as u32, tt(0));
     let frame10 = run_frame(&node, &pixels, width as u32, height as u32, tt(10));
@@ -4177,10 +4208,10 @@ fn invalid_animated_frames_fail_closed_at_the_exact_time() {
     let node: EffectNode =
         serde_json::from_value(serialized).expect("deserialize out-of-range animated node");
 
-    assert!(lumetri_color_grade_from_node(&node, tt(0), WS).is_ok());
+    assert!(integrated_color_grade_from_node(&node, tt(0), WS).is_ok());
     assert_eq!(
-        lumetri_color_grade_from_node(&node, tt(10), WS),
-        Err(LumetriColorError::OutOfRange { parameter: "basic_hdr_white" })
+        integrated_color_grade_from_node(&node, tt(10), WS),
+        Err(IntegratedColorError::OutOfRange { parameter: "basic_hdr_white" })
     );
     for time in [tt(0), tt(10)] {
         let error = build_at(&node, time).expect_err("prepared gate must reject the bad keyframe");
@@ -4199,11 +4230,11 @@ fn placement_namespacing_keeps_parameter_ids_evaluation_and_signature() {
     assert!(
         placed.properties.iter().all(
             |(stored_path, _)| *stored_path != path("high_dynamic_range")
-                && stored_path.contains("lumetri_color")
+                && stored_path.contains("integrated_color")
         ),
         "clip placement must namespace authoring paths"
     );
-    for parameter in LUMETRI_COLOR_PARAMETER_IDS {
+    for parameter in INTEGRATED_COLOR_PARAMETER_IDS {
         assert_eq!(
             placed
                 .properties
@@ -4233,7 +4264,7 @@ fn placement_namespacing_keeps_parameter_ids_evaluation_and_signature() {
     assert_eq!(node_grade(&edited).parameters().exposure, 0.75);
     assert_ne!(signature(&edited), signature(&placed));
     assert_eq!(
-        lumetri_op(&build(&edited).expect("edited placed build")),
+        integrated_op(&build(&edited).expect("edited placed build")),
         Some(node_grade(&edited))
     );
 }
@@ -4243,19 +4274,19 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     let base_params = all_active_parameters();
     let base = node_from_params(&base_params);
     validate_prepared(&base).expect("base validates");
-    assert!(lumetri_op(&build(&base).expect("base build")).is_some());
+    assert!(integrated_op(&build(&base).expect("base build")).is_some());
 
     // A 35-key bag (one key missing from the complete Stage A+B+C schema) is
     // not a legal prefix: the direct reader, prepared schema gate and graph
     // build all fail closed naming the missing key. Nothing is defaulted or
     // backfilled. A removed Stage B key names the Stage B tail, a removed
     // Stage C key names the Stage C tail.
-    for parameter in LUMETRI_COLOR_PARAMETER_IDS {
+    for parameter in INTEGRATED_COLOR_PARAMETER_IDS {
         let partial = remove(&base, parameter);
-        let error = lumetri_color_grade_from_node(&partial, tt(0), WS)
+        let error = integrated_color_grade_from_node(&partial, tt(0), WS)
             .expect_err("35-key partial bag must fail direct reading");
         match &error {
-            LumetriColorError::InvalidBag { reason } => {
+            IntegratedColorError::InvalidBag { reason } => {
                 assert!(
                     reason.contains(parameter),
                     "partial bag reason {reason:?} must name missing {parameter}"
@@ -4271,16 +4302,16 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     }
 
     // Every prefix, including the two formerly complete drafts, is invalid.
-    for count in 0..LUMETRI_COLOR_PARAMETER_IDS.len() {
-        let keep = &LUMETRI_COLOR_PARAMETER_IDS[..count];
+    for count in 0..INTEGRATED_COLOR_PARAMETER_IDS.len() {
+        let keep = &INTEGRATED_COLOR_PARAMETER_IDS[..count];
         let prefix = retain_parameters(&base, keep);
         assert_eq!(prefix.properties.iter().count(), count);
-        let error = lumetri_color_grade_from_node(&prefix, tt(0), WS)
+        let error = integrated_color_grade_from_node(&prefix, tt(0), WS)
             .expect_err("non-canonical prefix must fail direct reading");
-        let LumetriColorError::InvalidBag { reason } = &error else {
+        let IntegratedColorError::InvalidBag { reason } = &error else {
             panic!("prefix {count} expected InvalidBag, got {error:?}");
         };
-        for missing in &LUMETRI_COLOR_PARAMETER_IDS[count..] {
+        for missing in &INTEGRATED_COLOR_PARAMETER_IDS[count..] {
             assert!(
                 reason.contains(missing),
                 "prefix {count} reason must name missing `{missing}`: {reason}"
@@ -4290,20 +4321,20 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             validate_prepared(&prefix).unwrap_err(),
             build(&prefix).unwrap_err(),
         ] {
-            for parameter in &LUMETRI_COLOR_PARAMETER_IDS[count..] {
+            for parameter in &INTEGRATED_COLOR_PARAMETER_IDS[count..] {
                 invalid(&failure, parameter);
             }
         }
     }
-    let stage_b_bag = retain_parameters(&base, &LUMETRI_COLOR_PARAMETER_IDS[..20]);
+    let stage_b_bag = retain_parameters(&base, &INTEGRATED_COLOR_PARAMETER_IDS[..20]);
     assert_eq!(stage_b_bag.properties.iter().count(), 20);
     // A 20-key bag plus one Stage C control is 21 keys and fails closed.
     let stage_b_plus_one =
         with_canonical_key(&stage_b_bag, "hsl_show_mask", PropertyValue::Bool(true));
-    let error = lumetri_color_grade_from_node(&stage_b_plus_one, tt(0), WS)
+    let error = integrated_color_grade_from_node(&stage_b_plus_one, tt(0), WS)
         .expect_err("21-key partial bag must fail direct reading");
     match &error {
-        LumetriColorError::InvalidBag { reason } => {
+        IntegratedColorError::InvalidBag { reason } => {
             assert!(reason.contains("hsl_show_mask"), "{reason}");
             assert!(reason.contains("hsl_add_color"), "{reason}");
             assert!(reason.contains("vignette_feather"), "{reason}");
@@ -4338,10 +4369,10 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             "look",
         ],
     );
-    let error = lumetri_color_grade_from_node(&mixed_swap, tt(0), WS)
+    let error = integrated_color_grade_from_node(&mixed_swap, tt(0), WS)
         .expect_err("mixed 13-key bag must fail");
     match error {
-        LumetriColorError::InvalidBag { reason } => {
+        IntegratedColorError::InvalidBag { reason } => {
             assert!(reason.contains("blacks"), "{reason}");
             assert!(reason.contains("look"), "{reason}");
         }
@@ -4355,14 +4386,14 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         &build(&mixed_swap).expect_err("mixed bag fails build"),
         "look",
     );
-    let stage_a = retain_parameters(&base, &LUMETRI_COLOR_STAGE_A_PARAMETER_IDS);
+    let stage_a = retain_parameters(&base, &INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS);
     invalid(&validate_prepared(&stage_a).unwrap_err(), "look");
     // Extra keys are rejected by the exact-prefix gate and named as unexpected.
     let extra = with_named_key(&base, "bogus", float(0.0));
-    let error = lumetri_color_grade_from_node(&extra, tt(0), WS)
+    let error = integrated_color_grade_from_node(&extra, tt(0), WS)
         .expect_err("extra key must fail direct reading");
     match error {
-        LumetriColorError::InvalidBag { reason } => {
+        IntegratedColorError::InvalidBag { reason } => {
             assert!(reason.contains("bogus"), "{reason}");
         }
         other => panic!("extra key expected InvalidBag, got {other:?}"),
@@ -4384,8 +4415,8 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     // duplicated parameter via the authored validation bridge.
     let duplicate = with_duplicate_identity(&base);
     assert!(matches!(
-        lumetri_color_grade_from_node(&duplicate, tt(0), WS),
-        Err(LumetriColorError::InvalidBag { .. })
+        integrated_color_grade_from_node(&duplicate, tt(0), WS),
+        Err(IntegratedColorError::InvalidBag { .. })
     ));
     let error = validate_prepared(&duplicate).expect_err("duplicate must fail prepared");
     invalid(&error, "basic_hdr_white");
@@ -4428,7 +4459,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         let wrong = replace(&base, parameter, serde_json::json!({"Bool": true}));
         assert_bad_bag(
             &wrong,
-            LumetriColorError::WrongType { parameter },
+            IntegratedColorError::WrongType { parameter },
             parameter,
             &format!("wrong type {parameter}"),
         );
@@ -4437,7 +4468,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         let bool_wrong = replace(&base, parameter, serde_json::json!({"Float": 1.0}));
         assert_bad_bag(
             &bool_wrong,
-            LumetriColorError::WrongType { parameter },
+            IntegratedColorError::WrongType { parameter },
             parameter,
             &format!("wrong type {parameter}"),
         );
@@ -4451,7 +4482,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         let color_wrong = replace(&base, parameter, serde_json::json!({"Float": 0.5}));
         assert_bad_bag(
             &color_wrong,
-            LumetriColorError::WrongType { parameter },
+            IntegratedColorError::WrongType { parameter },
             parameter,
             &format!("wrong type {parameter}"),
         );
@@ -4459,14 +4490,17 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     let look_wrong = replace(&base, "look", serde_json::json!({"Float": 1.0}));
     assert_bad_bag(
         &look_wrong,
-        LumetriColorError::WrongType { parameter: "look" },
+        IntegratedColorError::WrongType { parameter: "look" },
         "look",
         "wrong type look",
     );
     let unknown_look = replace(&base, "look", serde_json::json!({"Enum": "adobe_noir"}));
     assert_eq!(
-        lumetri_color_grade_from_node(&unknown_look, tt(0), WS),
-        Err(LumetriColorError::InvalidOption { parameter: "look", value: "adobe_noir".to_owned() }),
+        integrated_color_grade_from_node(&unknown_look, tt(0), WS),
+        Err(IntegratedColorError::InvalidOption {
+            parameter: "look",
+            value: "adobe_noir".to_owned()
+        }),
         "unknown Look option must fail closed naming the key"
     );
     let prepared = validate_prepared(&unknown_look).expect_err("unknown look fails prepared");
@@ -4483,7 +4517,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             let nonfinite = replace(&base, parameter, serde_json::json!({"Float": raw}));
             assert_bad_bag(
                 &nonfinite,
-                LumetriColorError::NonFinite { parameter },
+                IntegratedColorError::NonFinite { parameter },
                 parameter,
                 &format!("non-finite {parameter}"),
             );
@@ -4503,7 +4537,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 let nonfinite = replace(&base, parameter, value);
                 assert_bad_bag(
                     &nonfinite,
-                    LumetriColorError::NonFinite { parameter },
+                    IntegratedColorError::NonFinite { parameter },
                     parameter,
                     &format!("non-finite {parameter} {channel}"),
                 );
@@ -4576,7 +4610,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         let out_of_range_value = replace(&base, parameter, serde_json::json!({"Float": raw}));
         assert_bad_bag(
             &out_of_range_value,
-            LumetriColorError::OutOfRange { parameter },
+            IntegratedColorError::OutOfRange { parameter },
             parameter,
             &format!("out-of-range {parameter} {raw}"),
         );
@@ -4595,7 +4629,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 let out_of_range_value = replace(&base, parameter, value);
                 assert_bad_bag(
                     &out_of_range_value,
-                    LumetriColorError::OutOfRange { parameter },
+                    IntegratedColorError::OutOfRange { parameter },
                     parameter,
                     &format!("out-of-range {parameter} {channel} {raw}"),
                 );
@@ -4614,7 +4648,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Float": 200.0}),
             ),
             "hdr_specular",
-            LumetriColorError::OutOfRange { parameter: "hdr_specular" },
+            IntegratedColorError::OutOfRange { parameter: "hdr_specular" },
         ),
         (
             replace(
@@ -4623,7 +4657,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Float": 50.0}),
             ),
             "basic_hdr_white",
-            LumetriColorError::OutOfRange { parameter: "basic_hdr_white" },
+            IntegratedColorError::OutOfRange { parameter: "basic_hdr_white" },
         ),
         (
             replace(
@@ -4632,7 +4666,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Float": 1.0e39}),
             ),
             "basic_hdr_white",
-            LumetriColorError::NonFinite { parameter: "basic_hdr_white" },
+            IntegratedColorError::NonFinite { parameter: "basic_hdr_white" },
         ),
         (
             replace(
@@ -4641,7 +4675,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Float": 250.0}),
             ),
             "look_intensity",
-            LumetriColorError::OutOfRange { parameter: "look_intensity" },
+            IntegratedColorError::OutOfRange { parameter: "look_intensity" },
         ),
         (
             replace(
@@ -4650,7 +4684,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Float": -0.1}),
             ),
             "faded_film",
-            LumetriColorError::OutOfRange { parameter: "faded_film" },
+            IntegratedColorError::OutOfRange { parameter: "faded_film" },
         ),
         (
             replace(
@@ -4659,7 +4693,10 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Enum": "adobe_noir"}),
             ),
             "look",
-            LumetriColorError::InvalidOption { parameter: "look", value: "adobe_noir".to_owned() },
+            IntegratedColorError::InvalidOption {
+                parameter: "look",
+                value: "adobe_noir".to_owned(),
+            },
         ),
         (
             replace(
@@ -4668,7 +4705,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Float": 1000.1}),
             ),
             "hsl_blur",
-            LumetriColorError::OutOfRange { parameter: "hsl_blur" },
+            IntegratedColorError::OutOfRange { parameter: "hsl_blur" },
         ),
         (
             replace(
@@ -4677,7 +4714,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Float": 150.1}),
             ),
             "hsl_correction_contrast",
-            LumetriColorError::OutOfRange { parameter: "hsl_correction_contrast" },
+            IntegratedColorError::OutOfRange { parameter: "hsl_correction_contrast" },
         ),
         (
             replace(
@@ -4686,7 +4723,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Float": 100.1}),
             ),
             "vignette_midpoint",
-            LumetriColorError::OutOfRange { parameter: "vignette_midpoint" },
+            IntegratedColorError::OutOfRange { parameter: "vignette_midpoint" },
         ),
         (
             replace(
@@ -4695,7 +4732,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Float": -0.1}),
             ),
             "vignette_feather",
-            LumetriColorError::OutOfRange { parameter: "vignette_feather" },
+            IntegratedColorError::OutOfRange { parameter: "vignette_feather" },
         ),
         (
             replace(
@@ -4704,7 +4741,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 serde_json::json!({"Float": 1.0}),
             ),
             "hsl_show_mask",
-            LumetriColorError::WrongType { parameter: "hsl_show_mask" },
+            IntegratedColorError::WrongType { parameter: "hsl_show_mask" },
         ),
     ] {
         assert_bad_bag(
@@ -4732,7 +4769,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         serde_json::from_value(anchor_bad).expect("deserialize anchor-bad node");
     assert_bad_bag(
         &anchor_bad,
-        LumetriColorError::NonFinite { parameter: "hsl_set_color" },
+        IntegratedColorError::NonFinite { parameter: "hsl_set_color" },
         "hsl_set_color",
         "non-finite inert hsl_set_color",
     );
@@ -4767,8 +4804,8 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     let multi_bad: EffectNode =
         serde_json::from_value(multi_bad_json).expect("deserialize multi-bad node");
     assert_eq!(
-        lumetri_color_grade_from_node(&multi_bad, tt(0), WS),
-        Err(LumetriColorError::NonFinite { parameter: "basic_hdr_white" })
+        integrated_color_grade_from_node(&multi_bad, tt(0), WS),
+        Err(IntegratedColorError::NonFinite { parameter: "basic_hdr_white" })
     );
     let error = build(&multi_bad).expect_err("multi-bad build");
     invalid(&error, "basic_hdr_white");
@@ -4776,8 +4813,8 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     // Wrong effect type is rejected before any property is read.
     let other = EffectNode::with_defaults(EffectType::BasicCorrection);
     assert_eq!(
-        lumetri_color_grade_from_node(&other, tt(0), WS),
-        Err(LumetriColorError::WrongEffectType)
+        integrated_color_grade_from_node(&other, tt(0), WS),
+        Err(IntegratedColorError::WrongEffectType)
     );
 }
 
@@ -4808,7 +4845,7 @@ fn integrated_color_admits_a_float_spatial_pass_and_refuses_u8_and_point_lowerin
     let params = all_active_parameters();
     let node = node_from_params(&params);
     let grade = node_grade(&node);
-    let op = EffectRenderOp::LumetriColor { grade };
+    let op = EffectRenderOp::IntegratedColor { grade };
     assert_eq!(op.estimated_cost(), 12);
     assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 2);
     assert_eq!(
@@ -4829,7 +4866,7 @@ fn integrated_color_admits_a_float_spatial_pass_and_refuses_u8_and_point_lowerin
     assert!(grade.uses_spatial_sharpen());
     assert!(grade.uses_spatial_pass());
     let point_grade = grade_with(|p| p.exposure = 0.5);
-    let point_op = EffectRenderOp::LumetriColor { grade: point_grade };
+    let point_op = EffectRenderOp::IntegratedColor { grade: point_grade };
     assert!(!point_grade.uses_spatial_sharpen());
     assert!(!point_grade.uses_spatial_pass());
     assert_eq!(
@@ -4843,26 +4880,26 @@ fn integrated_color_admits_a_float_spatial_pass_and_refuses_u8_and_point_lowerin
 
     assert_eq!(
         crate::execution::effect_render_op_name(&op),
-        "lumetri_color"
+        "integrated_color"
     );
-    assert_eq!(crate::gpu_plan::operation_name(&op), "lumetri_color");
+    assert_eq!(crate::gpu_plan::operation_name(&op), "integrated_color");
     assert_eq!(
         crate::temporal_execution::render_op_name(&op),
-        "lumetri_color"
+        "integrated_color"
     );
 
     // No GPU point kind exists: direct lowering reaches the typed unsupported
     // blocker with the op name, never a fused point op.
     let lowered = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
-        .expect_err("Lumetri Color must not lower to a GPU point op");
+        .expect_err("Integrated Color must not lower to a GPU point op");
     assert!(matches!(
         lowered,
-        crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "lumetri_color", .. }
+        crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "integrated_color", .. }
     ));
 
     // The whole grade remains one spatial stage even with both sharpen filters.
     let compiled = compile_clip_effect_graph(std::slice::from_ref(&node), &[], tt(0), WS)
-        .expect("compile active Lumetri Color");
+        .expect("compile active Integrated Color");
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
     compiled
         .execution_envelope()
@@ -4885,10 +4922,10 @@ fn integrated_color_admits_a_float_spatial_pass_and_refuses_u8_and_point_lowerin
     // `requires_float32`, without touching the buffer.
     let mut u8_buffer = vec![37u8; 4];
     let u8_error = crate::adjustment::apply_render_op(&mut u8_buffer, 1, 1, &op, 0)
-        .expect_err("Lumetri Color must refuse RGBA8");
+        .expect_err("Integrated Color must refuse RGBA8");
     match u8_error {
         crate::EffectExecutionError::InvalidRenderParameter { op, parameter } => {
-            assert_eq!(op, "lumetri_color");
+            assert_eq!(op, "integrated_color");
             assert_eq!(parameter, "requires_float32");
         }
         other => panic!("unexpected u8 error: {other:?}"),
@@ -4904,14 +4941,14 @@ fn integrated_color_admits_a_float_spatial_pass_and_refuses_u8_and_point_lowerin
         .find(|graph_node| {
             matches!(
                 &graph_node.kind,
-                EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::LumetriColor { .. }, .. }
+                EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::IntegratedColor { .. }, .. }
                     | EffectGraphNodeKind::DomainEffect {
-                        op: EffectRenderOp::LumetriColor { .. },
+                        op: EffectRenderOp::IntegratedColor { .. },
                         ..
                     }
             )
         })
-        .expect("Lumetri Color graph node");
+        .expect("Integrated Color graph node");
     assert_eq!(
         crate::heterogeneous_execution::cpu_node_scratch_frames(graph_node)
             .expect("scratch accounting"),
@@ -4924,7 +4961,7 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
     let params = all_active_parameters();
     let node = node_from_params(&params);
     let grade = node_grade(&node);
-    let op = EffectRenderOp::LumetriColor { grade };
+    let op = EffectRenderOp::IntegratedColor { grade };
     let width = 7usize;
     let height = 5usize;
     let original = mixed_frame(width, height);
@@ -4935,7 +4972,7 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
     // compared with the 1x1 per-pixel entry.
     let graph_output = run_frame(&node, &original, width as u32, height as u32, tt(0));
     let mut reference = original.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut reference,
         width,
         height,
@@ -4976,13 +5013,13 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
     point_params.hsl_blur = 0.0;
     point_params.hsl_correction_sharpen = 0.0;
     point_params.vignette_amount = 0.0;
-    let point_grade = LumetriColorGrade::new(point_params, WS).expect("point-only grade");
+    let point_grade = IntegratedColorGrade::new(point_params, WS).expect("point-only grade");
     assert!(!point_grade.uses_spatial_sharpen());
     assert!(!point_grade.uses_spatial_pass());
     let point_node = node_from_params(&point_params);
     let point_output = run_frame(&point_node, &original, width as u32, height as u32, tt(0));
     let mut point_reference = original.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut point_reference,
         width,
         height,
@@ -5087,10 +5124,10 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
     // Frame helper geometry failures return false without mutating the buffer.
     let mut untouched = vec![[0.3_f32, 0.2, 0.1, 1.0]; 5];
     let before = untouched.clone();
-    assert!(!lumetri_color_frame_f32(&mut untouched, 0, 5, &grade));
-    assert!(!lumetri_color_frame_f32(&mut untouched, 5, 0, &grade));
-    assert!(!lumetri_color_frame_f32(&mut untouched, 3, 2, &grade));
-    assert!(!lumetri_color_frame_f32(
+    assert!(!integrated_color_frame_f32(&mut untouched, 0, 5, &grade));
+    assert!(!integrated_color_frame_f32(&mut untouched, 5, 0, &grade));
+    assert!(!integrated_color_frame_f32(&mut untouched, 3, 2, &grade));
+    assert!(!integrated_color_frame_f32(
         &mut untouched,
         usize::MAX,
         2,
@@ -5102,15 +5139,22 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
     let mut small = vec![[0.1_f32, 0.2, 0.3, 1.0]; 5];
     let mut infallible = || Ok::<(), &'static str>(());
     assert_eq!(
-        apply_lumetri_color_rgba_f32_controlled(&mut small, 3, 2, &grade, &mut infallible),
-        Err(LumetriColorExecutionError::FrameTooSmall { expected: 6, actual: 5 })
+        apply_integrated_color_rgba_f32_controlled(&mut small, 3, 2, &grade, &mut infallible),
+        Err(IntegratedColorExecutionError::FrameTooSmall { expected: 6, actual: 5 })
     );
     assert_eq!(
-        apply_lumetri_color_rgba_f32_controlled(&mut small, usize::MAX, 2, &grade, &mut infallible),
-        Err(LumetriColorExecutionError::ExtentOverflow)
+        apply_integrated_color_rgba_f32_controlled(
+            &mut small,
+            usize::MAX,
+            2,
+            &grade,
+            &mut infallible
+        ),
+        Err(IntegratedColorExecutionError::ExtentOverflow)
     );
     assert!(
-        apply_lumetri_color_rgba_f32_controlled(&mut small, 0, 2, &grade, &mut infallible).is_ok()
+        apply_integrated_color_rgba_f32_controlled(&mut small, 0, 2, &grade, &mut infallible)
+            .is_ok()
     );
 
     // Cancellation checkpoint propagation through the direct spatial helper:
@@ -5120,7 +5164,7 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
     let mut cancelled = large.clone();
     let mut calls = 0usize;
     let result =
-        apply_lumetri_color_rgba_f32_controlled(&mut cancelled, 100, 50, &grade, &mut || {
+        apply_integrated_color_rgba_f32_controlled(&mut cancelled, 100, 50, &grade, &mut || {
             calls += 1;
             if calls >= 3 {
                 Err("cancel")
@@ -5130,7 +5174,7 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
         });
     assert_eq!(
         result,
-        Err(LumetriColorExecutionError::Checkpoint("cancel"))
+        Err(IntegratedColorExecutionError::Checkpoint("cancel"))
     );
     assert_eq!(
         calls, 3,
@@ -5141,7 +5185,7 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
     // median, blur h, blur v, q, output) + final.
     let mut controlled = large.clone();
     let mut calls = 0usize;
-    apply_lumetri_color_rgba_f32_controlled(&mut controlled, 100, 50, &grade, &mut || {
+    apply_integrated_color_rgba_f32_controlled(&mut controlled, 100, 50, &grade, &mut || {
         calls += 1;
         Ok::<(), &'static str>(())
     })
@@ -5151,7 +5195,7 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
         "all-active spatial: entry + eight two-chunk passes + final"
     );
     let mut helper = large.clone();
-    assert!(lumetri_color_frame_f32(&mut helper, 100, 50, &grade));
+    assert!(integrated_color_frame_f32(&mut helper, 100, 50, &grade));
     assert_eq!(
         controlled, helper,
         "controlled op equals the frame helper bitwise"
@@ -5254,10 +5298,10 @@ fn cpu_graph_kernel_parity_honours_eligibility_overflow_checkpoints_and_full_fra
 fn existing_color_effects_keep_their_own_bags_ops_and_tags() {
     // The new effect has its own namespace; no Stage A parameter id is shared
     // with any existing color effect.
-    for parameter in LUMETRI_COLOR_PARAMETER_IDS {
+    for parameter in INTEGRATED_COLOR_PARAMETER_IDS {
         assert_eq!(
             id(parameter).as_str(),
-            format!("mondrian.effect.builtin.lumetri_color.{parameter}")
+            format!("mondrian.effect.builtin.integrated_color.{parameter}")
         );
     }
     for other in [
@@ -5271,15 +5315,15 @@ fn existing_color_effects_keep_their_own_bags_ops_and_tags() {
         EffectType::Vignette,
     ] {
         let definition = effect_definition(&other).expect("sibling definition");
-        assert_ne!(definition.key(), "builtin.lumetri_color");
+        assert_ne!(definition.key(), "builtin.integrated_color");
         let sibling = EffectNode::with_defaults(other.clone());
-        for parameter in LUMETRI_COLOR_PARAMETER_IDS {
+        for parameter in INTEGRATED_COLOR_PARAMETER_IDS {
             assert!(
                 sibling
                     .properties
                     .iter()
                     .all(|(_, property)| property.descriptor.parameter_id() != &id(parameter)),
-                "{other:?} must not share the Lumetri Color parameter id {parameter}"
+                "{other:?} must not share the Integrated Color parameter id {parameter}"
             );
             if let Some(row) = sibling.properties.property(&other.property_path(parameter)) {
                 // Bare workbook key names such as `exposure`, `temperature` and
@@ -5289,7 +5333,7 @@ fn existing_color_effects_keep_their_own_bags_ops_and_tags() {
                 assert_ne!(row.descriptor.parameter_id(), &id(parameter));
                 assert_ne!(
                     row.descriptor.schema.message_id,
-                    format!("mondrian.effect.builtin.lumetri_color.{parameter}.label")
+                    format!("mondrian.effect.builtin.integrated_color.{parameter}.label")
                 );
             }
         }
@@ -5313,7 +5357,7 @@ fn existing_color_effects_keep_their_own_bags_ops_and_tags() {
     assert_eq!(hash_tag(&compressor), 199);
     assert_eq!(shape_tag(&compressor), 199);
 
-    // Fresh siblings never emit a LumetriColor op.
+    // Fresh siblings never emit a IntegratedColor op.
     for other in [EffectType::ColorWheel, EffectType::ColorCompressor] {
         let sibling = EffectNode::with_defaults(other.clone());
         let graph = build_effect_render_graph(std::slice::from_ref(&sibling), tt(0), WS)
@@ -5325,16 +5369,16 @@ fn existing_color_effects_keep_their_own_bags_ops_and_tags() {
                 .filter(|graph_node| matches!(
                     &graph_node.kind,
                     EffectGraphNodeKind::UnaryEffect {
-                        op: EffectRenderOp::LumetriColor { .. },
+                        op: EffectRenderOp::IntegratedColor { .. },
                         ..
                     } | EffectGraphNodeKind::DomainEffect {
-                        op: EffectRenderOp::LumetriColor { .. },
+                        op: EffectRenderOp::IntegratedColor { .. },
                         ..
                     }
                 ))
                 .count(),
             0,
-            "sibling {other:?} must not emit a Lumetri Color op"
+            "sibling {other:?} must not emit a Integrated Color op"
         );
     }
 }
@@ -5344,7 +5388,7 @@ fn full_color_layout_preserves_placement_pixels_and_rejects_truncated_snapshots(
     let pixels = mixed_frame(7, 5);
     let fresh = fresh_node(&[]);
     assert!(node_grade(&fresh).is_identity());
-    assert_eq!(lumetri_op_count(&build(&fresh).unwrap()), 0);
+    assert_eq!(integrated_op_count(&build(&fresh).unwrap()), 0);
     let active = fresh_node(&[
         ("contrast", float(40.0)),
         ("temperature", float(15.0)),
@@ -5383,17 +5427,18 @@ fn full_color_layout_preserves_placement_pixels_and_rejects_truncated_snapshots(
             "complete layout",
         );
         for count in [13, 20] {
-            let mut truncated = retain_parameters(original, &LUMETRI_COLOR_PARAMETER_IDS[..count]);
+            let mut truncated =
+                retain_parameters(original, &INTEGRATED_COLOR_PARAMETER_IDS[..count]);
             truncated.instantiate_for_clip("Incomplete".to_owned());
             let encoded = serde_json::to_vec(&truncated).unwrap();
             let rejected: EffectNode = serde_json::from_slice(&encoded).unwrap();
             assert_eq!(rejected, truncated);
-            let expected = LUMETRI_COLOR_PARAMETER_IDS[count];
+            let expected = INTEGRATED_COLOR_PARAMETER_IDS[count];
             invalid(&validate_prepared(&rejected).unwrap_err(), expected);
             invalid(&build(&rejected).unwrap_err(), expected);
             assert!(matches!(
-                lumetri_color_grade_from_node(&rejected, tt(0), WS),
-                Err(LumetriColorError::InvalidBag { .. })
+                integrated_color_grade_from_node(&rejected, tt(0), WS),
+                Err(IntegratedColorError::InvalidBag { .. })
             ));
         }
     }
@@ -5447,15 +5492,15 @@ fn look_profiles_are_distinct_at_full_intensity_and_follow_the_intensity_mix() {
         "look none is the exact identity"
     );
     let mut outputs: Vec<[f32; 3]> = Vec::new();
-    for key in LUMETRI_COLOR_LOOK_KEYS {
-        let look = LumetriColorLook::from_key(key).expect("look key");
+    for key in INTEGRATED_COLOR_LOOK_KEYS {
+        let look = IntegratedColorLook::from_key(key).expect("look key");
         let grade = grade_with(|p| p.look = look);
         let actual = grade.apply_rgb(pixel);
-        if look == LumetriColorLook::None {
+        if look == IntegratedColorLook::None {
             assert_eq!(actual.map(f32::to_bits), pixel.map(f32::to_bits));
             assert!(grade.is_identity());
             assert_eq!(
-                lumetri_op_count(
+                integrated_op_count(
                     &build(&node_from_params(grade.parameters())).expect("identity look builds")
                 ),
                 0
@@ -5493,19 +5538,19 @@ fn look_profiles_are_distinct_at_full_intensity_and_follow_the_intensity_mix() {
         "bleach_bypass",
         "teal_orange",
     ] {
-        let look = LumetriColorLook::from_key(key).expect("look key");
+        let look = IntegratedColorLook::from_key(key).expect("look key");
         let params = parameters_with(|p| {
             p.look = look;
             p.look_intensity = 0.0;
         });
-        let grade = LumetriColorGrade::new(params, WS).expect("zero-intensity look grade");
+        let grade = IntegratedColorGrade::new(params, WS).expect("zero-intensity look grade");
         assert!(grade.is_identity(), "{key} at intensity 0 is identity");
         assert_eq!(
             grade.apply_rgb(pixel).map(f32::to_bits),
             pixel.map(f32::to_bits)
         );
         assert_eq!(
-            lumetri_op_count(&build(&node_from_params(&params)).expect("zero-intensity builds")),
+            integrated_op_count(&build(&node_from_params(&params)).expect("zero-intensity builds")),
             0,
             "{key} at intensity 0 emits no op"
         );
@@ -5515,7 +5560,7 @@ fn look_profiles_are_distinct_at_full_intensity_and_follow_the_intensity_mix() {
     let neutral_tail = grade_with(|p| p.contrast = 30.0);
     let zero_look = grade_with(|p| {
         p.contrast = 30.0;
-        p.look = LumetriColorLook::TealOrange;
+        p.look = IntegratedColorLook::TealOrange;
         p.look_intensity = 0.0;
     });
     assert!(!neutral_tail.is_identity() && !zero_look.is_identity());
@@ -5540,7 +5585,7 @@ fn look_profiles_are_distinct_at_full_intensity_and_follow_the_intensity_mix() {
             [pixel[0], pixel[1], pixel[2], 1.0],
             [0.9_f32, 0.1, 0.5, 0.5],
         ];
-        assert!(lumetri_color_frame_f32(&mut frame, 2, 1, &neutral_tail));
+        assert!(integrated_color_frame_f32(&mut frame, 2, 1, &neutral_tail));
         frame
     };
     let zero_pixels = {
@@ -5548,13 +5593,13 @@ fn look_profiles_are_distinct_at_full_intensity_and_follow_the_intensity_mix() {
             [pixel[0], pixel[1], pixel[2], 1.0],
             [0.9_f32, 0.1, 0.5, 0.5],
         ];
-        assert!(lumetri_color_frame_f32(&mut frame, 2, 1, &zero_look));
+        assert!(integrated_color_frame_f32(&mut frame, 2, 1, &zero_look));
         frame
     };
     assert_eq!(neutral_pixels, zero_pixels);
 
     // Half intensity is the linear 50% mix: x + 0.5*(graded - x).
-    let warm = LumetriColorLook::WarmFilm;
+    let warm = IntegratedColorLook::WarmFilm;
     let warm_graded = ref_look_graded(pixel64, warm, luminance).expect("warm graded");
     for (intensity, k) in [(50.0_f32, 0.5_f64), (100.0, 1.0), (200.0, 2.0)] {
         let grade = grade_with(|p| {
@@ -5579,14 +5624,14 @@ fn look_profiles_are_distinct_at_full_intensity_and_follow_the_intensity_mix() {
     }
     // 200% extrapolates past the usual unit range without clamping.
     let extrapolate_grade = grade_with(|p| {
-        p.look = LumetriColorLook::HighContrast;
+        p.look = IntegratedColorLook::HighContrast;
         p.look_intensity = 200.0;
     });
     let bright = [0.9_f32, 0.8, 0.7];
     let extrapolated = extrapolate_grade.apply_rgb(bright);
     let graded = ref_look_graded(
         bright.map(f64::from),
-        LumetriColorLook::HighContrast,
+        IntegratedColorLook::HighContrast,
         luminance,
     )
     .expect("high contrast graded");
@@ -5635,13 +5680,13 @@ fn faded_film_endpoints_midpoint_and_neutral_skip_match_the_oracle() {
     assert_eq!(neutral, with_zero_fade);
     let mut neutral_pixels = pixels.clone();
     let mut zero_pixels = pixels.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut neutral_pixels,
         pixels.len(),
         1,
         &neutral
     ));
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut zero_pixels,
         pixels.len(),
         1,
@@ -5656,7 +5701,7 @@ fn faded_film_endpoints_midpoint_and_neutral_skip_match_the_oracle() {
     // extended pixels match the independent oracle without clamping.
     let full = grade_with(|p| p.faded_film = 150.0);
     let mut actual_full = pixels.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut actual_full,
         pixels.len(),
         1,
@@ -5706,7 +5751,12 @@ fn faded_film_endpoints_midpoint_and_neutral_skip_match_the_oracle() {
     let mid_grade = grade_with(|p| p.faded_film = 75.0);
     let mid_expected = ref_faded_film([0.18; 3], 75.0, luminance).unwrap();
     let mut mid_actual = vec![[0.18_f32, 0.18, 0.18, 1.0]];
-    assert!(lumetri_color_frame_f32(&mut mid_actual, 1, 1, &mid_grade));
+    assert!(integrated_color_frame_f32(
+        &mut mid_actual,
+        1,
+        1,
+        &mid_grade
+    ));
     for channel in 0..3 {
         assert_close(
             mid_actual[0][channel],
@@ -5723,7 +5773,7 @@ fn faded_film_endpoints_midpoint_and_neutral_skip_match_the_oracle() {
     // Faded film also runs inside a combination after the look mix and before
     // creative sharpen/vibrance/saturation/tint balance.
     let combined = grade_with(|p| {
-        p.look = LumetriColorLook::WarmFilm;
+        p.look = IntegratedColorLook::WarmFilm;
         p.look_intensity = 80.0;
         p.faded_film = 100.0;
         p.creative_sharpen = 40.0;
@@ -5765,8 +5815,18 @@ fn creative_sharpen_positive_negative_eligibility_edges_and_isolation_match_orac
     let negative = grade_with(|p| p.creative_sharpen = -50.0);
     let mut positive_out = source.clone();
     let mut negative_out = source.clone();
-    assert!(lumetri_color_frame_f32(&mut positive_out, 5, 1, &positive));
-    assert!(lumetri_color_frame_f32(&mut negative_out, 5, 1, &negative));
+    assert!(integrated_color_frame_f32(
+        &mut positive_out,
+        5,
+        1,
+        &positive
+    ));
+    assert!(integrated_color_frame_f32(
+        &mut negative_out,
+        5,
+        1,
+        &negative
+    ));
     assert_frame_matches_oracle(
         positive.parameters(),
         WS,
@@ -5808,16 +5868,21 @@ fn creative_sharpen_positive_negative_eligibility_edges_and_isolation_match_orac
     assert_eq!(without_sharpen, zero_sharpen);
     let mut without_out = source.clone();
     let mut zero_out = source.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut without_out,
         5,
         1,
         &without_sharpen
     ));
-    assert!(lumetri_color_frame_f32(&mut zero_out, 5, 1, &zero_sharpen));
+    assert!(integrated_color_frame_f32(
+        &mut zero_out,
+        5,
+        1,
+        &zero_sharpen
+    ));
     assert_eq!(without_out, zero_out);
     assert_eq!(
-        lumetri_op_count(&build(&node_from_params(zero_sharpen.parameters())).unwrap()),
+        integrated_op_count(&build(&node_from_params(zero_sharpen.parameters())).unwrap()),
         1
     );
 
@@ -5832,7 +5897,7 @@ fn creative_sharpen_positive_negative_eligibility_edges_and_isolation_match_orac
     grid[3] = [f32::NAN, 0.2, 0.2, 1.0]; // non-finite left neighbour
     grid[5] = [0.95, 0.95, 0.95, -0.25]; // negative-alpha right neighbour
     let mut grid_out = grid.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut grid_out,
         width,
         height,
@@ -5867,7 +5932,12 @@ fn creative_sharpen_positive_negative_eligibility_edges_and_isolation_match_orac
         [0.9, 0.2, 0.1, f32::NAN],
     ];
     let mut isolated_out = isolated.clone();
-    assert!(lumetri_color_frame_f32(&mut isolated_out, 3, 1, &positive));
+    assert!(integrated_color_frame_f32(
+        &mut isolated_out,
+        3,
+        1,
+        &positive
+    ));
     assert_eq!(bits4(isolated_out[1]), bits4(isolated[1]));
     assert_eq!(bits4(isolated_out[0]), bits4(isolated[0]));
     assert_eq!(bits4(isolated_out[2]), bits4(isolated[2]));
@@ -5879,13 +5949,13 @@ fn creative_sharpen_positive_negative_eligibility_edges_and_isolation_match_orac
         [0.2, 0.2, 0.2, 1.0],
     ];
     let mut edge_out = edge_source.clone();
-    assert!(lumetri_color_frame_f32(&mut edge_out, 3, 1, &positive));
+    assert!(integrated_color_frame_f32(&mut edge_out, 3, 1, &positive));
     let left_mean = (0.2_f32 + 0.8) / 2.0;
     assert!((edge_out[0][0] - (0.2_f32 + 0.5 * (0.2 - left_mean))).abs() <= 2.0e-6);
     // A 1x1 frame has only the centre: mean == x, so sharpen is identity.
     let one = vec![[0.6_f32, 0.3, 0.2, 1.0]];
     let mut one_out = one.clone();
-    assert!(lumetri_color_frame_f32(&mut one_out, 1, 1, &positive));
+    assert!(integrated_color_frame_f32(&mut one_out, 1, 1, &positive));
     assert_eq!(bits4(one_out[0]), bits4(one[0]));
     assert_eq!(bits4(positive.apply_pixel(one[0])), bits4(one[0]));
 }
@@ -5908,13 +5978,13 @@ fn vibrance_and_creative_saturation_weight_low_saturation_and_match_the_oracle()
     assert_eq!(other, with_defaults);
     let mut other_out = pixels.clone();
     let mut defaults_out = pixels.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut other_out,
         pixels.len(),
         1,
         &other
     ));
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut defaults_out,
         pixels.len(),
         1,
@@ -5929,7 +5999,7 @@ fn vibrance_and_creative_saturation_weight_low_saturation_and_match_the_oracle()
     // fully saturated pure red, whose weight w=(1-s)^2 is zero.
     let vibrance = grade_with(|p| p.vibrance = 100.0);
     let mut vibrance_out = pixels.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut vibrance_out,
         pixels.len(),
         1,
@@ -5971,7 +6041,7 @@ fn vibrance_and_creative_saturation_weight_low_saturation_and_match_the_oracle()
     // -> 3x chroma with no implicit clamp.
     let gray_grade = grade_with(|p| p.creative_saturation = 0.0);
     let mut gray_out = pixels.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut gray_out,
         pixels.len(),
         1,
@@ -6005,7 +6075,7 @@ fn vibrance_and_creative_saturation_weight_low_saturation_and_match_the_oracle()
     assert!(neutral_sat100.is_identity());
     let triple = grade_with(|p| p.creative_saturation = 300.0);
     let mut triple_out = pixels.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut triple_out,
         pixels.len(),
         1,
@@ -6042,7 +6112,7 @@ fn vibrance_and_creative_saturation_weight_low_saturation_and_match_the_oracle()
         p.creative_saturation = 140.0;
     });
     let mut combined_out = pixels.clone();
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut combined_out,
         pixels.len(),
         1,
@@ -6144,7 +6214,12 @@ fn tint_balance_positive_magenta_negative_green_endpoints_and_oracle() {
         ),
     ] {
         let mut frame = pixels.clone();
-        assert!(lumetri_color_frame_f32(&mut frame, pixels.len(), 1, grade));
+        assert!(integrated_color_frame_f32(
+            &mut frame,
+            pixels.len(),
+            1,
+            grade
+        ));
         assert_frame_matches_oracle(
             grade.parameters(),
             WS,
@@ -6195,7 +6270,7 @@ fn tint_balance_positive_magenta_negative_green_endpoints_and_oracle() {
         1,
         &{
             let mut frame = pixels.clone();
-            assert!(lumetri_color_frame_f32(
+            assert!(integrated_color_frame_f32(
                 &mut frame,
                 pixels.len(),
                 1,
@@ -6215,10 +6290,10 @@ fn stage_b_pipeline_order_matches_the_oracle_and_reversed_orders_differ() {
     let pixel = [0.6_f32, 0.3, 0.1];
     let p = parameters_with(|p| {
         p.basic_saturation = 50.0;
-        p.look = LumetriColorLook::WarmFilm;
+        p.look = IntegratedColorLook::WarmFilm;
         p.look_intensity = 100.0;
     });
-    let grade = LumetriColorGrade::new(p, WS).expect("order grade");
+    let grade = IntegratedColorGrade::new(p, WS).expect("order grade");
     let actual = grade.apply_rgb(pixel);
     let expected = ref_before_sharpen(&p, WS, pixel).expect("design order oracle");
     for channel in 0..3 {
@@ -6229,8 +6304,12 @@ fn stage_b_pipeline_order_matches_the_oracle_and_reversed_orders_differ() {
         );
     }
     let luminance = WS.luminance_coefficients().map(f64::from);
-    let look_first = ref_look_graded(pixel.map(f64::from), LumetriColorLook::WarmFilm, luminance)
-        .expect("look-first graded");
+    let look_first = ref_look_graded(
+        pixel.map(f64::from),
+        IntegratedColorLook::WarmFilm,
+        luminance,
+    )
+    .expect("look-first graded");
     let y_look_first =
         look_first[0] * luminance[0] + look_first[1] * luminance[1] + look_first[2] * luminance[2];
     let look_then_sat = [
@@ -6255,14 +6334,14 @@ fn stage_b_pipeline_order_matches_the_oracle_and_reversed_orders_differ() {
         p.creative_saturation = 160.0;
         p.tint_balance = 30.0;
     });
-    let grade2 = LumetriColorGrade::new(p2, WS).expect("sharpen/vibrance order grade");
+    let grade2 = IntegratedColorGrade::new(p2, WS).expect("sharpen/vibrance order grade");
     let frame = vec![
         [0.2_f32, 0.1, 0.05, 1.0],
         [0.8, 0.4, 0.2, 1.0],
         [0.3, 0.1, 0.05, 1.0],
     ];
     let mut actual_frame = frame.clone();
-    assert!(lumetri_color_frame_f32(&mut actual_frame, 3, 1, &grade2));
+    assert!(integrated_color_frame_f32(&mut actual_frame, 3, 1, &grade2));
     assert_frame_matches_oracle(
         &p2,
         WS,
@@ -6313,7 +6392,7 @@ fn stage_b_pipeline_order_matches_the_oracle_and_reversed_orders_differ() {
     // fixed A -> look -> faded -> sharpen -> vibrance/sat -> tint order is
     // covered by `all_controls_combined_follow_the_fixed_pipeline_order...`.
     let full = grade_with(|p| {
-        p.look = LumetriColorLook::TealOrange;
+        p.look = IntegratedColorLook::TealOrange;
         p.look_intensity = 130.0;
         p.faded_film = 25.0;
         p.creative_sharpen = 45.0;
@@ -6329,7 +6408,7 @@ fn stage_b_pipeline_order_matches_the_oracle_and_reversed_orders_differ() {
         1,
         &{
             let mut out = frame.clone();
-            assert!(lumetri_color_frame_f32(&mut out, 3, 1, &full));
+            assert!(integrated_color_frame_f32(&mut out, 3, 1, &full));
             out
         },
         "all Stage B stages in fixed order",
@@ -6341,7 +6420,7 @@ fn stage_b_alpha_nonfinite_eligibility_and_intermediate_overflow_fail_closed() {
     // A full Stage B combination exercised through raw Float32 dispatch on a
     // 4x2 frame with zero/negative/non-finite alpha and non-finite RGB.
     let params = parameters_with(|p| {
-        p.look = LumetriColorLook::WarmFilm;
+        p.look = IntegratedColorLook::WarmFilm;
         p.look_intensity = 150.0;
         p.faded_film = 40.0;
         p.creative_sharpen = 60.0;
@@ -6349,7 +6428,7 @@ fn stage_b_alpha_nonfinite_eligibility_and_intermediate_overflow_fail_closed() {
         p.creative_saturation = 150.0;
         p.tint_balance = 50.0;
     });
-    let grade = LumetriColorGrade::new(params, WS).expect("Stage B active grade");
+    let grade = IntegratedColorGrade::new(params, WS).expect("Stage B active grade");
     assert!(grade.uses_spatial_sharpen());
     let const_width = 4usize;
     let const_height = 2usize;
@@ -6363,7 +6442,7 @@ fn stage_b_alpha_nonfinite_eligibility_and_intermediate_overflow_fail_closed() {
         [0.2, 0.3, f32::NEG_INFINITY, 1.0],
         [0.8, 0.2, 0.1, f32::NAN],
     ];
-    let op = EffectRenderOp::LumetriColor { grade };
+    let op = EffectRenderOp::IntegratedColor { grade };
     let mut output = frame.clone();
     let supported = crate::adjustment::apply_render_op_f32_controlled(
         &mut output,
@@ -6425,7 +6504,7 @@ fn stage_b_alpha_nonfinite_eligibility_and_intermediate_overflow_fail_closed() {
         (
             "look 200% overflow",
             grade_with(|p| {
-                p.look = LumetriColorLook::WarmFilm;
+                p.look = IntegratedColorLook::WarmFilm;
                 p.look_intensity = 200.0;
             }),
         ),
@@ -6440,7 +6519,7 @@ fn stage_b_alpha_nonfinite_eligibility_and_intermediate_overflow_fail_closed() {
     ] {
         let mut frame = vec![huge_pixel, neighbor];
         assert!(
-            lumetri_color_frame_f32(&mut frame, 2, 1, &grade),
+            integrated_color_frame_f32(&mut frame, 2, 1, &grade),
             "{name} frame call"
         );
         assert_eq!(
@@ -6470,7 +6549,7 @@ fn stage_b_alpha_nonfinite_eligibility_and_intermediate_overflow_fail_closed() {
     // A look at 200% mixed with a huge pixel overflows in the look-graded or
     // mix stage; both restore the original bits rather than clamping.
     let extreme_look = grade_with(|p| {
-        p.look = LumetriColorLook::WarmFilm;
+        p.look = IntegratedColorLook::WarmFilm;
         p.look_intensity = 200.0;
     });
     assert_eq!(
@@ -6486,23 +6565,23 @@ fn stage_b_alpha_nonfinite_eligibility_and_intermediate_overflow_fail_closed() {
 
 #[test]
 fn stage_c_constants_pin_workbook_ranges_defaults_and_groups() {
-    assert_eq!(LUMETRI_COLOR_GROUP_HSL, "HSL 辅助");
-    assert_eq!(LUMETRI_COLOR_GROUP_VIGNETTE, "晕影");
-    assert_eq!(LUMETRI_COLOR_MIN_HSL_DENOISE, 0.0);
-    assert_eq!(LUMETRI_COLOR_MAX_HSL_DENOISE, 100.0);
-    assert_eq!(LUMETRI_COLOR_MIN_HSL_BLUR, 0.0);
-    assert_eq!(LUMETRI_COLOR_MAX_HSL_BLUR, 1000.0);
-    assert_eq!(LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT, -5.0);
-    assert_eq!(LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT, 5.0);
-    assert_eq!(LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT, 0.0);
-    assert_eq!(LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT, 100.0);
-    assert_eq!(LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT, 50.0);
-    assert_eq!(LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS, -100.0);
-    assert_eq!(LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS, 100.0);
-    assert_eq!(LUMETRI_COLOR_MIN_VIGNETTE_FEATHER, 0.0);
-    assert_eq!(LUMETRI_COLOR_MAX_VIGNETTE_FEATHER, 100.0);
-    assert_eq!(LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER, 50.0);
-    let defaults = LumetriColorParameters::documented_defaults();
+    assert_eq!(INTEGRATED_COLOR_GROUP_HSL, "HSL 辅助");
+    assert_eq!(INTEGRATED_COLOR_GROUP_VIGNETTE, "晕影");
+    assert_eq!(INTEGRATED_COLOR_MIN_HSL_DENOISE, 0.0);
+    assert_eq!(INTEGRATED_COLOR_MAX_HSL_DENOISE, 100.0);
+    assert_eq!(INTEGRATED_COLOR_MIN_HSL_BLUR, 0.0);
+    assert_eq!(INTEGRATED_COLOR_MAX_HSL_BLUR, 1000.0);
+    assert_eq!(INTEGRATED_COLOR_MIN_VIGNETTE_AMOUNT, -5.0);
+    assert_eq!(INTEGRATED_COLOR_MAX_VIGNETTE_AMOUNT, 5.0);
+    assert_eq!(INTEGRATED_COLOR_MIN_VIGNETTE_MIDPOINT, 0.0);
+    assert_eq!(INTEGRATED_COLOR_MAX_VIGNETTE_MIDPOINT, 100.0);
+    assert_eq!(INTEGRATED_COLOR_DEFAULT_VIGNETTE_MIDPOINT, 50.0);
+    assert_eq!(INTEGRATED_COLOR_MIN_VIGNETTE_ROUNDNESS, -100.0);
+    assert_eq!(INTEGRATED_COLOR_MAX_VIGNETTE_ROUNDNESS, 100.0);
+    assert_eq!(INTEGRATED_COLOR_MIN_VIGNETTE_FEATHER, 0.0);
+    assert_eq!(INTEGRATED_COLOR_MAX_VIGNETTE_FEATHER, 100.0);
+    assert_eq!(INTEGRATED_COLOR_DEFAULT_VIGNETTE_FEATHER, 50.0);
+    let defaults = IntegratedColorParameters::documented_defaults();
     assert_eq!(defaults.hsl_set_color, [0.0, 0.0, 0.0, 1.0]);
     assert_eq!(defaults.hsl_add_color, [0.0, 0.0, 0.0, 1.0]);
     assert_eq!(defaults.hsl_remove_color, [0.0, 0.0, 0.0, 1.0]);
@@ -6727,7 +6806,7 @@ fn stage_c_refine_median_box_blur_show_mask_and_invert_match_the_oracle() {
         [0.0, 0.0, 0.0, 1.0],
         [0.85, 0.2, 0.1, 1.0],
     ];
-    fn base_mask(p: &mut LumetriColorParameters) {
+    fn base_mask(p: &mut IntegratedColorParameters) {
         p.hsl_set_color = [1.0, 0.0, 0.0, 1.0];
         p.hsl_show_mask = true;
     }
@@ -7411,7 +7490,7 @@ fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_cl
         p.vignette_midpoint = 40.0;
         p.vignette_feather = 30.0;
     });
-    let grade = LumetriColorGrade::new(params, WS).expect("Stage C active grade");
+    let grade = IntegratedColorGrade::new(params, WS).expect("Stage C active grade");
     assert!(grade.uses_spatial_pass());
     let frame = vec![
         [0.8_f32, 0.2, 0.1, 1.0],
@@ -7423,7 +7502,7 @@ fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_cl
         [0.2, 0.3, f32::NEG_INFINITY, 1.0],
         [0.8, 0.2, 0.1, f32::NAN],
     ];
-    let op = EffectRenderOp::LumetriColor { grade };
+    let op = EffectRenderOp::IntegratedColor { grade };
     let mut output = frame.clone();
     let supported = crate::adjustment::apply_render_op_f32_controlled(
         &mut output,
@@ -7475,7 +7554,7 @@ fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_cl
         p.hsl_denoise = 100.0;
         p.hsl_blur = 20.0;
     });
-    let show_grade = LumetriColorGrade::new(show_params, WS).expect("show mask spatial grade");
+    let show_grade = IntegratedColorGrade::new(show_params, WS).expect("show mask spatial grade");
     let show_frame = vec![
         [1.0_f32, 0.0, 0.0, 1.0],
         [0.3, 0.3, 0.3, 1.0],
@@ -7484,7 +7563,7 @@ fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_cl
         [0.8, 0.1, 0.05, 0.5],
         [0.3, 0.3, 0.3, 1.0],
     ];
-    let show_op = EffectRenderOp::LumetriColor { grade: show_grade };
+    let show_op = EffectRenderOp::IntegratedColor { grade: show_grade };
     let mut show_out = show_frame.clone();
     let supported = crate::adjustment::apply_render_op_f32_controlled(
         &mut show_out,
@@ -7525,7 +7604,7 @@ fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_cl
     let huge_half_alpha = [3.0e38_f32, 2.0e38, 1.0e38, 0.5];
     let normal = [0.3_f32, 0.2, 0.1, 1.0];
     let mut overflow_frame = vec![huge, normal, huge_half_alpha];
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut overflow_frame,
         3,
         1,
@@ -7549,7 +7628,7 @@ fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_cl
     // to the original bits rather than publishing an infinity.
     let contrast = grade_with(|p| p.hsl_correction_contrast = 150.0);
     let mut contrast_frame = vec![huge, normal];
-    assert!(lumetri_color_frame_f32(
+    assert!(integrated_color_frame_f32(
         &mut contrast_frame,
         2,
         1,
@@ -7572,22 +7651,33 @@ fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_cl
     let large = vec![[0.8_f32, 0.2, 0.1, 1.0]; 5_000];
     let mut controlled = large.clone();
     let mut calls = 0usize;
-    apply_lumetri_color_rgba_f32_controlled(&mut controlled, 100, 50, &show_spatial, &mut || {
-        calls += 1;
-        Ok::<(), &'static str>(())
-    })
+    apply_integrated_color_rgba_f32_controlled(
+        &mut controlled,
+        100,
+        50,
+        &show_spatial,
+        &mut || {
+            calls += 1;
+            Ok::<(), &'static str>(())
+        },
+    )
     .expect("show-mask controlled run");
     assert_eq!(
         calls, 14,
         "entry + B0 fill + raw + median + blur h + blur v + show output chunks + final"
     );
     let mut helper = large.clone();
-    assert!(lumetri_color_frame_f32(&mut helper, 100, 50, &show_spatial));
+    assert!(integrated_color_frame_f32(
+        &mut helper,
+        100,
+        50,
+        &show_spatial
+    ));
     assert_eq!(controlled, helper);
     // Cancelling at the third poll aborts during the B0 fill's second chunk.
     let mut cancelled = large.clone();
     let mut cancel_calls = 0usize;
-    let result = apply_lumetri_color_rgba_f32_controlled(
+    let result = apply_integrated_color_rgba_f32_controlled(
         &mut cancelled,
         100,
         50,
@@ -7603,7 +7693,7 @@ fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_cl
     );
     assert_eq!(
         result,
-        Err(LumetriColorExecutionError::Checkpoint("cancel C"))
+        Err(IntegratedColorExecutionError::Checkpoint("cancel C"))
     );
     assert_eq!(cancel_calls, 3);
 
@@ -7614,7 +7704,7 @@ fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_cl
     assert!(!point_c.uses_spatial_pass());
     let mut point_buffer = large.clone();
     let mut point_calls = 0usize;
-    apply_lumetri_color_rgba_f32_controlled(&mut point_buffer, 100, 50, &point_c, &mut || {
+    apply_integrated_color_rgba_f32_controlled(&mut point_buffer, 100, 50, &point_c, &mut || {
         point_calls += 1;
         Ok::<(), &'static str>(())
     })

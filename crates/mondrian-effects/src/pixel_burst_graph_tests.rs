@@ -10,8 +10,8 @@ use mondrian_core::{
 };
 
 #[test]
-fn pixel_polly_legacy_animated_controls_lower_to_one_full_frame_kernel() {
-    let kind = EffectType::PixelPolly;
+fn pixel_burst_legacy_animated_controls_lower_to_one_full_frame_kernel() {
+    let kind = EffectType::PixelBurst;
     let mut node = EffectNode::with_defaults(kind.clone());
     let second = TimelineTime::new(1, 1).unwrap();
     let path = kind.property_path("force");
@@ -75,19 +75,19 @@ fn pixel_polly_legacy_animated_controls_lower_to_one_full_frame_kernel() {
         let [EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
             panic!("expected one spatial pass")
         };
-        let EffectGpuSpatialPass::PixelPolly { grade } = pass else {
+        let EffectGpuSpatialPass::PixelBurst { grade } = pass else {
             panic!("unexpected pass {pass:?}")
         };
         assert_eq!(grade.time_seconds(), time.to_f64());
         assert_eq!(grade.frame_rate(), 25.);
         assert_eq!(grade.force(), force);
-        assert_eq!(pass.name(), "pixel_polly");
+        assert_eq!(pass.name(), "pixel_burst");
         assert_eq!(
             (pass.horizontal_halo(), pass.vertical_halo()),
             (u32::MAX, u32::MAX)
         );
         assert_eq!(
-            crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::PixelPolly {
+            crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::PixelBurst {
                 grade: *grade
             }),
             frames

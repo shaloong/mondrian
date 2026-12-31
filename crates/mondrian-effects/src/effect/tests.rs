@@ -1363,7 +1363,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::Ramp,
         EffectType::Glow,
         EffectType::FractalNoise,
-        EffectType::Keylight,
+        EffectType::ScreenKeyer,
         EffectType::MatteRefine,
         EffectType::Echo,
         EffectType::Arithmetic,
@@ -1390,7 +1390,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::CircleEllipse,
         EffectType::Stroke,
         EffectType::MaskPathStroke,
-        EffectType::Vegas,
+        EffectType::ContourLights,
         EffectType::Scribble,
         EffectType::WriteOn,
         EffectType::RadioWaves,
@@ -1408,7 +1408,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::RemoveColorMatting,
         EffectType::PhotoFilter,
         EffectType::JpegDamage,
-        EffectType::Colorama,
+        EffectType::PaletteMap,
         EffectType::KeyCleaner,
         EffectType::ChannelCombiner,
         EffectType::BilateralBlur,
@@ -1465,8 +1465,8 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::Equalize,
         EffectType::AutoCorrect,
         EffectType::PaintBucket,
-        EffectType::PixelPolly,
-        EffectType::BallAction,
+        EffectType::PixelBurst,
+        EffectType::SphereGrid,
         EffectType::Plasma,
         EffectType::ObjectRemoval,
         EffectType::VectorBlur,
@@ -1482,7 +1482,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::Fog3D,
         EffectType::MultiIdMatte,
         EffectType::Caustics,
-        EffectType::CardDance,
+        EffectType::CardField,
         EffectType::Shatter,
         EffectType::Foam,
         EffectType::WaveWorld,
@@ -1509,7 +1509,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::SimpleWireRemoval,
         EffectType::ColorCompressor,
         EffectType::GamutMapping,
-        EffectType::LumetriColor,
+        EffectType::IntegratedColor,
     ]
     .into_iter()
     .map(|effect_type| effect_type.key())
@@ -10415,37 +10415,37 @@ fn fractal_noise_authored_state_round_trips_through_serialization() {
     assert_eq!(grade.blend_mode(), mondrian_core::BlendMode::Multiply);
 }
 
-fn keylight_op(graph: &EffectRenderGraph) -> Option<crate::KeylightGrade> {
+fn screen_keyer_op(graph: &EffectRenderGraph) -> Option<crate::ScreenKeyerGrade> {
     graph.nodes.iter().find_map(|node| match &node.kind {
-        EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Keylight { grade }, .. }
-        | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Keylight { grade }, .. } => {
+        EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::ScreenKeyer { grade }, .. }
+        | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::ScreenKeyer { grade }, .. } => {
             Some(*grade)
         }
         _ => None,
     })
 }
 
-fn author_keylight(parameters: &[(&str, PropertyValue)]) -> EffectNode {
-    let mut effect = instantiate_effect_node(EffectType::Keylight)
-        .expect("the keylight effect should instantiate");
+fn author_screen_keyer(parameters: &[(&str, PropertyValue)]) -> EffectNode {
+    let mut effect = instantiate_effect_node(EffectType::ScreenKeyer)
+        .expect("the screen_keyer effect should instantiate");
     for (parameter, value) in parameters {
         effect
             .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::Keylight.property_path(parameter),
+                path: EffectType::ScreenKeyer.property_path(parameter),
                 value: value.clone(),
             })
-            .expect("the keylight parameter should be assignable");
+            .expect("the screen_keyer parameter should be assignable");
     }
     effect
 }
 
 #[test]
-fn keylight_defaults_compile_to_the_documented_operation() {
-    let effect = instantiate_effect_node(EffectType::Keylight)
-        .expect("the keylight effect should instantiate");
+fn screen_keyer_defaults_compile_to_the_documented_operation() {
+    let effect = instantiate_effect_node(EffectType::ScreenKeyer)
+        .expect("the screen_keyer effect should instantiate");
     let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-        .expect("the default keylight should compile");
-    let grade = keylight_op(&graph).expect("the default grade emits a node");
+        .expect("the default screen_keyer should compile");
+    let grade = screen_keyer_op(&graph).expect("the default grade emits a node");
     assert_eq!(grade.screen_color(), [0.0, 1.0, 0.0]);
     assert_eq!(grade.screen_gain(), 1.0);
     assert_eq!(grade.screen_balance(), 0.5);
@@ -10456,25 +10456,25 @@ fn keylight_defaults_compile_to_the_documented_operation() {
     assert_eq!(grade.preblur(), 0.0);
     assert_eq!(grade.edge_shrink(), 0.0);
     assert_eq!(grade.edge_feather(), 0.0);
-    assert_eq!(grade.display(), crate::KeylightDisplay::Final);
+    assert_eq!(grade.display(), crate::ScreenKeyerDisplay::Final);
     assert_eq!(grade.key_channel(), 1);
 }
 
 #[test]
-fn keylight_defaults_compile_to_a_non_identity_operation() {
+fn screen_keyer_defaults_compile_to_a_non_identity_operation() {
     // A live key with the default gain is a real operation, so the default
     // grade must not be elided by the builder.
-    let effect = instantiate_effect_node(EffectType::Keylight)
-        .expect("the keylight effect should instantiate");
+    let effect = instantiate_effect_node(EffectType::ScreenKeyer)
+        .expect("the screen_keyer effect should instantiate");
     let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-        .expect("the default keylight should compile");
-    let grade = keylight_op(&graph).expect("the default grade emits a node");
+        .expect("the default screen_keyer should compile");
+    let grade = screen_keyer_op(&graph).expect("the default grade emits a node");
     assert!(!grade.is_identity());
 }
 
 #[test]
-fn keylight_authored_configuration_reaches_the_operation() {
-    let effect = author_keylight(&[
+fn screen_keyer_authored_configuration_reaches_the_operation() {
+    let effect = author_screen_keyer(&[
         (
             "screen_color",
             PropertyValue::Color(Color { r: 0.0, g: 0.2, b: 0.9, a: 1.0 }),
@@ -10495,7 +10495,7 @@ fn keylight_authored_configuration_reaches_the_operation() {
     ]);
     let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
         .expect("the authored graph should build");
-    let grade = keylight_op(&graph).expect("the authored graph emits a node");
+    let grade = screen_keyer_op(&graph).expect("the authored graph emits a node");
     assert_eq!(grade.screen_color(), [0.0, 0.2, 0.9]);
     assert_eq!(grade.key_channel(), 2);
     assert_eq!(grade.screen_gain(), 2.5);
@@ -10508,36 +10508,36 @@ fn keylight_authored_configuration_reaches_the_operation() {
     assert_eq!(grade.edge_shrink(), 2.0);
     assert_eq!(grade.shrink_radius(), 2);
     assert_eq!(grade.edge_feather(), 4.0);
-    assert_eq!(grade.display(), crate::KeylightDisplay::Matte);
+    assert_eq!(grade.display(), crate::ScreenKeyerDisplay::Matte);
 }
 
 #[test]
-fn keylight_disabled_key_compiles_to_no_node() {
+fn screen_keyer_disabled_key_compiles_to_no_node() {
     // A zero gain keys nothing out, and the remaining defaults change
     // nothing else, so the builder elides the operation.
-    let effect = author_keylight(&[
+    let effect = author_screen_keyer(&[
         ("screen_gain", PropertyValue::Float(0.0)),
         ("despill", PropertyValue::Float(0.0)),
     ]);
     let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
         .expect("the identity grade should compile");
-    assert!(keylight_op(&graph).is_none());
+    assert!(screen_keyer_op(&graph).is_none());
 }
 
 #[test]
-fn keylight_undeclared_keys_fail_closed() {
-    assert_eq!(crate::KeylightDisplay::from_key("mystery"), None);
-    assert_eq!(crate::KeylightDisplay::from_menu(5), None);
+fn screen_keyer_undeclared_keys_fail_closed() {
+    assert_eq!(crate::ScreenKeyerDisplay::from_key("mystery"), None);
+    assert_eq!(crate::ScreenKeyerDisplay::from_menu(5), None);
     assert_eq!(
-        crate::KeylightDisplay::from_key("background"),
-        Some(crate::KeylightDisplay::Background)
+        crate::ScreenKeyerDisplay::from_key("background"),
+        Some(crate::ScreenKeyerDisplay::Background)
     );
-    let mut effect = instantiate_effect_node(EffectType::Keylight)
-        .expect("the keylight effect should instantiate");
+    let mut effect = instantiate_effect_node(EffectType::ScreenKeyer)
+        .expect("the screen_keyer effect should instantiate");
     // The enum contract rejects the key before the graph builder runs.
     let error = effect
         .apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: EffectType::Keylight.property_path("display"),
+            path: EffectType::ScreenKeyer.property_path("display"),
             value: PropertyValue::Enum("mystery".to_string()),
         })
         .expect_err("an undeclared display key must be rejected");
@@ -10548,7 +10548,7 @@ fn keylight_undeclared_keys_fail_closed() {
     );
     let error = effect
         .apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: EffectType::Keylight.property_path("screen_gain"),
+            path: EffectType::ScreenKeyer.property_path("screen_gain"),
             value: PropertyValue::Float(11.0),
         })
         .expect_err("an out-of-range screen gain must be rejected");
@@ -10557,8 +10557,8 @@ fn keylight_undeclared_keys_fail_closed() {
 }
 
 #[test]
-fn keylight_authored_state_round_trips_through_serialization() {
-    let effect = author_keylight(&[
+fn screen_keyer_authored_state_round_trips_through_serialization() {
+    let effect = author_screen_keyer(&[
         (
             "screen_color",
             PropertyValue::Color(Color { r: 0.1, g: 0.2, b: 0.9, a: 1.0 }),
@@ -10571,13 +10571,13 @@ fn keylight_authored_state_round_trips_through_serialization() {
     let restored: EffectNode = serde_json::from_str(&json).expect("the node restores");
     assert_eq!(restored, effect);
     let graph = build_effect_render_graph(&[restored], tt(0), TEST_WORKING_SPACE)
-        .expect("the restored keylight should compile");
-    let grade = keylight_op(&graph).expect("the restored grade emits a node");
+        .expect("the restored screen_keyer should compile");
+    let grade = screen_keyer_op(&graph).expect("the restored grade emits a node");
     assert_eq!(grade.screen_color(), [0.1, 0.2, 0.9]);
     assert_eq!(grade.key_channel(), 2);
     assert_eq!(grade.screen_gain(), 1.4);
     assert_eq!(grade.edge_feather(), 6.0);
-    assert_eq!(grade.display(), crate::KeylightDisplay::Background);
+    assert_eq!(grade.display(), crate::ScreenKeyerDisplay::Background);
 }
 
 fn matte_refine_op(graph: &EffectRenderGraph) -> Option<crate::MatteRefineGrade> {
@@ -17129,13 +17129,13 @@ fn jpeg_damage_g4_effect_type_round_trips_and_hash_separates_grades() {
         "an equal grade hashes equally"
     );
 }
-fn author_colorama(parameters: &[(&str, PropertyValue)]) -> EffectNode {
-    let mut effect = instantiate_effect_node(EffectType::Colorama)
+fn author_palette_map(parameters: &[(&str, PropertyValue)]) -> EffectNode {
+    let mut effect = instantiate_effect_node(EffectType::PaletteMap)
         .expect("the colour map effect should instantiate");
     for (parameter, value) in parameters {
         effect
             .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::Colorama.property_path(parameter),
+                path: EffectType::PaletteMap.property_path(parameter),
                 value: value.clone(),
             })
             .expect("the colour map parameter should be assignable");
@@ -17143,17 +17143,17 @@ fn author_colorama(parameters: &[(&str, PropertyValue)]) -> EffectNode {
     effect
 }
 
-fn colorama_op(graph: &EffectRenderGraph) -> Option<crate::ColoramaGrade> {
+fn palette_map_op(graph: &EffectRenderGraph) -> Option<crate::PaletteMapGrade> {
     graph.nodes.iter().find_map(|node| match &node.kind {
-        EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Colorama { grade }, .. }
-        | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Colorama { grade }, .. } => {
+        EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::PaletteMap { grade }, .. }
+        | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::PaletteMap { grade }, .. } => {
             Some(*grade)
         }
         _ => None,
     })
 }
 
-fn colorama_effect_nodes(graph: &EffectRenderGraph) -> usize {
+fn palette_map_effect_nodes(graph: &EffectRenderGraph) -> usize {
     graph
         .nodes
         .iter()
@@ -17167,25 +17167,25 @@ fn colorama_effect_nodes(graph: &EffectRenderGraph) -> usize {
 }
 
 #[test]
-fn colorama_g1_identity_configurations_elide_the_node() {
+fn palette_map_g1_identity_configurations_elide_the_node() {
     for (parameter, value) in [
         ("blend_with_original", PropertyValue::Float(100.0)),
         ("cycle_repetitions", PropertyValue::Float(0.0)),
     ] {
-        let effect = author_colorama(&[(parameter, value)]);
+        let effect = author_palette_map(&[(parameter, value)]);
         let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
             .expect("the identity colour map should compile");
         assert!(
-            colorama_op(&graph).is_none(),
+            palette_map_op(&graph).is_none(),
             "{parameter} must not leave a node behind"
         );
-        assert_eq!(colorama_effect_nodes(&graph), 0);
+        assert_eq!(palette_map_effect_nodes(&graph), 0);
     }
 }
 
 #[test]
-fn colorama_g2_default_properties_and_grade_match_the_design() {
-    let effect_type = EffectType::Colorama;
+fn palette_map_g2_default_properties_and_grade_match_the_design() {
+    let effect_type = EffectType::PaletteMap;
     let properties = default_properties_for(effect_type.clone());
     let expected = [
         (
@@ -17298,7 +17298,7 @@ fn colorama_g2_default_properties_and_grade_match_the_design() {
     assert_eq!(palette.descriptor.schema.enum_options[34].key, "none");
     assert_eq!(
         palette.descriptor.schema.enum_options[0].message_id,
-        "mondrian.effect.colorama.preset_palette.hue_cycle"
+        "mondrian.effect.palette_map.preset_palette.hue_cycle"
     );
     let phase = properties
         .property(&effect_type.property_path("get_phase_from"))
@@ -17309,54 +17309,54 @@ fn colorama_g2_default_properties_and_grade_match_the_design() {
         .expect("the modify target is defined");
     assert_eq!(modify.descriptor.schema.enum_options.len(), 14);
 
-    let effect = author_colorama(&[]);
+    let effect = author_palette_map(&[]);
     let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
         .expect("the default colour map should compile");
-    assert_eq!(colorama_effect_nodes(&graph), 1);
-    let grade = colorama_op(&graph).expect("the default grade reaches the graph");
+    assert_eq!(palette_map_effect_nodes(&graph), 1);
+    let grade = palette_map_op(&graph).expect("the default grade reaches the graph");
     assert_eq!(
         grade,
-        crate::ColoramaGrade::new(crate::ColoramaSettings::default())
+        crate::PaletteMapGrade::new(crate::PaletteMapSettings::default())
             .expect("the defaults are finite")
     );
     assert_eq!(
         grade.get_phase_from(),
-        crate::ColoramaPhaseSource::Intensity
+        crate::PaletteMapPhaseSource::Intensity
     );
     assert_eq!(grade.add_phase(), 0.0);
     assert_eq!(
         grade.add_phase_from(),
-        crate::ColoramaPhaseSource::Intensity
+        crate::PaletteMapPhaseSource::Intensity
     );
-    assert_eq!(grade.add_mode(), crate::ColoramaAddMode::Wrap);
+    assert_eq!(grade.add_mode(), crate::PaletteMapAddMode::Wrap);
     assert_eq!(grade.phase_shift(), 0.0);
-    assert_eq!(grade.preset_palette(), crate::ColoramaPalette::HUE_CYCLE);
+    assert_eq!(grade.preset_palette(), crate::PaletteMapPalette::HUE_CYCLE);
     assert_eq!(grade.cycle_repetitions(), 1.0);
     assert!(grade.interpolate());
-    assert_eq!(grade.modify(), crate::ColoramaModify::All);
+    assert_eq!(grade.modify(), crate::PaletteMapModify::All);
     assert_eq!(grade.modify_alpha(), 1.0);
     assert_eq!(grade.change_empty_pixels(), 0.0);
     assert_eq!(grade.matching_color(), [1.0, 0.0, 0.0]);
     assert_eq!(grade.matching_tolerance(), 0.5);
     assert_eq!(grade.matching_softness(), 0.0);
-    assert_eq!(grade.matching_mode(), crate::ColoramaMatchMode::Off);
+    assert_eq!(grade.matching_mode(), crate::PaletteMapMatchMode::Off);
     assert_eq!(grade.mask_layer(), 0.0);
-    assert_eq!(grade.mask_mode(), crate::ColoramaMaskMode::Off);
+    assert_eq!(grade.mask_mode(), crate::PaletteMapMaskMode::Off);
     assert_eq!(grade.composite_on_layer(), 1.0);
     assert_eq!(grade.blend_with_original(), 0.0);
 }
 
 #[test]
-fn colorama_g3_hash_and_shape_separate_grades() {
-    let base = crate::ColoramaGrade::new(crate::ColoramaSettings::default())
+fn palette_map_g3_hash_and_shape_separate_grades() {
+    let base = crate::PaletteMapGrade::new(crate::PaletteMapSettings::default())
         .expect("the defaults are finite");
-    let masked_settings = crate::ColoramaSettings {
+    let masked_settings = crate::PaletteMapSettings {
         mask_layer: 1.0,
-        ..crate::ColoramaSettings::default()
+        ..crate::PaletteMapSettings::default()
     };
-    let masked = crate::ColoramaGrade::new(masked_settings).expect("the grade is finite");
-    let base_op = EffectRenderOp::Colorama { grade: base };
-    let masked_op = EffectRenderOp::Colorama { grade: masked };
+    let masked = crate::PaletteMapGrade::new(masked_settings).expect("the grade is finite");
+    let base_op = EffectRenderOp::PaletteMap { grade: base };
+    let masked_op = EffectRenderOp::PaletteMap { grade: masked };
     let mut base_hash = std::collections::hash_map::DefaultHasher::new();
     base_op.hash_signature(&mut base_hash);
     let mut masked_hash = std::collections::hash_map::DefaultHasher::new();
@@ -17380,23 +17380,23 @@ fn colorama_g3_hash_and_shape_separate_grades() {
 }
 
 #[test]
-fn colorama_g4_contract_flags_and_effect_type_round_trip() {
-    assert_eq!(EffectType::Colorama.key(), "builtin.colorama");
+fn palette_map_g4_contract_flags_and_effect_type_round_trip() {
+    assert_eq!(EffectType::PaletteMap.key(), "builtin.palette_map");
     assert_eq!(
-        EffectType::from_key("builtin.colorama"),
-        EffectType::Colorama
+        EffectType::from_key("builtin.palette_map"),
+        EffectType::PaletteMap
     );
-    assert_eq!(EffectType::Colorama.display_name(), "色光");
-    assert_eq!(EffectType::Colorama.category_path(), vec!["颜色", "调色"]);
-    assert_eq!(EffectType::Colorama.property_namespace(), "colorama");
+    assert_eq!(EffectType::PaletteMap.display_name(), "色光");
+    assert_eq!(EffectType::PaletteMap.category_path(), vec!["颜色", "调色"]);
+    assert_eq!(EffectType::PaletteMap.property_namespace(), "palette_map");
     assert_eq!(
-        EffectType::Colorama.property_path("cycle_repetitions"),
-        "effect.colorama.cycle_repetitions"
+        EffectType::PaletteMap.property_path("cycle_repetitions"),
+        "effect.palette_map.cycle_repetitions"
     );
-    assert_eq!(builtin_display_name(&EffectType::Colorama), "色光");
-    assert!(effect_definition(&EffectType::Colorama).is_some());
+    assert_eq!(builtin_display_name(&EffectType::PaletteMap), "色光");
+    assert!(effect_definition(&EffectType::PaletteMap).is_some());
 
-    let contract = builtin_effect_execution_contract(&EffectType::Colorama);
+    let contract = builtin_effect_execution_contract(&EffectType::PaletteMap);
     assert_eq!(
         contract.execution_modes,
         crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32)
@@ -17406,9 +17406,9 @@ fn colorama_g4_contract_flags_and_effect_type_round_trip() {
         crate::EffectRoiPropagation::PixelLocal
     );
 
-    let grade = crate::ColoramaGrade::new(crate::ColoramaSettings::default())
+    let grade = crate::PaletteMapGrade::new(crate::PaletteMapSettings::default())
         .expect("the defaults are finite");
-    let op = EffectRenderOp::Colorama { grade };
+    let op = EffectRenderOp::PaletteMap { grade };
     assert_eq!(op.estimated_cost(), 2);
     assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
     assert!(crate::spatial_pass_for(&op).is_none());
@@ -17418,7 +17418,7 @@ fn colorama_g4_contract_flags_and_effect_type_round_trip() {
     );
 
     let controls = grade.gpu_controls();
-    assert_eq!(controls.header[0], crate::COLORAMA_KIND);
+    assert_eq!(controls.header[0], crate::PALETTE_MAP_KIND);
     assert_eq!(controls.header[1], 0);
     // composite on, alpha write on, change-empty off, interpolation on,
     // matte off: bits 24, 25 and 27 are set.

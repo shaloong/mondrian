@@ -1,11 +1,11 @@
-//! COL-01 Lumetri Color Stage A+B+C (`builtin.lumetri_color`): clean-room CPU
+//! COL-01 Integrated Color Stage A+B+C (`builtin.integrated_color`): clean-room CPU
 //! Float32 Basic Correction + HDR + Creative + HSL Secondary + Vignette kernel.
 //!
 //! The integrated grade has one 36-control schema and a dedicated render operation.
 //!
 //! # Workbook scope (Stage A+B+C)
 //!
-//! The workbook lists 50 rows for Adobe's Lumetri Color panel. This stage
+//! The COL-01 reference lists 50 controls. Integrated Color
 //! implements **36 of those 50 rows** in exact workbook order: the thirteen
 //! Stage A Basic Correction rows under `基本校正` (Basic Correction), the seven
 //! Stage B Creative rows under `创意` (Creative), the twelve HSL Secondary rows
@@ -56,7 +56,7 @@
 //! row 10 is the single `contrast` control, with "Light" only a group caption.
 //! The Look menu is the Mondrian clean-room eight-profile set (`none`,
 //! `warm_film`, `cool_film`, `faded_matte`, `high_contrast`, `bleach_bypass`,
-//! `monochrome`, `teal_orange`), not the host's 1..69 Adobe Look directory.
+//! `monochrome`, `teal_orange`).
 //!
 //! The remaining fourteen workbook rows are deliberately **not** represented
 //! by schema, placeholder or inert keys: Input LUT, Auto Tone intensity, Look
@@ -68,17 +68,11 @@
 //!
 //! # Clean-room contract
 //!
-//! Adobe does not publish Lumetri's algebra. Every formula below is a Mondrian
-//! product contract (`[I]`), not an Adobe/Premiere/After Effects/Resolve
-//! pixel-parity claim. HDR here is a simplified scalar luminance domain on
-//! working-space RGB; it is not PQ/HLG, display management, camera log decode
-//! or host HDR mode equivalence. The eight Look profiles are original Mondrian
-//! constants, not Adobe stock Looks or LUTs. The HSL Secondary key anchors,
-//! fixed tolerances, median/box refinement and correction map are disclosed
-//! Mondrian contracts, not host qualifier sampling or H/S/L range controls;
-//! likewise the vignette is the explicit coordinate formula below. There is no
-//! LUT, curve, colour wheel, qualifier range panel, temporal read or frame
-//! analysis in this effect.
+//! HDR operates on scalar luminance in working RGB. Transfer functions,
+//! camera log decoding and display management belong to the color pipeline.
+//! The eight Look profiles use Mondrian-authored constants. HSL Secondary
+//! uses fixed key tolerances, median/box refinement and a correction map.
+//! The vignette uses the explicit coordinate formula below.
 //!
 //! ## Shared rules
 //!
@@ -145,7 +139,7 @@
 //!    balance. Mix `x = x + k*(graded - x)` with `k = look_intensity/100`
 //!    (`0` identity, `100` full, `200` linear two-times extrapolation, never
 //!    clamped). `look == none` or `k == 0` is an exact skip. See the profile
-//!    table in [`LumetriColorLook::profile`].
+//!    table in [`IntegratedColorLook::profile`].
 //! 7. **Faded film**: when `faded_film != 0`, `f = faded_film/150`,
 //!    `a = 0.40f`, `b = 0.12f`; `x = x*(1-a) + b`; then `Y = dot(x,L)` and
 //!    `x = Y + (x-Y)*(1 - 0.25f)`. At `150`, black lifts to `0.12` and white
@@ -243,7 +237,7 @@ use sha2::{Digest, Sha256};
 use crate::{EffectNode, EffectType};
 
 /// The thirteen Stage A workbook controls in schema, workbook and hash order.
-pub const LUMETRI_COLOR_STAGE_A_PARAMETER_IDS: [&str; 13] = [
+pub const INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS: [&str; 13] = [
     "high_dynamic_range",
     "basic_hdr_white",
     "white_balance",
@@ -261,7 +255,7 @@ pub const LUMETRI_COLOR_STAGE_A_PARAMETER_IDS: [&str; 13] = [
 
 /// The seven Stage B Creative workbook controls in schema, workbook and hash
 /// order.
-pub const LUMETRI_COLOR_STAGE_B_PARAMETER_IDS: [&str; 7] = [
+pub const INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS: [&str; 7] = [
     "look",
     "look_intensity",
     "faded_film",
@@ -273,7 +267,7 @@ pub const LUMETRI_COLOR_STAGE_B_PARAMETER_IDS: [&str; 7] = [
 
 /// The sixteen Stage C HSL Secondary + Vignette controls in schema, workbook
 /// and hash order.
-pub const LUMETRI_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
+pub const INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
     "hsl_set_color",
     "hsl_add_color",
     "hsl_remove_color",
@@ -293,7 +287,7 @@ pub const LUMETRI_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
 ];
 
 /// The complete implemented parameter set: Stage A, Stage B and Stage C.
-pub const LUMETRI_COLOR_PARAMETER_IDS: [&str; 36] = [
+pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 36] = [
     "high_dynamic_range",
     "basic_hdr_white",
     "white_balance",
@@ -333,16 +327,16 @@ pub const LUMETRI_COLOR_PARAMETER_IDS: [&str; 36] = [
 ];
 
 /// The Stage A parameter group literal.
-pub const LUMETRI_COLOR_GROUP_BASIC: &str = "基本校正";
+pub const INTEGRATED_COLOR_GROUP_BASIC: &str = "基本校正";
 /// The Stage B parameter group literal.
-pub const LUMETRI_COLOR_GROUP_CREATIVE: &str = "创意";
+pub const INTEGRATED_COLOR_GROUP_CREATIVE: &str = "创意";
 /// The Stage C HSL Secondary parameter group literal.
-pub const LUMETRI_COLOR_GROUP_HSL: &str = "HSL 辅助";
+pub const INTEGRATED_COLOR_GROUP_HSL: &str = "HSL 辅助";
 /// The Stage C Vignette parameter group literal.
-pub const LUMETRI_COLOR_GROUP_VIGNETTE: &str = "晕影";
+pub const INTEGRATED_COLOR_GROUP_VIGNETTE: &str = "晕影";
 
 /// The eight clean-room Look option keys in menu and hash order.
-pub const LUMETRI_COLOR_LOOK_KEYS: [&str; 8] = [
+pub const INTEGRATED_COLOR_LOOK_KEYS: [&str; 8] = [
     "none",
     "warm_film",
     "cool_film",
@@ -354,107 +348,105 @@ pub const LUMETRI_COLOR_LOOK_KEYS: [&str; 8] = [
 ];
 
 /// `192/255`: the default reference gray and the white-balance neutral sample.
-pub const LUMETRI_COLOR_DEFAULT_GRAY: f32 = 192.0 / 255.0;
+pub const INTEGRATED_COLOR_DEFAULT_GRAY: f32 = 192.0 / 255.0;
 /// The tone-contrast pivot (`18%` scene gray).
-pub const LUMETRI_COLOR_PIVOT: f32 = 0.18;
+pub const INTEGRATED_COLOR_PIVOT: f32 = 0.18;
 /// Default HDR white point in nits (workbook row 3).
-pub const LUMETRI_COLOR_DEFAULT_HDR_WHITE: f32 = 100.0;
+pub const INTEGRATED_COLOR_DEFAULT_HDR_WHITE: f32 = 100.0;
 /// Inclusive lower bound of the HDR white point.
-pub const LUMETRI_COLOR_MIN_HDR_WHITE: f32 = 100.0;
+pub const INTEGRATED_COLOR_MIN_HDR_WHITE: f32 = 100.0;
 /// Inclusive upper bound of the HDR white point.
-pub const LUMETRI_COLOR_MAX_HDR_WHITE: f32 = 1000.0;
+pub const INTEGRATED_COLOR_MAX_HDR_WHITE: f32 = 1000.0;
 /// Inclusive lower bound of temperature and tint.
-pub const LUMETRI_COLOR_MIN_TEMPERATURE: f32 = -300.0;
+pub const INTEGRATED_COLOR_MIN_TEMPERATURE: f32 = -300.0;
 /// Inclusive upper bound of temperature and tint.
-pub const LUMETRI_COLOR_MAX_TEMPERATURE: f32 = 300.0;
+pub const INTEGRATED_COLOR_MAX_TEMPERATURE: f32 = 300.0;
 /// Workbook default basic saturation (`100` = neutral).
-pub const LUMETRI_COLOR_DEFAULT_SATURATION: f32 = 100.0;
+pub const INTEGRATED_COLOR_DEFAULT_SATURATION: f32 = 100.0;
 /// Inclusive lower bound of basic saturation.
-pub const LUMETRI_COLOR_MIN_SATURATION: f32 = 0.0;
+pub const INTEGRATED_COLOR_MIN_SATURATION: f32 = 0.0;
 /// Inclusive upper bound of basic saturation.
-pub const LUMETRI_COLOR_MAX_SATURATION: f32 = 300.0;
+pub const INTEGRATED_COLOR_MAX_SATURATION: f32 = 300.0;
 /// Inclusive lower bound of exposure (stops).
-pub const LUMETRI_COLOR_MIN_EXPOSURE: f32 = -7.0;
+pub const INTEGRATED_COLOR_MIN_EXPOSURE: f32 = -7.0;
 /// Inclusive upper bound of exposure (stops).
-pub const LUMETRI_COLOR_MAX_EXPOSURE: f32 = 7.0;
+pub const INTEGRATED_COLOR_MAX_EXPOSURE: f32 = 7.0;
 /// Inclusive lower bound of contrast, highlights, shadows, whites, blacks and
 /// HDR specular.
-pub const LUMETRI_COLOR_MIN_TONE: f32 = -150.0;
+pub const INTEGRATED_COLOR_MIN_TONE: f32 = -150.0;
 /// Inclusive upper bound of contrast, highlights, shadows, whites, blacks and
 /// HDR specular.
-pub const LUMETRI_COLOR_MAX_TONE: f32 = 150.0;
+pub const INTEGRATED_COLOR_MAX_TONE: f32 = 150.0;
 /// Workbook default Look intensity (`100` = full look).
-pub const LUMETRI_COLOR_DEFAULT_LOOK_INTENSITY: f32 = 100.0;
+pub const INTEGRATED_COLOR_DEFAULT_LOOK_INTENSITY: f32 = 100.0;
 /// Inclusive lower bound of Look intensity.
-pub const LUMETRI_COLOR_MIN_LOOK_INTENSITY: f32 = 0.0;
+pub const INTEGRATED_COLOR_MIN_LOOK_INTENSITY: f32 = 0.0;
 /// Inclusive upper bound of Look intensity.
-pub const LUMETRI_COLOR_MAX_LOOK_INTENSITY: f32 = 200.0;
+pub const INTEGRATED_COLOR_MAX_LOOK_INTENSITY: f32 = 200.0;
 /// Inclusive lower bound of faded film.
-pub const LUMETRI_COLOR_MIN_FADED_FILM: f32 = 0.0;
+pub const INTEGRATED_COLOR_MIN_FADED_FILM: f32 = 0.0;
 /// Inclusive upper bound of faded film.
-pub const LUMETRI_COLOR_MAX_FADED_FILM: f32 = 150.0;
+pub const INTEGRATED_COLOR_MAX_FADED_FILM: f32 = 150.0;
 /// Inclusive lower bound of creative sharpen.
-pub const LUMETRI_COLOR_MIN_CREATIVE_SHARPEN: f32 = -100.0;
+pub const INTEGRATED_COLOR_MIN_CREATIVE_SHARPEN: f32 = -100.0;
 /// Inclusive upper bound of creative sharpen.
-pub const LUMETRI_COLOR_MAX_CREATIVE_SHARPEN: f32 = 100.0;
+pub const INTEGRATED_COLOR_MAX_CREATIVE_SHARPEN: f32 = 100.0;
 /// Inclusive lower bound of vibrance.
-pub const LUMETRI_COLOR_MIN_VIBRANCE: f32 = -100.0;
+pub const INTEGRATED_COLOR_MIN_VIBRANCE: f32 = -100.0;
 /// Inclusive upper bound of vibrance.
-pub const LUMETRI_COLOR_MAX_VIBRANCE: f32 = 100.0;
+pub const INTEGRATED_COLOR_MAX_VIBRANCE: f32 = 100.0;
 /// Workbook default creative saturation (`100` = neutral).
-pub const LUMETRI_COLOR_DEFAULT_CREATIVE_SATURATION: f32 = 100.0;
+pub const INTEGRATED_COLOR_DEFAULT_CREATIVE_SATURATION: f32 = 100.0;
 /// Inclusive lower bound of creative saturation.
-pub const LUMETRI_COLOR_MIN_CREATIVE_SATURATION: f32 = 0.0;
+pub const INTEGRATED_COLOR_MIN_CREATIVE_SATURATION: f32 = 0.0;
 /// Inclusive upper bound of creative saturation.
-pub const LUMETRI_COLOR_MAX_CREATIVE_SATURATION: f32 = 300.0;
+pub const INTEGRATED_COLOR_MAX_CREATIVE_SATURATION: f32 = 300.0;
 /// Inclusive lower bound of tint balance.
-pub const LUMETRI_COLOR_MIN_TINT_BALANCE: f32 = -150.0;
+pub const INTEGRATED_COLOR_MIN_TINT_BALANCE: f32 = -150.0;
 /// Inclusive upper bound of tint balance.
-pub const LUMETRI_COLOR_MAX_TINT_BALANCE: f32 = 150.0;
+pub const INTEGRATED_COLOR_MAX_TINT_BALANCE: f32 = 150.0;
 /// Inclusive lower bound of HSL denoise.
-pub const LUMETRI_COLOR_MIN_HSL_DENOISE: f32 = 0.0;
+pub const INTEGRATED_COLOR_MIN_HSL_DENOISE: f32 = 0.0;
 /// Inclusive upper bound of HSL denoise.
-pub const LUMETRI_COLOR_MAX_HSL_DENOISE: f32 = 100.0;
+pub const INTEGRATED_COLOR_MAX_HSL_DENOISE: f32 = 100.0;
 /// Inclusive lower bound of HSL blur.
-pub const LUMETRI_COLOR_MIN_HSL_BLUR: f32 = 0.0;
+pub const INTEGRATED_COLOR_MIN_HSL_BLUR: f32 = 0.0;
 /// Inclusive upper bound of HSL blur.
-pub const LUMETRI_COLOR_MAX_HSL_BLUR: f32 = 1000.0;
+pub const INTEGRATED_COLOR_MAX_HSL_BLUR: f32 = 1000.0;
 /// Inclusive lower bound of vignette amount.
-pub const LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT: f32 = -5.0;
+pub const INTEGRATED_COLOR_MIN_VIGNETTE_AMOUNT: f32 = -5.0;
 /// Inclusive upper bound of vignette amount.
-pub const LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT: f32 = 5.0;
+pub const INTEGRATED_COLOR_MAX_VIGNETTE_AMOUNT: f32 = 5.0;
 /// Workbook default vignette midpoint (`50`, in percent).
-pub const LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT: f32 = 50.0;
+pub const INTEGRATED_COLOR_DEFAULT_VIGNETTE_MIDPOINT: f32 = 50.0;
 /// Inclusive lower bound of vignette midpoint.
-pub const LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT: f32 = 0.0;
+pub const INTEGRATED_COLOR_MIN_VIGNETTE_MIDPOINT: f32 = 0.0;
 /// Inclusive upper bound of vignette midpoint.
-pub const LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT: f32 = 100.0;
+pub const INTEGRATED_COLOR_MAX_VIGNETTE_MIDPOINT: f32 = 100.0;
 /// Inclusive lower bound of vignette roundness.
-pub const LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS: f32 = -100.0;
+pub const INTEGRATED_COLOR_MIN_VIGNETTE_ROUNDNESS: f32 = -100.0;
 /// Inclusive upper bound of vignette roundness.
-pub const LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS: f32 = 100.0;
+pub const INTEGRATED_COLOR_MAX_VIGNETTE_ROUNDNESS: f32 = 100.0;
 /// Workbook default vignette feather (`50`, in percent).
-pub const LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER: f32 = 50.0;
+pub const INTEGRATED_COLOR_DEFAULT_VIGNETTE_FEATHER: f32 = 50.0;
 /// Inclusive lower bound of vignette feather.
-pub const LUMETRI_COLOR_MIN_VIGNETTE_FEATHER: f32 = 0.0;
+pub const INTEGRATED_COLOR_MIN_VIGNETTE_FEATHER: f32 = 0.0;
 /// Inclusive upper bound of vignette feather.
-pub const LUMETRI_COLOR_MAX_VIGNETTE_FEATHER: f32 = 100.0;
+pub const INTEGRATED_COLOR_MAX_VIGNETTE_FEATHER: f32 = 100.0;
 
 /// Fixed incremental scalar cost of the multi-stage grade.
-pub const LUMETRI_COLOR_ESTIMATED_COST: u32 = 12;
+pub const INTEGRATED_COLOR_ESTIMATED_COST: u32 = 12;
 /// Reserved upper bound of frame-sized scratch owned by the operation. The
 /// point-only paths allocate none; the spatial path peaks at eight f32 planes
 /// (two RGBA-f32 equivalents), exactly this declared ceiling.
-pub const LUMETRI_COLOR_MAX_SCRATCH_FRAMES: usize = 2;
+pub const INTEGRATED_COLOR_MAX_SCRATCH_FRAMES: usize = 2;
 
 /// Semantic fingerprint domain separator.
-pub const LUMETRI_COLOR_FINGERPRINT_DOMAIN: &[u8] = b"mondrian.lumetri-color.v1";
+pub const INTEGRATED_COLOR_FINGERPRINT_DOMAIN: &[u8] = b"mondrian.integrated-color.v1";
 
-/// One clean-room Look menu profile. Every field is a Mondrian-authored
-/// constant applied through the disclosed Stage B primitives; these are not
-/// Adobe stock Looks, LUTs, 3D LUTs or Resolve creative presets.
+/// One Look menu profile, expressed as constants for the Stage B operations.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LumetriColorLookProfile {
+pub struct IntegratedColorLookProfile {
     /// Exposure stops inside the look grade.
     pub exposure: f32,
     /// Relative temperature inside the look grade.
@@ -476,9 +468,9 @@ pub struct LumetriColorLookProfile {
 /// The eight clean-room Look profiles in menu, hash and enum-index order.
 ///
 /// These constants are the disclosed Mondrian contract `[I]` from the COL-01
-/// design table. They are deliberately not Adobe's 1..69 Look directory.
-pub const LUMETRI_COLOR_LOOK_PROFILES: [LumetriColorLookProfile; 8] = [
-    LumetriColorLookProfile {
+/// design table.
+pub const INTEGRATED_COLOR_LOOK_PROFILES: [IntegratedColorLookProfile; 8] = [
+    IntegratedColorLookProfile {
         exposure: 0.0,
         temperature: 0.0,
         tint: 0.0,
@@ -488,7 +480,7 @@ pub const LUMETRI_COLOR_LOOK_PROFILES: [LumetriColorLookProfile; 8] = [
         faded_film: 0.0,
         tint_balance: 0.0,
     },
-    LumetriColorLookProfile {
+    IntegratedColorLookProfile {
         exposure: 0.10,
         temperature: 30.0,
         tint: 6.0,
@@ -498,7 +490,7 @@ pub const LUMETRI_COLOR_LOOK_PROFILES: [LumetriColorLookProfile; 8] = [
         faded_film: 10.0,
         tint_balance: 6.0,
     },
-    LumetriColorLookProfile {
+    IntegratedColorLookProfile {
         exposure: 0.05,
         temperature: -30.0,
         tint: -4.0,
@@ -508,7 +500,7 @@ pub const LUMETRI_COLOR_LOOK_PROFILES: [LumetriColorLookProfile; 8] = [
         faded_film: 8.0,
         tint_balance: -6.0,
     },
-    LumetriColorLookProfile {
+    IntegratedColorLookProfile {
         exposure: -0.05,
         temperature: 8.0,
         tint: 0.0,
@@ -518,7 +510,7 @@ pub const LUMETRI_COLOR_LOOK_PROFILES: [LumetriColorLookProfile; 8] = [
         faded_film: 45.0,
         tint_balance: 0.0,
     },
-    LumetriColorLookProfile {
+    IntegratedColorLookProfile {
         exposure: 0.0,
         temperature: 0.0,
         tint: 0.0,
@@ -528,7 +520,7 @@ pub const LUMETRI_COLOR_LOOK_PROFILES: [LumetriColorLookProfile; 8] = [
         faded_film: 0.0,
         tint_balance: 0.0,
     },
-    LumetriColorLookProfile {
+    IntegratedColorLookProfile {
         exposure: 0.05,
         temperature: -4.0,
         tint: 0.0,
@@ -538,7 +530,7 @@ pub const LUMETRI_COLOR_LOOK_PROFILES: [LumetriColorLookProfile; 8] = [
         faded_film: 6.0,
         tint_balance: 0.0,
     },
-    LumetriColorLookProfile {
+    IntegratedColorLookProfile {
         exposure: 0.0,
         temperature: 0.0,
         tint: 0.0,
@@ -548,7 +540,7 @@ pub const LUMETRI_COLOR_LOOK_PROFILES: [LumetriColorLookProfile; 8] = [
         faded_film: 10.0,
         tint_balance: 0.0,
     },
-    LumetriColorLookProfile {
+    IntegratedColorLookProfile {
         exposure: 0.0,
         temperature: 10.0,
         tint: -6.0,
@@ -562,7 +554,7 @@ pub const LUMETRI_COLOR_LOOK_PROFILES: [LumetriColorLookProfile; 8] = [
 
 /// The eight clean-room Look menu options in key, menu and hash order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum LumetriColorLook {
+pub enum IntegratedColorLook {
     /// No look profile (`none`).
     #[default]
     None,
@@ -582,11 +574,11 @@ pub enum LumetriColorLook {
     TealOrange,
 }
 
-impl LumetriColorLook {
+impl IntegratedColorLook {
     /// The authored enum key, identical to the FTL option suffix.
     #[must_use]
     pub const fn key(self) -> &'static str {
-        LUMETRI_COLOR_LOOK_KEYS[self.index() as usize]
+        INTEGRATED_COLOR_LOOK_KEYS[self.index() as usize]
     }
 
     /// Stable 0..=7 enum index used in the hash stream.
@@ -622,8 +614,8 @@ impl LumetriColorLook {
 
     /// The disclosed profile constants for this option.
     #[must_use]
-    pub const fn profile(self) -> LumetriColorLookProfile {
-        LUMETRI_COLOR_LOOK_PROFILES[self.index() as usize]
+    pub const fn profile(self) -> IntegratedColorLookProfile {
+        INTEGRATED_COLOR_LOOK_PROFILES[self.index() as usize]
     }
 }
 
@@ -754,7 +746,7 @@ fn tint_balance_value(rgb: [f32; 3], tint: f32) -> Option<[f32; 3]> {
 /// include the `look_intensity` mix; the caller performs that.
 fn look_graded_value(
     rgb: [f32; 3],
-    profile: LumetriColorLookProfile,
+    profile: IntegratedColorLookProfile,
     luminance: [f32; 3],
 ) -> Option<[f32; 3]> {
     let mut x = rgb;
@@ -779,7 +771,7 @@ fn look_graded_value(
             return None;
         }
         if y > 0.0 {
-            let t = y / (y + LUMETRI_COLOR_PIVOT);
+            let t = y / (y + INTEGRATED_COLOR_PIVOT);
             if !t.is_finite() {
                 return None;
             }
@@ -803,9 +795,9 @@ fn look_graded_value(
 }
 
 /// Neutral-anchor / neutral-pixel saturation threshold of the HSL key contract.
-const LUMETRI_COLOR_HSL_NEUTRAL_SATURATION: f32 = 1.0e-4;
+const INTEGRATED_COLOR_HSL_NEUTRAL_SATURATION: f32 = 1.0e-4;
 /// Active-anchor threshold: any positive RGB channel makes a Color anchor active.
-const LUMETRI_COLOR_HSL_ANCHOR_ACTIVE_EPSILON: f32 = 0.0;
+const INTEGRATED_COLOR_HSL_ANCHOR_ACTIVE_EPSILON: f32 = 0.0;
 
 /// Standard HSL `(h turns, s, l)` of an RGB triple clamped to `[0,1]`.
 ///
@@ -832,7 +824,7 @@ fn hsl_triplet(rgb: [f32; 3]) -> (f32, f32, f32) {
 
 /// Whether a stored Color anchor is active: `max(r,g,b) > 0`.
 fn hsl_anchor_is_active(anchor: [f32; 4]) -> bool {
-    anchor[0].max(anchor[1]).max(anchor[2]) > LUMETRI_COLOR_HSL_ANCHOR_ACTIVE_EPSILON
+    anchor[0].max(anchor[1]).max(anchor[2]) > INTEGRATED_COLOR_HSL_ANCHOR_ACTIVE_EPSILON
 }
 
 /// Similarity `K(p, c)` in `[0,1]` between a clamped RGB sample and an active
@@ -840,10 +832,10 @@ fn hsl_anchor_is_active(anchor: [f32; 4]) -> bool {
 fn hsl_key_similarity(sample: [f32; 3], anchor: [f32; 3]) -> f32 {
     let (h_p, s_p, l_p) = hsl_triplet(sample);
     let (h_c, s_c, l_c) = hsl_triplet(anchor);
-    if s_c <= LUMETRI_COLOR_HSL_NEUTRAL_SATURATION {
+    if s_c <= INTEGRATED_COLOR_HSL_NEUTRAL_SATURATION {
         return 1.0 - crate::hsl_space::smoothstep(0.12, 0.30, (l_p - l_c).abs());
     }
-    if s_p <= LUMETRI_COLOR_HSL_NEUTRAL_SATURATION {
+    if s_p <= INTEGRATED_COLOR_HSL_NEUTRAL_SATURATION {
         return 0.0;
     }
     let hue_key = 1.0
@@ -858,7 +850,7 @@ fn hsl_key_similarity(sample: [f32; 3], anchor: [f32; 3]) -> f32 {
 /// `set` seeds the base, `add` takes the elementwise maximum, and an active
 /// `remove` multiplies by `1 - K(remove)` (or `1 - K(remove)` when only remove
 /// is active). No active anchor selects the whole frame (`1`).
-fn hsl_key_mask_value(parameters: &LumetriColorParameters, rgb: [f32; 3]) -> f32 {
+fn hsl_key_mask_value(parameters: &IntegratedColorParameters, rgb: [f32; 3]) -> f32 {
     let set_active = hsl_anchor_is_active(parameters.hsl_set_color);
     let add_active = hsl_anchor_is_active(parameters.hsl_add_color);
     let remove_active = hsl_anchor_is_active(parameters.hsl_remove_color);
@@ -924,7 +916,7 @@ fn hsl_blur_radius(hsl_blur: f32) -> usize {
 /// The amount-zero skip is handled by the caller. Returns `None` when any
 /// intermediate overflows; the caller then restores the original pixel bits.
 fn vignette_multiplier(
-    parameters: &LumetriColorParameters,
+    parameters: &IntegratedColorParameters,
     column: usize,
     row: usize,
     width: usize,
@@ -959,44 +951,44 @@ fn vignette_multiplier(
     multiplier.is_finite().then_some(multiplier)
 }
 
-/// Author/compile-time failure of a Lumetri Color Stage A+B+C grade.
+/// Author/compile-time failure of a Integrated Color Stage A+B+C grade.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum LumetriColorError {
-    /// Lumetri Color controls were requested for a different effect type.
-    #[error("Lumetri Color controls may only be evaluated on builtin.lumetri_color")]
+pub enum IntegratedColorError {
+    /// Integrated Color controls were requested for a different effect type.
+    #[error("Integrated Color controls may only be evaluated on builtin.integrated_color")]
     WrongEffectType,
     /// A descriptor differs from the registered 36-control layout.
-    #[error("invalid Lumetri Color bag: {reason}")]
+    #[error("invalid Integrated Color bag: {reason}")]
     InvalidBag {
         /// Human-readable structural diagnostic naming the affected keys.
         reason: String,
     },
     /// The bag is missing a canonical parameter.
-    #[error("Lumetri Color bag is missing parameter `{parameter}`")]
+    #[error("Integrated Color bag is missing parameter `{parameter}`")]
     MissingParameter {
         /// Parameter identifier.
         parameter: &'static str,
     },
     /// The parameter carries a value type other than its declared type.
-    #[error("Lumetri Color parameter `{parameter}` has an unsupported value type")]
+    #[error("Integrated Color parameter `{parameter}` has an unsupported value type")]
     WrongType {
         /// Parameter identifier.
         parameter: &'static str,
     },
     /// The parameter is NaN or infinite.
-    #[error("Lumetri Color parameter `{parameter}` must be finite")]
+    #[error("Integrated Color parameter `{parameter}` must be finite")]
     NonFinite {
         /// Parameter identifier.
         parameter: &'static str,
     },
     /// The validated parameter left its inclusive hard range.
-    #[error("Lumetri Color parameter `{parameter}` is outside its declared range")]
+    #[error("Integrated Color parameter `{parameter}` is outside its declared range")]
     OutOfRange {
         /// Parameter identifier.
         parameter: &'static str,
     },
     /// The `look` enum carried a key outside the clean-room eight-option menu.
-    #[error("Lumetri Color parameter `{parameter}` has invalid option `{value}`")]
+    #[error("Integrated Color parameter `{parameter}` has invalid option `{value}`")]
     InvalidOption {
         /// Parameter identifier.
         parameter: &'static str,
@@ -1005,10 +997,10 @@ pub enum LumetriColorError {
     },
 }
 
-/// Failure to execute the Lumetri Color CPU kernel. `E` is the caller's
+/// Failure to execute the Integrated Color CPU kernel. `E` is the caller's
 /// cooperative checkpoint error.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LumetriColorExecutionError<E> {
+pub enum IntegratedColorExecutionError<E> {
     /// The caller's checkpoint cancelled further work.
     Checkpoint(E),
     /// `width * height` does not fit in `usize`.
@@ -1022,22 +1014,22 @@ pub enum LumetriColorExecutionError<E> {
     },
 }
 
-impl<E: fmt::Display> fmt::Display for LumetriColorExecutionError<E> {
+impl<E: fmt::Display> fmt::Display for IntegratedColorExecutionError<E> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Checkpoint(error) => {
-                write!(formatter, "Lumetri Color checkpoint failed: {error}")
+                write!(formatter, "Integrated Color checkpoint failed: {error}")
             }
-            Self::ExtentOverflow => formatter.write_str("Lumetri Color extent overflow"),
+            Self::ExtentOverflow => formatter.write_str("Integrated Color extent overflow"),
             Self::FrameTooSmall { expected, actual } => write!(
                 formatter,
-                "Lumetri Color frame holds {actual} pixels, expected {expected}"
+                "Integrated Color frame holds {actual} pixels, expected {expected}"
             ),
         }
     }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for LumetriColorExecutionError<E> {
+impl<E: std::error::Error + 'static> std::error::Error for IntegratedColorExecutionError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Checkpoint(error) => Some(error),
@@ -1053,7 +1045,7 @@ impl<E: std::error::Error + 'static> std::error::Error for LumetriColorExecution
 /// The three HSL anchor Colors follow the same rule: RGB selects the key
 /// anchors, alpha is validated, ignored by pixels and excluded from the hash.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LumetriColorParameters {
+pub struct IntegratedColorParameters {
     /// Workbook row 1: HDR switch (`false` = SDR).
     pub high_dynamic_range: bool,
     /// Workbook row 3: HDR white point in nits, `100..=1000`.
@@ -1081,7 +1073,7 @@ pub struct LumetriColorParameters {
     /// Workbook row 15: HDR specular `-150..=150`.
     pub hdr_specular: f32,
     /// Workbook row 16: clean-room Look menu (`none` default, eight profiles).
-    pub look: LumetriColorLook,
+    pub look: IntegratedColorLook,
     /// Workbook row 18: Look intensity `0..=200` percent.
     pub look_intensity: f32,
     /// Workbook row 19: faded film `0..=150`.
@@ -1128,22 +1120,22 @@ pub struct LumetriColorParameters {
     pub vignette_feather: f32,
 }
 
-impl LumetriColorParameters {
+impl IntegratedColorParameters {
     /// The documented workbook defaults. The fresh bag is the exact identity.
     #[must_use]
     pub const fn documented_defaults() -> Self {
         Self {
             high_dynamic_range: false,
-            basic_hdr_white: LUMETRI_COLOR_DEFAULT_HDR_WHITE,
+            basic_hdr_white: INTEGRATED_COLOR_DEFAULT_HDR_WHITE,
             white_balance: [
-                LUMETRI_COLOR_DEFAULT_GRAY,
-                LUMETRI_COLOR_DEFAULT_GRAY,
-                LUMETRI_COLOR_DEFAULT_GRAY,
+                INTEGRATED_COLOR_DEFAULT_GRAY,
+                INTEGRATED_COLOR_DEFAULT_GRAY,
+                INTEGRATED_COLOR_DEFAULT_GRAY,
                 1.0,
             ],
             temperature: 0.0,
             tint: 0.0,
-            basic_saturation: LUMETRI_COLOR_DEFAULT_SATURATION,
+            basic_saturation: INTEGRATED_COLOR_DEFAULT_SATURATION,
             exposure: 0.0,
             contrast: 0.0,
             highlights: 0.0,
@@ -1151,12 +1143,12 @@ impl LumetriColorParameters {
             whites: 0.0,
             blacks: 0.0,
             hdr_specular: 0.0,
-            look: LumetriColorLook::None,
-            look_intensity: LUMETRI_COLOR_DEFAULT_LOOK_INTENSITY,
+            look: IntegratedColorLook::None,
+            look_intensity: INTEGRATED_COLOR_DEFAULT_LOOK_INTENSITY,
             faded_film: 0.0,
             creative_sharpen: 0.0,
             vibrance: 0.0,
-            creative_saturation: LUMETRI_COLOR_DEFAULT_CREATIVE_SATURATION,
+            creative_saturation: INTEGRATED_COLOR_DEFAULT_CREATIVE_SATURATION,
             tint_balance: 0.0,
             hsl_set_color: [0.0, 0.0, 0.0, 1.0],
             hsl_add_color: [0.0, 0.0, 0.0, 1.0],
@@ -1169,16 +1161,16 @@ impl LumetriColorParameters {
             hsl_correction_tint: 0.0,
             hsl_correction_contrast: 0.0,
             hsl_correction_sharpen: 0.0,
-            hsl_correction_saturation: LUMETRI_COLOR_DEFAULT_SATURATION,
+            hsl_correction_saturation: INTEGRATED_COLOR_DEFAULT_SATURATION,
             vignette_amount: 0.0,
-            vignette_midpoint: LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT,
+            vignette_midpoint: INTEGRATED_COLOR_DEFAULT_VIGNETTE_MIDPOINT,
             vignette_roundness: 0.0,
-            vignette_feather: LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER,
+            vignette_feather: INTEGRATED_COLOR_DEFAULT_VIGNETTE_FEATHER,
         }
     }
 }
 
-impl Default for LumetriColorParameters {
+impl Default for IntegratedColorParameters {
     fn default() -> Self {
         Self::documented_defaults()
     }
@@ -1189,57 +1181,57 @@ fn check_float(
     value: f32,
     minimum: f32,
     maximum: f32,
-) -> Result<(), LumetriColorError> {
+) -> Result<(), IntegratedColorError> {
     if !value.is_finite() {
-        return Err(LumetriColorError::NonFinite { parameter });
+        return Err(IntegratedColorError::NonFinite { parameter });
     }
     if !(minimum..=maximum).contains(&value) {
-        return Err(LumetriColorError::OutOfRange { parameter });
+        return Err(IntegratedColorError::OutOfRange { parameter });
     }
     Ok(())
 }
 
-fn check_color(parameter: &'static str, color: [f32; 4]) -> Result<(), LumetriColorError> {
+fn check_color(parameter: &'static str, color: [f32; 4]) -> Result<(), IntegratedColorError> {
     if color.iter().any(|channel| !channel.is_finite()) {
-        return Err(LumetriColorError::NonFinite { parameter });
+        return Err(IntegratedColorError::NonFinite { parameter });
     }
     if color.iter().any(|channel| !(0.0..=1.0).contains(channel)) {
-        return Err(LumetriColorError::OutOfRange { parameter });
+        return Err(IntegratedColorError::OutOfRange { parameter });
     }
     Ok(())
 }
 
-fn validate_parameters(parameters: &LumetriColorParameters) -> Result<(), LumetriColorError> {
+fn validate_parameters(parameters: &IntegratedColorParameters) -> Result<(), IntegratedColorError> {
     check_float(
         "basic_hdr_white",
         parameters.basic_hdr_white,
-        LUMETRI_COLOR_MIN_HDR_WHITE,
-        LUMETRI_COLOR_MAX_HDR_WHITE,
+        INTEGRATED_COLOR_MIN_HDR_WHITE,
+        INTEGRATED_COLOR_MAX_HDR_WHITE,
     )?;
     check_color("white_balance", parameters.white_balance)?;
     check_float(
         "temperature",
         parameters.temperature,
-        LUMETRI_COLOR_MIN_TEMPERATURE,
-        LUMETRI_COLOR_MAX_TEMPERATURE,
+        INTEGRATED_COLOR_MIN_TEMPERATURE,
+        INTEGRATED_COLOR_MAX_TEMPERATURE,
     )?;
     check_float(
         "tint",
         parameters.tint,
-        LUMETRI_COLOR_MIN_TEMPERATURE,
-        LUMETRI_COLOR_MAX_TEMPERATURE,
+        INTEGRATED_COLOR_MIN_TEMPERATURE,
+        INTEGRATED_COLOR_MAX_TEMPERATURE,
     )?;
     check_float(
         "basic_saturation",
         parameters.basic_saturation,
-        LUMETRI_COLOR_MIN_SATURATION,
-        LUMETRI_COLOR_MAX_SATURATION,
+        INTEGRATED_COLOR_MIN_SATURATION,
+        INTEGRATED_COLOR_MAX_SATURATION,
     )?;
     check_float(
         "exposure",
         parameters.exposure,
-        LUMETRI_COLOR_MIN_EXPOSURE,
-        LUMETRI_COLOR_MAX_EXPOSURE,
+        INTEGRATED_COLOR_MIN_EXPOSURE,
+        INTEGRATED_COLOR_MAX_EXPOSURE,
     )?;
     for (parameter, value) in [
         ("contrast", parameters.contrast),
@@ -1252,45 +1244,45 @@ fn validate_parameters(parameters: &LumetriColorParameters) -> Result<(), Lumetr
         check_float(
             parameter,
             value,
-            LUMETRI_COLOR_MIN_TONE,
-            LUMETRI_COLOR_MAX_TONE,
+            INTEGRATED_COLOR_MIN_TONE,
+            INTEGRATED_COLOR_MAX_TONE,
         )?;
     }
     check_float(
         "look_intensity",
         parameters.look_intensity,
-        LUMETRI_COLOR_MIN_LOOK_INTENSITY,
-        LUMETRI_COLOR_MAX_LOOK_INTENSITY,
+        INTEGRATED_COLOR_MIN_LOOK_INTENSITY,
+        INTEGRATED_COLOR_MAX_LOOK_INTENSITY,
     )?;
     check_float(
         "faded_film",
         parameters.faded_film,
-        LUMETRI_COLOR_MIN_FADED_FILM,
-        LUMETRI_COLOR_MAX_FADED_FILM,
+        INTEGRATED_COLOR_MIN_FADED_FILM,
+        INTEGRATED_COLOR_MAX_FADED_FILM,
     )?;
     check_float(
         "creative_sharpen",
         parameters.creative_sharpen,
-        LUMETRI_COLOR_MIN_CREATIVE_SHARPEN,
-        LUMETRI_COLOR_MAX_CREATIVE_SHARPEN,
+        INTEGRATED_COLOR_MIN_CREATIVE_SHARPEN,
+        INTEGRATED_COLOR_MAX_CREATIVE_SHARPEN,
     )?;
     check_float(
         "vibrance",
         parameters.vibrance,
-        LUMETRI_COLOR_MIN_VIBRANCE,
-        LUMETRI_COLOR_MAX_VIBRANCE,
+        INTEGRATED_COLOR_MIN_VIBRANCE,
+        INTEGRATED_COLOR_MAX_VIBRANCE,
     )?;
     check_float(
         "creative_saturation",
         parameters.creative_saturation,
-        LUMETRI_COLOR_MIN_CREATIVE_SATURATION,
-        LUMETRI_COLOR_MAX_CREATIVE_SATURATION,
+        INTEGRATED_COLOR_MIN_CREATIVE_SATURATION,
+        INTEGRATED_COLOR_MAX_CREATIVE_SATURATION,
     )?;
     check_float(
         "tint_balance",
         parameters.tint_balance,
-        LUMETRI_COLOR_MIN_TINT_BALANCE,
-        LUMETRI_COLOR_MAX_TINT_BALANCE,
+        INTEGRATED_COLOR_MIN_TINT_BALANCE,
+        INTEGRATED_COLOR_MAX_TINT_BALANCE,
     )?;
     check_color("hsl_set_color", parameters.hsl_set_color)?;
     check_color("hsl_add_color", parameters.hsl_add_color)?;
@@ -1298,73 +1290,73 @@ fn validate_parameters(parameters: &LumetriColorParameters) -> Result<(), Lumetr
     check_float(
         "hsl_denoise",
         parameters.hsl_denoise,
-        LUMETRI_COLOR_MIN_HSL_DENOISE,
-        LUMETRI_COLOR_MAX_HSL_DENOISE,
+        INTEGRATED_COLOR_MIN_HSL_DENOISE,
+        INTEGRATED_COLOR_MAX_HSL_DENOISE,
     )?;
     check_float(
         "hsl_blur",
         parameters.hsl_blur,
-        LUMETRI_COLOR_MIN_HSL_BLUR,
-        LUMETRI_COLOR_MAX_HSL_BLUR,
+        INTEGRATED_COLOR_MIN_HSL_BLUR,
+        INTEGRATED_COLOR_MAX_HSL_BLUR,
     )?;
     check_float(
         "hsl_correction_temperature",
         parameters.hsl_correction_temperature,
-        LUMETRI_COLOR_MIN_TEMPERATURE,
-        LUMETRI_COLOR_MAX_TEMPERATURE,
+        INTEGRATED_COLOR_MIN_TEMPERATURE,
+        INTEGRATED_COLOR_MAX_TEMPERATURE,
     )?;
     check_float(
         "hsl_correction_tint",
         parameters.hsl_correction_tint,
-        LUMETRI_COLOR_MIN_TEMPERATURE,
-        LUMETRI_COLOR_MAX_TEMPERATURE,
+        INTEGRATED_COLOR_MIN_TEMPERATURE,
+        INTEGRATED_COLOR_MAX_TEMPERATURE,
     )?;
     check_float(
         "hsl_correction_contrast",
         parameters.hsl_correction_contrast,
-        LUMETRI_COLOR_MIN_TONE,
-        LUMETRI_COLOR_MAX_TONE,
+        INTEGRATED_COLOR_MIN_TONE,
+        INTEGRATED_COLOR_MAX_TONE,
     )?;
     check_float(
         "hsl_correction_sharpen",
         parameters.hsl_correction_sharpen,
-        LUMETRI_COLOR_MIN_CREATIVE_SHARPEN,
-        LUMETRI_COLOR_MAX_CREATIVE_SHARPEN,
+        INTEGRATED_COLOR_MIN_CREATIVE_SHARPEN,
+        INTEGRATED_COLOR_MAX_CREATIVE_SHARPEN,
     )?;
     check_float(
         "hsl_correction_saturation",
         parameters.hsl_correction_saturation,
-        LUMETRI_COLOR_MIN_SATURATION,
-        LUMETRI_COLOR_MAX_SATURATION,
+        INTEGRATED_COLOR_MIN_SATURATION,
+        INTEGRATED_COLOR_MAX_SATURATION,
     )?;
     check_float(
         "vignette_amount",
         parameters.vignette_amount,
-        LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT,
-        LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT,
+        INTEGRATED_COLOR_MIN_VIGNETTE_AMOUNT,
+        INTEGRATED_COLOR_MAX_VIGNETTE_AMOUNT,
     )?;
     check_float(
         "vignette_midpoint",
         parameters.vignette_midpoint,
-        LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT,
-        LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT,
+        INTEGRATED_COLOR_MIN_VIGNETTE_MIDPOINT,
+        INTEGRATED_COLOR_MAX_VIGNETTE_MIDPOINT,
     )?;
     check_float(
         "vignette_roundness",
         parameters.vignette_roundness,
-        LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS,
-        LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS,
+        INTEGRATED_COLOR_MIN_VIGNETTE_ROUNDNESS,
+        INTEGRATED_COLOR_MAX_VIGNETTE_ROUNDNESS,
     )?;
     check_float(
         "vignette_feather",
         parameters.vignette_feather,
-        LUMETRI_COLOR_MIN_VIGNETTE_FEATHER,
-        LUMETRI_COLOR_MAX_VIGNETTE_FEATHER,
+        INTEGRATED_COLOR_MIN_VIGNETTE_FEATHER,
+        INTEGRATED_COLOR_MAX_VIGNETTE_FEATHER,
     )?;
     Ok(())
 }
 
-fn canonicalize(parameters: &mut LumetriColorParameters) {
+fn canonicalize(parameters: &mut IntegratedColorParameters) {
     parameters.basic_hdr_white = canonical_zero(parameters.basic_hdr_white);
     for channel in &mut parameters.white_balance {
         *channel = canonical_zero(*channel);
@@ -1407,19 +1399,19 @@ fn canonicalize(parameters: &mut LumetriColorParameters) {
     parameters.vignette_feather = canonical_zero(parameters.vignette_feather);
 }
 
-/// A validated, canonical Lumetri Color Stage A+B+C grade.
+/// A validated, canonical Integrated Color Stage A+B+C grade.
 ///
 /// Holds the thirty-six canonical controls, the working colour space and its
 /// precomputed luminance coefficients. It has no temporal state, frame
 /// analysis or derived pixel buffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LumetriColorGrade {
-    parameters: LumetriColorParameters,
+pub struct IntegratedColorGrade {
+    parameters: IntegratedColorParameters,
     working_color_space: WorkingColorSpace,
     luminance: [f32; 3],
 }
 
-impl LumetriColorGrade {
+impl IntegratedColorGrade {
     /// Validates all thirty-six controls in schema order, canonicalises negative
     /// zero and compiles the working-space luminance coefficients.
     ///
@@ -1431,13 +1423,13 @@ impl LumetriColorGrade {
     ///
     /// # Errors
     ///
-    /// Returns [`LumetriColorError::NonFinite`] or
-    /// [`LumetriColorError::OutOfRange`] naming the first failing parameter in
+    /// Returns [`IntegratedColorError::NonFinite`] or
+    /// [`IntegratedColorError::OutOfRange`] naming the first failing parameter in
     /// schema order.
     pub fn new(
-        parameters: LumetriColorParameters,
+        parameters: IntegratedColorParameters,
         working_color_space: WorkingColorSpace,
-    ) -> Result<Self, LumetriColorError> {
+    ) -> Result<Self, IntegratedColorError> {
         let mut parameters = parameters;
         canonicalize(&mut parameters);
         validate_parameters(&parameters)?;
@@ -1450,7 +1442,7 @@ impl LumetriColorGrade {
 
     /// The canonical validated parameters.
     #[must_use]
-    pub const fn parameters(&self) -> &LumetriColorParameters {
+    pub const fn parameters(&self) -> &IntegratedColorParameters {
         &self.parameters
     }
 
@@ -1469,7 +1461,7 @@ impl LumetriColorGrade {
     /// Fixed incremental cost estimate (`12`).
     #[must_use]
     pub const fn estimated_cost(&self) -> u32 {
-        LUMETRI_COLOR_ESTIMATED_COST
+        INTEGRATED_COLOR_ESTIMATED_COST
     }
 
     /// Whether the grade is the documented Stage A+B+C identity.
@@ -1486,12 +1478,12 @@ impl LumetriColorGrade {
     #[must_use]
     pub fn is_identity(&self) -> bool {
         let p = &self.parameters;
-        p.white_balance[0] == LUMETRI_COLOR_DEFAULT_GRAY
-            && p.white_balance[1] == LUMETRI_COLOR_DEFAULT_GRAY
-            && p.white_balance[2] == LUMETRI_COLOR_DEFAULT_GRAY
+        p.white_balance[0] == INTEGRATED_COLOR_DEFAULT_GRAY
+            && p.white_balance[1] == INTEGRATED_COLOR_DEFAULT_GRAY
+            && p.white_balance[2] == INTEGRATED_COLOR_DEFAULT_GRAY
             && p.temperature == 0.0
             && p.tint == 0.0
-            && p.basic_saturation == LUMETRI_COLOR_DEFAULT_SATURATION
+            && p.basic_saturation == INTEGRATED_COLOR_DEFAULT_SATURATION
             && p.exposure == 0.0
             && p.contrast == 0.0
             && p.highlights == 0.0
@@ -1499,18 +1491,18 @@ impl LumetriColorGrade {
             && p.whites == 0.0
             && p.blacks == 0.0
             && (!p.high_dynamic_range || p.hdr_specular == 0.0)
-            && (p.look == LumetriColorLook::None || p.look_intensity == 0.0)
+            && (p.look == IntegratedColorLook::None || p.look_intensity == 0.0)
             && p.faded_film == 0.0
             && p.creative_sharpen == 0.0
             && p.vibrance == 0.0
-            && p.creative_saturation == LUMETRI_COLOR_DEFAULT_CREATIVE_SATURATION
+            && p.creative_saturation == INTEGRATED_COLOR_DEFAULT_CREATIVE_SATURATION
             && p.tint_balance == 0.0
             && !p.hsl_show_mask
             && p.hsl_correction_temperature == 0.0
             && p.hsl_correction_tint == 0.0
             && p.hsl_correction_contrast == 0.0
             && p.hsl_correction_sharpen == 0.0
-            && p.hsl_correction_saturation == LUMETRI_COLOR_DEFAULT_SATURATION
+            && p.hsl_correction_saturation == INTEGRATED_COLOR_DEFAULT_SATURATION
             && p.vignette_amount == 0.0
     }
 
@@ -1550,7 +1542,7 @@ impl LumetriColorGrade {
             || p.hsl_correction_tint != 0.0
             || p.hsl_correction_contrast != 0.0
             || p.hsl_correction_sharpen != 0.0
-            || p.hsl_correction_saturation != LUMETRI_COLOR_DEFAULT_SATURATION
+            || p.hsl_correction_saturation != INTEGRATED_COLOR_DEFAULT_SATURATION
     }
 
     /// Whether Stage C's mask has an observable consumer (Show Mask or a
@@ -1642,7 +1634,7 @@ impl LumetriColorGrade {
     pub fn semantic_fingerprint(&self) -> [u8; 32] {
         let p = &self.parameters;
         let mut hasher = Sha256::new();
-        hasher.update(LUMETRI_COLOR_FINGERPRINT_DOMAIN);
+        hasher.update(INTEGRATED_COLOR_FINGERPRINT_DOMAIN);
         hasher.update([u8::from(p.high_dynamic_range)]);
         hasher.update(p.basic_hdr_white.to_bits().to_le_bytes());
         for channel in [p.white_balance[0], p.white_balance[1], p.white_balance[2]] {
@@ -1706,9 +1698,9 @@ impl LumetriColorGrade {
 
     fn white_balance_is_default(&self) -> bool {
         let p = &self.parameters;
-        p.white_balance[0] == LUMETRI_COLOR_DEFAULT_GRAY
-            && p.white_balance[1] == LUMETRI_COLOR_DEFAULT_GRAY
-            && p.white_balance[2] == LUMETRI_COLOR_DEFAULT_GRAY
+        p.white_balance[0] == INTEGRATED_COLOR_DEFAULT_GRAY
+            && p.white_balance[1] == INTEGRATED_COLOR_DEFAULT_GRAY
+            && p.white_balance[2] == INTEGRATED_COLOR_DEFAULT_GRAY
     }
 
     fn tone_is_active(&self) -> bool {
@@ -1730,7 +1722,7 @@ impl LumetriColorGrade {
         let mut out = [0.0_f32; 3];
         for ((out_channel, value), sample) in out.iter_mut().zip(rgb).zip(reference) {
             let sample = sample.max(MIN_WHITE_BALANCE_SAMPLE);
-            let gain = (LUMETRI_COLOR_DEFAULT_GRAY / sample)
+            let gain = (INTEGRATED_COLOR_DEFAULT_GRAY / sample)
                 .clamp(MIN_WHITE_BALANCE_GAIN, MAX_WHITE_BALANCE_GAIN);
             *out_channel = value * gain;
         }
@@ -1762,7 +1754,7 @@ impl LumetriColorGrade {
         if !z.is_finite() {
             return None;
         }
-        let t = z / (z + LUMETRI_COLOR_PIVOT);
+        let t = z / (z + INTEGRATED_COLOR_PIVOT);
         if !t.is_finite() {
             return None;
         }
@@ -1836,7 +1828,7 @@ impl LumetriColorGrade {
                 return None;
             }
         }
-        if p.basic_saturation != LUMETRI_COLOR_DEFAULT_SATURATION {
+        if p.basic_saturation != INTEGRATED_COLOR_DEFAULT_SATURATION {
             let saturated = self.apply_basic_saturation(x)?;
             x = saturated;
             if !all_finite(x) {
@@ -1851,7 +1843,7 @@ impl LumetriColorGrade {
     fn apply_before_sharpen(&self, rgb: [f32; 3]) -> Option<[f32; 3]> {
         let p = &self.parameters;
         let mut x = self.apply_basic_pipeline(rgb)?;
-        if p.look != LumetriColorLook::None && p.look_intensity != 0.0 {
+        if p.look != IntegratedColorLook::None && p.look_intensity != 0.0 {
             let graded = look_graded_value(x, p.look.profile(), self.luminance)?;
             let k = p.look_intensity / 100.0;
             x = [
@@ -1906,7 +1898,7 @@ impl LumetriColorGrade {
                 return None;
             }
             if y > 0.0 {
-                let t = y / (y + LUMETRI_COLOR_PIVOT);
+                let t = y / (y + INTEGRATED_COLOR_PIVOT);
                 if !t.is_finite() {
                     return None;
                 }
@@ -1945,7 +1937,7 @@ impl LumetriColorGrade {
                 return None;
             }
         }
-        if p.hsl_correction_saturation != LUMETRI_COLOR_DEFAULT_SATURATION {
+        if p.hsl_correction_saturation != INTEGRATED_COLOR_DEFAULT_SATURATION {
             let y = dot(c, self.luminance);
             if !y.is_finite() {
                 return None;
@@ -2078,7 +2070,7 @@ impl LumetriColorGrade {
     /// intermediate overflows returns the input bits unchanged. A 1x1 frame has
     /// no neighbours, so creative sharpen and HSL local sharpen have `mean ==
     /// q` and are the identity on this entry point; use [`Self::apply_frame`],
-    /// [`lumetri_color_frame_f32`] or the controlled helper for the real 3x3
+    /// [`integrated_color_frame_f32`] or the controlled helper for the real 3x3
     /// spatial passes. Alpha is not part of this entry point; see
     /// [`Self::apply_pixel`] for the straight-alpha eligibility gate.
     #[must_use]
@@ -2099,7 +2091,7 @@ impl LumetriColorGrade {
     /// written and no implicit clamp is applied. As with [`Self::apply_rgb`],
     /// the 3x3 spatial passes have no neighbours on a 1x1 frame and are the
     /// identity there; multi-pixel frames run the real spatial passes through
-    /// [`Self::apply_frame`], [`lumetri_color_frame_f32`] or the controlled
+    /// [`Self::apply_frame`], [`integrated_color_frame_f32`] or the controlled
     /// helper.
     #[must_use]
     pub fn apply_pixel(&self, pixel: [f32; 4]) -> [f32; 4] {
@@ -2115,78 +2107,78 @@ impl LumetriColorGrade {
 
     /// Applies the grade in place to a dense straight RGBA slice interpreted as
     /// a single row (`width = pixels.len()`, `height = 1`). For a 2D frame use
-    /// [`lumetri_color_frame_f32`] or the controlled helper.
+    /// [`integrated_color_frame_f32`] or the controlled helper.
     pub fn apply_frame(&self, pixels: &mut [[f32; 4]]) {
         let width = pixels.len();
-        apply_lumetri_color_rgba_f32_controlled(pixels, width, 1, self, &mut || {
+        apply_integrated_color_rgba_f32_controlled(pixels, width, 1, self, &mut || {
             Ok::<(), std::convert::Infallible>(())
         })
-        .expect("the infallible Lumetri Color checkpoint cannot fail");
+        .expect("the infallible Integrated Color checkpoint cannot fail");
     }
 }
 
-impl Default for LumetriColorGrade {
+impl Default for IntegratedColorGrade {
     /// The documented Stage A+B+C defaults compiled for the default working space.
     fn default() -> Self {
         Self::new(
-            LumetriColorParameters::default(),
+            IntegratedColorParameters::default(),
             WorkingColorSpace::LinearRec709,
         )
-        .expect("the documented Lumetri Color Stage A+B+C defaults are in range")
+        .expect("the documented Integrated Color Stage A+B+C defaults are in range")
     }
 }
 
-/// Definition-stable identity of one builtin Lumetri Color parameter.
-fn lumetri_color_parameter_id(parameter: &str) -> mondrian_core::ParameterId {
-    EffectType::LumetriColor
+/// Definition-stable identity of one builtin Integrated Color parameter.
+fn integrated_color_parameter_id(parameter: &str) -> mondrian_core::ParameterId {
+    EffectType::IntegratedColor
         .parameter_id(parameter)
-        .expect("builtin Lumetri Color parameter identity")
+        .expect("builtin Integrated Color parameter identity")
 }
 
-/// Evaluates a Lumetri Color node at `time` and validates all accepted controls
+/// Evaluates a Integrated Color node at `time` and validates all accepted controls
 /// for `working_color_space`.
 ///
 /// All 36 controls are required, including currently inactive controls.
 ///
 /// # Errors
 ///
-/// Returns [`LumetriColorError::WrongEffectType`] for another effect,
-/// [`LumetriColorError::InvalidBag`] for a non-canonical stored key set,
-/// [`LumetriColorError::InvalidOption`] for an unknown Look key and the
+/// Returns [`IntegratedColorError::WrongEffectType`] for another effect,
+/// [`IntegratedColorError::InvalidBag`] for a non-canonical stored key set,
+/// [`IntegratedColorError::InvalidOption`] for an unknown Look key and the
 /// parameter-named reader/validation error for any malformed value.
-pub fn lumetri_color_grade_from_node(
+pub fn integrated_color_grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
     working_color_space: WorkingColorSpace,
-) -> Result<LumetriColorGrade, LumetriColorError> {
-    if effect.effect_type != EffectType::LumetriColor {
-        return Err(LumetriColorError::WrongEffectType);
+) -> Result<IntegratedColorGrade, IntegratedColorError> {
+    if effect.effect_type != EffectType::IntegratedColor {
+        return Err(IntegratedColorError::WrongEffectType);
     }
     let definition = crate::effect::effect_definition(&effect.effect_type)
-        .expect("registered Lumetri Color definition");
+        .expect("registered Integrated Color definition");
     crate::prepared::validate_parameter_layout(&effect.properties, definition.default_properties())
-        .map_err(|reason| LumetriColorError::InvalidBag { reason })?;
-    let value = |parameter: &'static str| -> Result<PropertyValue, LumetriColorError> {
+        .map_err(|reason| IntegratedColorError::InvalidBag { reason })?;
+    let value = |parameter: &'static str| -> Result<PropertyValue, IntegratedColorError> {
         effect
-            .evaluate_parameter(&lumetri_color_parameter_id(parameter), time)
-            .ok_or(LumetriColorError::MissingParameter { parameter })
+            .evaluate_parameter(&integrated_color_parameter_id(parameter), time)
+            .ok_or(IntegratedColorError::MissingParameter { parameter })
     };
-    let boolean = |parameter: &'static str| -> Result<bool, LumetriColorError> {
+    let boolean = |parameter: &'static str| -> Result<bool, IntegratedColorError> {
         match value(parameter)? {
             PropertyValue::Bool(value) => Ok(value),
-            _ => Err(LumetriColorError::WrongType { parameter }),
+            _ => Err(IntegratedColorError::WrongType { parameter }),
         }
     };
-    let number = |parameter: &'static str| -> Result<f32, LumetriColorError> {
+    let number = |parameter: &'static str| -> Result<f32, IntegratedColorError> {
         match value(parameter)? {
             PropertyValue::Float(value) => Ok(value),
-            _ => Err(LumetriColorError::WrongType { parameter }),
+            _ => Err(IntegratedColorError::WrongType { parameter }),
         }
     };
-    let color_value = |parameter: &'static str| -> Result<[f32; 4], LumetriColorError> {
+    let color_value = |parameter: &'static str| -> Result<[f32; 4], IntegratedColorError> {
         match value(parameter)? {
             PropertyValue::Color(color) => Ok([color.r, color.g, color.b, color.a]),
-            _ => Err(LumetriColorError::WrongType { parameter }),
+            _ => Err(IntegratedColorError::WrongType { parameter }),
         }
     };
     // Read every control in exact schema order so a bag with several failures
@@ -2204,7 +2196,7 @@ pub fn lumetri_color_grade_from_node(
     let whites = number("whites")?;
     let blacks = number("blacks")?;
     let hdr_specular = number("hdr_specular")?;
-    let parameters = LumetriColorParameters {
+    let parameters = IntegratedColorParameters {
         high_dynamic_range,
         basic_hdr_white,
         white_balance,
@@ -2219,9 +2211,9 @@ pub fn lumetri_color_grade_from_node(
         blacks,
         hdr_specular,
         look: match value("look")? {
-            PropertyValue::Enum(key) => LumetriColorLook::from_key(&key)
-                .ok_or(LumetriColorError::InvalidOption { parameter: "look", value: key })?,
-            _ => return Err(LumetriColorError::WrongType { parameter: "look" }),
+            PropertyValue::Enum(key) => IntegratedColorLook::from_key(&key)
+                .ok_or(IntegratedColorError::InvalidOption { parameter: "look", value: key })?,
+            _ => return Err(IntegratedColorError::WrongType { parameter: "look" }),
         },
         look_intensity: number("look_intensity")?,
         faded_film: number("faded_film")?,
@@ -2246,22 +2238,22 @@ pub fn lumetri_color_grade_from_node(
         vignette_roundness: number("vignette_roundness")?,
         vignette_feather: number("vignette_feather")?,
     };
-    LumetriColorGrade::new(parameters, working_color_space)
+    IntegratedColorGrade::new(parameters, working_color_space)
 }
 
-/// Keeps Lumetri Color authoring errors parameter-named when the generic
+/// Keeps Integrated Color authoring errors parameter-named when the generic
 /// property-schema gate rejects an out-of-range, non-finite, wrong-type or
 /// invalid-option value first.
 pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> {
-    if effect.effect_type != EffectType::LumetriColor {
+    if effect.effect_type != EffectType::IntegratedColor {
         return None;
     }
-    lumetri_color_grade_from_node(effect, TimelineTime::ZERO, WorkingColorSpace::LinearRec709)
+    integrated_color_grade_from_node(effect, TimelineTime::ZERO, WorkingColorSpace::LinearRec709)
         .err()
         .map(|error| error.to_string())
 }
 
-/// Applies one validated Lumetri Color grade in place to a full frame of
+/// Applies one validated Integrated Color grade in place to a full frame of
 /// straight working-space RGBA Float32 pixels.
 ///
 /// This is an independent reference entry; the production CPU path uses the
@@ -2272,11 +2264,11 @@ pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> 
 /// match the pixel buffer exactly (including for the exact identity, which
 /// writes nothing); zero dimensions, a width/height overflow or a buffer-length
 /// mismatch return `false` without writing anything.
-pub fn lumetri_color_frame_f32(
+pub fn integrated_color_frame_f32(
     pixels: &mut [[f32; 4]],
     width: usize,
     height: usize,
-    grade: &LumetriColorGrade,
+    grade: &IntegratedColorGrade,
 ) -> bool {
     if width == 0 || height == 0 {
         return false;
@@ -2287,13 +2279,13 @@ pub fn lumetri_color_frame_f32(
     if pixels.len() != pixel_count {
         return false;
     }
-    apply_lumetri_color_rgba_f32_controlled(pixels, width, height, grade, &mut || {
+    apply_integrated_color_rgba_f32_controlled(pixels, width, height, grade, &mut || {
         Ok::<(), std::convert::Infallible>(())
     })
     .is_ok()
 }
 
-/// Applies one validated Lumetri Color grade in place to a straight RGBA f32
+/// Applies one validated Integrated Color grade in place to a straight RGBA f32
 /// frame with cooperative cancellation checkpoints.
 ///
 /// The checkpoint cadence is fixed and deterministic:
@@ -2317,24 +2309,24 @@ pub fn lumetri_color_frame_f32(
 ///
 /// # Errors
 ///
-/// Returns [`LumetriColorExecutionError`] for checkpoint cancellation, extent
+/// Returns [`IntegratedColorExecutionError`] for checkpoint cancellation, extent
 /// overflow or an undersized pixel slice.
-pub fn apply_lumetri_color_rgba_f32_controlled<E>(
+pub fn apply_integrated_color_rgba_f32_controlled<E>(
     pixels: &mut [[f32; 4]],
     width: usize,
     height: usize,
-    grade: &LumetriColorGrade,
+    grade: &IntegratedColorGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), LumetriColorExecutionError<E>> {
-    checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+) -> Result<(), IntegratedColorExecutionError<E>> {
+    checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
     let Some(pixel_count) = width.checked_mul(height) else {
-        return Err(LumetriColorExecutionError::ExtentOverflow);
+        return Err(IntegratedColorExecutionError::ExtentOverflow);
     };
     if pixel_count == 0 {
         return Ok(());
     }
     if pixels.len() < pixel_count {
-        return Err(LumetriColorExecutionError::FrameTooSmall {
+        return Err(IntegratedColorExecutionError::FrameTooSmall {
             expected: pixel_count,
             actual: pixels.len(),
         });
@@ -2343,7 +2335,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
 
     if !grade.uses_spatial_pass() {
         for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
-            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
             let start = chunk_index * CHECKPOINT_PIXELS;
             for (offset, pixel) in chunk.iter_mut().enumerate() {
                 let index = start + offset;
@@ -2363,7 +2355,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
                 *pixel = [out[0], out[1], out[2], source[3]];
             }
         }
-        checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+        checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
         return Ok(());
     }
 
@@ -2378,7 +2370,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
     if grade.uses_spatial_sharpen() {
         let mut before = vec![[0.0_f32; 4]; pixel_count];
         for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
-            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
             let start = chunk_index * CHECKPOINT_PIXELS;
             for (offset, pixel) in chunk.iter().enumerate() {
                 let index = start + offset;
@@ -2396,7 +2388,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
             }
         }
         for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
-            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
             let start = chunk_index * CHECKPOINT_PIXELS;
             for (offset, pixel) in chunk.iter().enumerate() {
                 let index = start + offset;
@@ -2449,7 +2441,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
         }
     } else {
         for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
-            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
             let start = chunk_index * CHECKPOINT_PIXELS;
             for (offset, pixel) in chunk.iter().enumerate() {
                 let index = start + offset;
@@ -2479,7 +2471,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
     let refined = if grade.mask_is_needed() {
         let mut raw = vec![0.0_f32; pixel_count];
         for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
-            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
             let start = chunk_index * CHECKPOINT_PIXELS;
             for (offset, pixel) in chunk.iter().enumerate() {
                 let index = start + offset;
@@ -2499,7 +2491,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
         let denoised: Vec<f32> = if parameters.hsl_denoise != 0.0 {
             let mut out = vec![0.0_f32; pixel_count];
             for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
-                checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+                checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
                 let start = chunk_index * CHECKPOINT_PIXELS;
                 for (offset, _pixel) in chunk.iter().enumerate() {
                     let index = start + offset;
@@ -2543,7 +2535,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
             let radius = hsl_blur_radius(parameters.hsl_blur);
             let mut horizontal = vec![0.0_f32; pixel_count];
             for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
-                checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+                checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
                 let start = chunk_index * CHECKPOINT_PIXELS;
                 for (offset, _pixel) in chunk.iter().enumerate() {
                     let index = start + offset;
@@ -2574,7 +2566,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
             // The horizontal pass has consumed every source mask value.
             let mut out = denoised;
             for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
-                checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+                checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
                 let start = chunk_index * CHECKPOINT_PIXELS;
                 for (offset, _pixel) in chunk.iter().enumerate() {
                     let index = start + offset;
@@ -2618,7 +2610,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
     // pixel whose Stage A/B intermediate was non-finite keeps its original bits.
     if parameters.hsl_show_mask {
         for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
-            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
             let start = chunk_index * CHECKPOINT_PIXELS;
             for (offset, pixel) in chunk.iter_mut().enumerate() {
                 let index = start + offset;
@@ -2630,7 +2622,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
                 *pixel = [mask, mask, mask, alpha];
             }
         }
-        checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+        checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
         return Ok(());
     }
 
@@ -2644,7 +2636,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
     if local_sharpen_spatial {
         let mut q = vec![[0.0_f32; 3]; pixel_count];
         for (chunk_index, chunk) in frame.chunks(CHECKPOINT_PIXELS).enumerate() {
-            checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+            checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
             let start = chunk_index * CHECKPOINT_PIXELS;
             for (offset, pixel) in chunk.iter().enumerate() {
                 let index = start + offset;
@@ -2678,7 +2670,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
     // Final output pass. The frame still holds the original pixels, so every
     // fail-closed branch simply `continue`s and publishes the original bits.
     for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
-        checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+        checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
         let start = chunk_index * CHECKPOINT_PIXELS;
         for (offset, pixel) in chunk.iter_mut().enumerate() {
             let index = start + offset;
@@ -2754,7 +2746,7 @@ pub fn apply_lumetri_color_rgba_f32_controlled<E>(
             *pixel = [out[0], out[1], out[2], pixel[3]];
         }
     }
-    checkpoint().map_err(LumetriColorExecutionError::Checkpoint)?;
+    checkpoint().map_err(IntegratedColorExecutionError::Checkpoint)?;
     Ok(())
 }
 
@@ -2764,7 +2756,7 @@ mod tests {
     use crate::{EffectNodeExt, EffectRenderOp};
 
     const WS: WorkingColorSpace = WorkingColorSpace::LinearRec709;
-    type ParameterMutation = fn(&mut LumetriColorParameters);
+    type ParameterMutation = fn(&mut IntegratedColorParameters);
 
     fn bits3(rgb: [f32; 3]) -> [u32; 3] {
         [rgb[0].to_bits(), rgb[1].to_bits(), rgb[2].to_bits()]
@@ -2774,18 +2766,20 @@ mod tests {
         pixel.map(f32::to_bits)
     }
 
-    fn grade(mutate: impl FnOnce(&mut LumetriColorParameters)) -> LumetriColorGrade {
-        LumetriColorGrade::new(parameters_with(mutate), WS).expect("valid test grade")
+    fn grade(mutate: impl FnOnce(&mut IntegratedColorParameters)) -> IntegratedColorGrade {
+        IntegratedColorGrade::new(parameters_with(mutate), WS).expect("valid test grade")
     }
 
-    fn parameters_with(mutate: impl FnOnce(&mut LumetriColorParameters)) -> LumetriColorParameters {
-        let mut parameters = LumetriColorParameters::default();
+    fn parameters_with(
+        mutate: impl FnOnce(&mut IntegratedColorParameters),
+    ) -> IntegratedColorParameters {
+        let mut parameters = IntegratedColorParameters::default();
         mutate(&mut parameters);
         parameters
     }
 
-    fn active_parameters() -> LumetriColorParameters {
-        LumetriColorParameters {
+    fn active_parameters() -> IntegratedColorParameters {
+        IntegratedColorParameters {
             high_dynamic_range: true,
             basic_hdr_white: 200.0,
             white_balance: [0.9, 0.85, 0.75, 1.0],
@@ -2799,7 +2793,7 @@ mod tests {
             whites: 15.0,
             blacks: -12.0,
             hdr_specular: 40.0,
-            look: LumetriColorLook::WarmFilm,
+            look: IntegratedColorLook::WarmFilm,
             look_intensity: 120.0,
             faded_film: 20.0,
             creative_sharpen: 40.0,
@@ -2827,16 +2821,16 @@ mod tests {
 
     #[test]
     fn documented_defaults_are_exact_and_the_default_grade_is_the_identity() {
-        let defaults = LumetriColorParameters::documented_defaults();
-        assert_eq!(defaults, LumetriColorParameters::default());
+        let defaults = IntegratedColorParameters::documented_defaults();
+        assert_eq!(defaults, IntegratedColorParameters::default());
         assert!(!defaults.high_dynamic_range);
         assert_eq!(defaults.basic_hdr_white, 100.0);
         assert_eq!(
             defaults.white_balance,
             [
-                LUMETRI_COLOR_DEFAULT_GRAY,
-                LUMETRI_COLOR_DEFAULT_GRAY,
-                LUMETRI_COLOR_DEFAULT_GRAY,
+                INTEGRATED_COLOR_DEFAULT_GRAY,
+                INTEGRATED_COLOR_DEFAULT_GRAY,
+                INTEGRATED_COLOR_DEFAULT_GRAY,
                 1.0
             ]
         );
@@ -2850,7 +2844,7 @@ mod tests {
         assert_eq!(defaults.whites, 0.0);
         assert_eq!(defaults.blacks, 0.0);
         assert_eq!(defaults.hdr_specular, 0.0);
-        assert_eq!(defaults.look, LumetriColorLook::None);
+        assert_eq!(defaults.look, IntegratedColorLook::None);
         assert_eq!(defaults.look_intensity, 100.0);
         assert_eq!(defaults.faded_film, 0.0);
         assert_eq!(defaults.creative_sharpen, 0.0);
@@ -2873,7 +2867,7 @@ mod tests {
         assert_eq!(defaults.vignette_midpoint, 50.0);
         assert_eq!(defaults.vignette_roundness, 0.0);
         assert_eq!(defaults.vignette_feather, 50.0);
-        let default_grade = LumetriColorGrade::default();
+        let default_grade = IntegratedColorGrade::default();
         assert_eq!(default_grade.parameters(), &defaults);
         assert_eq!(default_grade.working_color_space(), WS);
         assert_eq!(
@@ -2882,33 +2876,33 @@ mod tests {
         );
         assert_eq!(default_grade.estimated_cost(), 12);
         assert!(default_grade.is_identity());
-        assert_eq!(LUMETRI_COLOR_ESTIMATED_COST, 12);
-        assert_eq!(LUMETRI_COLOR_MAX_SCRATCH_FRAMES, 2);
-        assert_eq!(LUMETRI_COLOR_STAGE_A_PARAMETER_IDS.len(), 13);
-        assert_eq!(LUMETRI_COLOR_STAGE_B_PARAMETER_IDS.len(), 7);
-        assert_eq!(LUMETRI_COLOR_STAGE_C_PARAMETER_IDS.len(), 16);
-        assert_eq!(LUMETRI_COLOR_PARAMETER_IDS.len(), 36);
+        assert_eq!(INTEGRATED_COLOR_ESTIMATED_COST, 12);
+        assert_eq!(INTEGRATED_COLOR_MAX_SCRATCH_FRAMES, 2);
+        assert_eq!(INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS.len(), 13);
+        assert_eq!(INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS.len(), 7);
+        assert_eq!(INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.len(), 16);
+        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 36);
         assert_eq!(
-            &LUMETRI_COLOR_PARAMETER_IDS[..13],
-            &LUMETRI_COLOR_STAGE_A_PARAMETER_IDS
+            &INTEGRATED_COLOR_PARAMETER_IDS[..13],
+            &INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS
         );
         assert_eq!(
-            &LUMETRI_COLOR_PARAMETER_IDS[13..20],
-            &LUMETRI_COLOR_STAGE_B_PARAMETER_IDS
+            &INTEGRATED_COLOR_PARAMETER_IDS[13..20],
+            &INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS
         );
         assert_eq!(
-            &LUMETRI_COLOR_PARAMETER_IDS[20..],
-            &LUMETRI_COLOR_STAGE_C_PARAMETER_IDS
+            &INTEGRATED_COLOR_PARAMETER_IDS[20..],
+            &INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS
         );
-        assert_eq!(LUMETRI_COLOR_DEFAULT_GRAY, 192.0 / 255.0);
-        assert_eq!(LUMETRI_COLOR_PIVOT, 0.18);
+        assert_eq!(INTEGRATED_COLOR_DEFAULT_GRAY, 192.0 / 255.0);
+        assert_eq!(INTEGRATED_COLOR_PIVOT, 0.18);
         assert!(!default_grade.uses_spatial_sharpen());
         assert!(!default_grade.uses_spatial_pass());
     }
 
     #[test]
     fn identity_truth_table_ignores_only_documented_inert_bits() {
-        let inert: [fn(&mut LumetriColorParameters); 19] = [
+        let inert: [fn(&mut IntegratedColorParameters); 19] = [
             |p| p.high_dynamic_range = true,
             |p| p.basic_hdr_white = 1000.0,
             |p| {
@@ -2923,12 +2917,12 @@ mod tests {
                 p.hdr_specular = 0.0;
             },
             |p| {
-                p.look = LumetriColorLook::TealOrange;
+                p.look = IntegratedColorLook::TealOrange;
                 p.look_intensity = 0.0;
             },
             |p| p.look_intensity = 200.0,
             |p| {
-                p.look = LumetriColorLook::Monochrome;
+                p.look = IntegratedColorLook::Monochrome;
                 p.look_intensity = -0.0;
             },
             |p| p.hsl_set_color = [1.0, 0.0, 0.0, 1.0],
@@ -2963,7 +2957,7 @@ mod tests {
             let grade = grade(mutate);
             assert!(grade.is_identity(), "inert bit must stay identity");
         }
-        let active: [fn(&mut LumetriColorParameters); 28] = [
+        let active: [fn(&mut IntegratedColorParameters); 28] = [
             |p| p.white_balance[0] = 0.9,
             |p| p.temperature = 0.1,
             |p| p.tint = -0.1,
@@ -2982,9 +2976,9 @@ mod tests {
                 p.high_dynamic_range = true;
                 p.contrast = 0.1;
             },
-            |p| p.look = LumetriColorLook::WarmFilm,
+            |p| p.look = IntegratedColorLook::WarmFilm,
             |p| {
-                p.look = LumetriColorLook::TealOrange;
+                p.look = IntegratedColorLook::TealOrange;
                 p.look_intensity = 50.0;
             },
             |p| p.faded_film = 0.1,
@@ -2993,7 +2987,7 @@ mod tests {
             |p| p.creative_saturation = 99.9,
             |p| p.tint_balance = 0.1,
             |p| {
-                p.look = LumetriColorLook::Monochrome;
+                p.look = IntegratedColorLook::Monochrome;
                 p.look_intensity = 10.0;
             },
             |p| p.hsl_show_mask = true,
@@ -3017,13 +3011,13 @@ mod tests {
             p.basic_hdr_white = 200.0;
             p.contrast = 10.0;
         });
-        assert!(!LumetriColorGrade::new(white_with_tone, WS).unwrap().is_identity());
+        assert!(!IntegratedColorGrade::new(white_with_tone, WS).unwrap().is_identity());
         // A look chosen with zero intensity is inert; the same non-none look
         // with the default intensity is not; and a non-default intensity with
         // look none is inert.
-        assert!(!grade(|p| p.look = LumetriColorLook::WarmFilm).is_identity());
+        assert!(!grade(|p| p.look = IntegratedColorLook::WarmFilm).is_identity());
         assert!(grade(|p| {
-            p.look = LumetriColorLook::WarmFilm;
+            p.look = IntegratedColorLook::WarmFilm;
             p.look_intensity = 0.0;
         })
         .is_identity());
@@ -3037,55 +3031,55 @@ mod tests {
             p.white_balance = [f32::NAN; 4];
         });
         assert_eq!(
-            LumetriColorGrade::new(p, WS),
-            Err(LumetriColorError::NonFinite { parameter: "basic_hdr_white" })
+            IntegratedColorGrade::new(p, WS),
+            Err(IntegratedColorError::NonFinite { parameter: "basic_hdr_white" })
         );
         p.basic_hdr_white = 100.0;
         assert_eq!(
-            LumetriColorGrade::new(p, WS),
-            Err(LumetriColorError::NonFinite { parameter: "white_balance" })
+            IntegratedColorGrade::new(p, WS),
+            Err(IntegratedColorError::NonFinite { parameter: "white_balance" })
         );
         p.white_balance = [0.5; 4];
         p.temperature = f32::INFINITY;
         p.contrast = f32::NAN;
         assert_eq!(
-            LumetriColorGrade::new(p, WS),
-            Err(LumetriColorError::NonFinite { parameter: "temperature" })
+            IntegratedColorGrade::new(p, WS),
+            Err(IntegratedColorError::NonFinite { parameter: "temperature" })
         );
         p.temperature = 0.0;
         assert_eq!(
-            LumetriColorGrade::new(p, WS),
-            Err(LumetriColorError::NonFinite { parameter: "contrast" })
+            IntegratedColorGrade::new(p, WS),
+            Err(IntegratedColorError::NonFinite { parameter: "contrast" })
         );
         p.contrast = -150.001;
         assert_eq!(
-            LumetriColorGrade::new(p, WS),
-            Err(LumetriColorError::OutOfRange { parameter: "contrast" })
+            IntegratedColorGrade::new(p, WS),
+            Err(IntegratedColorError::OutOfRange { parameter: "contrast" })
         );
         p.contrast = 0.0;
         p.white_balance = [1.1, 0.5, 0.5, 1.0];
         assert_eq!(
-            LumetriColorGrade::new(p, WS),
-            Err(LumetriColorError::OutOfRange { parameter: "white_balance" })
+            IntegratedColorGrade::new(p, WS),
+            Err(IntegratedColorError::OutOfRange { parameter: "white_balance" })
         );
 
         let endpoint = parameters_with(|endpoint| {
             endpoint.high_dynamic_range = true;
-            endpoint.basic_hdr_white = LUMETRI_COLOR_MAX_HDR_WHITE;
+            endpoint.basic_hdr_white = INTEGRATED_COLOR_MAX_HDR_WHITE;
             endpoint.white_balance = [1.0, 0.0, 1.0, 0.0];
-            endpoint.temperature = LUMETRI_COLOR_MAX_TEMPERATURE;
-            endpoint.tint = LUMETRI_COLOR_MIN_TEMPERATURE;
-            endpoint.basic_saturation = LUMETRI_COLOR_MIN_SATURATION;
-            endpoint.exposure = LUMETRI_COLOR_MAX_EXPOSURE;
-            endpoint.contrast = LUMETRI_COLOR_MAX_TONE;
-            endpoint.highlights = LUMETRI_COLOR_MIN_TONE;
-            endpoint.shadows = LUMETRI_COLOR_MAX_TONE;
-            endpoint.whites = LUMETRI_COLOR_MIN_TONE;
-            endpoint.blacks = LUMETRI_COLOR_MAX_TONE;
-            endpoint.hdr_specular = LUMETRI_COLOR_MIN_TONE;
+            endpoint.temperature = INTEGRATED_COLOR_MAX_TEMPERATURE;
+            endpoint.tint = INTEGRATED_COLOR_MIN_TEMPERATURE;
+            endpoint.basic_saturation = INTEGRATED_COLOR_MIN_SATURATION;
+            endpoint.exposure = INTEGRATED_COLOR_MAX_EXPOSURE;
+            endpoint.contrast = INTEGRATED_COLOR_MAX_TONE;
+            endpoint.highlights = INTEGRATED_COLOR_MIN_TONE;
+            endpoint.shadows = INTEGRATED_COLOR_MAX_TONE;
+            endpoint.whites = INTEGRATED_COLOR_MIN_TONE;
+            endpoint.blacks = INTEGRATED_COLOR_MAX_TONE;
+            endpoint.hdr_specular = INTEGRATED_COLOR_MIN_TONE;
         });
         assert!(
-            LumetriColorGrade::new(endpoint, WS).is_ok(),
+            IntegratedColorGrade::new(endpoint, WS).is_ok(),
             "all inclusive endpoints must validate"
         );
         assert_eq!(endpoint.basic_hdr_white, 1000.0);
@@ -3108,8 +3102,8 @@ mod tests {
         ];
         for (parameter, mutate) in stage_b_nonfinite {
             assert_eq!(
-                LumetriColorGrade::new(parameters_with(mutate), WS),
-                Err(LumetriColorError::NonFinite { parameter })
+                IntegratedColorGrade::new(parameters_with(mutate), WS),
+                Err(IntegratedColorError::NonFinite { parameter })
             );
         }
         let stage_b_out_of_range: [(&'static str, ParameterMutation); 12] = [
@@ -3128,8 +3122,8 @@ mod tests {
         ];
         for (parameter, mutate) in stage_b_out_of_range {
             assert_eq!(
-                LumetriColorGrade::new(parameters_with(mutate), WS),
-                Err(LumetriColorError::OutOfRange { parameter })
+                IntegratedColorGrade::new(parameters_with(mutate), WS),
+                Err(IntegratedColorError::OutOfRange { parameter })
             );
         }
         // A later Stage A error wins over any Stage B error; within Stage B,
@@ -3139,35 +3133,35 @@ mod tests {
             p.contrast = 150.1;
         });
         assert_eq!(
-            LumetriColorGrade::new(stage_a_first, WS),
-            Err(LumetriColorError::OutOfRange { parameter: "contrast" })
+            IntegratedColorGrade::new(stage_a_first, WS),
+            Err(IntegratedColorError::OutOfRange { parameter: "contrast" })
         );
         let stage_b_order = parameters_with(|p| {
             p.look_intensity = f32::NAN;
             p.faded_film = f32::NAN;
         });
         assert_eq!(
-            LumetriColorGrade::new(stage_b_order, WS),
-            Err(LumetriColorError::NonFinite { parameter: "look_intensity" })
+            IntegratedColorGrade::new(stage_b_order, WS),
+            Err(IntegratedColorError::NonFinite { parameter: "look_intensity" })
         );
         let stage_b_order_late = parameters_with(|p| {
             p.creative_sharpen = f32::INFINITY;
             p.creative_saturation = -1.0;
         });
         assert_eq!(
-            LumetriColorGrade::new(stage_b_order_late, WS),
-            Err(LumetriColorError::NonFinite { parameter: "creative_sharpen" })
+            IntegratedColorGrade::new(stage_b_order_late, WS),
+            Err(IntegratedColorError::NonFinite { parameter: "creative_sharpen" })
         );
         let stage_b_endpoint = parameters_with(|endpoint| {
-            endpoint.look = LumetriColorLook::TealOrange;
-            endpoint.look_intensity = LUMETRI_COLOR_MAX_LOOK_INTENSITY;
-            endpoint.faded_film = LUMETRI_COLOR_MAX_FADED_FILM;
-            endpoint.creative_sharpen = LUMETRI_COLOR_MIN_CREATIVE_SHARPEN;
-            endpoint.vibrance = LUMETRI_COLOR_MIN_VIBRANCE;
-            endpoint.creative_saturation = LUMETRI_COLOR_MAX_CREATIVE_SATURATION;
-            endpoint.tint_balance = LUMETRI_COLOR_MIN_TINT_BALANCE;
+            endpoint.look = IntegratedColorLook::TealOrange;
+            endpoint.look_intensity = INTEGRATED_COLOR_MAX_LOOK_INTENSITY;
+            endpoint.faded_film = INTEGRATED_COLOR_MAX_FADED_FILM;
+            endpoint.creative_sharpen = INTEGRATED_COLOR_MIN_CREATIVE_SHARPEN;
+            endpoint.vibrance = INTEGRATED_COLOR_MIN_VIBRANCE;
+            endpoint.creative_saturation = INTEGRATED_COLOR_MAX_CREATIVE_SATURATION;
+            endpoint.tint_balance = INTEGRATED_COLOR_MIN_TINT_BALANCE;
         });
-        let endpoint_grade = LumetriColorGrade::new(stage_b_endpoint, WS)
+        let endpoint_grade = IntegratedColorGrade::new(stage_b_endpoint, WS)
             .expect("all Stage B inclusive endpoints must validate");
         assert_eq!(endpoint_grade.parameters().look_intensity, 200.0);
         assert_eq!(endpoint_grade.parameters().faded_film, 150.0);
@@ -3204,8 +3198,8 @@ mod tests {
         ];
         for (parameter, mutate) in stage_c_nonfinite {
             assert_eq!(
-                LumetriColorGrade::new(parameters_with(mutate), WS),
-                Err(LumetriColorError::NonFinite { parameter })
+                IntegratedColorGrade::new(parameters_with(mutate), WS),
+                Err(IntegratedColorError::NonFinite { parameter })
             );
         }
         let stage_c_out_of_range: [(&'static str, ParameterMutation); 22] = [
@@ -3250,8 +3244,8 @@ mod tests {
         ];
         for (parameter, mutate) in stage_c_out_of_range {
             assert_eq!(
-                LumetriColorGrade::new(parameters_with(mutate), WS),
-                Err(LumetriColorError::OutOfRange { parameter })
+                IntegratedColorGrade::new(parameters_with(mutate), WS),
+                Err(IntegratedColorError::OutOfRange { parameter })
             );
         }
         for parameter in ["hsl_set_color", "hsl_add_color", "hsl_remove_color"] {
@@ -3259,14 +3253,14 @@ mod tests {
                 let mut nonfinite = parameters_with(|_| {});
                 get_color_mut(&mut nonfinite, parameter)[channel] = f32::NAN;
                 assert_eq!(
-                    LumetriColorGrade::new(nonfinite, WS),
-                    Err(LumetriColorError::NonFinite { parameter })
+                    IntegratedColorGrade::new(nonfinite, WS),
+                    Err(IntegratedColorError::NonFinite { parameter })
                 );
                 let mut out_of_range = parameters_with(|_| {});
                 get_color_mut(&mut out_of_range, parameter)[channel] = 1.1;
                 assert_eq!(
-                    LumetriColorGrade::new(out_of_range, WS),
-                    Err(LumetriColorError::OutOfRange { parameter })
+                    IntegratedColorGrade::new(out_of_range, WS),
+                    Err(IntegratedColorError::OutOfRange { parameter })
                 );
             }
         }
@@ -3275,34 +3269,34 @@ mod tests {
             p.hsl_set_color[0] = f32::NAN;
         });
         assert_eq!(
-            LumetriColorGrade::new(stage_c_order, WS),
-            Err(LumetriColorError::NonFinite { parameter: "hsl_set_color" })
+            IntegratedColorGrade::new(stage_c_order, WS),
+            Err(IntegratedColorError::NonFinite { parameter: "hsl_set_color" })
         );
         let stage_c_order_late = parameters_with(|p| {
             p.vignette_amount = 10.0;
             p.hsl_correction_saturation = -1.0;
         });
         assert_eq!(
-            LumetriColorGrade::new(stage_c_order_late, WS),
-            Err(LumetriColorError::OutOfRange { parameter: "hsl_correction_saturation" })
+            IntegratedColorGrade::new(stage_c_order_late, WS),
+            Err(IntegratedColorError::OutOfRange { parameter: "hsl_correction_saturation" })
         );
         let stage_c_endpoint = parameters_with(|endpoint| {
             endpoint.hsl_set_color = [0.0, 0.0, 0.0, 0.0];
             endpoint.hsl_add_color = [1.0, 1.0, 1.0, 1.0];
             endpoint.hsl_remove_color = [1.0, 0.0, 0.5, 0.5];
-            endpoint.hsl_denoise = LUMETRI_COLOR_MAX_HSL_DENOISE;
-            endpoint.hsl_blur = LUMETRI_COLOR_MAX_HSL_BLUR;
-            endpoint.hsl_correction_temperature = LUMETRI_COLOR_MIN_TEMPERATURE;
-            endpoint.hsl_correction_tint = LUMETRI_COLOR_MAX_TEMPERATURE;
-            endpoint.hsl_correction_contrast = LUMETRI_COLOR_MIN_TONE;
-            endpoint.hsl_correction_sharpen = LUMETRI_COLOR_MAX_CREATIVE_SHARPEN;
-            endpoint.hsl_correction_saturation = LUMETRI_COLOR_MAX_SATURATION;
-            endpoint.vignette_amount = LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT;
-            endpoint.vignette_midpoint = LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT;
-            endpoint.vignette_roundness = LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS;
-            endpoint.vignette_feather = LUMETRI_COLOR_MAX_VIGNETTE_FEATHER;
+            endpoint.hsl_denoise = INTEGRATED_COLOR_MAX_HSL_DENOISE;
+            endpoint.hsl_blur = INTEGRATED_COLOR_MAX_HSL_BLUR;
+            endpoint.hsl_correction_temperature = INTEGRATED_COLOR_MIN_TEMPERATURE;
+            endpoint.hsl_correction_tint = INTEGRATED_COLOR_MAX_TEMPERATURE;
+            endpoint.hsl_correction_contrast = INTEGRATED_COLOR_MIN_TONE;
+            endpoint.hsl_correction_sharpen = INTEGRATED_COLOR_MAX_CREATIVE_SHARPEN;
+            endpoint.hsl_correction_saturation = INTEGRATED_COLOR_MAX_SATURATION;
+            endpoint.vignette_amount = INTEGRATED_COLOR_MIN_VIGNETTE_AMOUNT;
+            endpoint.vignette_midpoint = INTEGRATED_COLOR_MAX_VIGNETTE_MIDPOINT;
+            endpoint.vignette_roundness = INTEGRATED_COLOR_MIN_VIGNETTE_ROUNDNESS;
+            endpoint.vignette_feather = INTEGRATED_COLOR_MAX_VIGNETTE_FEATHER;
         });
-        let stage_c_endpoint_grade = LumetriColorGrade::new(stage_c_endpoint, WS)
+        let stage_c_endpoint_grade = IntegratedColorGrade::new(stage_c_endpoint, WS)
             .expect("all Stage C inclusive endpoints must validate");
         assert_eq!(stage_c_endpoint_grade.parameters().hsl_blur, 1000.0);
         assert_eq!(stage_c_endpoint_grade.parameters().vignette_amount, -5.0);
@@ -3310,7 +3304,7 @@ mod tests {
     }
 
     fn get_color_mut<'a>(
-        parameters: &'a mut LumetriColorParameters,
+        parameters: &'a mut IntegratedColorParameters,
         parameter: &str,
     ) -> &'a mut [f32; 4] {
         match parameter {
@@ -3323,7 +3317,7 @@ mod tests {
 
     #[test]
     fn pixel_eligibility_nonfinite_inputs_and_intermediate_overflow_return_input_bits() {
-        let default_grade = LumetriColorGrade::default();
+        let default_grade = IntegratedColorGrade::default();
         for pixel in [
             [0.8_f32, 0.2, 0.1, 0.0],
             [f32::NAN, 0.2, 0.3, 1.0],
@@ -3347,7 +3341,7 @@ mod tests {
             assert_eq!(bits3(default_grade.apply_rgb(rgb)), bits3(rgb));
         }
 
-        let active = LumetriColorGrade::new(active_parameters(), WS).expect("active grade");
+        let active = IntegratedColorGrade::new(active_parameters(), WS).expect("active grade");
         let ineligible = [
             [0.8_f32, 0.2, 0.1, 0.0],
             [0.8, 0.2, 0.1, -0.25],
@@ -3426,7 +3420,7 @@ mod tests {
 
     #[test]
     fn frame_helper_and_controlled_kernel_validate_extents_poll_checkpoints_and_match() {
-        let active = LumetriColorGrade::new(active_parameters(), WS).expect("active grade");
+        let active = IntegratedColorGrade::new(active_parameters(), WS).expect("active grade");
         let point_only = grade(|p| p.creative_sharpen = 0.0);
         assert!(active.uses_spatial_sharpen());
         assert!(!point_only.uses_spatial_sharpen());
@@ -3441,7 +3435,12 @@ mod tests {
         // A point-only grade (including every Stage A-only grade) still equals
         // the per-pixel entry on a multi-pixel frame and allocates no scratch.
         let mut point_frame = pixels.clone();
-        assert!(lumetri_color_frame_f32(&mut point_frame, 2, 2, &point_only));
+        assert!(integrated_color_frame_f32(
+            &mut point_frame,
+            2,
+            2,
+            &point_only
+        ));
         for (source, actual) in pixels.iter().zip(point_frame.iter()) {
             assert_eq!(bits4(*actual), bits4(point_only.apply_pixel(*source)));
         }
@@ -3449,11 +3448,15 @@ mod tests {
         // every alpha bit. It does not equal the 1x1 per-pixel entry because
         // its neighbours matter.
         let mut frame = pixels.clone();
-        assert!(lumetri_color_frame_f32(&mut frame, 2, 2, &active));
+        assert!(integrated_color_frame_f32(&mut frame, 2, 2, &active));
         let mut controlled_frame = pixels.clone();
-        apply_lumetri_color_rgba_f32_controlled(&mut controlled_frame, 2, 2, &active, &mut || {
-            Ok::<(), std::convert::Infallible>(())
-        })
+        apply_integrated_color_rgba_f32_controlled(
+            &mut controlled_frame,
+            2,
+            2,
+            &active,
+            &mut || Ok::<(), std::convert::Infallible>(()),
+        )
         .expect("spatial controlled run");
         assert_eq!(frame, controlled_frame);
         for (source, actual) in pixels.iter().zip(frame.iter()) {
@@ -3466,10 +3469,10 @@ mod tests {
         );
         let mut untouched = pixels.clone();
         let before = untouched.clone();
-        assert!(!lumetri_color_frame_f32(&mut untouched, 0, 2, &active));
-        assert!(!lumetri_color_frame_f32(&mut untouched, 2, 0, &active));
-        assert!(!lumetri_color_frame_f32(&mut untouched, 3, 2, &active));
-        assert!(!lumetri_color_frame_f32(
+        assert!(!integrated_color_frame_f32(&mut untouched, 0, 2, &active));
+        assert!(!integrated_color_frame_f32(&mut untouched, 2, 0, &active));
+        assert!(!integrated_color_frame_f32(&mut untouched, 3, 2, &active));
+        assert!(!integrated_color_frame_f32(
             &mut untouched,
             usize::MAX,
             2,
@@ -3486,7 +3489,7 @@ mod tests {
         let mut spatial_row = pixels.clone();
         active.apply_frame(&mut spatial_row);
         let mut spatial_row_expected = pixels.clone();
-        apply_lumetri_color_rgba_f32_controlled(
+        apply_integrated_color_rgba_f32_controlled(
             &mut spatial_row_expected,
             4,
             1,
@@ -3499,37 +3502,46 @@ mod tests {
         let mut small = vec![[0.1_f32, 0.2, 0.3, 1.0]; 3];
         let mut infallible = || Ok::<(), std::convert::Infallible>(());
         assert_eq!(
-            apply_lumetri_color_rgba_f32_controlled(&mut small, 2, 2, &active, &mut infallible),
-            Err(LumetriColorExecutionError::FrameTooSmall { expected: 4, actual: 3 })
+            apply_integrated_color_rgba_f32_controlled(&mut small, 2, 2, &active, &mut infallible),
+            Err(IntegratedColorExecutionError::FrameTooSmall { expected: 4, actual: 3 })
         );
         assert_eq!(
-            apply_lumetri_color_rgba_f32_controlled(
+            apply_integrated_color_rgba_f32_controlled(
                 &mut small,
                 usize::MAX,
                 2,
                 &active,
                 &mut infallible
             ),
-            Err(LumetriColorExecutionError::ExtentOverflow)
+            Err(IntegratedColorExecutionError::ExtentOverflow)
         );
         let mut zero = Vec::new();
-        assert!(
-            apply_lumetri_color_rgba_f32_controlled(&mut zero, 0, 3, &active, &mut infallible)
-                .is_ok()
-        );
+        assert!(apply_integrated_color_rgba_f32_controlled(
+            &mut zero,
+            0,
+            3,
+            &active,
+            &mut infallible
+        )
+        .is_ok());
 
         // Entry checkpoint cancellation.
         let mut cancel_entry = pixels.clone();
         let before = cancel_entry.clone();
         let mut calls = 0usize;
-        let result =
-            apply_lumetri_color_rgba_f32_controlled(&mut cancel_entry, 2, 2, &active, &mut || {
+        let result = apply_integrated_color_rgba_f32_controlled(
+            &mut cancel_entry,
+            2,
+            2,
+            &active,
+            &mut || {
                 calls += 1;
                 Err("entry cancel")
-            });
+            },
+        );
         assert_eq!(
             result,
-            Err(LumetriColorExecutionError::Checkpoint("entry cancel"))
+            Err(IntegratedColorExecutionError::Checkpoint("entry cancel"))
         );
         assert_eq!(calls, 1);
         assert_eq!(
@@ -3542,18 +3554,23 @@ mod tests {
         let large = vec![[0.8_f32, 0.2, 0.1, 1.0]; 5_000];
         let mut cancelled = large.clone();
         let mut calls = 0usize;
-        let result =
-            apply_lumetri_color_rgba_f32_controlled(&mut cancelled, 100, 50, &active, &mut || {
+        let result = apply_integrated_color_rgba_f32_controlled(
+            &mut cancelled,
+            100,
+            50,
+            &active,
+            &mut || {
                 calls += 1;
                 if calls >= 3 {
                     Err("chunk cancel")
                 } else {
                     Ok(())
                 }
-            });
+            },
+        );
         assert_eq!(
             result,
-            Err(LumetriColorExecutionError::Checkpoint("chunk cancel"))
+            Err(IntegratedColorExecutionError::Checkpoint("chunk cancel"))
         );
         assert_eq!(calls, 3);
         // A non-cancelled all-active spatial run polls entry + eight two-chunk
@@ -3561,7 +3578,7 @@ mod tests {
         // output) + final = 18 times and equals the frame helper.
         let mut controlled = large.clone();
         let mut calls = 0usize;
-        apply_lumetri_color_rgba_f32_controlled(&mut controlled, 100, 50, &active, &mut || {
+        apply_integrated_color_rgba_f32_controlled(&mut controlled, 100, 50, &active, &mut || {
             calls += 1;
             Ok::<(), &'static str>(())
         })
@@ -3571,13 +3588,13 @@ mod tests {
             "all-active spatial: entry + 8 two-chunk passes + final"
         );
         let mut helper = large.clone();
-        assert!(lumetri_color_frame_f32(&mut helper, 100, 50, &active));
+        assert!(integrated_color_frame_f32(&mut helper, 100, 50, &active));
         assert_eq!(controlled, helper);
         // The point-only path keeps the Stage A cadence (four polls) and has no
         // second spatial pass.
         let mut point_controlled = large.clone();
         let mut point_calls = 0usize;
-        apply_lumetri_color_rgba_f32_controlled(
+        apply_integrated_color_rgba_f32_controlled(
             &mut point_controlled,
             100,
             50,
@@ -3593,7 +3610,7 @@ mod tests {
             "point-only: entry + two 4096 chunks + final"
         );
         let mut point_helper = large.clone();
-        assert!(lumetri_color_frame_f32(
+        assert!(integrated_color_frame_f32(
             &mut point_helper,
             100,
             50,
@@ -3616,14 +3633,14 @@ mod tests {
                 self.bytes.extend_from_slice(bytes);
             }
         }
-        fn state_bytes(grade: &LumetriColorGrade) -> Vec<u8> {
+        fn state_bytes(grade: &IntegratedColorGrade) -> Vec<u8> {
             let mut hasher = Recording::default();
             grade.hash_state(&mut hasher);
             hasher.bytes
         }
 
         let base_parameters = active_parameters();
-        let base = LumetriColorGrade::new(base_parameters, WS).expect("base");
+        let base = IntegratedColorGrade::new(base_parameters, WS).expect("base");
         let bytes = state_bytes(&base);
         assert_eq!(
             bytes.len(),
@@ -3654,7 +3671,7 @@ mod tests {
             "denoise starts the Stage C float words"
         );
         let mut op_hasher = Recording::default();
-        EffectRenderOp::LumetriColor { grade: base }.hash_signature(&mut op_hasher);
+        EffectRenderOp::IntegratedColor { grade: base }.hash_signature(&mut op_hasher);
         assert_eq!(op_hasher.bytes[0], 204);
         assert_eq!(&op_hasher.bytes[1..], bytes.as_slice());
 
@@ -3664,14 +3681,15 @@ mod tests {
         alpha_parameters.hsl_set_color[3] = 0.25;
         alpha_parameters.hsl_add_color[3] = 0.25;
         alpha_parameters.hsl_remove_color[3] = 0.25;
-        let alpha = LumetriColorGrade::new(alpha_parameters, WS).expect("alpha grade");
+        let alpha = IntegratedColorGrade::new(alpha_parameters, WS).expect("alpha grade");
         assert_ne!(alpha, base);
         assert_eq!(state_bytes(&alpha), bytes);
         assert_eq!(alpha.semantic_fingerprint(), base.semantic_fingerprint());
 
         // Working-space luminance changes both streams.
-        let other_space = LumetriColorGrade::new(base_parameters, WorkingColorSpace::LinearRec2020)
-            .expect("other space");
+        let other_space =
+            IntegratedColorGrade::new(base_parameters, WorkingColorSpace::LinearRec2020)
+                .expect("other space");
         assert_ne!(state_bytes(&other_space), bytes);
         assert_ne!(
             other_space.semantic_fingerprint(),
@@ -3681,7 +3699,7 @@ mod tests {
         // Changing any one of the thirty-six controls changes the hash state and
         // the fingerprint (the four Colors are exercised through RGB, alpha is
         // not; inert fields still hash).
-        let variants: [fn(&mut LumetriColorParameters); 44] = [
+        let variants: [fn(&mut IntegratedColorParameters); 44] = [
             |p| p.high_dynamic_range = false,
             |p| p.basic_hdr_white = 350.0,
             |p| p.white_balance[0] = 0.8,
@@ -3697,7 +3715,7 @@ mod tests {
             |p| p.whites = 25.0,
             |p| p.blacks = 0.0,
             |p| p.hdr_specular = 70.0,
-            |p| p.look = LumetriColorLook::TealOrange,
+            |p| p.look = IntegratedColorLook::TealOrange,
             |p| p.look_intensity = 50.0,
             |p| p.faded_film = 30.0,
             |p| p.creative_sharpen = 60.0,
@@ -3730,7 +3748,7 @@ mod tests {
         for mutate in variants {
             let mut parameters = base_parameters;
             mutate(&mut parameters);
-            let variant = LumetriColorGrade::new(parameters, WS).expect("variant");
+            let variant = IntegratedColorGrade::new(parameters, WS).expect("variant");
             assert_ne!(
                 state_bytes(&variant),
                 bytes,
@@ -3747,18 +3765,18 @@ mod tests {
         let mut look_streams = Vec::new();
         let mut look_fingerprints = Vec::new();
         for look in [
-            LumetriColorLook::None,
-            LumetriColorLook::WarmFilm,
-            LumetriColorLook::CoolFilm,
-            LumetriColorLook::FadedMatte,
-            LumetriColorLook::HighContrast,
-            LumetriColorLook::BleachBypass,
-            LumetriColorLook::Monochrome,
-            LumetriColorLook::TealOrange,
+            IntegratedColorLook::None,
+            IntegratedColorLook::WarmFilm,
+            IntegratedColorLook::CoolFilm,
+            IntegratedColorLook::FadedMatte,
+            IntegratedColorLook::HighContrast,
+            IntegratedColorLook::BleachBypass,
+            IntegratedColorLook::Monochrome,
+            IntegratedColorLook::TealOrange,
         ] {
             let mut parameters = base_parameters;
             parameters.look = look;
-            let look_grade = LumetriColorGrade::new(parameters, WS).expect("valid look");
+            let look_grade = IntegratedColorGrade::new(parameters, WS).expect("valid look");
             let stream = state_bytes(&look_grade);
             let fingerprint = look_grade.semantic_fingerprint();
             assert!(
@@ -3816,8 +3834,8 @@ mod tests {
         negative.vignette_feather = -0.0;
         assert!(negative.look_intensity.is_sign_negative());
         assert!(negative.tint_balance.is_sign_negative());
-        let positive_grade = LumetriColorGrade::new(positive, WS).expect("positive zero");
-        let negative_grade = LumetriColorGrade::new(negative, WS).expect("negative zero");
+        let positive_grade = IntegratedColorGrade::new(positive, WS).expect("positive zero");
+        let negative_grade = IntegratedColorGrade::new(negative, WS).expect("negative zero");
         assert_eq!(positive_grade, negative_grade);
         assert_eq!(state_bytes(&positive_grade), state_bytes(&negative_grade));
         assert_eq!(
@@ -3858,14 +3876,14 @@ mod tests {
     fn frame_reference_reports_bad_dimensions_and_authorship_reason_is_parameter_named() {
         // Frame helper zero-dimension rejection is covered above; this test
         // pins the authored_validation_reason bridge used by the prepared gate.
-        let node = EffectNode::with_defaults(EffectType::LumetriColor);
+        let node = EffectNode::with_defaults(EffectType::IntegratedColor);
         assert_eq!(
             authored_validation_reason(&node),
             None,
             "a valid fresh bag has no override reason"
         );
         // An empty bag fails on the first schema-order parameter.
-        let empty = EffectNode::new(EffectType::LumetriColor);
+        let empty = EffectNode::new(EffectType::IntegratedColor);
         let reason = authored_validation_reason(&empty).expect("missing parameter reason");
         assert!(
             reason.contains("high_dynamic_range"),
@@ -3890,22 +3908,22 @@ mod tests {
             ("monochrome", 0.0, 0.0, 0.0, 15.0, 0.0, 0.0, 10.0, 0.0),
             ("teal_orange", 0.0, 10.0, -6.0, 12.0, 12.0, 108.0, 6.0, -5.0),
         ];
-        assert_eq!(LUMETRI_COLOR_LOOK_KEYS.len(), 8);
+        assert_eq!(INTEGRATED_COLOR_LOOK_KEYS.len(), 8);
         for (
             index,
             (key, exposure, temperature, tint, contrast, vibrance, saturation, faded, balance),
         ) in expected.into_iter().enumerate()
         {
-            let look = LumetriColorLook::from_key(key).expect("known look key");
+            let look = IntegratedColorLook::from_key(key).expect("known look key");
             assert_eq!(look.key(), key);
             assert_eq!(look.index() as usize, index);
-            assert_eq!(LUMETRI_COLOR_LOOK_KEYS[index], key);
+            assert_eq!(INTEGRATED_COLOR_LOOK_KEYS[index], key);
             assert_eq!(
-                LumetriColorLook::from_key(LUMETRI_COLOR_LOOK_KEYS[index]),
+                IntegratedColorLook::from_key(INTEGRATED_COLOR_LOOK_KEYS[index]),
                 Some(look)
             );
             let profile = look.profile();
-            assert_eq!(profile, LUMETRI_COLOR_LOOK_PROFILES[index], "{key}");
+            assert_eq!(profile, INTEGRATED_COLOR_LOOK_PROFILES[index], "{key}");
             assert_eq!(profile.exposure, exposure, "{key} exposure");
             assert_eq!(profile.temperature, temperature, "{key} temperature");
             assert_eq!(profile.tint, tint, "{key} tint");
@@ -3917,15 +3935,15 @@ mod tests {
         }
         for unknown in ["", "none ", "WarmFilm", "adobe_noir", "SL", "fuji"] {
             assert_eq!(
-                LumetriColorLook::from_key(unknown),
+                IntegratedColorLook::from_key(unknown),
                 None,
                 "unknown look key {unknown:?} must fail closed"
             );
         }
-        assert_eq!(LumetriColorLook::default(), LumetriColorLook::None);
-        assert!(LumetriColorLook::None.profile().saturation == 100.0);
-        assert!(LumetriColorLook::None.profile().exposure == 0.0);
-        assert!(LumetriColorLook::None.profile().faded_film == 0.0);
+        assert_eq!(IntegratedColorLook::default(), IntegratedColorLook::None);
+        assert!(IntegratedColorLook::None.profile().saturation == 100.0);
+        assert!(IntegratedColorLook::None.profile().exposure == 0.0);
+        assert!(IntegratedColorLook::None.profile().faded_film == 0.0);
     }
 
     #[test]
@@ -3943,7 +3961,7 @@ mod tests {
             [0.2, 0.2, 0.2, 1.0],
         ];
         let mut positive = source.clone();
-        assert!(lumetri_color_frame_f32(
+        assert!(integrated_color_frame_f32(
             &mut positive,
             3,
             1,
@@ -3959,7 +3977,7 @@ mod tests {
             "positive sharpen raises the bright centre"
         );
         let mut negative = source.clone();
-        assert!(lumetri_color_frame_f32(
+        assert!(integrated_color_frame_f32(
             &mut negative,
             3,
             1,
@@ -3982,7 +4000,7 @@ mod tests {
             [0.8, 0.8, 0.8, 0.0],
         ];
         let mut eligible = mixed.clone();
-        assert!(lumetri_color_frame_f32(
+        assert!(integrated_color_frame_f32(
             &mut eligible,
             3,
             1,
@@ -4002,7 +4020,7 @@ mod tests {
             [0.8, 0.2, 0.1, f32::NAN],
         ];
         let mut isolated_out = isolated.clone();
-        assert!(lumetri_color_frame_f32(
+        assert!(integrated_color_frame_f32(
             &mut isolated_out,
             3,
             1,
@@ -4016,7 +4034,7 @@ mod tests {
         // contributes its original RGB (not an infinity/NaN) to the mean; the
         // failed centre stays bit-exact original and other pixels stay finite.
         let overflow_grade = grade(|p| {
-            p.look = LumetriColorLook::WarmFilm;
+            p.look = IntegratedColorLook::WarmFilm;
             p.look_intensity = 200.0;
             p.creative_sharpen = 50.0;
         });
@@ -4027,7 +4045,7 @@ mod tests {
             [0.3, 0.3, 0.3, 1.0],
         ];
         let mut overflow_out = frame.clone();
-        assert!(lumetri_color_frame_f32(
+        assert!(integrated_color_frame_f32(
             &mut overflow_out,
             3,
             1,
@@ -4097,12 +4115,12 @@ mod tests {
     #[test]
     fn vignette_multiplier_matches_coordinates_roundness_and_feather() {
         let params =
-            |amount: f32, midpoint: f32, roundness: f32, feather: f32| LumetriColorParameters {
+            |amount: f32, midpoint: f32, roundness: f32, feather: f32| IntegratedColorParameters {
                 vignette_amount: amount,
                 vignette_midpoint: midpoint,
                 vignette_roundness: roundness,
                 vignette_feather: feather,
-                ..LumetriColorParameters::default()
+                ..IntegratedColorParameters::default()
             };
         let vmult = |amount: f32,
                      midpoint: f32,

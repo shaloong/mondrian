@@ -2893,18 +2893,18 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// Paint Bucket admission or Float32 frame execution failed.
     #[error(transparent)]
     PaintBucket(crate::PaintBucketError),
-    /// Pixel Polly admission or Float32 frame execution failed.
+    /// Pixel Burst admission or Float32 frame execution failed.
     #[error(transparent)]
-    PixelPolly(crate::PixelPollyError),
-    /// Ball Action admission or Float32 frame execution failed.
+    PixelBurst(crate::PixelBurstError),
+    /// Sphere Grid admission or Float32 frame execution failed.
     #[error(transparent)]
-    BallAction(crate::BallActionError),
+    SphereGrid(crate::SphereGridError),
     /// Plasma admission or Float32 frame execution failed.
     #[error(transparent)]
     Plasma(crate::PlasmaError),
-    /// Vegas admission or Float32 frame execution failed.
+    /// ContourLights admission or Float32 frame execution failed.
     #[error(transparent)]
-    Vegas(crate::VegasError),
+    ContourLights(crate::ContourLightsError),
     /// A Glass node failed while producing its complete CPU materialization.
     #[error("heterogeneous Glass execution failed: {0:?}")]
     Glass(crate::EffectFloatExecutionError),
@@ -6347,7 +6347,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::ColorCompressor { .. }
             | crate::EffectRenderOp::GamutMapping { .. }
             | crate::EffectRenderOp::ThreeWayColor { .. }
-            | crate::EffectRenderOp::LumetriColor { .. }
+            | crate::EffectRenderOp::IntegratedColor { .. }
             | crate::EffectRenderOp::Invert { .. }
             | crate::EffectRenderOp::BoxBlur { .. }
             | crate::EffectRenderOp::HueSaturation { .. }
@@ -6389,7 +6389,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Deband { .. }
             | crate::EffectRenderOp::Glow { .. }
             | crate::EffectRenderOp::FractalNoise { .. }
-            | crate::EffectRenderOp::Keylight { .. }
+            | crate::EffectRenderOp::ScreenKeyer { .. }
             | crate::EffectRenderOp::MatteRefine { .. }
             | crate::EffectRenderOp::Ramp { .. }
             | crate::EffectRenderOp::Arithmetic { .. }
@@ -6409,12 +6409,12 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::AutoCorrect { .. }
             | crate::EffectRenderOp::AutoCorrectTemporal { .. }
             | crate::EffectRenderOp::PaintBucket { .. }
-            | crate::EffectRenderOp::PixelPolly { .. }
-            | crate::EffectRenderOp::BallAction { .. }
+            | crate::EffectRenderOp::PixelBurst { .. }
+            | crate::EffectRenderOp::SphereGrid { .. }
             | crate::EffectRenderOp::Plasma { .. }
-            | crate::EffectRenderOp::Vegas { .. }
+            | crate::EffectRenderOp::ContourLights { .. }
             | crate::EffectRenderOp::JpegDamage { .. }
-            | crate::EffectRenderOp::Colorama { .. }
+            | crate::EffectRenderOp::PaletteMap { .. }
             | crate::EffectRenderOp::KeyCleaner { .. }
             | crate::EffectRenderOp::SmartBlur { .. }
             | crate::EffectRenderOp::SpatialGrain { .. }
@@ -6537,7 +6537,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Deflicker { .. }
             | crate::EffectRenderOp::VideoCollage { .. }
             | crate::EffectRenderOp::Caustics { .. }
-            | crate::EffectRenderOp::CardDance { .. }
+            | crate::EffectRenderOp::CardField { .. }
             | crate::EffectRenderOp::Shatter { .. }
             | crate::EffectRenderOp::Foam { .. }
             | crate::EffectRenderOp::TimeDisplacement { .. }

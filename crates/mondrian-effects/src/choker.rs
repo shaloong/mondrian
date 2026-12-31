@@ -19,7 +19,7 @@
 //!
 //! A morphology cannot read a fractional tap, so `|amount|` is rounded to the
 //! nearest integer tap count on both the CPU and the GPU (`i32(round(x))` in
-//! `fs_keylight_erode`). `|amount| < 0.5` therefore renders as a one-tap window
+//! `fs_screen_keyer_erode`). `|amount| < 0.5` therefore renders as a one-tap window
 //! and leaves the frame untouched. That is a rendering detail, not an identity:
 //! [`ChokerGrade::is_identity`] is true only for `amount == 0`.
 //!
@@ -30,7 +30,7 @@
 //!
 //! # GPU packing
 //!
-//! The renderer reuses `fs_keylight_erode`, whose `params` cell is
+//! The renderer reuses `fs_screen_keyer_erode`, whose `params` cell is
 //! `[radius, axis, dilate, read_frame]`. [`ChokerGrade::gpu_controls`] returns the
 //! stage-level pair `[radius, mode, 0, 0]` — `mode` is `0` for the min filter and
 //! `1` for the max filter — and the renderer splices those two cells into the
@@ -130,7 +130,7 @@ impl ChokerGrade {
     /// `params` is `[radius, mode, 0, 0]` with `mode = 0` for the min filter and
     /// `1` for the max filter; `extra` is unused. The renderer splices `radius`
     /// and `mode` into the `[radius, axis, dilate, read_frame]` cell that
-    /// `fs_keylight_erode` reads.
+    /// `fs_screen_keyer_erode` reads.
     #[must_use]
     pub fn gpu_controls(&self) -> ([f32; 4], [f32; 4]) {
         (

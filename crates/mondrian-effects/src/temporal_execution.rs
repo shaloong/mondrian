@@ -1530,18 +1530,18 @@ pub enum EffectTemporalExecutionError {
     /// Paint Bucket admission or Float32 frame execution failed.
     #[error(transparent)]
     PaintBucket(crate::PaintBucketError),
-    /// Pixel Polly admission or Float32 frame execution failed.
+    /// Pixel Burst admission or Float32 frame execution failed.
     #[error(transparent)]
-    PixelPolly(crate::PixelPollyError),
-    /// Ball Action admission or Float32 frame execution failed.
+    PixelBurst(crate::PixelBurstError),
+    /// Sphere Grid admission or Float32 frame execution failed.
     #[error(transparent)]
-    BallAction(crate::BallActionError),
+    SphereGrid(crate::SphereGridError),
     /// Plasma admission or Float32 frame execution failed.
     #[error(transparent)]
     Plasma(crate::PlasmaError),
-    /// Vegas admission or Float32 frame execution failed.
+    /// ContourLights admission or Float32 frame execution failed.
     #[error(transparent)]
-    Vegas(crate::VegasError),
+    ContourLights(crate::ContourLightsError),
     /// Paint geometry or tiled coverage could not be materialized.
     #[error("temporal Paint raster failed: {0:?}")]
     Paint(#[from] crate::paint::PaintRasterError),
@@ -1558,7 +1558,7 @@ pub enum EffectTemporalExecutionError {
     Caustics(#[from] crate::CausticsError),
     /// Invalid card grid, projection or index workspace.
     #[error(transparent)]
-    CardDance(#[from] crate::CardDanceError),
+    CardField(#[from] crate::CardFieldError),
     #[error(transparent)]
     Shatter(#[from] crate::ShatterError),
     /// Invalid film sources or replay workspace.
@@ -5380,15 +5380,15 @@ mod tests {
     }
 
     #[test]
-    fn multi_source_card_dance_temporal_peak_charges_the_card_index() {
-        let parameters = crate::card_dance::CardDanceParameters {
+    fn multi_source_card_field_temporal_peak_charges_the_card_index() {
+        let parameters = crate::card_field::CardFieldParameters {
             rows: 3,
             columns: 5,
             square_cards: false,
             ..Default::default()
         };
-        let effect = crate::MultiSourceEffect::CardDance(Arc::new(
-            crate::CardDanceGrade::new(parameters).unwrap(),
+        let effect = crate::MultiSourceEffect::CardField(Arc::new(
+            crate::CardFieldGrade::new(parameters).unwrap(),
         ));
         assert_multi_source_peak(&effect, true, 3 * 5 * 96 + (8 + 2 + 1) * 4);
     }

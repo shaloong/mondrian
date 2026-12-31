@@ -859,7 +859,7 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
         EffectRenderOp::WaveWorld { grade } => grade.retained_bytes(),
         EffectRenderOp::Caustics { grade } => std::mem::size_of_val(grade.as_ref()),
         EffectRenderOp::Foam { grade } => grade.retained_bytes(),
-        EffectRenderOp::CardDance { grade } => std::mem::size_of_val(grade.as_ref()),
+        EffectRenderOp::CardField { grade } => std::mem::size_of_val(grade.as_ref()),
         EffectRenderOp::Shatter { grade } => grade.retained_bytes(),
         EffectRenderOp::Qualifier { qualifier } => qualifier.retained_bytes_estimate(),
         EffectRenderOp::QualifierKeyer { keyer } => keyer.retained_bytes_estimate(),
@@ -4252,12 +4252,12 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        EffectRenderOp::PixelPolly { .. } => EffectImplementationRequirements {
+        EffectRenderOp::PixelBurst { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        EffectRenderOp::BallAction { .. } => EffectImplementationRequirements {
+        EffectRenderOp::SphereGrid { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
@@ -4267,12 +4267,12 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        EffectRenderOp::Vegas { grade, .. } => EffectImplementationRequirements {
+        EffectRenderOp::ContourLights { grade, .. } => EffectImplementationRequirements {
             execution_modes: match grade.stroke() {
-                crate::VegasStrokeSource::MaskPaths => {
+                crate::ContourLightsStrokeSource::MaskPaths => {
                     EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
                 }
-                crate::VegasStrokeSource::ImageContours => EffectExecutionModes::CPU_F32,
+                crate::ContourLightsStrokeSource::ImageContours => EffectExecutionModes::CPU_F32,
             },
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
@@ -4350,7 +4350,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
-        EffectRenderOp::Keylight { .. } => EffectImplementationRequirements {
+        EffectRenderOp::ScreenKeyer { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
@@ -4416,7 +4416,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_float
         },
-        EffectRenderOp::Colorama { .. } => EffectImplementationRequirements {
+        EffectRenderOp::PaletteMap { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_float
         },
@@ -4548,7 +4548,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
-        | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::CardField { .. }
         | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::Foam { .. }
         | EffectRenderOp::WaveWorld { .. }
@@ -4793,7 +4793,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             ..cpu_float
         },
         // All grading phases use the same complete input raster.
-        EffectRenderOp::LumetriColor { .. } => EffectImplementationRequirements {
+        EffectRenderOp::IntegratedColor { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
@@ -5037,7 +5037,7 @@ fn domain_render_op_requirements(
                 | EffectRenderOp::MotionBlur { .. }
                 | EffectRenderOp::MotionDeblur { .. }
                 | EffectRenderOp::MotionInterpolate { .. }
-                | EffectRenderOp::Vegas { .. }
+                | EffectRenderOp::ContourLights { .. }
         )
     {
         // Histogram statistics and dashed ink both operate on working RGB.
@@ -5666,7 +5666,7 @@ fn auxiliary_slot_declarations(
                 if matches!(
                     op,
                     EffectRenderOp::Caustics { .. }
-                        | EffectRenderOp::CardDance { .. }
+                        | EffectRenderOp::CardField { .. }
                         | EffectRenderOp::Shatter { .. }
                         | EffectRenderOp::Foam { .. }
                         | EffectRenderOp::TimeDisplacement { .. }

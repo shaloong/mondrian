@@ -1403,7 +1403,7 @@ pub(super) static AUTO_CORRECT: Builtin = Builtin {
     }),
 };
 
-pub(super) static LUMETRI_COLOR: Builtin = Builtin {
+pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
     define: |properties, effect_type| {
         // COL-01 Stage A+B+C: a new effect with one current schema and no
         // legacy, inert or placeholder rows. Thirty-six workbook controls in
@@ -1413,8 +1413,8 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
         // rows under HSL 辅助 (three Color anchors, two non-animatable Bools
         // and seven Floats) and four Vignette Floats under 晕影. The fourteen
         // excluded workbook rows never enter this schema.
-        const GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_BASIC;
-        let defaults = crate::LumetriColorParameters::documented_defaults();
+        const GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_BASIC;
+        let defaults = crate::IntegratedColorParameters::documented_defaults();
         define_builtin_property(
             properties,
             effect_type,
@@ -1433,8 +1433,12 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
             GROUP,
             "基本校正·HDR 白色",
             PropertyValue::Float(defaults.basic_hdr_white),
-            Some(f64::from(crate::lumetri_color::LUMETRI_COLOR_MIN_HDR_WHITE)),
-            Some(f64::from(crate::lumetri_color::LUMETRI_COLOR_MAX_HDR_WHITE)),
+            Some(f64::from(
+                crate::integrated_color::INTEGRATED_COLOR_MIN_HDR_WHITE,
+            )),
+            Some(f64::from(
+                crate::integrated_color::INTEGRATED_COLOR_MAX_HDR_WHITE,
+            )),
             Some(1.0),
         );
         define_builtin_property(
@@ -1458,80 +1462,80 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
                 "temperature",
                 "颜色·色温",
                 defaults.temperature,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TEMPERATURE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TEMPERATURE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TEMPERATURE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TEMPERATURE,
                 0.1,
             ),
             (
                 "tint",
                 "颜色·色调",
                 defaults.tint,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TEMPERATURE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TEMPERATURE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TEMPERATURE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TEMPERATURE,
                 0.1,
             ),
             (
                 "basic_saturation",
                 "颜色·饱和度",
                 defaults.basic_saturation,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_SATURATION,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_SATURATION,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_SATURATION,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_SATURATION,
                 0.1,
             ),
             (
                 "exposure",
                 "曝光度",
                 defaults.exposure,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_EXPOSURE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_EXPOSURE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_EXPOSURE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_EXPOSURE,
                 0.01,
             ),
             (
                 "contrast",
                 "亮度·对比度",
                 defaults.contrast,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TONE,
                 0.1,
             ),
             (
                 "highlights",
                 "高光",
                 defaults.highlights,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TONE,
                 0.1,
             ),
             (
                 "shadows",
                 "阴影",
                 defaults.shadows,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TONE,
                 0.1,
             ),
             (
                 "whites",
                 "白色",
                 defaults.whites,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TONE,
                 0.1,
             ),
             (
                 "blacks",
                 "黑色",
                 defaults.blacks,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TONE,
                 0.1,
             ),
             (
                 "hdr_specular",
                 "HDR 高光",
                 defaults.hdr_specular,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TONE,
                 0.1,
             ),
         ] {
@@ -1547,7 +1551,7 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
                 Some(step),
             );
         }
-        const CREATIVE_GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_CREATIVE;
+        const CREATIVE_GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_CREATIVE;
         define_builtin_enum_property(
             properties,
             effect_type,
@@ -1556,41 +1560,41 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
             "Look",
             "none",
             vec![
-                ParameterEnumOption::new("none", "无", "builtin.lumetri_color.look.none"),
+                ParameterEnumOption::new("none", "无", "builtin.integrated_color.look.none"),
                 ParameterEnumOption::new(
                     "warm_film",
                     "暖调胶片",
-                    "builtin.lumetri_color.look.warm_film",
+                    "builtin.integrated_color.look.warm_film",
                 ),
                 ParameterEnumOption::new(
                     "cool_film",
                     "冷调胶片",
-                    "builtin.lumetri_color.look.cool_film",
+                    "builtin.integrated_color.look.cool_film",
                 ),
                 ParameterEnumOption::new(
                     "faded_matte",
                     "褪色哑光",
-                    "builtin.lumetri_color.look.faded_matte",
+                    "builtin.integrated_color.look.faded_matte",
                 ),
                 ParameterEnumOption::new(
                     "high_contrast",
                     "高对比",
-                    "builtin.lumetri_color.look.high_contrast",
+                    "builtin.integrated_color.look.high_contrast",
                 ),
                 ParameterEnumOption::new(
                     "bleach_bypass",
                     "漂白旁路",
-                    "builtin.lumetri_color.look.bleach_bypass",
+                    "builtin.integrated_color.look.bleach_bypass",
                 ),
                 ParameterEnumOption::new(
                     "monochrome",
                     "单色",
-                    "builtin.lumetri_color.look.monochrome",
+                    "builtin.integrated_color.look.monochrome",
                 ),
                 ParameterEnumOption::new(
                     "teal_orange",
                     "青橙",
-                    "builtin.lumetri_color.look.teal_orange",
+                    "builtin.integrated_color.look.teal_orange",
                 ),
             ],
         );
@@ -1599,48 +1603,48 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
                 "look_intensity",
                 "创意·强度",
                 defaults.look_intensity,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_LOOK_INTENSITY,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_LOOK_INTENSITY,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_LOOK_INTENSITY,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_LOOK_INTENSITY,
                 0.1,
             ),
             (
                 "faded_film",
                 "淡化胶片",
                 defaults.faded_film,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_FADED_FILM,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_FADED_FILM,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_FADED_FILM,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_FADED_FILM,
                 0.1,
             ),
             (
                 "creative_sharpen",
                 "调整·锐化",
                 defaults.creative_sharpen,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_CREATIVE_SHARPEN,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_CREATIVE_SHARPEN,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_CREATIVE_SHARPEN,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_CREATIVE_SHARPEN,
                 0.1,
             ),
             (
                 "vibrance",
                 "自然饱和度",
                 defaults.vibrance,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_VIBRANCE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_VIBRANCE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_VIBRANCE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_VIBRANCE,
                 0.1,
             ),
             (
                 "creative_saturation",
                 "调整·饱和度",
                 defaults.creative_saturation,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_CREATIVE_SATURATION,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_CREATIVE_SATURATION,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_CREATIVE_SATURATION,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_CREATIVE_SATURATION,
                 0.1,
             ),
             (
                 "tint_balance",
                 "色调平衡",
                 defaults.tint_balance,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TINT_BALANCE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TINT_BALANCE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TINT_BALANCE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TINT_BALANCE,
                 0.1,
             ),
         ] {
@@ -1656,7 +1660,7 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
                 Some(step),
             );
         }
-        const HSL_GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_HSL;
+        const HSL_GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_HSL;
         for (parameter, label, default) in [
             ("hsl_set_color", "设置颜色", defaults.hsl_set_color),
             ("hsl_add_color", "添加颜色", defaults.hsl_add_color),
@@ -1700,56 +1704,56 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
                 "hsl_denoise",
                 "蒙版降噪",
                 defaults.hsl_denoise,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_HSL_DENOISE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_HSL_DENOISE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_HSL_DENOISE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_HSL_DENOISE,
                 0.1,
             ),
             (
                 "hsl_blur",
                 "蒙版模糊",
                 defaults.hsl_blur,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_HSL_BLUR,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_HSL_BLUR,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_HSL_BLUR,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_HSL_BLUR,
                 0.1,
             ),
             (
                 "hsl_correction_temperature",
                 "更正·色温",
                 defaults.hsl_correction_temperature,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TEMPERATURE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TEMPERATURE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TEMPERATURE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TEMPERATURE,
                 0.1,
             ),
             (
                 "hsl_correction_tint",
                 "更正·色调",
                 defaults.hsl_correction_tint,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TEMPERATURE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TEMPERATURE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TEMPERATURE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TEMPERATURE,
                 0.1,
             ),
             (
                 "hsl_correction_contrast",
                 "更正·对比度",
                 defaults.hsl_correction_contrast,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_TONE,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_TONE,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_TONE,
                 0.1,
             ),
             (
                 "hsl_correction_sharpen",
                 "更正·锐化",
                 defaults.hsl_correction_sharpen,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_CREATIVE_SHARPEN,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_CREATIVE_SHARPEN,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_CREATIVE_SHARPEN,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_CREATIVE_SHARPEN,
                 0.1,
             ),
             (
                 "hsl_correction_saturation",
                 "更正·饱和度",
                 defaults.hsl_correction_saturation,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_SATURATION,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_SATURATION,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_SATURATION,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_SATURATION,
                 0.1,
             ),
         ] {
@@ -1765,38 +1769,38 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
                 Some(step),
             );
         }
-        const VIGNETTE_GROUP: &str = crate::lumetri_color::LUMETRI_COLOR_GROUP_VIGNETTE;
+        const VIGNETTE_GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_VIGNETTE;
         for (parameter, label, default, minimum, maximum, step) in [
             (
                 "vignette_amount",
                 "数量",
                 defaults.vignette_amount,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_VIGNETTE_AMOUNT,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_VIGNETTE_AMOUNT,
                 0.01,
             ),
             (
                 "vignette_midpoint",
                 "中点",
                 defaults.vignette_midpoint,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_VIGNETTE_MIDPOINT,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_VIGNETTE_MIDPOINT,
                 0.1,
             ),
             (
                 "vignette_roundness",
                 "圆度",
                 defaults.vignette_roundness,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_VIGNETTE_ROUNDNESS,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_VIGNETTE_ROUNDNESS,
                 0.1,
             ),
             (
                 "vignette_feather",
                 "羽化",
                 defaults.vignette_feather,
-                crate::lumetri_color::LUMETRI_COLOR_MIN_VIGNETTE_FEATHER,
-                crate::lumetri_color::LUMETRI_COLOR_MAX_VIGNETTE_FEATHER,
+                crate::integrated_color::INTEGRATED_COLOR_MIN_VIGNETTE_FEATHER,
+                crate::integrated_color::INTEGRATED_COLOR_MAX_VIGNETTE_FEATHER,
                 0.1,
             ),
         ] {
@@ -1815,7 +1819,7 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
     },
     factory: Factory::Frame(|_| {
         Arc::new(move |effect, context, graph| {
-            let grade = crate::lumetri_color::lumetri_color_grade_from_node(
+            let grade = crate::integrated_color::integrated_color_grade_from_node(
                 effect,
                 context.time,
                 context.working_color_space,
@@ -1827,7 +1831,7 @@ pub(super) static LUMETRI_COLOR: Builtin = Builtin {
             })?;
             // All stages share one FullFrame grade. Identity emits no work.
             if !grade.is_identity() {
-                graph.append_unary(EffectRenderOp::LumetriColor { grade });
+                graph.append_unary(EffectRenderOp::IntegratedColor { grade });
             }
             Ok(())
         })

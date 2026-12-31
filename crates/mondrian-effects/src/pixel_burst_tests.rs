@@ -5,7 +5,7 @@ use std::hash::Hash;
 use std::hash::Hasher;
 
 #[test]
-fn pixel_polly_bands_preserve_all_fragment_order_and_atomic_publication() {
+fn pixel_burst_bands_preserve_all_fragment_order_and_atomic_publication() {
     let (width, height) = (39, 521);
     let grade = grade(|g| {
         g.grid_spacing = 7.5;
@@ -27,7 +27,7 @@ fn pixel_polly_bands_preserve_all_fragment_order_and_atomic_publication() {
     single.publish(&input, &mut expected, width, &mut || Ok::<_, ()>(())).unwrap();
     let mut pixels = input.clone();
     let mut calls = 0;
-    let changed = apply_pixel_polly_f32_controlled(&mut pixels, width, height, &grade, &mut || {
+    let changed = apply_pixel_burst_f32_controlled(&mut pixels, width, height, &grade, &mut || {
         calls += 1;
         Ok::<_, ()>(())
     })
@@ -37,7 +37,7 @@ fn pixel_polly_bands_preserve_all_fragment_order_and_atomic_publication() {
     let mut cancelled = input.clone();
     let mut remaining = calls - 1;
     assert!(matches!(
-        apply_pixel_polly_f32_controlled(&mut cancelled, width, height, &grade, &mut || {
+        apply_pixel_burst_f32_controlled(&mut cancelled, width, height, &grade, &mut || {
             remaining -= 1;
             if remaining == 0 {
                 Err(())
@@ -45,42 +45,42 @@ fn pixel_polly_bands_preserve_all_fragment_order_and_atomic_publication() {
                 Ok(())
             }
         }),
-        Err(PixelPollyControlledError::Checkpoint(()))
+        Err(PixelBurstControlledError::Checkpoint(()))
     ));
     assert_bits_eq(&cancelled, &input);
 }
 
 #[test]
-fn pixel_polly_packet_admits_exact_bytes_and_rejects_truncation() {
+fn pixel_burst_packet_admits_exact_bytes_and_rejects_truncation() {
     use crate::EffectFrameExtent;
     let extent = EffectFrameExtent::new(4096, 2160);
     let still = grade(|g| g.grid_spacing = 1.);
-    let packet = PixelPollyPacket::prepare(&still, extent, 176).unwrap();
+    let packet = PixelBurstPacket::prepare(&still, extent, 176).unwrap();
     assert_eq!(packet.upload_bytes(), 176);
     assert_eq!(packet.coverage_work(), (0, 16 * 4096 * 2160));
-    assert!(PixelPollyPacket::prepare(&still, extent, 175).is_none());
+    assert!(PixelBurstPacket::prepare(&still, extent, 175).is_none());
     for spacing in [25., 12.5] {
         let moving = grade(|g| {
             g.time_seconds = 0.125;
             g.grid_spacing = spacing;
         });
-        let packet = PixelPollyPacket::prepare(&moving, extent, 128 << 20).unwrap();
+        let packet = PixelBurstPacket::prepare(&moving, extent, 128 << 20).unwrap();
         let bytes = packet.upload_bytes();
         assert!(bytes > 176);
         assert!(packet.coverage_work().0 > 0);
         assert_eq!(
-            PixelPollyPacket::prepare(&moving, extent, bytes).unwrap(),
+            PixelBurstPacket::prepare(&moving, extent, bytes).unwrap(),
             packet
         );
-        assert!(PixelPollyPacket::prepare(&moving, extent, bytes - 1).is_none());
+        assert!(PixelBurstPacket::prepare(&moving, extent, bytes - 1).is_none());
         assert!(
-            PixelPollyPacket::prepare(&moving, EffectFrameExtent::new(65536, 1), 128 << 20)
+            PixelBurstPacket::prepare(&moving, EffectFrameExtent::new(65536, 1), 128 << 20)
                 .is_none()
         );
     }
 }
 
-type GradeMutation = (&'static str, Box<dyn Fn(&mut PixelPollyGrade)>);
+type GradeMutation = (&'static str, Box<dyn Fn(&mut PixelBurstGrade)>);
 
 #[derive(Clone, Copy)]
 struct Args {
@@ -100,23 +100,23 @@ struct Args {
 impl Default for Args {
     fn default() -> Self {
         Self {
-            force: PIXEL_POLLY_DEFAULT_FORCE,
-            gravity: PIXEL_POLLY_DEFAULT_GRAVITY,
-            spinning: PIXEL_POLLY_DEFAULT_SPINNING,
-            force_center: PIXEL_POLLY_DEFAULT_FORCE_CENTER,
-            direction_randomness: PIXEL_POLLY_DEFAULT_DIRECTION_RANDOMNESS,
-            speed_randomness: PIXEL_POLLY_DEFAULT_SPEED_RANDOMNESS,
-            grid_spacing: PIXEL_POLLY_DEFAULT_GRID_SPACING,
-            object: PIXEL_POLLY_DEFAULT_OBJECT,
-            start_time: PIXEL_POLLY_DEFAULT_START_TIME,
+            force: PIXEL_BURST_DEFAULT_FORCE,
+            gravity: PIXEL_BURST_DEFAULT_GRAVITY,
+            spinning: PIXEL_BURST_DEFAULT_SPINNING,
+            force_center: PIXEL_BURST_DEFAULT_FORCE_CENTER,
+            direction_randomness: PIXEL_BURST_DEFAULT_DIRECTION_RANDOMNESS,
+            speed_randomness: PIXEL_BURST_DEFAULT_SPEED_RANDOMNESS,
+            grid_spacing: PIXEL_BURST_DEFAULT_GRID_SPACING,
+            object: PIXEL_BURST_DEFAULT_OBJECT,
+            start_time: PIXEL_BURST_DEFAULT_START_TIME,
             time_seconds: 0.0,
-            frame_rate: PIXEL_POLLY_STANDALONE_DEFAULT_FRAME_RATE,
+            frame_rate: PIXEL_BURST_STANDALONE_DEFAULT_FRAME_RATE,
         }
     }
 }
 
-fn new_from(args: Args) -> Result<PixelPollyGrade, PixelPollyError> {
-    PixelPollyGrade::new(
+fn new_from(args: Args) -> Result<PixelBurstGrade, PixelBurstError> {
+    PixelBurstGrade::new(
         args.force,
         args.gravity,
         args.spinning,
@@ -131,19 +131,19 @@ fn new_from(args: Args) -> Result<PixelPollyGrade, PixelPollyError> {
     )
 }
 
-fn edited(edit: impl FnOnce(&mut Args)) -> Result<PixelPollyGrade, PixelPollyError> {
+fn edited(edit: impl FnOnce(&mut Args)) -> Result<PixelBurstGrade, PixelBurstError> {
     let mut args = Args::default();
     edit(&mut args);
     new_from(args)
 }
 
-fn grade(edit: impl FnOnce(&mut PixelPollyGrade)) -> PixelPollyGrade {
-    let mut grade = PixelPollyGrade::default();
+fn grade(edit: impl FnOnce(&mut PixelBurstGrade)) -> PixelBurstGrade {
+    let mut grade = PixelBurstGrade::default();
     edit(&mut grade);
     grade
 }
 
-fn hash_of(grade: &PixelPollyGrade) -> u64 {
+fn hash_of(grade: &PixelBurstGrade) -> u64 {
     let mut hasher = DefaultHasher::new();
     grade.hash_signature(&mut hasher);
     hasher.finish()
@@ -160,10 +160,10 @@ fn render(
     input: &[[f32; 4]],
     width: usize,
     height: usize,
-    grade: &PixelPollyGrade,
+    grade: &PixelBurstGrade,
 ) -> (Vec<[f32; 4]>, bool) {
     let mut output = vec![[7.0_f32; 4]; input.len()];
-    let changed = pixel_polly_frame_f32(input, &mut output, width, height, grade).unwrap();
+    let changed = pixel_burst_frame_f32(input, &mut output, width, height, grade).unwrap();
     (output, changed)
 }
 
@@ -220,7 +220,7 @@ fn all_finite_alpha(pixels: &[[f32; 4]]) {
 
 #[test]
 fn defaults_are_exact_and_new_defaults_match() {
-    let default = PixelPollyGrade::default();
+    let default = PixelBurstGrade::default();
     assert_eq!(default.force().to_bits(), 100.0_f64.to_bits());
     assert_eq!(default.gravity().to_bits(), 1.0_f64.to_bits());
     assert_eq!(default.spinning().to_bits(), 360.0_f64.to_bits());
@@ -234,7 +234,7 @@ fn defaults_are_exact_and_new_defaults_match() {
         0.149_993_896_484_375_f64.to_bits()
     );
     assert_eq!(default.grid_spacing(), 25.0);
-    assert_eq!(default.object(), PixelPollyObject::Square);
+    assert_eq!(default.object(), PixelBurstObject::Square);
     assert_eq!(default.object().code(), 2);
     assert_eq!(default.start_time(), 0.0);
     assert_eq!(default.time_seconds(), 0.0);
@@ -254,70 +254,70 @@ fn grade_validation_boundaries_are_structural() {
     assert!(edited(|a| a.force = 10_000.0).is_ok());
     assert_eq!(
         edited(|a| a.force = -10_000.5).unwrap_err(),
-        PixelPollyError::OutOfRange("force")
+        PixelBurstError::OutOfRange("force")
     );
     assert_eq!(
         edited(|a| a.force = 10_000.5).unwrap_err(),
-        PixelPollyError::OutOfRange("force")
+        PixelBurstError::OutOfRange("force")
     );
     assert_eq!(
         edited(|a| a.force = f64::NAN).unwrap_err(),
-        PixelPollyError::NonFinite("force")
+        PixelBurstError::NonFinite("force")
     );
     assert_eq!(
         edited(|a| a.force = f64::INFINITY).unwrap_err(),
-        PixelPollyError::NonFinite("force")
+        PixelBurstError::NonFinite("force")
     );
     assert!(edited(|a| a.gravity = -128.0).is_ok());
     assert!(edited(|a| a.gravity = 128.0).is_ok());
     assert_eq!(
         edited(|a| a.gravity = -128.5).unwrap_err(),
-        PixelPollyError::OutOfRange("gravity")
+        PixelBurstError::OutOfRange("gravity")
     );
     assert_eq!(
         edited(|a| a.gravity = 128.5).unwrap_err(),
-        PixelPollyError::OutOfRange("gravity")
+        PixelBurstError::OutOfRange("gravity")
     );
     assert_eq!(
         edited(|a| a.gravity = f64::NEG_INFINITY).unwrap_err(),
-        PixelPollyError::NonFinite("gravity")
+        PixelBurstError::NonFinite("gravity")
     );
     assert!(edited(|a| a.spinning = 1.0e300).is_ok());
     assert!(edited(|a| a.spinning = -1.0e300).is_ok());
     assert_eq!(
         edited(|a| a.spinning = f64::NAN).unwrap_err(),
-        PixelPollyError::NonFinite("spinning")
+        PixelBurstError::NonFinite("spinning")
     );
     assert!(edited(|a| a.force_center = [-1.0e300, 1.0e300]).is_ok());
     assert_eq!(
         edited(|a| a.force_center = [f64::NAN, 0.0]).unwrap_err(),
-        PixelPollyError::NonFinite("force_center")
+        PixelBurstError::NonFinite("force_center")
     );
     assert_eq!(
         edited(|a| a.force_center = [0.0, f64::INFINITY]).unwrap_err(),
-        PixelPollyError::NonFinite("force_center")
+        PixelBurstError::NonFinite("force_center")
     );
     assert!(edited(|a| a.direction_randomness = 0.0).is_ok());
     assert!(edited(|a| a.direction_randomness = 1.0).is_ok());
     assert_eq!(
         edited(|a| a.direction_randomness = 1.001).unwrap_err(),
-        PixelPollyError::OutOfRange("direction_randomness")
+        PixelBurstError::OutOfRange("direction_randomness")
     );
     assert!(edited(|a| a.speed_randomness = 0.0).is_ok());
     assert!(edited(|a| a.speed_randomness = 1.0).is_ok());
     assert_eq!(
         edited(|a| a.speed_randomness = -0.001).unwrap_err(),
-        PixelPollyError::OutOfRange("speed_randomness")
+        PixelBurstError::OutOfRange("speed_randomness")
     );
     assert!(edited(|a| a.grid_spacing = 1.0).is_ok());
     assert!(edited(|a| a.grid_spacing = 250.0).is_ok());
     assert_eq!(
         edited(|a| a.grid_spacing = 0.999).unwrap_err(),
-        PixelPollyError::OutOfRange("grid_spacing")
+        PixelBurstError::OutOfRange("grid_spacing")
     );
     assert_eq!(
         edited(|a| a.grid_spacing = 250.001).unwrap_err(),
-        PixelPollyError::OutOfRange("grid_spacing")
+        PixelBurstError::OutOfRange("grid_spacing")
     );
     for object in 1..=5 {
         assert_eq!(
@@ -327,37 +327,37 @@ fn grade_validation_boundaries_are_structural() {
     }
     assert_eq!(
         edited(|a| a.object = 0).unwrap_err(),
-        PixelPollyError::InvalidOption { field: "object", code: 0 }
+        PixelBurstError::InvalidOption { field: "object", code: 0 }
     );
     assert_eq!(
         edited(|a| a.object = 6).unwrap_err(),
-        PixelPollyError::InvalidOption { field: "object", code: 6 }
+        PixelBurstError::InvalidOption { field: "object", code: 6 }
     );
     assert!(edited(|a| a.start_time = -10_000.0).is_ok());
     assert!(edited(|a| a.start_time = 10_000.0).is_ok());
     assert_eq!(
         edited(|a| a.start_time = 10_000.5).unwrap_err(),
-        PixelPollyError::OutOfRange("start_time")
+        PixelBurstError::OutOfRange("start_time")
     );
     assert_eq!(
         edited(|a| a.time_seconds = f64::NAN).unwrap_err(),
-        PixelPollyError::NonFinite("time_seconds")
+        PixelBurstError::NonFinite("time_seconds")
     );
     assert_eq!(
         edited(|a| a.frame_rate = 0.0).unwrap_err(),
-        PixelPollyError::InvalidFrameRate
+        PixelBurstError::InvalidFrameRate
     );
     assert_eq!(
         edited(|a| a.frame_rate = -24.0).unwrap_err(),
-        PixelPollyError::InvalidFrameRate
+        PixelBurstError::InvalidFrameRate
     );
     assert_eq!(
         edited(|a| a.frame_rate = f64::NAN).unwrap_err(),
-        PixelPollyError::NonFinite("frame_rate")
+        PixelBurstError::NonFinite("frame_rate")
     );
     assert_eq!(
         edited(|a| a.frame_rate = f64::INFINITY).unwrap_err(),
-        PixelPollyError::NonFinite("frame_rate")
+        PixelBurstError::NonFinite("frame_rate")
     );
     assert!(edited(|a| a.frame_rate = 1.0e-9).is_ok());
     assert!(edited(|a| a.frame_rate = 1.0e9).is_ok());
@@ -377,47 +377,47 @@ fn grade_validation_boundaries_are_structural() {
 
 #[test]
 fn object_codes_and_bilingual_labels_are_complete_and_distinct() {
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS.len(), 5);
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS.len(), 5);
     let mut labels = HashSet::new();
-    for (index, option) in PIXEL_POLLY_OBJECT_OPTIONS.iter().enumerate() {
+    for (index, option) in PIXEL_BURST_OBJECT_OPTIONS.iter().enumerate() {
         assert_eq!(option.code, index as u8 + 1);
         assert!(!option.zh.trim().is_empty());
         assert!(!option.en.trim().is_empty());
         assert_ne!(option.zh, option.en);
         assert!(labels.insert(option.zh));
         assert!(labels.insert(option.en));
-        let object = PixelPollyObject::from_code(option.code).unwrap();
+        let object = PixelBurstObject::from_code(option.code).unwrap();
         assert_eq!(object.code(), option.code);
         assert_eq!(object.key(), option.code.to_string());
         assert_eq!(object.option(), option);
-        assert_eq!(PixelPollyObject::from_key(object.key()), Some(object));
-        assert_eq!(pixel_polly_object_from_key(object.key()), Some(object));
+        assert_eq!(PixelBurstObject::from_key(object.key()), Some(object));
+        assert_eq!(pixel_burst_object_from_key(object.key()), Some(object));
         assert_eq!(object.key().parse::<u8>().unwrap(), option.code);
     }
-    assert_eq!(PixelPollyObject::from_code(0), None);
-    assert_eq!(PixelPollyObject::from_code(6), None);
-    assert_eq!(PixelPollyObject::from_key("0"), None);
-    assert_eq!(PixelPollyObject::from_key("6"), None);
+    assert_eq!(PixelBurstObject::from_code(0), None);
+    assert_eq!(PixelBurstObject::from_code(6), None);
+    assert_eq!(PixelBurstObject::from_key("0"), None);
+    assert_eq!(PixelBurstObject::from_key("6"), None);
     assert_eq!(
-        PixelPollyObject::from_key("02"),
-        Some(PixelPollyObject::Square)
+        PixelBurstObject::from_key("02"),
+        Some(PixelBurstObject::Square)
     );
-    assert_eq!(PixelPollyObject::from_key("x"), None);
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS[0].zh, "矩形片");
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS[0].en, "Rectangle");
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS[1].zh, "方形片");
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS[1].en, "Square");
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS[2].zh, "三角形");
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS[2].en, "Triangle");
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS[3].zh, "菱形");
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS[3].en, "Diamond");
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS[4].zh, "圆形");
-    assert_eq!(PIXEL_POLLY_OBJECT_OPTIONS[4].en, "Circle");
+    assert_eq!(PixelBurstObject::from_key("x"), None);
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS[0].zh, "矩形片");
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS[0].en, "Rectangle");
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS[1].zh, "方形片");
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS[1].en, "Square");
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS[2].zh, "三角形");
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS[2].en, "Triangle");
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS[3].zh, "菱形");
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS[3].en, "Diamond");
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS[4].zh, "圆形");
+    assert_eq!(PIXEL_BURST_OBJECT_OPTIONS[4].en, "Circle");
 }
 
 #[test]
 fn grade_hash_covers_every_authored_field_and_clock() {
-    let base = PixelPollyGrade::default();
+    let base = PixelBurstGrade::default();
     let mut standard = DefaultHasher::new();
     base.hash(&mut standard);
     assert_eq!(standard.finish(), hash_of(&base));
@@ -433,7 +433,7 @@ fn grade_hash_covers_every_authored_field_and_clock() {
         ),
         ("speed randomness", Box::new(|g| g.speed_randomness = 0.2)),
         ("grid spacing", Box::new(|g| g.grid_spacing = 26.0)),
-        ("object", Box::new(|g| g.object = PixelPollyObject::Circle)),
+        ("object", Box::new(|g| g.object = PixelBurstObject::Circle)),
         ("start time", Box::new(|g| g.start_time = 0.25)),
         ("time", Box::new(|g| g.time_seconds = 0.125)),
         ("frame rate", Box::new(|g| g.frame_rate = 30.0)),
@@ -494,7 +494,7 @@ fn geometry_bbox_contains_and_area_match_the_five_closed_forms() {
             ),
         ];
         for (code, expected_min, expected_max, relative_area) in expected {
-            let object = PixelPollyObject::from_code(code).unwrap();
+            let object = PixelBurstObject::from_code(code).unwrap();
             let geometry = ShapeGeometry::new(object, spacing);
             for axis in 0..2 {
                 close(
@@ -545,7 +545,7 @@ fn geometry_bbox_contains_and_area_match_the_five_closed_forms() {
 #[test]
 fn geometry_half_open_boundaries_and_interiors_are_exact() {
     let spacing = 100.0_f64;
-    let square = ShapeGeometry::new(PixelPollyObject::Square, spacing);
+    let square = ShapeGeometry::new(PixelBurstObject::Square, spacing);
     assert!(square.contains(0.0, 0.0));
     assert!(square.contains(-50.0, 0.0), "left edge is included");
     assert!(
@@ -565,7 +565,7 @@ fn geometry_half_open_boundaries_and_interiors_are_exact() {
     assert!(!square.contains(50.0, 0.0));
     assert!(square.contains(-50.0, 0.0));
 
-    let rectangle = ShapeGeometry::new(PixelPollyObject::Rectangle, spacing);
+    let rectangle = ShapeGeometry::new(PixelBurstObject::Rectangle, spacing);
     assert!(rectangle.contains(39.9, 24.9));
     assert!(!rectangle.contains(40.1, 0.0));
     assert!(!rectangle.contains(0.0, 25.1));
@@ -574,7 +574,7 @@ fn geometry_half_open_boundaries_and_interiors_are_exact() {
     assert!(rectangle.contains(0.0, -25.0));
     assert!(!rectangle.contains(0.0, 25.0));
 
-    let triangle = ShapeGeometry::new(PixelPollyObject::Triangle, spacing);
+    let triangle = ShapeGeometry::new(PixelBurstObject::Triangle, spacing);
     assert!(triangle.contains(0.0, 0.0));
     assert!(triangle.contains(35.0, 20.0));
     assert!(!triangle.contains(-41.0, 24.0));
@@ -582,7 +582,7 @@ fn geometry_half_open_boundaries_and_interiors_are_exact() {
     assert!(!triangle.contains(0.0, -34.0));
     assert!(!triangle.contains(0.0, 26.0));
 
-    let diamond = ShapeGeometry::new(PixelPollyObject::Diamond, spacing);
+    let diamond = ShapeGeometry::new(PixelBurstObject::Diamond, spacing);
     assert!(diamond.contains(0.0, 0.0));
     assert!(diamond.contains(39.0, 0.0));
     assert!(!diamond.contains(40.1, 0.0));
@@ -590,7 +590,7 @@ fn geometry_half_open_boundaries_and_interiors_are_exact() {
     assert!(!diamond.contains(0.0, -40.1));
     assert!(!diamond.contains(30.0, 30.0));
 
-    let circle = ShapeGeometry::new(PixelPollyObject::Circle, spacing);
+    let circle = ShapeGeometry::new(PixelBurstObject::Circle, spacing);
     assert!(circle.contains(0.0, 0.0));
     assert!(circle.contains(39.999, 0.0));
     assert!(circle.contains(40.0, 0.0));
@@ -643,41 +643,41 @@ fn cell_ranges_partition_all_pixels_including_residual_edges() {
 #[test]
 fn fixed_hash_vectors_reuse_noise_hash_and_stay_in_open_unit_interval() {
     assert_eq!(
-        crate::noise::noise_hash(1, 2, PIXEL_POLLY_SALT_DIRECTION),
+        crate::noise::noise_hash(1, 2, PIXEL_BURST_SALT_DIRECTION),
         0x3F20_B20B
     );
     assert_eq!(
-        crate::noise::noise_hash(1, 2, PIXEL_POLLY_SALT_SPEED),
+        crate::noise::noise_hash(1, 2, PIXEL_BURST_SALT_SPEED),
         0x3CFF_11BE
     );
     assert_eq!(
-        crate::noise::noise_hash(1, 2, PIXEL_POLLY_SALT_SPIN),
+        crate::noise::noise_hash(1, 2, PIXEL_BURST_SALT_SPIN),
         0x3762_8417
     );
     assert_eq!(
-        crate::noise::noise_hash(1, 2, PIXEL_POLLY_SALT_FALLBACK),
+        crate::noise::noise_hash(1, 2, PIXEL_BURST_SALT_FALLBACK),
         0xA2AC_A4FC
     );
     close(
-        random_unit(1, 2, PIXEL_POLLY_SALT_DIRECTION),
+        random_unit(1, 2, PIXEL_BURST_SALT_DIRECTION),
         0.24659264355432242,
         1e-15,
         "direction vector",
     );
     close(
-        random_unit(1, 2, PIXEL_POLLY_SALT_SPEED),
+        random_unit(1, 2, PIXEL_BURST_SALT_SPEED),
         0.2382670488441363,
         1e-15,
         "speed vector",
     );
     close(
-        random_unit(1, 2, PIXEL_POLLY_SALT_SPIN),
+        random_unit(1, 2, PIXEL_BURST_SALT_SPIN),
         0.21634698461275548,
         1e-15,
         "spin vector",
     );
     close(
-        random_unit(1, 2, PIXEL_POLLY_SALT_FALLBACK),
+        random_unit(1, 2, PIXEL_BURST_SALT_FALLBACK),
         0.6354468456702307,
         1e-15,
         "fallback vector",
@@ -686,10 +686,10 @@ fn fixed_hash_vectors_reuse_noise_hash_and_stay_in_open_unit_interval() {
     for j in 0..16_u32 {
         for i in 0..16_u32 {
             for salt in [
-                PIXEL_POLLY_SALT_DIRECTION,
-                PIXEL_POLLY_SALT_SPEED,
-                PIXEL_POLLY_SALT_SPIN,
-                PIXEL_POLLY_SALT_FALLBACK,
+                PIXEL_BURST_SALT_DIRECTION,
+                PIXEL_BURST_SALT_SPEED,
+                PIXEL_BURST_SALT_SPIN,
+                PIXEL_BURST_SALT_FALLBACK,
             ] {
                 let value = random_unit(i, j, salt);
                 assert!(value > 0.0 && value < 1.0);
@@ -792,7 +792,7 @@ fn zero_ray_uses_the_fourth_salt_and_stays_finite() {
         g.grid_spacing = 100.0;
     });
     let tile = tile_kinematics(0, 0, &zero_ray, 0.5).unwrap();
-    let expected = TAU * random_unit(0, 0, PIXEL_POLLY_SALT_FALLBACK);
+    let expected = TAU * random_unit(0, 0, PIXEL_BURST_SALT_FALLBACK);
     close(
         direction_angle(&tile),
         expected,
@@ -1110,7 +1110,7 @@ fn spinning_is_random_signed_degrees_per_second_and_mirrors_with_the_parameter()
     for j in 0..12_u32 {
         for i in 0..12_u32 {
             let k = tile_kinematics(i, j, &on, 0.25).unwrap();
-            let expected_omega = 360.0 * (2.0 * random_unit(i, j, PIXEL_POLLY_SALT_SPIN) - 1.0);
+            let expected_omega = 360.0 * (2.0 * random_unit(i, j, PIXEL_BURST_SALT_SPIN) - 1.0);
             close(
                 k.angular_velocity_deg_per_second,
                 expected_omega,
@@ -1209,11 +1209,11 @@ fn object_only_changes_geometry_not_kinematics_or_random_streams() {
     });
     let reference = tile_kinematics(2, 3, &base, 0.7).unwrap();
     for object in [
-        PixelPollyObject::Rectangle,
-        PixelPollyObject::Square,
-        PixelPollyObject::Triangle,
-        PixelPollyObject::Diamond,
-        PixelPollyObject::Circle,
+        PixelBurstObject::Rectangle,
+        PixelBurstObject::Square,
+        PixelBurstObject::Triangle,
+        PixelBurstObject::Diamond,
+        PixelBurstObject::Circle,
     ] {
         let mut changed = base;
         changed.object = object;
@@ -1231,7 +1231,7 @@ fn object_only_changes_geometry_not_kinematics_or_random_streams() {
     }
     let mut other_force = base;
     other_force.force = -40.0;
-    other_force.object = PixelPollyObject::Circle;
+    other_force.object = PixelBurstObject::Circle;
     let k = tile_kinematics(2, 3, &other_force, 0.7).unwrap();
     assert_eq!(k.speed_scale.to_bits(), reference.speed_scale.to_bits());
     assert_eq!(
@@ -1259,7 +1259,7 @@ fn time_before_start_is_an_exact_byte_pass_through_without_mutation() {
         g.start_time = 2.0;
     });
     let mut output = vec![[99.0_f32; 4]; input.len()];
-    let changed = pixel_polly_frame_f32(&input, &mut output, 13, 7, &waiting).unwrap();
+    let changed = pixel_burst_frame_f32(&input, &mut output, 13, 7, &waiting).unwrap();
     assert!(!changed);
     assert_bits_eq(&output, &original);
     assert_eq!(input, original, "input must not mutate");
@@ -1302,37 +1302,37 @@ fn kernel_rejects_bad_buffers_and_oversized_extents_structurally() {
     let input = uniform(4, 4, [0.2, 0.3, 0.4, 1.0]);
     let mut short_output = vec![[0.0_f32; 4]; 15];
     assert_eq!(
-        pixel_polly_frame_f32(&input, &mut short_output, 4, 4, &PixelPollyGrade::default())
+        pixel_burst_frame_f32(&input, &mut short_output, 4, 4, &PixelBurstGrade::default())
             .unwrap_err(),
-        PixelPollyError::InvalidPixelBuffer
+        PixelBurstError::InvalidPixelBuffer
     );
     assert_eq!(
-        pixel_polly_frame_f32(
+        pixel_burst_frame_f32(
             &input[..15],
             &mut input[..0].to_vec(),
             4,
             4,
-            &PixelPollyGrade::default()
+            &PixelBurstGrade::default()
         )
         .unwrap_err(),
-        PixelPollyError::InvalidPixelBuffer
+        PixelBurstError::InvalidPixelBuffer
     );
     let empty: Vec<[f32; 4]> = Vec::new();
     let mut empty_output: Vec<[f32; 4]> = Vec::new();
     assert_eq!(
-        pixel_polly_frame_f32(
+        pixel_burst_frame_f32(
             &empty,
             &mut empty_output,
             65_536,
             65_536,
-            &PixelPollyGrade::default()
+            &PixelBurstGrade::default()
         )
         .unwrap_err(),
-        PixelPollyError::ExtentOverflow
+        PixelBurstError::ExtentOverflow
     );
     // Empty frames are valid and publish nothing.
     assert!(
-        !pixel_polly_frame_f32(&empty, &mut empty_output, 0, 5, &PixelPollyGrade::default())
+        !pixel_burst_frame_f32(&empty, &mut empty_output, 0, 5, &PixelBurstGrade::default())
             .unwrap()
     );
     assert!(empty_output.is_empty());
@@ -1343,7 +1343,7 @@ fn default_square_at_tau_zero_covers_the_whole_frame_and_hits_without_holes() {
     let color = [0.2_f32, 0.4, 0.6, 1.0];
     for (width, height) in [(64_usize, 48_usize), (37, 19), (25, 25), (5, 7), (1, 1)] {
         let input = uniform(width, height, color);
-        let g = PixelPollyGrade::default();
+        let g = PixelBurstGrade::default();
         let (output, _) = render(&input, width, height, &g);
         all_finite_alpha(&output);
         for (index, pixel) in output.iter().enumerate() {
@@ -1371,11 +1371,11 @@ fn all_five_shapes_rasterize_with_their_analytic_areas_at_tau_zero() {
     let spacing = 20.0_f64;
     let input = uniform(width, height, [0.3, 0.5, 0.7, 1.0]);
     let expected_ratios = [
-        (PixelPollyObject::Rectangle, 0.4_f64),
-        (PixelPollyObject::Square, 1.0),
-        (PixelPollyObject::Triangle, 7.0 / 30.0),
-        (PixelPollyObject::Diamond, 0.32),
-        (PixelPollyObject::Circle, std::f64::consts::PI * 0.16),
+        (PixelBurstObject::Rectangle, 0.4_f64),
+        (PixelBurstObject::Square, 1.0),
+        (PixelBurstObject::Triangle, 7.0 / 30.0),
+        (PixelBurstObject::Diamond, 0.32),
+        (PixelBurstObject::Circle, std::f64::consts::PI * 0.16),
     ];
     for (object, expected_ratio) in expected_ratios {
         let g = grade(|g| {
@@ -1392,7 +1392,7 @@ fn all_five_shapes_rasterize_with_their_analytic_areas_at_tau_zero() {
             "{object:?}: measured coverage {measured}, expected {expected_ratio}"
         );
         let transparent = output.iter().filter(|p| p[3] < 1.0 / 1024.0).count();
-        if object == PixelPollyObject::Square {
+        if object == PixelBurstObject::Square {
             assert_eq!(transparent, 0);
         } else {
             assert!(
@@ -1483,7 +1483,7 @@ fn rotation_is_clockwise_about_each_cell_center_without_moving_other_pixels() {
         g.start_time = 0.0;
         g.frame_rate = 24.0;
     });
-    let sign = 2.0 * random_unit(0, 0, PIXEL_POLLY_SALT_SPIN) - 1.0;
+    let sign = 2.0 * random_unit(0, 0, PIXEL_BURST_SALT_SPIN) - 1.0;
     g.spinning = 90.0 / sign;
     let k = tile_kinematics(0, 0, &g, 1.0).unwrap();
     close(k.cos_phi, 0.0, 1e-12, "quarter-turn cosine");
@@ -1527,11 +1527,11 @@ fn rotation_is_clockwise_about_each_cell_center_without_moving_other_pixels() {
         g.direction_randomness = 0.0;
         g.speed_randomness = 0.0;
         g.grid_spacing = 20.0;
-        g.object = PixelPollyObject::Rectangle;
+        g.object = PixelBurstObject::Rectangle;
         g.time_seconds = 0.0;
     });
     let mut edge_grade = edge;
-    let edge_sign = 2.0 * random_unit(10, 0, PIXEL_POLLY_SALT_SPIN) - 1.0;
+    let edge_sign = 2.0 * random_unit(10, 0, PIXEL_BURST_SALT_SPIN) - 1.0;
     edge_grade.time_seconds = 1.0;
     edge_grade.spinning = 90.0 / edge_sign;
     let width = 3_usize;
@@ -1573,7 +1573,7 @@ fn tile_bilinear_sampling_clamps_to_its_own_pixel_rectangle() {
     let g = grade(|g| {
         g.grid_spacing = 2.0;
         g.time_seconds = 0.0;
-        g.object = PixelPollyObject::Square;
+        g.object = PixelBurstObject::Square;
     });
     let (output, _) = render(&frame, 4, 1, &g);
     all_finite_alpha(&output);
@@ -1768,7 +1768,7 @@ fn cancellation_is_atomic_at_tile_and_row_checkpoints() {
     let expected = render(&input, width, height, &g).0;
     let mut total_calls = 0_usize;
     let mut probe = input.clone();
-    apply_pixel_polly_f32_controlled(&mut probe, width, height, &g, &mut || {
+    apply_pixel_burst_f32_controlled(&mut probe, width, height, &g, &mut || {
         total_calls += 1;
         Ok::<(), ()>(())
     })
@@ -1777,7 +1777,7 @@ fn cancellation_is_atomic_at_tile_and_row_checkpoints() {
     for fail_at in [1_usize, 2, 5, 20, total_calls] {
         let mut pixels = input.clone();
         let mut calls = 0_usize;
-        let result = apply_pixel_polly_f32_controlled(&mut pixels, width, height, &g, &mut || {
+        let result = apply_pixel_burst_f32_controlled(&mut pixels, width, height, &g, &mut || {
             calls += 1;
             if calls == fail_at {
                 Err(calls)
@@ -1786,7 +1786,7 @@ fn cancellation_is_atomic_at_tile_and_row_checkpoints() {
             }
         });
         match result {
-            Err(PixelPollyControlledError::Checkpoint(value)) => assert_eq!(value, fail_at),
+            Err(PixelBurstControlledError::Checkpoint(value)) => assert_eq!(value, fail_at),
             other => panic!("expected cancellation at {fail_at}, got {other:?}"),
         }
         assert_eq!(
@@ -1796,7 +1796,7 @@ fn cancellation_is_atomic_at_tile_and_row_checkpoints() {
     }
     let mut pixels = input.clone();
     let mut calls = 0_usize;
-    let changed = apply_pixel_polly_f32_controlled(&mut pixels, width, height, &g, &mut || {
+    let changed = apply_pixel_burst_f32_controlled(&mut pixels, width, height, &g, &mut || {
         calls += 1;
         Ok::<(), ()>(())
     })
@@ -1809,11 +1809,11 @@ fn cancellation_is_atomic_at_tile_and_row_checkpoints() {
     assert_bits_eq(&pixels, &expected);
     // Invalid buffer is a structured domain error, not a checkpoint error.
     let mut short = vec![[0.0_f32; 4]; 3];
-    let result = apply_pixel_polly_f32_controlled(&mut short, 2, 2, &g, &mut || Ok::<(), ()>(()));
+    let result = apply_pixel_burst_f32_controlled(&mut short, 2, 2, &g, &mut || Ok::<(), ()>(()));
     assert!(matches!(
         result,
-        Err(PixelPollyControlledError::PixelPolly(
-            PixelPollyError::InvalidPixelBuffer
+        Err(PixelBurstControlledError::PixelBurst(
+            PixelBurstError::InvalidPixelBuffer
         ))
     ));
     assert_eq!(short, vec![[0.0_f32; 4]; 3]);
@@ -1896,7 +1896,7 @@ fn source_geometry_is_clipped_to_the_actual_frame_before_motion() {
     }
     let rect = grade(|g| {
         g.grid_spacing = 25.0;
-        g.object = PixelPollyObject::Rectangle;
+        g.object = PixelBurstObject::Rectangle;
         g.time_seconds = 0.0;
     });
     let (output, _) = render(&input, width, height, &rect);

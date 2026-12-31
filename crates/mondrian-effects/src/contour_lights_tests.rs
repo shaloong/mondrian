@@ -1,6 +1,6 @@
-//! Unit and graph-level tests for GEN-16 `builtin.vegas`.
+//! Unit and graph-level tests for GEN-16 `builtin.contour_lights`.
 //!
-//! These tests live as a child module of `vegas.rs` so they can exercise the
+//! These tests live as a child module of `contour_lights.rs` so they can exercise the
 //! private contour, simplification and raster helpers directly while keeping
 //! the public API limited to validated grades and the controlled entry points.
 
@@ -14,17 +14,18 @@ use mondrian_core::{
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 
-fn grade() -> VegasGrade {
-    VegasGrade::new(VegasParameters::default()).expect("the schema defaults form a valid grade")
+fn grade() -> ContourLightsGrade {
+    ContourLightsGrade::new(ContourLightsParameters::default())
+        .expect("the schema defaults form a valid grade")
 }
 
-fn grade_with(change: impl FnOnce(&mut VegasParameters)) -> VegasGrade {
-    let mut spec = VegasParameters::default();
+fn grade_with(change: impl FnOnce(&mut ContourLightsParameters)) -> ContourLightsGrade {
+    let mut spec = ContourLightsParameters::default();
     change(&mut spec);
-    VegasGrade::new(spec).expect("the modified grade is valid")
+    ContourLightsGrade::new(spec).expect("the modified grade is valid")
 }
 
-fn grade_hash(grade: &VegasGrade) -> u64 {
+fn grade_hash(grade: &ContourLightsGrade) -> u64 {
     let mut hasher = DefaultHasher::new();
     grade.hash_signature(&mut hasher);
     hasher.finish()
@@ -60,25 +61,28 @@ fn changed_pixels(input: &[[f32; 4]], output: &[[f32; 4]]) -> usize {
 #[test]
 fn defaults_match_the_schema_and_identity_predicate() {
     let grade = grade();
-    assert_eq!(grade.stroke(), VegasStrokeSource::ImageContours);
+    assert_eq!(grade.stroke(), ContourLightsStrokeSource::ImageContours);
     assert_eq!(grade.input_layer(), VisualSourceReference::Unbound);
     assert!(!grade.invert_input());
-    assert_eq!(grade.if_layer_size_differs(), VegasSizeFit::Stretch);
-    assert_eq!(grade.channel(), VegasChannel::Luminance);
+    assert_eq!(grade.if_layer_size_differs(), ContourLightsSizeFit::Stretch);
+    assert_eq!(grade.channel(), ContourLightsChannel::Luminance);
     assert_eq!(grade.threshold(), 127.0);
     assert_eq!(grade.preblur(), 0.0);
     assert_eq!(grade.tolerance(), 0.5);
-    assert_eq!(grade.render(), VegasRender::Selected);
+    assert_eq!(grade.render(), ContourLightsRender::Selected);
     assert_eq!(grade.selected_contour(), 1);
-    assert_eq!(grade.if_shorter_contour(), VegasShortRule::Reduce);
+    assert_eq!(grade.if_shorter_contour(), ContourLightsShortRule::Reduce);
     assert_eq!(grade.path(), 0.0);
     assert_eq!(grade.segments(), 32);
     assert_eq!(grade.length(), 1.0);
-    assert_eq!(grade.segment_distribution(), VegasDistribution::Random);
+    assert_eq!(
+        grade.segment_distribution(),
+        ContourLightsDistribution::Random
+    );
     assert_eq!(grade.rotation(), 0.0);
     assert_eq!(grade.random_phase(), 0.0);
     assert_eq!(grade.random_seed(), 1);
-    assert_eq!(grade.blend_mode(), VegasBlend::Add);
+    assert_eq!(grade.blend_mode(), ContourLightsBlend::Add);
     assert_eq!(grade.ink_rgb(), [1.0_f64, 1.0, 0.0]);
     assert_eq!(grade.width(), 2.0);
     assert_eq!(grade.hardness(), 0.0);
@@ -122,8 +126,8 @@ fn schema_has_26_controls_in_workbook_order_with_units_and_options() {
         "mid_position",
         "end_opacity",
     ];
-    let effect = crate::instantiate_effect_node(crate::EffectType::Vegas)
-        .expect("Vegas instantiates from the builtin library");
+    let effect = crate::instantiate_effect_node(crate::EffectType::ContourLights)
+        .expect("ContourLights instantiates from the builtin library");
     let mut properties = effect.properties.iter().collect::<Vec<_>>();
     assert_eq!(properties.len(), 26, "exactly 26 authored controls");
     properties.sort_by_key(|(_, property)| {
@@ -131,9 +135,9 @@ fn schema_has_26_controls_in_workbook_order_with_units_and_options() {
     });
     for (index, (name, (_, property))) in NAMES.iter().zip(&properties).enumerate() {
         let descriptor = &property.descriptor;
-        let parameter_id = crate::EffectType::Vegas
+        let parameter_id = crate::EffectType::ContourLights
             .parameter_id(name)
-            .expect("Vegas declares every workbook parameter id");
+            .expect("ContourLights declares every workbook parameter id");
         assert_eq!(
             descriptor.schema.parameter_id, parameter_id,
             "workbook position {index} is {name}"
@@ -162,7 +166,7 @@ fn schema_has_26_controls_in_workbook_order_with_units_and_options() {
                     .schema
                     .parameter_id
                     .as_str()
-                    .ends_with(&format!(".vegas.{name}"))
+                    .ends_with(&format!(".contour_lights.{name}"))
             })
             .map(|(_, property)| property.descriptor.schema.unit)
     };
@@ -221,7 +225,7 @@ fn schema_has_26_controls_in_workbook_order_with_units_and_options() {
         stroke.iter().map(|(key, _, _)| key.as_str()).collect::<Vec<_>>(),
         ["1", "2"]
     );
-    assert_eq!(stroke[0].2, "mondrian.effect.vegas.stroke.1");
+    assert_eq!(stroke[0].2, "mondrian.effect.contour_lights.stroke.1");
     assert_eq!(option_counts("if_layer_size_differs").len(), 2);
     let channels = option_counts("channel");
     assert_eq!(channels.len(), 9);
@@ -239,30 +243,39 @@ fn schema_has_26_controls_in_workbook_order_with_units_and_options() {
         ["正常", "添加", "屏幕", "叠加"]
     );
     assert_eq!(
-        crate::EffectType::Vegas.display_name(),
+        crate::EffectType::ContourLights.display_name(),
         "勾画",
         "the localized schema display name matches the label"
     );
-    assert_eq!(crate::EffectType::Vegas.key(), "builtin.vegas");
+    assert_eq!(
+        crate::EffectType::ContourLights.key(),
+        "builtin.contour_lights"
+    );
 
     // Typed enum keys reject unknown spellings.
-    assert_eq!(VegasChannel::from_key("9"), Some(VegasChannel::Saturation));
-    assert_eq!(VegasChannel::from_key("10"), None);
-    assert_eq!(VegasChannel::from_key(""), None);
     assert_eq!(
-        VegasStrokeSource::from_key("2"),
-        Some(VegasStrokeSource::MaskPaths)
+        ContourLightsChannel::from_key("9"),
+        Some(ContourLightsChannel::Saturation)
     );
-    assert_eq!(VegasBlend::from_key("4"), Some(VegasBlend::Overlay));
-    assert_eq!(VegasBlend::from_key("Normal"), None);
+    assert_eq!(ContourLightsChannel::from_key("10"), None);
+    assert_eq!(ContourLightsChannel::from_key(""), None);
+    assert_eq!(
+        ContourLightsStrokeSource::from_key("2"),
+        Some(ContourLightsStrokeSource::MaskPaths)
+    );
+    assert_eq!(
+        ContourLightsBlend::from_key("4"),
+        Some(ContourLightsBlend::Overlay)
+    );
+    assert_eq!(ContourLightsBlend::from_key("Normal"), None);
     for options in [
-        VEGAS_STROKE_OPTIONS.as_slice(),
-        VEGAS_SIZE_OPTIONS.as_slice(),
-        VEGAS_CHANNEL_OPTIONS.as_slice(),
-        VEGAS_RENDER_OPTIONS.as_slice(),
-        VEGAS_SHORTER_OPTIONS.as_slice(),
-        VEGAS_DISTRIBUTION_OPTIONS.as_slice(),
-        VEGAS_BLEND_OPTIONS.as_slice(),
+        CONTOUR_LIGHTS_STROKE_OPTIONS.as_slice(),
+        CONTOUR_LIGHTS_SIZE_OPTIONS.as_slice(),
+        CONTOUR_LIGHTS_CHANNEL_OPTIONS.as_slice(),
+        CONTOUR_LIGHTS_RENDER_OPTIONS.as_slice(),
+        CONTOUR_LIGHTS_SHORTER_OPTIONS.as_slice(),
+        CONTOUR_LIGHTS_DISTRIBUTION_OPTIONS.as_slice(),
+        CONTOUR_LIGHTS_BLEND_OPTIONS.as_slice(),
     ] {
         for (index, option) in options.iter().enumerate() {
             assert_eq!(option.code, (index + 1) as u8);
@@ -273,123 +286,138 @@ fn schema_has_26_controls_in_workbook_order_with_units_and_options() {
 
 #[test]
 fn grade_rejects_non_finite_out_of_range_and_wrong_domain_values() {
-    fn rejected(change: impl FnOnce(&mut VegasParameters), expected: VegasError) {
-        let mut spec = VegasParameters::default();
+    fn rejected(change: impl FnOnce(&mut ContourLightsParameters), expected: ContourLightsError) {
+        let mut spec = ContourLightsParameters::default();
         change(&mut spec);
-        assert_eq!(VegasGrade::new(spec).unwrap_err(), expected);
+        assert_eq!(ContourLightsGrade::new(spec).unwrap_err(), expected);
     }
     rejected(
         |s| s.contours.threshold = f64::NAN,
-        VegasError::NonFinite("threshold"),
+        ContourLightsError::NonFinite("threshold"),
     );
     rejected(
         |s| s.contours.threshold = 255.5,
-        VegasError::OutOfRange("threshold"),
+        ContourLightsError::OutOfRange("threshold"),
     );
     rejected(
         |s| s.contours.threshold = -0.5,
-        VegasError::OutOfRange("threshold"),
+        ContourLightsError::OutOfRange("threshold"),
     );
     rejected(
         |s| s.contours.preblur = -0.1,
-        VegasError::OutOfRange("preblur"),
+        ContourLightsError::OutOfRange("preblur"),
     );
     rejected(
         |s| s.contours.preblur = 50.5,
-        VegasError::OutOfRange("preblur"),
+        ContourLightsError::OutOfRange("preblur"),
     );
     rejected(
         |s| s.contours.preblur = f64::INFINITY,
-        VegasError::NonFinite("preblur"),
+        ContourLightsError::NonFinite("preblur"),
     );
     rejected(
         |s| s.contours.tolerance = 5.1,
-        VegasError::OutOfRange("tolerance"),
+        ContourLightsError::OutOfRange("tolerance"),
     );
-    rejected(|s| s.ink.width = 0.4, VegasError::OutOfRange("width"));
-    rejected(|s| s.ink.width = 100.1, VegasError::OutOfRange("width"));
-    rejected(|s| s.ink.width = f64::NAN, VegasError::NonFinite("width"));
-    rejected(|s| s.ink.hardness = 1.1, VegasError::OutOfRange("hardness"));
+    rejected(
+        |s| s.ink.width = 0.4,
+        ContourLightsError::OutOfRange("width"),
+    );
+    rejected(
+        |s| s.ink.width = 100.1,
+        ContourLightsError::OutOfRange("width"),
+    );
+    rejected(
+        |s| s.ink.width = f64::NAN,
+        ContourLightsError::NonFinite("width"),
+    );
+    rejected(
+        |s| s.ink.hardness = 1.1,
+        ContourLightsError::OutOfRange("hardness"),
+    );
     rejected(
         |s| s.ink.start_opacity = -0.1,
-        VegasError::OutOfRange("start_opacity"),
+        ContourLightsError::OutOfRange("start_opacity"),
     );
     rejected(
         |s| s.ink.mid_opacity = 1.1,
-        VegasError::OutOfRange("mid_opacity"),
+        ContourLightsError::OutOfRange("mid_opacity"),
     );
     rejected(
         |s| s.ink.mid_opacity = -1.1,
-        VegasError::OutOfRange("mid_opacity"),
+        ContourLightsError::OutOfRange("mid_opacity"),
     );
     rejected(
         |s| s.ink.mid_position = 0.0001,
-        VegasError::OutOfRange("mid_position"),
+        ContourLightsError::OutOfRange("mid_position"),
     );
     rejected(
         |s| s.ink.mid_position = 0.9999,
-        VegasError::OutOfRange("mid_position"),
+        ContourLightsError::OutOfRange("mid_position"),
     );
     rejected(
         |s| s.ink.end_opacity = 1.1,
-        VegasError::OutOfRange("end_opacity"),
+        ContourLightsError::OutOfRange("end_opacity"),
     );
     rejected(
         |s| s.dashes.length = -0.01,
-        VegasError::OutOfRange("length"),
+        ContourLightsError::OutOfRange("length"),
     );
-    rejected(|s| s.dashes.length = 1.01, VegasError::OutOfRange("length"));
+    rejected(
+        |s| s.dashes.length = 1.01,
+        ContourLightsError::OutOfRange("length"),
+    );
     rejected(
         |s| s.dashes.path = f64::INFINITY,
-        VegasError::NonFinite("path"),
+        ContourLightsError::NonFinite("path"),
     );
     rejected(
         |s| s.dashes.rotation = f64::NEG_INFINITY,
-        VegasError::NonFinite("rotation"),
+        ContourLightsError::NonFinite("rotation"),
     );
     rejected(
         |s| s.dashes.random_phase = 1.1,
-        VegasError::OutOfRange("random_phase"),
+        ContourLightsError::OutOfRange("random_phase"),
     );
     rejected(
         |s| s.contours.selected_contour = 0,
-        VegasError::OutOfRange("selected_contour"),
+        ContourLightsError::OutOfRange("selected_contour"),
     );
     rejected(
         |s| s.contours.selected_contour = 1_001,
-        VegasError::OutOfRange("selected_contour"),
+        ContourLightsError::OutOfRange("selected_contour"),
     );
     rejected(
         |s| s.dashes.segments = 0,
-        VegasError::OutOfRange("segments"),
+        ContourLightsError::OutOfRange("segments"),
     );
     rejected(
         |s| s.dashes.segments = 251,
-        VegasError::OutOfRange("segments"),
+        ContourLightsError::OutOfRange("segments"),
     );
     rejected(
         |s| s.dashes.random_seed = 0,
-        VegasError::OutOfRange("random_seed"),
+        ContourLightsError::OutOfRange("random_seed"),
     );
     rejected(
         |s| s.dashes.random_seed = 1_001,
-        VegasError::OutOfRange("random_seed"),
+        ContourLightsError::OutOfRange("random_seed"),
     );
     rejected(
         |s| s.ink.ink_rgb = [f32::NAN, 0.0, 0.0],
-        VegasError::NonFinite("color"),
+        ContourLightsError::NonFinite("color"),
     );
     rejected(
         |s| s.ink.ink_rgb = [0.0, f32::INFINITY, 0.0],
-        VegasError::NonFinite("color"),
+        ContourLightsError::NonFinite("color"),
     );
     rejected(
         |s| s.ink.ink_rgb = [0.0, 0.0, f32::NEG_INFINITY],
-        VegasError::NonFinite("color"),
+        ContourLightsError::NonFinite("color"),
     );
 
     // The closed ranges accept their endpoints exactly; nothing is clamped.
-    let mut low = VegasParameters::default();
+    let mut low = ContourLightsParameters::default();
     low.contours.threshold = 0.0;
     low.contours.preblur = 0.0;
     low.contours.tolerance = 0.0;
@@ -398,13 +426,13 @@ fn grade_rejects_non_finite_out_of_range_and_wrong_domain_values() {
     low.ink.hardness = 0.0;
     low.ink.start_opacity = 0.0;
     low.ink.mid_opacity = -1.0;
-    low.ink.mid_position = VEGAS_MIN_MID_POSITION;
+    low.ink.mid_position = CONTOUR_LIGHTS_MIN_MID_POSITION;
     low.ink.end_opacity = 0.0;
     low.dashes.random_phase = 0.0;
     low.contours.selected_contour = 1_000;
     low.dashes.segments = 1;
     low.dashes.random_seed = 1_000;
-    let grade = VegasGrade::new(low).expect("closed lower/upper endpoints are valid");
+    let grade = ContourLightsGrade::new(low).expect("closed lower/upper endpoints are valid");
     assert_eq!(grade.threshold(), 0.0);
     assert_eq!(grade.width(), 0.5);
     assert!(grade.is_identity(), "length 0 is an identity grade");
@@ -412,10 +440,10 @@ fn grade_rejects_non_finite_out_of_range_and_wrong_domain_values() {
     // HDR ink components are finite and unbounded, including negative values.
     let hdr = grade_with(|s| {
         s.ink.ink_rgb = [-2.5, 3.0, 7.75];
-        s.ink.blend_mode = VegasBlend::Normal;
+        s.ink.blend_mode = ContourLightsBlend::Normal;
     });
     assert_eq!(hdr.ink_rgb(), [-2.5_f64, 3.0, 7.75]);
-    assert_eq!(hdr.blend_mode(), VegasBlend::Normal);
+    assert_eq!(hdr.blend_mode(), ContourLightsBlend::Normal);
 }
 
 #[test]
@@ -442,11 +470,11 @@ fn negative_zero_is_canonicalized_and_hashes_like_positive_zero() {
 
 #[test]
 fn hash_signature_covers_all_26_fields_including_mode_inactive_controls() {
-    fn changes(change: impl FnOnce(&mut VegasParameters)) {
-        let mut spec = VegasParameters::default();
-        let base = VegasGrade::new(spec).unwrap();
+    fn changes(change: impl FnOnce(&mut ContourLightsParameters)) {
+        let mut spec = ContourLightsParameters::default();
+        let base = ContourLightsGrade::new(spec).unwrap();
         change(&mut spec);
-        let changed = VegasGrade::new(spec).unwrap();
+        let changed = ContourLightsGrade::new(spec).unwrap();
         assert_ne!(
             base, changed,
             "grade equality must observe a changed control"
@@ -457,25 +485,25 @@ fn hash_signature_covers_all_26_fields_including_mode_inactive_controls() {
             "hash must observe a changed control"
         );
     }
-    changes(|s| s.contours.stroke = VegasStrokeSource::MaskPaths);
+    changes(|s| s.contours.stroke = ContourLightsStrokeSource::MaskPaths);
     changes(|s| s.contours.input_layer = asset_reference());
     changes(|s| s.contours.invert_input = true);
-    changes(|s| s.contours.if_layer_size_differs = VegasSizeFit::CenterCrop);
-    changes(|s| s.contours.channel = VegasChannel::Saturation);
+    changes(|s| s.contours.if_layer_size_differs = ContourLightsSizeFit::CenterCrop);
+    changes(|s| s.contours.channel = ContourLightsChannel::Saturation);
     changes(|s| s.contours.threshold = 128.0);
     changes(|s| s.contours.preblur = 0.5);
     changes(|s| s.contours.tolerance = 0.4);
-    changes(|s| s.contours.render = VegasRender::All);
+    changes(|s| s.contours.render = ContourLightsRender::All);
     changes(|s| s.contours.selected_contour = 2);
-    changes(|s| s.contours.if_shorter_contour = VegasShortRule::Skip);
+    changes(|s| s.contours.if_shorter_contour = ContourLightsShortRule::Skip);
     changes(|s| s.dashes.path = 0.25);
     changes(|s| s.dashes.segments = 31);
     changes(|s| s.dashes.length = 0.75);
-    changes(|s| s.dashes.segment_distribution = VegasDistribution::Even);
+    changes(|s| s.dashes.segment_distribution = ContourLightsDistribution::Even);
     changes(|s| s.dashes.rotation = 45.0);
     changes(|s| s.dashes.random_phase = 0.5);
     changes(|s| s.dashes.random_seed = 2);
-    changes(|s| s.ink.blend_mode = VegasBlend::Normal);
+    changes(|s| s.ink.blend_mode = ContourLightsBlend::Normal);
     changes(|s| s.ink.ink_rgb = [0.25, 0.5, 0.75]);
     changes(|s| s.ink.width = 3.0);
     changes(|s| s.ink.hardness = 0.5);
@@ -486,9 +514,9 @@ fn hash_signature_covers_all_26_fields_including_mode_inactive_controls() {
 
     // Inactive controls in mask mode still change the content hash: the
     // binding participates even though it is not used for analysis.
-    let mask_mode = grade_with(|s| s.contours.stroke = VegasStrokeSource::MaskPaths);
+    let mask_mode = grade_with(|s| s.contours.stroke = ContourLightsStrokeSource::MaskPaths);
     let mask_mode_bound = grade_with(|s| {
-        s.contours.stroke = VegasStrokeSource::MaskPaths;
+        s.contours.stroke = ContourLightsStrokeSource::MaskPaths;
         s.contours.input_layer = asset_reference();
     });
     assert_ne!(grade_hash(&mask_mode), grade_hash(&mask_mode_bound));
@@ -540,7 +568,12 @@ fn opacity_profile_is_piecewise_linear_around_the_mapped_midpoint() {
 // Scalar field: channels, Gaussian pre-blur, inversion, threshold
 // ---------------------------------------------------------------------------
 
-fn high_field(input: &[[f32; 4]], width: usize, height: usize, grade: &VegasGrade) -> Vec<bool> {
+fn high_field(
+    input: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    grade: &ContourLightsGrade,
+) -> Vec<bool> {
     let mut checkpoint = no_checkpoint();
     build_high_field(input, width, height, grade, &mut checkpoint).expect("high field")
 }
@@ -555,33 +588,54 @@ fn scalar_channels_use_the_documented_project_formulas() {
         f64::from(sample[3]),
     );
     assert!(approx(
-        scalar_channel(sample, VegasChannel::Luminance),
+        scalar_channel(sample, ContourLightsChannel::Luminance),
         0.2126 * red + 0.7152 * green + 0.0722 * blue
     ));
-    assert!(approx(scalar_channel(sample, VegasChannel::Red), 1.0));
-    assert!(approx(scalar_channel(sample, VegasChannel::Green), green));
-    assert!(approx(scalar_channel(sample, VegasChannel::Blue), blue));
-    assert!(approx(scalar_channel(sample, VegasChannel::Alpha), alpha));
-    assert!(approx(scalar_channel(sample, VegasChannel::MaxRgb), 1.0));
-    assert!(approx(scalar_channel(sample, VegasChannel::MinRgb), green));
     assert!(approx(
-        scalar_channel(sample, VegasChannel::MeanRgb),
+        scalar_channel(sample, ContourLightsChannel::Red),
+        1.0
+    ));
+    assert!(approx(
+        scalar_channel(sample, ContourLightsChannel::Green),
+        green
+    ));
+    assert!(approx(
+        scalar_channel(sample, ContourLightsChannel::Blue),
+        blue
+    ));
+    assert!(approx(
+        scalar_channel(sample, ContourLightsChannel::Alpha),
+        alpha
+    ));
+    assert!(approx(
+        scalar_channel(sample, ContourLightsChannel::MaxRgb),
+        1.0
+    ));
+    assert!(approx(
+        scalar_channel(sample, ContourLightsChannel::MinRgb),
+        green
+    ));
+    assert!(approx(
+        scalar_channel(sample, ContourLightsChannel::MeanRgb),
         (red + green + blue) / 3.0
     ));
     assert!(approx(
-        scalar_channel(sample, VegasChannel::Saturation),
+        scalar_channel(sample, ContourLightsChannel::Saturation),
         (red - green) / red
     ));
     // A black pixel has zero saturation rather than a division by zero.
     assert_eq!(
-        scalar_channel([0.0, 0.0, 0.0, 1.0], VegasChannel::Saturation),
+        scalar_channel([0.0, 0.0, 0.0, 1.0], ContourLightsChannel::Saturation),
         0.0
     );
     // Alpha (the fourth channel) never affects the RGB-based channels.
-    let opaque = scalar_channel(sample, VegasChannel::Luminance);
+    let opaque = scalar_channel(sample, ContourLightsChannel::Luminance);
     let mut transparent = sample;
     transparent[3] = 0.0;
-    assert_eq!(scalar_channel(transparent, VegasChannel::Luminance), opaque);
+    assert_eq!(
+        scalar_channel(transparent, ContourLightsChannel::Luminance),
+        opaque
+    );
 }
 
 #[test]
@@ -591,10 +645,10 @@ fn threshold_is_f64_greater_or_equal_and_inversion_precedes_it() {
         [0.5_f32, 0.5, 0.5, 1.0],
         [0.6_f32, 0.6, 0.6, 1.0],
     ];
-    let base = grade_with(|s| s.contours.channel = VegasChannel::Red);
+    let base = grade_with(|s| s.contours.channel = ContourLightsChannel::Red);
     assert_eq!(high_field(&frame, 3, 1, &base), vec![false, true, true]);
     let at_threshold = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.threshold = 127.5;
     });
     // 0.5 == 127.5/255 is on the high side: equality belongs to high.
@@ -603,23 +657,23 @@ fn threshold_is_f64_greater_or_equal_and_inversion_precedes_it() {
         vec![false, true, true]
     );
     let lower = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.threshold = 0.0;
     });
     assert_eq!(high_field(&frame, 3, 1, &lower), vec![true, true, true]);
     let upper = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.threshold = 255.0;
     });
     assert_eq!(high_field(&frame, 3, 1, &upper), vec![false, false, false]);
     let inverted = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.invert_input = true;
     });
     // f <- 1-f then >= threshold: 0.6 vs 0.5 pairs with 0.4, 0.4 with 0.6.
     assert_eq!(high_field(&frame, 3, 1, &inverted), vec![true, true, false]);
     let inverted_upper = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.invert_input = true;
         s.contours.threshold = 255.0;
     });
@@ -641,7 +695,7 @@ fn gaussian_preblur_uses_edge_clamped_separable_weights() {
         })
         .collect::<Vec<_>>();
     let grade = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.preblur = 1.0;
         s.contours.threshold = 32.0;
         s.contours.invert_input = false;
@@ -657,7 +711,7 @@ fn gaussian_preblur_uses_edge_clamped_separable_weights() {
     // Edge clamp keeps the total weight of a constant field constant.
     let constant = vec![[1.0_f32, 0.0, 0.0, 1.0]; 5];
     let grade = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.preblur = 2.0;
         s.contours.threshold = 255.0;
         s.contours.invert_input = true;
@@ -667,7 +721,7 @@ fn gaussian_preblur_uses_edge_clamped_separable_weights() {
 
     // Pre-blur runs in scalar space on the selected channel.
     let grade = grade_with(|s| {
-        s.contours.channel = VegasChannel::Blue;
+        s.contours.channel = ContourLightsChannel::Blue;
         s.contours.preblur = 1.0;
         s.contours.threshold = 0.0;
     });
@@ -917,7 +971,7 @@ fn flatten_mask_shapes_uses_geometry_in_author_order_and_rejects_bad_geometry() 
         .expect_err("negative rectangle width is rejected");
     assert!(matches!(
         error,
-        VegasControlledError::Vegas(VegasError::InvalidMaskGeometry(_))
+        ContourLightsControlledError::ContourLights(ContourLightsError::InvalidMaskGeometry(_))
     ));
 }
 
@@ -940,7 +994,12 @@ fn square_contour(width_perimeter: f64, ordinal: usize) -> Contour {
     .expect("square contour")
 }
 
-fn paint(contour: &Contour, width: usize, height: usize, grade: &VegasGrade) -> Vec<[f32; 4]> {
+fn paint(
+    contour: &Contour,
+    width: usize,
+    height: usize,
+    grade: &ContourLightsGrade,
+) -> Vec<[f32; 4]> {
     let input = zero_frame(width, height);
     let mut output = input.clone();
     let mut checkpoint = no_checkpoint();
@@ -951,16 +1010,16 @@ fn paint(contour: &Contour, width: usize, height: usize, grade: &VegasGrade) -> 
 
 #[test]
 fn seeded_draws_are_deterministic_uniform_and_domain_separated() {
-    let first = seeded_unit(7, 2, 3, VEGAS_SLOT_SALT);
-    assert_eq!(first, seeded_unit(7, 2, 3, VEGAS_SLOT_SALT));
+    let first = seeded_unit(7, 2, 3, CONTOUR_LIGHTS_SLOT_SALT);
+    assert_eq!(first, seeded_unit(7, 2, 3, CONTOUR_LIGHTS_SLOT_SALT));
     assert!((0.0..1.0).contains(&first));
-    assert_ne!(first, seeded_unit(8, 2, 3, VEGAS_SLOT_SALT));
-    assert_ne!(first, seeded_unit(7, 1, 3, VEGAS_SLOT_SALT));
-    assert_ne!(first, seeded_unit(7, 2, 4, VEGAS_SLOT_SALT));
-    assert_ne!(first, seeded_unit(7, 2, 3, VEGAS_PHASE_SALT));
+    assert_ne!(first, seeded_unit(8, 2, 3, CONTOUR_LIGHTS_SLOT_SALT));
+    assert_ne!(first, seeded_unit(7, 1, 3, CONTOUR_LIGHTS_SLOT_SALT));
+    assert_ne!(first, seeded_unit(7, 2, 4, CONTOUR_LIGHTS_SLOT_SALT));
+    assert_ne!(first, seeded_unit(7, 2, 3, CONTOUR_LIGHTS_PHASE_SALT));
     let mut sum = 0.0;
     for index in 0..64 {
-        let value = seeded_unit(1, 0, index, VEGAS_SLOT_SALT);
+        let value = seeded_unit(1, 0, index, CONTOUR_LIGHTS_SLOT_SALT);
         assert!((0.0..1.0).contains(&value));
         sum += value;
     }
@@ -977,7 +1036,7 @@ fn even_full_dashes_cover_a_ring_and_half_length_inks_less() {
     let height = 14;
     let contour = square_contour(32.0, 0);
     let full = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 8;
         s.dashes.length = 1.0;
         s.ink.width = 2.0;
@@ -997,7 +1056,7 @@ fn even_full_dashes_cover_a_ring_and_half_length_inks_less() {
     assert_eq!(output[side_center], input[side_center]);
 
     let half = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 8;
         s.dashes.length = 0.5;
         s.ink.width = 2.0;
@@ -1021,9 +1080,9 @@ fn short_contour_rule_skips_or_reduces_effective_segments() {
     let contour = square_contour(32.0, 0);
     let input = zero_frame(width, height);
     let skip = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 250; // mean slot 0.128 px < stroke width 2 px
-        s.contours.if_shorter_contour = VegasShortRule::Skip;
+        s.contours.if_shorter_contour = ContourLightsShortRule::Skip;
         s.ink.width = 2.0;
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
@@ -1037,9 +1096,9 @@ fn short_contour_rule_skips_or_reduces_effective_segments() {
     );
 
     let reduce = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 250;
-        s.contours.if_shorter_contour = VegasShortRule::Reduce;
+        s.contours.if_shorter_contour = ContourLightsShortRule::Reduce;
         s.ink.width = 2.0;
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
@@ -1058,7 +1117,7 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
     let height = 14;
     let contour = square_contour(32.0, 0);
     let base = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 2;
         s.dashes.length = 0.5;
         s.ink.width = 3.0;
@@ -1068,7 +1127,7 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
     });
     let base_output = paint(&contour, width, height, &base);
     let shifted = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 2;
         s.dashes.length = 0.5;
         s.ink.width = 3.0;
@@ -1080,7 +1139,7 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
     let shifted_output = paint(&contour, width, height, &shifted);
     assert_ne!(base_output, shifted_output, "path shifts the dash phase");
     let wrapped = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 2;
         s.dashes.length = 0.5;
         s.ink.width = 3.0;
@@ -1096,7 +1155,7 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
     );
 
     let rotated = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 0.25;
         s.ink.width = 2.0;
@@ -1106,7 +1165,7 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
         s.dashes.rotation = 90.0;
     });
     let unrotated = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 0.25;
         s.ink.width = 2.0;
@@ -1120,7 +1179,7 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
         "rotation rotates the visible dash about its midpoint"
     );
     let full_turn = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 0.25;
         s.ink.width = 2.0;
@@ -1139,7 +1198,7 @@ fn phase_jitter_random_seed_and_rotation_change_the_visible_geometry() {
     // seed changes.
     let random = |seed: u32| {
         grade_with(|s| {
-            s.dashes.segment_distribution = VegasDistribution::Random;
+            s.dashes.segment_distribution = ContourLightsDistribution::Random;
             s.dashes.segments = 6;
             s.dashes.length = 0.6;
             s.dashes.random_phase = 1.0;
@@ -1161,7 +1220,7 @@ fn hardness_changes_edge_coverage_from_soft_to_antialiased_hard() {
     let height = 10;
     let contour = square_contour(16.0, 0);
     let soft = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 1.0;
         s.ink.width = 4.0;
@@ -1171,7 +1230,7 @@ fn hardness_changes_edge_coverage_from_soft_to_antialiased_hard() {
         s.ink.end_opacity = 1.0;
     });
     let hard = grade_with(|s| {
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 1.0;
         s.ink.width = 4.0;
@@ -1224,10 +1283,13 @@ fn composite_pixel_implements_all_four_blends_with_straight_alpha_source_over() 
         ]
     };
     let cases = [
-        (VegasBlend::Normal, [ink[0], ink[1], ink[2]]),
-        (VegasBlend::Add, [0.2 + ink[0], 0.3 + ink[1], 0.4 + ink[2]]),
+        (ContourLightsBlend::Normal, [ink[0], ink[1], ink[2]]),
         (
-            VegasBlend::Screen,
+            ContourLightsBlend::Add,
+            [0.2 + ink[0], 0.3 + ink[1], 0.4 + ink[2]],
+        ),
+        (
+            ContourLightsBlend::Screen,
             [
                 0.2 + ink[0] - 0.2 * ink[0],
                 0.3 + ink[1] - 0.3 * ink[1],
@@ -1235,7 +1297,7 @@ fn composite_pixel_implements_all_four_blends_with_straight_alpha_source_over() 
             ],
         ),
         (
-            VegasBlend::Overlay,
+            ContourLightsBlend::Overlay,
             [2.0 * 0.2 * ink[0], 2.0 * 0.3 * ink[1], 2.0 * 0.4 * ink[2]],
         ),
     ];
@@ -1259,13 +1321,18 @@ fn composite_pixel_implements_all_four_blends_with_straight_alpha_source_over() 
 
     // HDR ink is not clamped in RGB; alpha is clamped to [0,1].
     let mut transparent = [0.0_f32, 0.0, 0.0, 0.0];
-    composite_pixel(&mut transparent, [5.0, -2.0, 0.5], 1.0, VegasBlend::Normal);
+    composite_pixel(
+        &mut transparent,
+        [5.0, -2.0, 0.5],
+        1.0,
+        ContourLightsBlend::Normal,
+    );
     assert_eq!(transparent, [5.0, -2.0, 0.5, 1.0]);
     let mut low = [0.0_f32, 0.0, 0.0, 0.0];
-    composite_pixel(&mut low, [1.0, 1.0, 1.0], 0.25, VegasBlend::Add);
+    composite_pixel(&mut low, [1.0, 1.0, 1.0], 0.25, ContourLightsBlend::Add);
     assert_eq!(low[3], 0.25);
     let mut full = [0.25_f32, 0.5, 0.75, 1.0];
-    composite_pixel(&mut full, [1.0, 1.0, 1.0], 1.0, VegasBlend::Add);
+    composite_pixel(&mut full, [1.0, 1.0, 1.0], 1.0, ContourLightsBlend::Add);
     assert_eq!(full, [1.25, 1.5, 1.75, 1.0], "HDR add keeps values above 1");
 }
 
@@ -1281,8 +1348,8 @@ fn applying_a_dash_once_per_pixel_and_per_dash_profile_are_observed() {
     }
     let contours = trace(&high, 5, 5, 0.0);
     let uniform = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.contours.channel = ContourLightsChannel::Red;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 1.0;
         s.ink.width = 1.0;
@@ -1290,7 +1357,7 @@ fn applying_a_dash_once_per_pixel_and_per_dash_profile_are_observed() {
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
         s.ink.end_opacity = 1.0;
-        s.ink.blend_mode = VegasBlend::Normal;
+        s.ink.blend_mode = ContourLightsBlend::Normal;
     });
     let input = zero_frame(5, 5);
     let mut output = input.clone();
@@ -1315,8 +1382,8 @@ fn applying_a_dash_once_per_pixel_and_per_dash_profile_are_observed() {
     // The opacity profile changes the per-dash result: zero end opacity fades
     // the stroke toward the dash end.
     let fading = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.contours.channel = ContourLightsChannel::Red;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 1.0;
         s.ink.width = 1.0;
@@ -1324,7 +1391,7 @@ fn applying_a_dash_once_per_pixel_and_per_dash_profile_are_observed() {
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
         s.ink.end_opacity = 0.0;
-        s.ink.blend_mode = VegasBlend::Normal;
+        s.ink.blend_mode = ContourLightsBlend::Normal;
     });
     let mut faded = input.clone();
     paint_contour(&mut faded, 5, 5, &contours[0], &fading, &mut checkpoint).unwrap();
@@ -1341,7 +1408,7 @@ fn empty_extent_identity_and_invalid_buffers_are_precise() {
     let mut checkpoint = no_checkpoint();
     let mut empty_output = Vec::new();
     assert!(
-        !apply_vegas_f32_controlled::<()>(
+        !apply_contour_lights_f32_controlled::<()>(
             &mut empty_output,
             &[],
             0,
@@ -1354,7 +1421,7 @@ fn empty_extent_identity_and_invalid_buffers_are_precise() {
         .unwrap(),
         "an empty extent is a valid zero-size copy"
     );
-    assert!(!apply_vegas_f32_controlled::<()>(
+    assert!(!apply_contour_lights_f32_controlled::<()>(
         &mut empty_output,
         &[],
         4,
@@ -1369,7 +1436,7 @@ fn empty_extent_identity_and_invalid_buffers_are_precise() {
     let input = zero_frame(2, 2);
     let mut too_short = vec![[0.0_f32; 4]; 3];
     assert!(matches!(
-        apply_vegas_f32_controlled::<()>(
+        apply_contour_lights_f32_controlled::<()>(
             &mut too_short,
             &input,
             2,
@@ -1379,11 +1446,13 @@ fn empty_extent_identity_and_invalid_buffers_are_precise() {
             &[],
             &mut checkpoint
         ),
-        Err(VegasControlledError::Vegas(VegasError::InvalidPixelBuffer))
+        Err(ContourLightsControlledError::ContourLights(
+            ContourLightsError::InvalidPixelBuffer
+        ))
     ));
     let mut wrong_output = vec![[0.0_f32; 4]; 5];
     assert!(matches!(
-        apply_vegas_f32_controlled::<()>(
+        apply_contour_lights_f32_controlled::<()>(
             &mut wrong_output,
             &input,
             2,
@@ -1393,13 +1462,15 @@ fn empty_extent_identity_and_invalid_buffers_are_precise() {
             &[],
             &mut checkpoint
         ),
-        Err(VegasControlledError::Vegas(VegasError::InvalidPixelBuffer))
+        Err(ContourLightsControlledError::ContourLights(
+            ContourLightsError::InvalidPixelBuffer
+        ))
     ));
     let mut nan_input = input.clone();
     nan_input[1][2] = f32::NAN;
     let mut output = input.clone();
     assert!(matches!(
-        apply_vegas_f32_controlled::<()>(
+        apply_contour_lights_f32_controlled::<()>(
             &mut output,
             &nan_input,
             2,
@@ -1409,12 +1480,14 @@ fn empty_extent_identity_and_invalid_buffers_are_precise() {
             &[],
             &mut checkpoint
         ),
-        Err(VegasControlledError::Vegas(VegasError::NonFiniteInput))
+        Err(ContourLightsControlledError::ContourLights(
+            ContourLightsError::NonFiniteInput
+        ))
     ));
     // Overlapping u32 pixel count is rejected before any allocation.
     let mut none = Vec::new();
     assert!(matches!(
-        apply_vegas_f32_controlled::<()>(
+        apply_contour_lights_f32_controlled::<()>(
             &mut none,
             &[],
             65_536,
@@ -1424,7 +1497,9 @@ fn empty_extent_identity_and_invalid_buffers_are_precise() {
             &[],
             &mut checkpoint
         ),
-        Err(VegasControlledError::Vegas(VegasError::ExtentOverflow))
+        Err(ContourLightsControlledError::ContourLights(
+            ContourLightsError::ExtentOverflow
+        ))
     ));
 
     // Identity grade copies input verbatim, including fractional/HDR values.
@@ -1436,7 +1511,7 @@ fn empty_extent_identity_and_invalid_buffers_are_precise() {
         [0.125_f32, 0.25, 0.5, 1.0],
     ];
     let mut output = vec![[-9.0_f32; 4]; 4];
-    assert!(apply_vegas_f32_controlled::<()>(
+    assert!(apply_contour_lights_f32_controlled::<()>(
         &mut output,
         &hdr,
         2,
@@ -1461,10 +1536,10 @@ fn unbound_image_mode_analyzes_the_canvas_and_never_requires_auxiliary() {
         }
     }
     let grade = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.threshold = 0.5;
         s.contours.tolerance = 0.0;
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 1.0;
         s.ink.width = 2.0;
@@ -1472,11 +1547,11 @@ fn unbound_image_mode_analyzes_the_canvas_and_never_requires_auxiliary() {
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
         s.ink.end_opacity = 1.0;
-        s.ink.blend_mode = VegasBlend::Normal;
+        s.ink.blend_mode = ContourLightsBlend::Normal;
     });
     let mut output = input.clone();
     let mut checkpoint = no_checkpoint();
-    assert!(apply_vegas_f32_controlled::<()>(
+    assert!(apply_contour_lights_f32_controlled::<()>(
         &mut output,
         &input,
         width,
@@ -1496,10 +1571,10 @@ fn unbound_image_mode_analyzes_the_canvas_and_never_requires_auxiliary() {
         "the block interior is not on its boundary"
     );
     let red = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.threshold = 90.0; // the 0.8 luminance block passes 90/255 = 0.353
         s.contours.tolerance = 0.0;
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 1.0;
         s.ink.width = 2.0;
@@ -1507,10 +1582,10 @@ fn unbound_image_mode_analyzes_the_canvas_and_never_requires_auxiliary() {
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
         s.ink.end_opacity = 1.0;
-        s.ink.blend_mode = VegasBlend::Normal;
+        s.ink.blend_mode = ContourLightsBlend::Normal;
     });
     let mut red_output = input.clone();
-    apply_vegas_f32_controlled::<()>(
+    apply_contour_lights_f32_controlled::<()>(
         &mut red_output,
         &input,
         width,
@@ -1531,10 +1606,10 @@ fn bound_image_mode_requires_auxiliary_and_analyzes_it_instead_of_the_canvas() {
     let bound = asset_reference();
     let grade = grade_with(|s| {
         s.contours.input_layer = bound;
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.threshold = 0.5;
         s.contours.tolerance = 0.0;
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 1.0;
         s.ink.width = 2.0;
@@ -1542,13 +1617,13 @@ fn bound_image_mode_requires_auxiliary_and_analyzes_it_instead_of_the_canvas() {
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
         s.ink.end_opacity = 1.0;
-        s.ink.blend_mode = VegasBlend::Normal;
+        s.ink.blend_mode = ContourLightsBlend::Normal;
     });
     let black = zero_frame(width, height);
     let mut output = black.clone();
     let mut checkpoint = no_checkpoint();
     assert!(matches!(
-        apply_vegas_f32_controlled::<()>(
+        apply_contour_lights_f32_controlled::<()>(
             &mut output,
             &black,
             width,
@@ -1558,7 +1633,9 @@ fn bound_image_mode_requires_auxiliary_and_analyzes_it_instead_of_the_canvas() {
             &[],
             &mut checkpoint
         ),
-        Err(VegasControlledError::Vegas(VegasError::MissingAuxiliary))
+        Err(ContourLightsControlledError::ContourLights(
+            ContourLightsError::MissingAuxiliary
+        ))
     ));
 
     // An all-bright auxiliary has a boundary on the outer frame edge; an
@@ -1566,7 +1643,7 @@ fn bound_image_mode_requires_auxiliary_and_analyzes_it_instead_of_the_canvas() {
     let mut bright_aux = vec![[1.0_f32, 1.0, 1.0, 1.0]; width * height];
     bright_aux[0] = [0.0, 0.0, 0.0, 1.0]; // one low pixel makes an interior loop
     let mut from_bright = black.clone();
-    apply_vegas_f32_controlled::<()>(
+    apply_contour_lights_f32_controlled::<()>(
         &mut from_bright,
         &black,
         width,
@@ -1584,7 +1661,7 @@ fn bound_image_mode_requires_auxiliary_and_analyzes_it_instead_of_the_canvas() {
 
     let dark_aux = vec![[0.0_f32, 0.0, 0.0, 1.0]; width * height];
     let mut from_dark = black.clone();
-    apply_vegas_f32_controlled::<()>(
+    apply_contour_lights_f32_controlled::<()>(
         &mut from_dark,
         &black,
         width,
@@ -1603,7 +1680,7 @@ fn bound_image_mode_requires_auxiliary_and_analyzes_it_instead_of_the_canvas() {
     // A wrong-sized auxiliary is rejected like a wrong-sized primary buffer.
     let mut short_aux = vec![[0.0_f32; 4]; 3];
     assert!(matches!(
-        apply_vegas_f32_controlled::<()>(
+        apply_contour_lights_f32_controlled::<()>(
             &mut output,
             &black,
             width,
@@ -1613,7 +1690,9 @@ fn bound_image_mode_requires_auxiliary_and_analyzes_it_instead_of_the_canvas() {
             &[],
             &mut checkpoint
         ),
-        Err(VegasControlledError::Vegas(VegasError::InvalidPixelBuffer))
+        Err(ContourLightsControlledError::ContourLights(
+            ContourLightsError::InvalidPixelBuffer
+        ))
     ));
     let _ = &mut short_aux;
 }
@@ -1624,12 +1703,12 @@ fn mask_mode_ignores_auxiliary_and_analysis_and_empty_masks_are_exact_copy() {
     let height = 10;
     let masks = vec![rectangle(0.2, 0.2, 0.4, 0.4)];
     let grade = grade_with(|s| {
-        s.contours.stroke = VegasStrokeSource::MaskPaths;
-        s.contours.channel = VegasChannel::Red;
+        s.contours.stroke = ContourLightsStrokeSource::MaskPaths;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.threshold = 0.0;
         s.contours.invert_input = false;
         s.contours.preblur = 0.0;
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 4;
         s.dashes.length = 1.0;
         s.ink.width = 2.0;
@@ -1637,12 +1716,12 @@ fn mask_mode_ignores_auxiliary_and_analysis_and_empty_masks_are_exact_copy() {
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
         s.ink.end_opacity = 1.0;
-        s.ink.blend_mode = VegasBlend::Normal;
+        s.ink.blend_mode = ContourLightsBlend::Normal;
     });
     let black = vec![[0.0_f32; 4]; width * height];
     let mut output = black.clone();
     let mut checkpoint = no_checkpoint();
-    apply_vegas_f32_controlled::<()>(
+    apply_contour_lights_f32_controlled::<()>(
         &mut output,
         &black,
         width,
@@ -1662,7 +1741,7 @@ fn mask_mode_ignores_auxiliary_and_analysis_and_empty_masks_are_exact_copy() {
     // auxiliary, and inverted/threshold-wild analysis controls change nothing.
     let bright = vec![[1.0_f32, 1.0, 1.0, 1.0]; width * height];
     let mut bright_canvas_output = black.clone();
-    apply_vegas_f32_controlled::<()>(
+    apply_contour_lights_f32_controlled::<()>(
         &mut bright_canvas_output,
         &bright,
         width,
@@ -1687,15 +1766,15 @@ fn mask_mode_ignores_auxiliary_and_analysis_and_empty_masks_are_exact_copy() {
     }
 
     let odd_analysis = grade_with(|s| {
-        s.contours.stroke = VegasStrokeSource::MaskPaths;
-        s.contours.channel = VegasChannel::Saturation;
+        s.contours.stroke = ContourLightsStrokeSource::MaskPaths;
+        s.contours.channel = ContourLightsChannel::Saturation;
         s.contours.threshold = 255.0;
         s.contours.invert_input = true;
         s.contours.preblur = 7.0;
         s.contours.tolerance = 5.0;
-        s.contours.if_layer_size_differs = VegasSizeFit::CenterCrop;
+        s.contours.if_layer_size_differs = ContourLightsSizeFit::CenterCrop;
         s.contours.input_layer = asset_reference();
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 4;
         s.dashes.length = 1.0;
         s.ink.width = 2.0;
@@ -1703,10 +1782,10 @@ fn mask_mode_ignores_auxiliary_and_analysis_and_empty_masks_are_exact_copy() {
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
         s.ink.end_opacity = 1.0;
-        s.ink.blend_mode = VegasBlend::Normal;
+        s.ink.blend_mode = ContourLightsBlend::Normal;
     });
     let mut odd_output = black.clone();
-    apply_vegas_f32_controlled::<()>(
+    apply_contour_lights_f32_controlled::<()>(
         &mut odd_output,
         &black,
         width,
@@ -1727,7 +1806,7 @@ fn mask_mode_ignores_auxiliary_and_analysis_and_empty_masks_are_exact_copy() {
     no_masks[0] = [0.25, -1.0, 2.0, 0.75];
     let mut untouched = no_masks.clone();
     let nonzero_input = vec![[0.25_f32, -1.0, 2.0, 0.75]; width * height];
-    apply_vegas_f32_controlled::<()>(
+    apply_contour_lights_f32_controlled::<()>(
         &mut untouched,
         &nonzero_input,
         width,
@@ -1782,7 +1861,7 @@ fn auxiliary_sampling_distinguishes_stretch_from_center_crop_with_transparent_bo
     let sample_crop = |uv: [f32; 2]| sample_auxiliary_f32(frame, uv, crop);
     // The raw sampler does not know the frame size: stretch/clamp and
     // transparent border differ only once uv leaves [0,1]^2. CenterCrop's
-    // aspect-fit is applied by execute_vegas_auxiliary_controlled below.
+    // aspect-fit is applied by execute_contour_lights_auxiliary_controlled below.
     let outside = [1.5_f32, 0.5];
     let stretched = sample_stretch(outside);
     assert!(stretched[3] > 0.5, "stretch clamps outside uv to the edge");
@@ -1811,10 +1890,10 @@ fn auxiliary_sampling_distinguishes_stretch_from_center_crop_with_transparent_bo
     let before = pixels.clone();
     let grade = grade_with(|s| {
         s.contours.input_layer = asset_reference();
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.threshold = 1.0;
         s.contours.tolerance = 0.0;
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 1.0;
         s.ink.width = 2.0;
@@ -1822,10 +1901,10 @@ fn auxiliary_sampling_distinguishes_stretch_from_center_crop_with_transparent_bo
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
         s.ink.end_opacity = 1.0;
-        s.ink.blend_mode = VegasBlend::Normal;
+        s.ink.blend_mode = ContourLightsBlend::Normal;
     });
     let mut checkpoint = no_checkpoint();
-    execute_vegas_auxiliary_controlled::<()>(
+    execute_contour_lights_auxiliary_controlled::<()>(
         &mut pixels,
         primary_width,
         primary_height,
@@ -1844,11 +1923,11 @@ fn auxiliary_sampling_distinguishes_stretch_from_center_crop_with_transparent_bo
     // 1.5 horizontally), return transparent, and generate no contour.
     let crop_grade = grade_with(|s| {
         s.contours.input_layer = asset_reference();
-        s.contours.if_layer_size_differs = VegasSizeFit::CenterCrop;
-        s.contours.channel = VegasChannel::Red;
+        s.contours.if_layer_size_differs = ContourLightsSizeFit::CenterCrop;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.threshold = 1.0;
         s.contours.tolerance = 0.0;
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 1;
         s.dashes.length = 1.0;
         s.ink.width = 2.0;
@@ -1856,10 +1935,10 @@ fn auxiliary_sampling_distinguishes_stretch_from_center_crop_with_transparent_bo
         s.ink.start_opacity = 1.0;
         s.ink.mid_opacity = 1.0;
         s.ink.end_opacity = 1.0;
-        s.ink.blend_mode = VegasBlend::Normal;
+        s.ink.blend_mode = ContourLightsBlend::Normal;
     });
     let mut cropped_pixels = before.clone();
-    execute_vegas_auxiliary_controlled::<()>(
+    execute_contour_lights_auxiliary_controlled::<()>(
         &mut cropped_pixels,
         primary_width,
         primary_height,
@@ -1889,10 +1968,10 @@ fn cancellation_propagates_and_execute_leaves_no_partial_output() {
         }
     }
     let grade = grade_with(|s| {
-        s.contours.channel = VegasChannel::Red;
+        s.contours.channel = ContourLightsChannel::Red;
         s.contours.threshold = 0.5;
         s.contours.tolerance = 0.0;
-        s.dashes.segment_distribution = VegasDistribution::Even;
+        s.dashes.segment_distribution = ContourLightsDistribution::Even;
         s.dashes.segments = 4;
         s.dashes.length = 1.0;
         s.ink.width = 2.0;
@@ -1904,7 +1983,7 @@ fn cancellation_propagates_and_execute_leaves_no_partial_output() {
     // Sanity: the successful staged run changes pixels.
     let mut success = input.clone();
     let mut checkpoint = no_checkpoint();
-    execute_vegas_f32_controlled::<()>(
+    execute_contour_lights_f32_controlled::<()>(
         &mut success,
         width,
         height,
@@ -1927,7 +2006,7 @@ fn cancellation_propagates_and_execute_leaves_no_partial_output() {
             Ok(())
         }
     };
-    let error = execute_vegas_f32_controlled(
+    let error = execute_contour_lights_f32_controlled(
         &mut cancelled,
         width,
         height,
@@ -1937,14 +2016,17 @@ fn cancellation_propagates_and_execute_leaves_no_partial_output() {
         &mut cancel,
     )
     .expect_err("cancellation must propagate");
-    assert!(matches!(error, VegasControlledError::Checkpoint(Cancel)));
+    assert!(matches!(
+        error,
+        ContourLightsControlledError::Checkpoint(Cancel)
+    ));
     assert_eq!(cancelled, input, "an error never publishes a partial frame");
     assert!(calls >= 2);
 
     // Cancel at the very first checkpoint: same atomic guarantee.
     let mut immediate = input.clone();
     let mut always = || Err(Cancel);
-    let error = execute_vegas_f32_controlled(
+    let error = execute_contour_lights_f32_controlled(
         &mut immediate,
         width,
         height,
@@ -1954,7 +2036,10 @@ fn cancellation_propagates_and_execute_leaves_no_partial_output() {
         &mut always,
     )
     .expect_err("immediate cancellation");
-    assert!(matches!(error, VegasControlledError::Checkpoint(Cancel)));
+    assert!(matches!(
+        error,
+        ContourLightsControlledError::Checkpoint(Cancel)
+    ));
     assert_eq!(immediate, input);
 
     // The checkpoint is exercised repeatedly during real work, not only once.
@@ -1964,7 +2049,7 @@ fn cancellation_propagates_and_execute_leaves_no_partial_output() {
         Ok::<(), ()>(())
     };
     let mut counted = input.clone();
-    execute_vegas_f32_controlled::<()>(
+    execute_contour_lights_f32_controlled::<()>(
         &mut counted,
         width,
         height,
@@ -1998,7 +2083,7 @@ fn complex_default_grade_smoke_on_a_gradient_frame() {
     let grade = grade();
     let mut output = input.clone();
     let mut checkpoint = no_checkpoint();
-    apply_vegas_f32_controlled::<()>(
+    apply_contour_lights_f32_controlled::<()>(
         &mut output,
         &input,
         width,
@@ -2027,13 +2112,13 @@ fn complex_default_grade_smoke_on_a_gradient_frame() {
 fn mutate(effect: &mut crate::EffectNode, parameter: &str, value: PropertyValue) {
     effect
         .apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: crate::EffectType::Vegas.property_path(parameter),
+            path: crate::EffectType::ContourLights.property_path(parameter),
             value,
         })
         .expect("valid authored value");
 }
 
-fn vegas_nodes(graph: &crate::CompiledEffectGraph) -> Vec<&crate::EffectGraphNode> {
+fn contour_lights_nodes(graph: &crate::CompiledEffectGraph) -> Vec<&crate::EffectGraphNode> {
     graph
         .graph()
         .nodes
@@ -2042,13 +2127,13 @@ fn vegas_nodes(graph: &crate::CompiledEffectGraph) -> Vec<&crate::EffectGraphNod
             matches!(
                 &node.kind,
                 crate::EffectGraphNodeKind::UnaryEffect {
-                    op: crate::EffectRenderOp::Vegas { .. },
+                    op: crate::EffectRenderOp::ContourLights { .. },
                     ..
                 } | crate::EffectGraphNodeKind::AuxiliaryEffect {
-                    op: crate::EffectRenderOp::Vegas { .. },
+                    op: crate::EffectRenderOp::ContourLights { .. },
                     ..
                 } | crate::EffectGraphNodeKind::DomainEffect {
-                    op: crate::EffectRenderOp::Vegas { .. },
+                    op: crate::EffectRenderOp::ContourLights { .. },
                     ..
                 }
             )
@@ -2057,25 +2142,25 @@ fn vegas_nodes(graph: &crate::CompiledEffectGraph) -> Vec<&crate::EffectGraphNod
 }
 
 #[test]
-fn graph_default_vegas_node_is_admitted_cpu_f32_only() {
-    let effect = crate::instantiate_effect_node(crate::EffectType::Vegas).unwrap();
-    let definition = crate::effect_definition(&crate::EffectType::Vegas)
-        .expect("Vegas has a registered builtin definition");
+fn graph_default_contour_lights_node_is_admitted_cpu_f32_only() {
+    let effect = crate::instantiate_effect_node(crate::EffectType::ContourLights).unwrap();
+    let definition = crate::effect_definition(&crate::EffectType::ContourLights)
+        .expect("ContourLights has a registered builtin definition");
     let contract = definition.execution_contract();
     assert_eq!(
         contract.execution_modes,
         crate::EffectExecutionModes::CPU_F32,
-        "Vegas v1 is CPU Float32 only"
+        "ContourLights v1 is CPU Float32 only"
     );
     let program =
         crate::PreparedEffectProgram::prepare(&[effect], &[], WorkingColorSpace::LinearRec709)
             .expect("the default program prepares");
     let compiled = program.evaluate(TimelineTime::ZERO).unwrap();
-    let nodes = vegas_nodes(&compiled);
+    let nodes = contour_lights_nodes(&compiled);
     assert_eq!(
         nodes.len(),
         1,
-        "the default grade emits exactly one Vegas node"
+        "the default grade emits exactly one ContourLights node"
     );
     let node = nodes[0];
     assert_eq!(
@@ -2091,39 +2176,39 @@ fn graph_default_vegas_node_is_admitted_cpu_f32_only() {
         compiled.auxiliary_inputs().is_empty(),
         "an unbound default needs no auxiliary slots"
     );
-    let op = crate::EffectRenderOp::Vegas { grade: grade(), masks: Vec::new().into() };
+    let op = crate::EffectRenderOp::ContourLights { grade: grade(), masks: Vec::new().into() };
     assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 2);
     let is_identity = compiled.graph().is_identity();
     assert!(!is_identity);
     match &node.kind {
         crate::EffectGraphNodeKind::UnaryEffect {
-            op: crate::EffectRenderOp::Vegas { grade: compiled_grade, masks },
+            op: crate::EffectRenderOp::ContourLights { grade: compiled_grade, masks },
             ..
         } => {
             assert_eq!(*compiled_grade, grade());
             assert!(masks.is_empty());
         }
-        other => panic!("unexpected Vegas node kind: {other:?}"),
+        other => panic!("unexpected ContourLights node kind: {other:?}"),
     }
 }
 
 #[test]
-fn graph_identity_grade_and_disabled_mask_build_no_vegas_node() {
-    let mut effect = crate::instantiate_effect_node(crate::EffectType::Vegas).unwrap();
+fn graph_identity_grade_and_disabled_mask_build_no_contour_lights_node() {
+    let mut effect = crate::instantiate_effect_node(crate::EffectType::ContourLights).unwrap();
     mutate(&mut effect, "length", PropertyValue::Double(0.0));
     let program =
         crate::PreparedEffectProgram::prepare(&[effect], &[], WorkingColorSpace::LinearRec709)
             .unwrap();
     let compiled = program.evaluate(TimelineTime::ZERO).unwrap();
     assert!(
-        vegas_nodes(&compiled).is_empty(),
+        contour_lights_nodes(&compiled).is_empty(),
         "identity length removes the node"
     );
     assert!(compiled.graph().is_identity());
 
     // Mask mode with an enabled mask still compiles; disabling that mask
-    // leaves no Vegas node and an identity graph.
-    let mut effect = crate::instantiate_effect_node(crate::EffectType::Vegas).unwrap();
+    // leaves no ContourLights node and an identity graph.
+    let mut effect = crate::instantiate_effect_node(crate::EffectType::ContourLights).unwrap();
     mutate(&mut effect, "stroke", PropertyValue::Enum("2".to_owned()));
     let mut mask = crate::MaskComponent::new(
         "path".to_owned(),
@@ -2140,22 +2225,22 @@ fn graph_identity_grade_and_disabled_mask_build_no_vegas_node() {
     )
     .unwrap();
     let compiled = program.evaluate(TimelineTime::ZERO).unwrap();
-    assert_eq!(vegas_nodes(&compiled).len(), 1);
+    assert_eq!(contour_lights_nodes(&compiled).len(), 1);
     mask.enabled = false;
     let disabled_program =
         crate::PreparedEffectProgram::prepare(&[effect], &[mask], WorkingColorSpace::LinearRec709)
             .unwrap();
     let disabled = disabled_program.evaluate(TimelineTime::ZERO).unwrap();
     assert!(
-        vegas_nodes(&disabled).is_empty(),
+        contour_lights_nodes(&disabled).is_empty(),
         "a zero-enabled-mask stack contributes no node"
     );
     assert!(disabled.graph().is_identity());
 }
 
 #[test]
-fn graph_bound_input_layer_adds_an_auxiliary_vegas_stage_and_mask_mode_ignores_aux() {
-    let mut effect = crate::instantiate_effect_node(crate::EffectType::Vegas).unwrap();
+fn graph_bound_input_layer_adds_an_auxiliary_contour_lights_stage_and_mask_mode_ignores_aux() {
+    let mut effect = crate::instantiate_effect_node(crate::EffectType::ContourLights).unwrap();
     let reference = asset_reference();
     mutate(
         &mut effect,
@@ -2169,17 +2254,17 @@ fn graph_bound_input_layer_adds_an_auxiliary_vegas_stage_and_mask_mode_ignores_a
     )
     .expect("a bound image-mode program prepares");
     let compiled = program.evaluate(TimelineTime::ZERO).unwrap();
-    let nodes = vegas_nodes(&compiled);
+    let nodes = contour_lights_nodes(&compiled);
     assert_eq!(nodes.len(), 1);
     assert!(
         matches!(
             &nodes[0].kind,
             crate::EffectGraphNodeKind::AuxiliaryEffect {
-                op: crate::EffectRenderOp::Vegas { .. },
+                op: crate::EffectRenderOp::ContourLights { .. },
                 ..
             }
         ),
-        "a bound image-mode Vegas node consumes an auxiliary input"
+        "a bound image-mode ContourLights node consumes an auxiliary input"
     );
     assert!(
         !compiled.auxiliary_inputs().is_empty(),
@@ -2220,12 +2305,15 @@ fn graph_bound_input_layer_adds_an_auxiliary_vegas_stage_and_mask_mode_ignores_a
     )
     .expect("mask mode ignores the bound reference");
     let compiled = mask_program.evaluate(TimelineTime::ZERO).unwrap();
-    let nodes = vegas_nodes(&compiled);
+    let nodes = contour_lights_nodes(&compiled);
     assert_eq!(nodes.len(), 1);
     assert!(
         matches!(
             &nodes[0].kind,
-            crate::EffectGraphNodeKind::UnaryEffect { op: crate::EffectRenderOp::Vegas { .. }, .. }
+            crate::EffectGraphNodeKind::UnaryEffect {
+                op: crate::EffectRenderOp::ContourLights { .. },
+                ..
+            }
         ),
         "mask mode is a plain unary stroke node"
     );
@@ -2243,9 +2331,9 @@ fn graph_bound_input_layer_adds_an_auxiliary_vegas_stage_and_mask_mode_ignores_a
     )
     .unwrap();
     let compiled = image_program.evaluate(TimelineTime::ZERO).unwrap();
-    match &vegas_nodes(&compiled)[0].kind {
+    match &contour_lights_nodes(&compiled)[0].kind {
         crate::EffectGraphNodeKind::AuxiliaryEffect {
-            op: crate::EffectRenderOp::Vegas { masks, .. },
+            op: crate::EffectRenderOp::ContourLights { masks, .. },
             ..
         } => assert!(masks.is_empty(), "image mode never forwards mask shapes"),
         other => panic!("unexpected image node: {other:?}"),
@@ -2254,7 +2342,7 @@ fn graph_bound_input_layer_adds_an_auxiliary_vegas_stage_and_mask_mode_ignores_a
 
 #[test]
 fn graph_mask_mode_forwards_enabled_shape_geometry_in_author_order() {
-    let mut effect = crate::instantiate_effect_node(crate::EffectType::Vegas).unwrap();
+    let mut effect = crate::instantiate_effect_node(crate::EffectType::ContourLights).unwrap();
     mutate(&mut effect, "stroke", PropertyValue::Enum("2".to_owned()));
     let mut first = crate::MaskComponent::new(
         "first".to_owned(),
@@ -2283,14 +2371,14 @@ fn graph_mask_mode_forwards_enabled_shape_geometry_in_author_order() {
     )
     .unwrap();
     let compiled = program.evaluate(TimelineTime::ZERO).unwrap();
-    let nodes = vegas_nodes(&compiled);
+    let nodes = contour_lights_nodes(&compiled);
     assert_eq!(nodes.len(), 1);
     let crate::EffectGraphNodeKind::UnaryEffect {
-        op: op @ crate::EffectRenderOp::Vegas { masks, .. },
+        op: op @ crate::EffectRenderOp::ContourLights { masks, .. },
         ..
     } = &nodes[0].kind
     else {
-        panic!("mask mode must emit a unary Vegas node");
+        panic!("mask mode must emit a unary ContourLights node");
     };
     assert_eq!(masks.len(), 2, "both enabled masks are forwarded");
     let modes = crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32);
@@ -2300,7 +2388,7 @@ fn graph_mask_mode_forwards_enabled_shape_geometry_in_author_order() {
     assert!(matches!(
         plan.stages(),
         [crate::EffectGpuStage::Spatial {
-            pass: crate::EffectGpuSpatialPass::VegasPath { masks: actual, .. },
+            pass: crate::EffectGpuSpatialPass::ContourLightsPath { masks: actual, .. },
             node_id,
         }] if *node_id == nodes[0].id && actual == masks
     ));
@@ -2319,11 +2407,11 @@ fn graph_mask_mode_forwards_enabled_shape_geometry_in_author_order() {
     .unwrap();
     let reversed = reversed_program.evaluate(TimelineTime::ZERO).unwrap();
     let crate::EffectGraphNodeKind::UnaryEffect {
-        op: crate::EffectRenderOp::Vegas { masks, .. },
+        op: crate::EffectRenderOp::ContourLights { masks, .. },
         ..
-    } = &vegas_nodes(&reversed)[0].kind
+    } = &contour_lights_nodes(&reversed)[0].kind
     else {
-        panic!("mask mode must emit a unary Vegas node");
+        panic!("mask mode must emit a unary ContourLights node");
     };
     assert_eq!(masks.len(), 2);
     assert_eq!(
@@ -2366,15 +2454,15 @@ fn graph_rejects_typed_author_errors_as_invalid_author_state() {
     }
 
     let cases: [(&str, serde_json::Value); 6] = [
-        ("vegas.segments", json!({"Int": 0})),
-        ("vegas.segments", json!({"Int": 251})),
-        ("vegas.width", json!({"Double": 100.5})),
-        ("vegas.channel", json!({"Enum": "99".to_owned()})),
-        ("vegas.threshold", json!({"Bool": true})),
-        ("vegas.stroke", json!({"Enum": "mask".to_owned()})),
+        ("contour_lights.segments", json!({"Int": 0})),
+        ("contour_lights.segments", json!({"Int": 251})),
+        ("contour_lights.width", json!({"Double": 100.5})),
+        ("contour_lights.channel", json!({"Enum": "99".to_owned()})),
+        ("contour_lights.threshold", json!({"Bool": true})),
+        ("contour_lights.stroke", json!({"Enum": "mask".to_owned()})),
     ];
     for (suffix, replacement) in cases {
-        let effect = crate::instantiate_effect_node(crate::EffectType::Vegas).unwrap();
+        let effect = crate::instantiate_effect_node(crate::EffectType::ContourLights).unwrap();
         let effect_id = effect.id;
         let mut document = serde_json::to_value(&effect).expect("serialize the effect node");
         overwrite_static_value(&mut document, suffix, replacement);
@@ -2392,7 +2480,7 @@ fn graph_rejects_typed_author_errors_as_invalid_author_state() {
                 effect_id: reported,
                 reason,
             } => {
-                assert_eq!(effect_key, "builtin.vegas");
+                assert_eq!(effect_key, "builtin.contour_lights");
                 assert_eq!(reported, effect_id);
                 assert!(!reason.is_empty());
             }
@@ -2402,8 +2490,8 @@ fn graph_rejects_typed_author_errors_as_invalid_author_state() {
 }
 
 #[test]
-fn graph_serialization_round_trip_preserves_vegas_authored_state() {
-    let mut effect = crate::instantiate_effect_node(crate::EffectType::Vegas).unwrap();
+fn graph_serialization_round_trip_preserves_contour_lights_authored_state() {
+    let mut effect = crate::instantiate_effect_node(crate::EffectType::ContourLights).unwrap();
     mutate(&mut effect, "threshold", PropertyValue::Double(77.0));
     mutate(&mut effect, "stroke", PropertyValue::Enum("2".to_owned()));
     mutate(
@@ -2417,8 +2505,9 @@ fn graph_serialization_round_trip_preserves_vegas_authored_state() {
         PropertyValue::Color(Color { r: 0.25, g: 0.5, b: 0.75, a: 0.125 }),
     );
     mutate(&mut effect, "rotation", PropertyValue::Double(-90.0));
-    let wire = serde_json::to_string(&effect).expect("serialize Vegas");
-    let restored: crate::EffectNode = serde_json::from_str(&wire).expect("deserialize Vegas");
+    let wire = serde_json::to_string(&effect).expect("serialize ContourLights");
+    let restored: crate::EffectNode =
+        serde_json::from_str(&wire).expect("deserialize ContourLights");
     assert_eq!(restored, effect);
     let mut mask = crate::MaskComponent::new(
         "path".to_owned(),
@@ -2435,22 +2524,22 @@ fn graph_serialization_round_trip_preserves_vegas_authored_state() {
     )
     .unwrap();
     let compiled = program.evaluate(TimelineTime::ZERO).unwrap();
-    let nodes = vegas_nodes(&compiled);
+    let nodes = contour_lights_nodes(&compiled);
     assert_eq!(nodes.len(), 1);
     let crate::EffectGraphNodeKind::UnaryEffect {
-        op: crate::EffectRenderOp::Vegas { grade, .. },
+        op: crate::EffectRenderOp::ContourLights { grade, .. },
         ..
     } = &nodes[0].kind
     else {
-        panic!("mask stroke mode emits a unary Vegas node");
+        panic!("mask stroke mode emits a unary ContourLights node");
     };
     assert_eq!(grade.threshold(), 77.0);
-    assert_eq!(grade.blend_mode(), VegasBlend::Overlay);
+    assert_eq!(grade.blend_mode(), ContourLightsBlend::Overlay);
     assert_eq!(grade.rotation(), -90.0);
     assert_eq!(
         grade.ink_rgb(),
         [0.25_f64, 0.5, 0.75],
         "the alpha slot is ignored"
     );
-    assert_eq!(grade.stroke(), VegasStrokeSource::MaskPaths);
+    assert_eq!(grade.stroke(), ContourLightsStrokeSource::MaskPaths);
 }

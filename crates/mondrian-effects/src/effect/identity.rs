@@ -100,7 +100,7 @@ operation_tags! {
     Ramp => (68, 69),
     Glow => (69, 70),
     FractalNoise => (70, 71),
-    Keylight => (71, 72),
+    ScreenKeyer => (71, 72),
     MatteRefine => (72, 73),
     Arithmetic => (73, 74),
     LeaveColor => (74, 75),
@@ -138,7 +138,7 @@ operation_tags! {
     RemoveColorMatting => (106, 107),
     PhotoFilter => (107, 108),
     JpegDamage => (108, 109),
-    Colorama => (109, 110),
+    PaletteMap => (109, 110),
     KeyCleaner => (110, 111),
     ChannelCombiner => (111, 112),
     SmartBlur => (112, 113),
@@ -208,9 +208,9 @@ operation_tags! {
     Equalize => (177, 177),
     AutoCorrect => (178, 178),
     PaintBucket => (179, 179),
-    PixelPolly => (180, 180),
-    BallAction => (181, 181),
-    Vegas => (182, 182),
+    PixelBurst => (180, 180),
+    SphereGrid => (181, 181),
+    ContourLights => (182, 182),
     Plasma => (206, 183),
     GaussianBlurControlled => (183, 184),
     CropControlled => (185, 185),
@@ -232,11 +232,11 @@ operation_tags! {
     GamutMapping => (201, 201),
     QualifierKeyer => (202, 202),
     ThreeWayColor => (203, 203),
-    LumetriColor => (204, 204),
+    IntegratedColor => (204, 204),
     SurfaceMap => (207, 205),
     DepthBlur => (208, 206),
     Caustics => (209, 207),
-    CardDance => (210, 208),
+    CardField => (210, 208),
     PointTrails => (211, 209),
     MotionWarp => (212, 210),
     DataMatte => (213, 211),
@@ -375,7 +375,7 @@ impl EffectRenderOp {
                 // space; derived coefficients and matrices are not hashed.
                 grade.hash_state(state);
             }
-            EffectRenderOp::LumetriColor { grade } => {
+            EffectRenderOp::IntegratedColor { grade } => {
                 // COL-01 Stage A+B+C takes hash tag 204, the next free pair
                 // after COL-09's 203. The tag byte is followed by the
                 // thirty-six canonical controls in schema order (Bool bytes,
@@ -705,7 +705,7 @@ impl EffectRenderOp {
             EffectRenderOp::FractalNoise { grade } => {
                 grade.hash_state(state);
             }
-            EffectRenderOp::Keylight { grade } => {
+            EffectRenderOp::ScreenKeyer { grade } => {
                 grade.hash_state(state);
             }
             EffectRenderOp::MatteRefine { grade } => {
@@ -884,7 +884,7 @@ impl EffectRenderOp {
             EffectRenderOp::MaskPathStroke { geometry } => {
                 geometry.hash_signature(state);
             }
-            EffectRenderOp::Vegas { grade, masks } => {
+            EffectRenderOp::ContourLights { grade, masks } => {
                 grade.hash_signature(state);
                 // Mask geometry frames only describe the path source: ghost,
                 // expansion, feather and opacity never reach this list. Their
@@ -1126,7 +1126,7 @@ impl EffectRenderOp {
                 grade.frequency_scale().to_bits().hash(state);
                 grade.scaling_component().index().hash(state);
             }
-            EffectRenderOp::Colorama { grade } => {
+            EffectRenderOp::PaletteMap { grade } => {
                 // All nineteen authored controls reach the kernel; none is a
                 // pure function of another, so the cache sees every one.
                 grade.get_phase_from().index().hash(state);
@@ -1418,7 +1418,7 @@ impl EffectRenderOp {
                 }
             }
             EffectRenderOp::Caustics { grade } => grade.hash_state(state),
-            EffectRenderOp::CardDance { grade } => grade.hash_state(state),
+            EffectRenderOp::CardField { grade } => grade.hash_state(state),
             EffectRenderOp::Shatter { grade } => grade.hash_state(state),
             EffectRenderOp::Foam { grade } => grade.hash_state(state),
             EffectRenderOp::PointTrails { grade } => grade.hash_state(state),
@@ -1453,10 +1453,10 @@ impl EffectRenderOp {
             EffectRenderOp::PaintBucket { grade } => {
                 grade.hash_signature(state);
             }
-            EffectRenderOp::PixelPolly { grade } => {
+            EffectRenderOp::PixelBurst { grade } => {
                 grade.hash_signature(state);
             }
-            EffectRenderOp::BallAction { grade } => {
+            EffectRenderOp::SphereGrid { grade } => {
                 grade.hash_signature(state);
             }
             EffectRenderOp::Plasma { grade } => {

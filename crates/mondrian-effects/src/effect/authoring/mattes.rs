@@ -371,7 +371,7 @@ pub(super) static QUALIFIER: Builtin = Builtin {
     }),
 };
 
-pub(super) static KEYLIGHT: Builtin = Builtin {
+pub(super) static SCREEN_KEYER: Builtin = Builtin {
     define: |properties, effect_type| {
         define_builtin_property(
             properties,
@@ -380,9 +380,9 @@ pub(super) static KEYLIGHT: Builtin = Builtin {
             "抠像",
             "屏幕色",
             PropertyValue::Color(Color {
-                r: crate::KEYLIGHT_DEFAULT_SCREEN_COLOR[0],
-                g: crate::KEYLIGHT_DEFAULT_SCREEN_COLOR[1],
-                b: crate::KEYLIGHT_DEFAULT_SCREEN_COLOR[2],
+                r: crate::SCREEN_KEYER_DEFAULT_SCREEN_COLOR[0],
+                g: crate::SCREEN_KEYER_DEFAULT_SCREEN_COLOR[1],
+                b: crate::SCREEN_KEYER_DEFAULT_SCREEN_COLOR[2],
                 a: 1.0,
             }),
             None,
@@ -393,15 +393,15 @@ pub(super) static KEYLIGHT: Builtin = Builtin {
             (
                 "screen_gain",
                 "屏幕增益",
-                crate::KEYLIGHT_DEFAULT_SCREEN_GAIN,
+                crate::SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
                 0.0,
-                crate::KEYLIGHT_AUTHOR_MAX_SCREEN_GAIN as f64,
+                crate::SCREEN_KEYER_AUTHOR_MAX_SCREEN_GAIN as f64,
                 0.01,
             ),
             (
                 "screen_balance",
                 "屏幕平衡",
-                crate::KEYLIGHT_DEFAULT_SCREEN_BALANCE,
+                crate::SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
                 0.0,
                 1.0,
                 0.01,
@@ -409,9 +409,9 @@ pub(super) static KEYLIGHT: Builtin = Builtin {
             (
                 "despill",
                 "去溢色",
-                crate::KEYLIGHT_DEFAULT_DESPILL,
+                crate::SCREEN_KEYER_DEFAULT_DESPILL,
                 0.0,
-                crate::KEYLIGHT_AUTHOR_MAX_DESPILL as f64,
+                crate::SCREEN_KEYER_AUTHOR_MAX_DESPILL as f64,
                 0.01,
             ),
         ] {
@@ -434,9 +434,9 @@ pub(super) static KEYLIGHT: Builtin = Builtin {
             "抠像",
             "去溢色偏差",
             PropertyValue::Color(Color {
-                r: crate::KEYLIGHT_DEFAULT_DESPILL_BIAS[0],
-                g: crate::KEYLIGHT_DEFAULT_DESPILL_BIAS[1],
-                b: crate::KEYLIGHT_DEFAULT_DESPILL_BIAS[2],
+                r: crate::SCREEN_KEYER_DEFAULT_DESPILL_BIAS[0],
+                g: crate::SCREEN_KEYER_DEFAULT_DESPILL_BIAS[1],
+                b: crate::SCREEN_KEYER_DEFAULT_DESPILL_BIAS[2],
                 a: 1.0,
             }),
             None,
@@ -447,41 +447,41 @@ pub(super) static KEYLIGHT: Builtin = Builtin {
             (
                 "inner_matte",
                 "内部遮罩",
-                crate::KEYLIGHT_DEFAULT_INNER_MATTE,
+                crate::SCREEN_KEYER_DEFAULT_INNER_MATTE,
                 0.0,
-                crate::KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT as f64,
+                crate::SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT as f64,
                 0.1,
             ),
             (
                 "outer_matte",
                 "外部遮罩",
-                crate::KEYLIGHT_DEFAULT_OUTER_MATTE,
+                crate::SCREEN_KEYER_DEFAULT_OUTER_MATTE,
                 0.0,
-                crate::KEYLIGHT_AUTHOR_MAX_MATTE_PERCENT as f64,
+                crate::SCREEN_KEYER_AUTHOR_MAX_MATTE_PERCENT as f64,
                 0.1,
             ),
             (
                 "preblur",
                 "预模糊",
-                crate::KEYLIGHT_DEFAULT_PREBLUR_PIXELS,
+                crate::SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS,
                 0.0,
-                crate::KEYLIGHT_AUTHOR_MAX_PREBLUR_PIXELS as f64,
+                crate::SCREEN_KEYER_AUTHOR_MAX_PREBLUR_PIXELS as f64,
                 0.1,
             ),
             (
                 "edge_shrink",
                 "边缘收缩",
-                crate::KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS,
+                crate::SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS,
                 0.0,
-                crate::KEYLIGHT_AUTHOR_MAX_EDGE_SHRINK_PIXELS as f64,
+                crate::SCREEN_KEYER_AUTHOR_MAX_EDGE_SHRINK_PIXELS as f64,
                 1.0,
             ),
             (
                 "edge_feather",
                 "边缘羽化",
-                crate::KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS,
+                crate::SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS,
                 0.0,
-                crate::KEYLIGHT_AUTHOR_MAX_EDGE_FEATHER_PIXELS as f64,
+                crate::SCREEN_KEYER_AUTHOR_MAX_EDGE_FEATHER_PIXELS as f64,
                 0.1,
             ),
         ] {
@@ -503,19 +503,27 @@ pub(super) static KEYLIGHT: Builtin = Builtin {
             "display",
             "抠像",
             "显示",
-            crate::KeylightDisplay::Final.key(),
+            crate::ScreenKeyerDisplay::Final.key(),
             vec![
-                ParameterEnumOption::new("final", "最终", "mondrian.effect.keylight.display.final"),
-                ParameterEnumOption::new("matte", "遮罩", "mondrian.effect.keylight.display.matte"),
+                ParameterEnumOption::new(
+                    "final",
+                    "最终",
+                    "mondrian.effect.screen_keyer.display.final",
+                ),
+                ParameterEnumOption::new(
+                    "matte",
+                    "遮罩",
+                    "mondrian.effect.screen_keyer.display.matte",
+                ),
                 ParameterEnumOption::new(
                     "foreground",
                     "前景",
-                    "mondrian.effect.keylight.display.foreground",
+                    "mondrian.effect.screen_keyer.display.foreground",
                 ),
                 ParameterEnumOption::new(
                     "background",
                     "背景",
-                    "mondrian.effect.keylight.display.background",
+                    "mondrian.effect.screen_keyer.display.background",
                 ),
             ],
         );
@@ -544,74 +552,76 @@ pub(super) static KEYLIGHT: Builtin = Builtin {
              -> Result<[f32; 3], EffectGraphBuildError> {
                 match effect.evaluate_parameter(parameter_id, context.time) {
                     Some(PropertyValue::Color(colour)) => Ok([colour.r, colour.g, colour.b]),
-                    Some(_) => Err(invalid(format!("keylight {name} must be a colour"))),
+                    Some(_) => Err(invalid(format!("screen_keyer {name} must be a colour"))),
                     None => Ok(fallback),
                 }
             };
             let display = match effect.evaluate_parameter(&display_id, context.time) {
-                Some(PropertyValue::Enum(key)) => crate::KeylightDisplay::from_key(&key)
+                Some(PropertyValue::Enum(key)) => crate::ScreenKeyerDisplay::from_key(&key)
                     .ok_or_else(|| {
-                        invalid(format!("keylight display {key} is not a declared option"))
+                        invalid(format!(
+                            "screen_keyer display {key} is not a declared option"
+                        ))
                     })?,
-                Some(_) => return Err(invalid("keylight display must be an enum".to_owned())),
-                None => crate::KeylightDisplay::Final,
+                Some(_) => return Err(invalid("screen_keyer display must be an enum".to_owned())),
+                None => crate::ScreenKeyerDisplay::Final,
             };
-            let grade = crate::KeylightGrade::new(
+            let grade = crate::ScreenKeyerGrade::new(
                 colour(
                     &screen_color_id,
                     "screen colour",
-                    crate::KEYLIGHT_DEFAULT_SCREEN_COLOR,
+                    crate::SCREEN_KEYER_DEFAULT_SCREEN_COLOR,
                 )?,
                 effect.evaluate_f32_parameter(
                     &screen_gain_id,
                     context.time,
-                    crate::KEYLIGHT_DEFAULT_SCREEN_GAIN,
+                    crate::SCREEN_KEYER_DEFAULT_SCREEN_GAIN,
                 ),
                 effect.evaluate_f32_parameter(
                     &screen_balance_id,
                     context.time,
-                    crate::KEYLIGHT_DEFAULT_SCREEN_BALANCE,
+                    crate::SCREEN_KEYER_DEFAULT_SCREEN_BALANCE,
                 ),
                 effect.evaluate_f32_parameter(
                     &despill_id,
                     context.time,
-                    crate::KEYLIGHT_DEFAULT_DESPILL,
+                    crate::SCREEN_KEYER_DEFAULT_DESPILL,
                 ),
                 colour(
                     &despill_bias_id,
                     "despill bias",
-                    crate::KEYLIGHT_DEFAULT_DESPILL_BIAS,
+                    crate::SCREEN_KEYER_DEFAULT_DESPILL_BIAS,
                 )?,
                 effect.evaluate_f32_parameter(
                     &inner_matte_id,
                     context.time,
-                    crate::KEYLIGHT_DEFAULT_INNER_MATTE,
+                    crate::SCREEN_KEYER_DEFAULT_INNER_MATTE,
                 ),
                 effect.evaluate_f32_parameter(
                     &outer_matte_id,
                     context.time,
-                    crate::KEYLIGHT_DEFAULT_OUTER_MATTE,
+                    crate::SCREEN_KEYER_DEFAULT_OUTER_MATTE,
                 ),
                 effect.evaluate_f32_parameter(
                     &preblur_id,
                     context.time,
-                    crate::KEYLIGHT_DEFAULT_PREBLUR_PIXELS,
+                    crate::SCREEN_KEYER_DEFAULT_PREBLUR_PIXELS,
                 ),
                 effect.evaluate_f32_parameter(
                     &edge_shrink_id,
                     context.time,
-                    crate::KEYLIGHT_DEFAULT_EDGE_SHRINK_PIXELS,
+                    crate::SCREEN_KEYER_DEFAULT_EDGE_SHRINK_PIXELS,
                 ),
                 effect.evaluate_f32_parameter(
                     &edge_feather_id,
                     context.time,
-                    crate::KEYLIGHT_DEFAULT_EDGE_FEATHER_PIXELS,
+                    crate::SCREEN_KEYER_DEFAULT_EDGE_FEATHER_PIXELS,
                 ),
                 display,
             )
             .map_err(|error| invalid(error.to_string()))?;
             if !grade.is_identity() {
-                graph.append_unary(EffectRenderOp::Keylight { grade });
+                graph.append_unary(EffectRenderOp::ScreenKeyer { grade });
             }
             Ok(())
         })

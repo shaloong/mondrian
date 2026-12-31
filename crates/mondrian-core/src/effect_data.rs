@@ -101,8 +101,8 @@ pub enum EffectType {
     Glow,
     /// Fractal noise: fills the frame with a fractal value-noise field.
     FractalNoise,
-    /// Keylight: pulls a matte from a screen colour and despills the spill.
-    Keylight,
+    /// ScreenKeyer: pulls a matte from a screen colour and despills the spill.
+    ScreenKeyer,
     /// Matte refine: softens, shifts, feathers, and cleans the carried matte.
     MatteRefine,
     /// Echo: composites the frame over its own earlier instants.
@@ -163,7 +163,7 @@ pub enum EffectType {
     /// JPEG damage: block quantisation, seam darkening and mosaic noise.
     JpegDamage,
     /// Colour map: maps a phase derived from the pixel onto a cyclic palette.
-    Colorama,
+    PaletteMap,
     /// Grid: paints pixel-local grid lines with feathered edges.
     Grid,
     /// Circle and ellipse: paints a pixel-local soft-edged circle. The ellipse
@@ -302,9 +302,9 @@ pub enum EffectType {
     Shape,
     /// Paints a brush stroke along one or more authored clip mask paths.
     MaskPathStroke,
-    /// GEN-16 Vegas: pixel-square image contour or enabled native mask paths
+    /// GEN-16 ContourLights: pixel-square image contour or enabled native mask paths
     /// drawn as phased, dashed light strokes (CPU Float32, full-frame).
-    Vegas,
+    ContourLights,
     Scribble,
     WriteOn,
     /// Deterministic native particle emitter and analytic compositor.
@@ -351,9 +351,9 @@ pub enum EffectType {
     /// Flood-fill a tolerance-matched region and paint it with straight-alpha color.
     PaintBucket,
     /// Deterministic stateless particle splatting of grid-cell tiles.
-    PixelPolly,
+    PixelBurst,
     /// Rebuild the frame as a grid of shaded disks with per-cell cell-mean sampling.
-    BallAction,
+    SphereGrid,
     /// Generate a bounded, project-defined partial CPU Float32 Plasma frame.
     Plasma,
     /// Rebuild a manually masked region from clean reference frames.
@@ -366,8 +366,8 @@ pub enum EffectType {
     ColorCompressor,
     /// Clean-room Gamut Mapping: decode, tone map, gamut map, OOTF and encode.
     GamutMapping,
-    /// Clean-room Lumetri Color Stage A: Basic Correction + HDR scalar domain.
-    LumetriColor,
+    /// Clean-room Integrated Color Stage A: Basic Correction + HDR scalar domain.
+    IntegratedColor,
     /// Project a texture onto a lit sphere or open cylinder.
     SurfaceMap,
     /// Blur by the distance from a focal band on an explicit depth map.
@@ -375,7 +375,7 @@ pub enum EffectType {
     /// Refract the bottom and reflect the sky through a water height field.
     Caustics,
     /// Project a two-sided card grid driven by two independent gradient maps.
-    CardDance,
+    CardField,
     /// Measure point trajectories on source media and display their recent motion.
     PointTracker,
     /// Track a surface and apply its measured deformation to another clip.

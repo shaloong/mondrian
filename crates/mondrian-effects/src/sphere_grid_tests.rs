@@ -22,25 +22,25 @@ struct Args {
 impl Default for Args {
     fn default() -> Self {
         Self {
-            grid_spacing: BALL_ACTION_DEFAULT_GRID_SPACING,
-            ball_size: BALL_ACTION_DEFAULT_BALL_SIZE,
-            coloring: BALL_ACTION_DEFAULT_COLORING,
-            shading: BALL_ACTION_DEFAULT_SHADING,
-            scatter: BALL_ACTION_DEFAULT_SCATTER,
-            scatter_motion: BALL_ACTION_DEFAULT_SCATTER_MOTION,
-            displace: BALL_ACTION_DEFAULT_DISPLACE,
-            displace_property: BALL_ACTION_DEFAULT_DISPLACE_PROPERTY,
-            twist_angle: BALL_ACTION_DEFAULT_TWIST_ANGLE,
-            twist_property: BALL_ACTION_DEFAULT_TWIST_PROPERTY,
-            rotation_axis: BALL_ACTION_DEFAULT_ROTATION_AXIS,
-            rotation: BALL_ACTION_DEFAULT_ROTATION,
+            grid_spacing: SPHERE_GRID_DEFAULT_GRID_SPACING,
+            ball_size: SPHERE_GRID_DEFAULT_BALL_SIZE,
+            coloring: SPHERE_GRID_DEFAULT_COLORING,
+            shading: SPHERE_GRID_DEFAULT_SHADING,
+            scatter: SPHERE_GRID_DEFAULT_SCATTER,
+            scatter_motion: SPHERE_GRID_DEFAULT_SCATTER_MOTION,
+            displace: SPHERE_GRID_DEFAULT_DISPLACE,
+            displace_property: SPHERE_GRID_DEFAULT_DISPLACE_PROPERTY,
+            twist_angle: SPHERE_GRID_DEFAULT_TWIST_ANGLE,
+            twist_property: SPHERE_GRID_DEFAULT_TWIST_PROPERTY,
+            rotation_axis: SPHERE_GRID_DEFAULT_ROTATION_AXIS,
+            rotation: SPHERE_GRID_DEFAULT_ROTATION,
         }
     }
 }
 
 impl Args {
-    fn build(self) -> Result<BallActionGrade, BallActionError> {
-        BallActionGrade::new(
+    fn build(self) -> Result<SphereGridGrade, SphereGridError> {
+        SphereGridGrade::new(
             self.grid_spacing,
             self.ball_size,
             self.coloring,
@@ -56,8 +56,8 @@ impl Args {
         )
     }
 
-    fn grade(self) -> BallActionGrade {
-        self.build().expect("valid Ball Action arguments")
+    fn grade(self) -> SphereGridGrade {
+        self.build().expect("valid Sphere Grid arguments")
     }
 }
 
@@ -65,7 +65,7 @@ fn unlit() -> Args {
     Args { shading: 0.0, ..Args::default() }
 }
 
-fn hash_of(grade: &BallActionGrade) -> u64 {
+fn hash_of(grade: &SphereGridGrade) -> u64 {
     let mut hasher = DefaultHasher::new();
     grade.hash_signature(&mut hasher);
     hasher.finish()
@@ -82,11 +82,11 @@ fn render_with(
     width: usize,
     height: usize,
     input: &[[f32; 4]],
-    grade: &BallActionGrade,
+    grade: &SphereGridGrade,
 ) -> Vec<[f32; 4]> {
     let mut output = vec![[0.0_f32; 4]; width * height];
     assert_eq!(
-        ball_action_frame_f32(input, &mut output, width, height, grade),
+        sphere_grid_frame_f32(input, &mut output, width, height, grade),
         Ok(true)
     );
     output
@@ -181,24 +181,24 @@ fn pattern(width: usize, height: usize) -> Vec<[f32; 4]> {
 
 #[test]
 fn defaults_are_exact_and_match_the_workbook_order() {
-    let defaults = BallActionGrade::default();
+    let defaults = SphereGridGrade::default();
     assert_eq!(defaults.grid_spacing(), 5.0);
     assert_eq!(defaults.ball_size(), 100.0);
-    assert_eq!(defaults.coloring(), BallActionColoring::Balanced);
+    assert_eq!(defaults.coloring(), SphereGridColoring::Balanced);
     assert_eq!(defaults.shading(), -75.0);
     assert_eq!(defaults.scatter(), 0.0);
     assert_eq!(defaults.scatter_motion(), 0.0);
     assert_eq!(defaults.displace(), 0.0);
     assert_eq!(
         defaults.displace_property(),
-        BallActionDisplaceProperty::Brightness
+        SphereGridDisplaceProperty::Brightness
     );
     assert_eq!(defaults.twist_angle(), 0.0);
     assert_eq!(
         defaults.twist_property(),
-        BallActionTwistProperty::HorizontalPosition
+        SphereGridTwistProperty::HorizontalPosition
     );
-    assert_eq!(defaults.rotation_axis(), BallActionRotationAxis::XAxis);
+    assert_eq!(defaults.rotation_axis(), SphereGridRotationAxis::XAxis);
     assert_eq!(defaults.rotation(), 0.0);
     assert_eq!(Args::default().build(), Ok(defaults));
 }
@@ -220,7 +220,7 @@ fn grade_validation_accepts_inclusive_boundaries_and_unbounded_fields() {
                 "{field}: minimum {min} must be accepted"
             );
             set(&mut args, min - 1.0);
-            assert_eq!(args.build(), Err(BallActionError::OutOfRange(field)));
+            assert_eq!(args.build(), Err(SphereGridError::OutOfRange(field)));
         }
         if let Some(max) = max {
             let mut args = base;
@@ -230,12 +230,12 @@ fn grade_validation_accepts_inclusive_boundaries_and_unbounded_fields() {
                 "{field}: maximum {max} must be accepted"
             );
             set(&mut args, max + 1.0);
-            assert_eq!(args.build(), Err(BallActionError::OutOfRange(field)));
+            assert_eq!(args.build(), Err(SphereGridError::OutOfRange(field)));
         }
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut args = base;
             set(&mut args, bad);
-            assert_eq!(args.build(), Err(BallActionError::NonFinite(field)));
+            assert_eq!(args.build(), Err(SphereGridError::NonFinite(field)));
         }
     }
 
@@ -281,12 +281,12 @@ fn grade_validation_accepts_inclusive_boundaries_and_unbounded_fields() {
     }
 
     assert_eq!(
-        BallActionError::NonFinite("ball_size").to_string(),
-        "ball action ball_size must be finite"
+        SphereGridError::NonFinite("ball_size").to_string(),
+        "sphere grid ball_size must be finite"
     );
     assert_eq!(
-        BallActionError::OutOfRange("shading").to_string(),
-        "ball action shading is outside its authored range"
+        SphereGridError::OutOfRange("shading").to_string(),
+        "sphere grid shading is outside its authored range"
     );
 }
 
@@ -301,7 +301,7 @@ fn grade_rejects_out_of_table_option_codes_for_every_enum_control() {
             1..=3 => assert!(args.build().is_ok(), "coloring code {code} must be valid"),
             _ => assert_eq!(
                 args.build(),
-                Err(BallActionError::InvalidOption { field: "coloring", code })
+                Err(SphereGridError::InvalidOption { field: "coloring", code })
             ),
         }
         let mut args = base;
@@ -313,7 +313,7 @@ fn grade_rejects_out_of_table_option_codes_for_every_enum_control() {
             ),
             _ => assert_eq!(
                 args.build(),
-                Err(BallActionError::InvalidOption { field: "displace_property", code })
+                Err(SphereGridError::InvalidOption { field: "displace_property", code })
             ),
         }
         let mut args = base;
@@ -322,7 +322,7 @@ fn grade_rejects_out_of_table_option_codes_for_every_enum_control() {
             1..=13 => assert!(args.build().is_ok(), "twist property {code} must be valid"),
             _ => assert_eq!(
                 args.build(),
-                Err(BallActionError::InvalidOption { field: "twist_property", code })
+                Err(SphereGridError::InvalidOption { field: "twist_property", code })
             ),
         }
         let mut args = base;
@@ -331,13 +331,13 @@ fn grade_rejects_out_of_table_option_codes_for_every_enum_control() {
             1..=9 => assert!(args.build().is_ok(), "rotation axis {code} must be valid"),
             _ => assert_eq!(
                 args.build(),
-                Err(BallActionError::InvalidOption { field: "rotation_axis", code })
+                Err(SphereGridError::InvalidOption { field: "rotation_axis", code })
             ),
         }
     }
 
     assert!(
-        BallActionError::InvalidOption { field: "coloring", code: 7 }
+        SphereGridError::InvalidOption { field: "coloring", code: 7 }
             .to_string()
             .contains("code 7")
     );
@@ -346,7 +346,7 @@ fn grade_rejects_out_of_table_option_codes_for_every_enum_control() {
 #[test]
 fn option_tables_are_complete_distinct_and_bilingual() {
     fn inspect(
-        options: &[BallActionOption],
+        options: &[SphereGridOption],
         expected_len: usize,
         lookup: impl Fn(u8) -> Option<u8>,
         key_lookup: impl Fn(&str) -> Option<u8>,
@@ -392,65 +392,65 @@ fn option_tables_are_complete_distinct_and_bilingual() {
     }
 
     inspect(
-        &BALL_ACTION_COLORING_OPTIONS,
+        &SPHERE_GRID_COLORING_OPTIONS,
         3,
-        |code| BallActionColoring::from_code(code).map(BallActionColoring::code),
-        |key| BallActionColoring::from_key(key).map(BallActionColoring::code),
+        |code| SphereGridColoring::from_code(code).map(SphereGridColoring::code),
+        |key| SphereGridColoring::from_key(key).map(SphereGridColoring::code),
     );
     inspect(
-        &BALL_ACTION_DISPLACE_PROPERTY_OPTIONS,
+        &SPHERE_GRID_DISPLACE_PROPERTY_OPTIONS,
         9,
-        |code| BallActionDisplaceProperty::from_code(code).map(BallActionDisplaceProperty::code),
-        |key| BallActionDisplaceProperty::from_key(key).map(BallActionDisplaceProperty::code),
+        |code| SphereGridDisplaceProperty::from_code(code).map(SphereGridDisplaceProperty::code),
+        |key| SphereGridDisplaceProperty::from_key(key).map(SphereGridDisplaceProperty::code),
     );
     inspect(
-        &BALL_ACTION_TWIST_PROPERTY_OPTIONS,
+        &SPHERE_GRID_TWIST_PROPERTY_OPTIONS,
         13,
-        |code| BallActionTwistProperty::from_code(code).map(BallActionTwistProperty::code),
-        |key| BallActionTwistProperty::from_key(key).map(BallActionTwistProperty::code),
+        |code| SphereGridTwistProperty::from_code(code).map(SphereGridTwistProperty::code),
+        |key| SphereGridTwistProperty::from_key(key).map(SphereGridTwistProperty::code),
     );
     inspect(
-        &BALL_ACTION_ROTATION_AXIS_OPTIONS,
+        &SPHERE_GRID_ROTATION_AXIS_OPTIONS,
         9,
-        |code| BallActionRotationAxis::from_code(code).map(BallActionRotationAxis::code),
-        |key| BallActionRotationAxis::from_key(key).map(BallActionRotationAxis::code),
+        |code| SphereGridRotationAxis::from_code(code).map(SphereGridRotationAxis::code),
+        |key| SphereGridRotationAxis::from_key(key).map(SphereGridRotationAxis::code),
     );
 
     for code in 1..=3 {
-        let coloring = BallActionColoring::from_code(code).expect("coloring option");
+        let coloring = SphereGridColoring::from_code(code).expect("coloring option");
         assert_eq!(
             coloring.option(),
-            &BALL_ACTION_COLORING_OPTIONS[usize::from(code - 1)]
+            &SPHERE_GRID_COLORING_OPTIONS[usize::from(code - 1)]
         );
     }
     for code in 1..=9 {
-        let displace = BallActionDisplaceProperty::from_code(code).expect("displace option");
+        let displace = SphereGridDisplaceProperty::from_code(code).expect("displace option");
         assert_eq!(
             displace.option(),
-            &BALL_ACTION_DISPLACE_PROPERTY_OPTIONS[usize::from(code - 1)]
+            &SPHERE_GRID_DISPLACE_PROPERTY_OPTIONS[usize::from(code - 1)]
         );
-        let rotation = BallActionRotationAxis::from_code(code).expect("rotation option");
+        let rotation = SphereGridRotationAxis::from_code(code).expect("rotation option");
         assert_eq!(
             rotation.option(),
-            &BALL_ACTION_ROTATION_AXIS_OPTIONS[usize::from(code - 1)]
+            &SPHERE_GRID_ROTATION_AXIS_OPTIONS[usize::from(code - 1)]
         );
     }
     for code in 1..=13 {
-        let twist = BallActionTwistProperty::from_code(code).expect("twist option");
+        let twist = SphereGridTwistProperty::from_code(code).expect("twist option");
         assert_eq!(
             twist.option(),
-            &BALL_ACTION_TWIST_PROPERTY_OPTIONS[usize::from(code - 1)]
+            &SPHERE_GRID_TWIST_PROPERTY_OPTIONS[usize::from(code - 1)]
         );
     }
-    assert_eq!(BALL_ACTION_COLORING_OPTIONS[1].en, "Balanced");
-    assert_eq!(BALL_ACTION_COLORING_OPTIONS[1].zh, "均衡");
+    assert_eq!(SPHERE_GRID_COLORING_OPTIONS[1].en, "Balanced");
+    assert_eq!(SPHERE_GRID_COLORING_OPTIONS[1].zh, "均衡");
 }
 
 #[test]
 fn negative_zero_canonicalizes_to_one_stored_value_and_one_identity() {
-    let positive = BallActionGrade::new(0.0, 0.0, 2, 0.0, 0.0, 0.0, 0.0, 4, 0.0, 1, 1, 0.0)
+    let positive = SphereGridGrade::new(0.0, 0.0, 2, 0.0, 0.0, 0.0, 0.0, 4, 0.0, 1, 1, 0.0)
         .expect("all-zero numeric grade");
-    let negative = BallActionGrade::new(-0.0, -0.0, 2, -0.0, -0.0, -0.0, -0.0, 4, -0.0, 1, 1, -0.0)
+    let negative = SphereGridGrade::new(-0.0, -0.0, 2, -0.0, -0.0, -0.0, -0.0, 4, -0.0, 1, 1, -0.0)
         .expect("negative-zero numeric grade");
     assert_eq!(positive, negative);
     assert_eq!(hash_of(&positive), hash_of(&negative));
@@ -626,25 +626,25 @@ fn hash_changes_for_all_twelve_controls_including_visually_neutral_edits() {
 #[test]
 fn empty_extents_are_noops_and_bad_buffers_are_rejected() {
     let grade = Args::default().grade();
-    assert_eq!(ball_action_frame_f32(&[], &mut [], 0, 9, &grade), Ok(false));
-    assert_eq!(ball_action_frame_f32(&[], &mut [], 9, 0, &grade), Ok(false));
-    assert_eq!(ball_action_frame_f32(&[], &mut [], 0, 0, &grade), Ok(false));
+    assert_eq!(sphere_grid_frame_f32(&[], &mut [], 0, 9, &grade), Ok(false));
+    assert_eq!(sphere_grid_frame_f32(&[], &mut [], 9, 0, &grade), Ok(false));
+    assert_eq!(sphere_grid_frame_f32(&[], &mut [], 0, 0, &grade), Ok(false));
 
     let input = uniform(4, 4, [1.0, 0.0, 0.0, 1.0]);
     let mut output = vec![[0.0_f32; 4]; 15];
     assert_eq!(
-        ball_action_frame_f32(&input, &mut output, 4, 4, &grade),
-        Err(BallActionError::InvalidPixelBuffer)
+        sphere_grid_frame_f32(&input, &mut output, 4, 4, &grade),
+        Err(SphereGridError::InvalidPixelBuffer)
     );
     let mut short_input = input.clone();
     short_input.pop();
     let mut output = vec![[0.0_f32; 4]; 16];
     assert_eq!(
-        ball_action_frame_f32(&short_input, &mut output, 4, 4, &grade),
-        Err(BallActionError::InvalidPixelBuffer)
+        sphere_grid_frame_f32(&short_input, &mut output, 4, 4, &grade),
+        Err(SphereGridError::InvalidPixelBuffer)
     );
     assert_eq!(
-        ball_action_frame_f32(&input, &mut output, 4, 4, &grade),
+        sphere_grid_frame_f32(&input, &mut output, 4, 4, &grade),
         Ok(true)
     );
 }
@@ -659,34 +659,34 @@ fn checked_extents_reject_mathematical_overflow_before_allocation_or_painting() 
     );
     assert_eq!(
         frame_pixel_count(2, u32::MAX as usize),
-        Err(BallActionError::ExtentOverflow)
+        Err(SphereGridError::ExtentOverflow)
     );
     assert_eq!(
         frame_pixel_count((u32::MAX as usize).saturating_add(1), 1),
-        Err(BallActionError::ExtentOverflow)
+        Err(SphereGridError::ExtentOverflow)
     );
     if usize::BITS > 32 {
         assert_eq!(
             frame_pixel_count(usize::MAX, 2),
-            Err(BallActionError::ExtentOverflow)
+            Err(SphereGridError::ExtentOverflow)
         );
         let grade = Args::default().grade();
         assert_eq!(
-            ball_action_frame_f32(&[], &mut [], usize::MAX, 2, &grade),
-            Err(BallActionError::ExtentOverflow)
+            sphere_grid_frame_f32(&[], &mut [], usize::MAX, 2, &grade),
+            Err(SphereGridError::ExtentOverflow)
         );
         assert_eq!(
-            ball_action_frame_f32(&[], &mut [], 1 << 32, 1, &grade),
-            Err(BallActionError::ExtentOverflow)
+            sphere_grid_frame_f32(&[], &mut [], 1 << 32, 1, &grade),
+            Err(SphereGridError::ExtentOverflow)
         );
     }
     assert_eq!(
-        BallActionError::ExtentOverflow.to_string(),
-        "ball action frame extent overflows the addressable range"
+        SphereGridError::ExtentOverflow.to_string(),
+        "sphere grid frame extent overflows the addressable range"
     );
     assert_eq!(
-        BallActionError::AllocationFailed.to_string(),
-        "ball action could not allocate its cell-mean table"
+        SphereGridError::AllocationFailed.to_string(),
+        "sphere grid could not allocate its cell-mean table"
     );
 }
 
@@ -997,14 +997,14 @@ fn nonfinite_source_and_output_overflow_return_controlled_errors() {
         let mut bad_input = input.clone();
         bad_input[0][1] = bad;
         assert_eq!(
-            ball_action_frame_f32(&bad_input, &mut output, 2, 2, &grade),
-            Err(BallActionError::NonFiniteInput)
+            sphere_grid_frame_f32(&bad_input, &mut output, 2, 2, &grade),
+            Err(SphereGridError::NonFiniteInput)
         );
         let mut bad_alpha = input.clone();
         bad_alpha[0][3] = bad;
         assert_eq!(
-            ball_action_frame_f32(&bad_alpha, &mut output, 2, 2, &grade),
-            Err(BallActionError::NonFiniteInput)
+            sphere_grid_frame_f32(&bad_alpha, &mut output, 2, 2, &grade),
+            Err(SphereGridError::NonFiniteInput)
         );
     }
     // A finite f32::MAX red source with full shading overflows the f32 result.
@@ -1012,12 +1012,12 @@ fn nonfinite_source_and_output_overflow_return_controlled_errors() {
     let bright = Args { shading: 100.0, ..unlit() };
     let mut output = vec![[0.0_f32; 4]; 4];
     assert_eq!(
-        ball_action_frame_f32(&huge, &mut output, 2, 2, &bright.grade()),
-        Err(BallActionError::NonFiniteOutput)
+        sphere_grid_frame_f32(&huge, &mut output, 2, 2, &bright.grade()),
+        Err(SphereGridError::NonFiniteOutput)
     );
     assert_eq!(
-        BallActionError::NonFiniteOutput.to_string(),
-        "ball action computation overflowed to a non-finite value"
+        SphereGridError::NonFiniteOutput.to_string(),
+        "sphere grid computation overflowed to a non-finite value"
     );
 }
 
@@ -1033,11 +1033,11 @@ fn scatter_uses_seeded_angle_radius_hashes_and_motion_rotation() {
         ..Args::default()
     };
     assert_eq!(
-        noise_hash(0, 0, BALL_ACTION_SALT_SCATTER_ANGLE),
+        noise_hash(0, 0, SPHERE_GRID_SALT_SCATTER_ANGLE),
         0x1A3C_42FC
     );
     assert_eq!(
-        noise_hash(0, 0, BALL_ACTION_SALT_SCATTER_RADIUS),
+        noise_hash(0, 0, SPHERE_GRID_SALT_SCATTER_RADIUS),
         0x5557_6D84
     );
     let u_angle = f64::from(0x1A3C_42FC_u32 >> 8) / 16_777_216.0;
@@ -1122,7 +1122,7 @@ fn displace_property_scalar_handles_all_nine_drivers_and_clamping() {
     let mean = [0.5_f32, 0.25, 0.0, 0.5];
     let scalar = |code: u8| {
         displace_property_scalar(
-            BallActionDisplaceProperty::from_code(code).expect("displace code"),
+            SphereGridDisplaceProperty::from_code(code).expect("displace code"),
             mean,
             10.0,
             20.0,
@@ -1144,7 +1144,7 @@ fn displace_property_scalar_handles_all_nine_drivers_and_clamping() {
     let hdr = [1.5_f32, -0.5, 0.25, 0.5];
     let code_scalar = |code: u8| {
         displace_property_scalar(
-            BallActionDisplaceProperty::from_code(code).expect("displace code"),
+            SphereGridDisplaceProperty::from_code(code).expect("displace code"),
             hdr,
             0.0,
             0.0,
@@ -1325,14 +1325,14 @@ fn twist_driver_matches_all_thirteen_properties_on_a_three_by_three_grid() {
                 (below - above).clamp(-1.0, 1.0)
             }
             13 => {
-                let hash = noise_hash(i as u32, j as u32, BALL_ACTION_SALT_JITTER);
+                let hash = noise_hash(i as u32, j as u32, SPHERE_GRID_SALT_JITTER);
                 2.0 * (f64::from(hash >> 8) / 16_777_216.0) - 1.0
             }
             _ => unreachable!("only 13 twist property codes exist"),
         }
     };
     for code in 1..=13_u8 {
-        let property = BallActionTwistProperty::from_code(code).expect("twist property");
+        let property = SphereGridTwistProperty::from_code(code).expect("twist property");
         for j in 0..3 {
             for i in 0..3 {
                 let q = twist_driver(
@@ -1530,59 +1530,59 @@ fn rotation_matrix_rotates_basis_vectors_about_all_nine_axes() {
     assert_vector_close(apply(z90, [0.0, 1.0, 0.0]), [-1.0, 0.0, 0.0], "Z90 Y");
     assert_vector_close(apply(z90, [0.0, 0.0, 1.0]), [0.0, 0.0, 1.0], "Z90 Z");
     // +90 about X maps Y->Z, Z->-Y; +90 about Y maps Z->X, X->-Z.
-    let x90 = rotation_matrix(axis_vector(BallActionRotationAxis::XAxis), 90.0);
+    let x90 = rotation_matrix(axis_vector(SphereGridRotationAxis::XAxis), 90.0);
     assert_vector_close(apply(x90, [0.0, 1.0, 0.0]), [0.0, 0.0, 1.0], "X90 Y");
     assert_vector_close(apply(x90, [0.0, 0.0, 1.0]), [0.0, -1.0, 0.0], "X90 Z");
-    let y90 = rotation_matrix(axis_vector(BallActionRotationAxis::YAxis), 90.0);
+    let y90 = rotation_matrix(axis_vector(SphereGridRotationAxis::YAxis), 90.0);
     assert_vector_close(apply(y90, [0.0, 0.0, 1.0]), [1.0, 0.0, 0.0], "Y90 Z");
     assert_vector_close(apply(y90, [1.0, 0.0, 0.0]), [0.0, 0.0, -1.0], "Y90 X");
 
-    type AxisCheck = (BallActionRotationAxis, f64, [f64; 3], [f64; 3], [f64; 3]);
+    type AxisCheck = (SphereGridRotationAxis, f64, [f64; 3], [f64; 3], [f64; 3]);
     let checks: [AxisCheck; 7] = [
         (
-            BallActionRotationAxis::XAxis,
+            SphereGridRotationAxis::XAxis,
             180.0,
             [1.0, 0.0, 0.0],
             [0.0, -1.0, 0.0],
             [0.0, 0.0, -1.0],
         ),
         (
-            BallActionRotationAxis::YAxis,
+            SphereGridRotationAxis::YAxis,
             180.0,
             [-1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [0.0, 0.0, -1.0],
         ),
         (
-            BallActionRotationAxis::ZAxis,
+            SphereGridRotationAxis::ZAxis,
             180.0,
             [-1.0, 0.0, 0.0],
             [0.0, -1.0, 0.0],
             [0.0, 0.0, 1.0],
         ),
         (
-            BallActionRotationAxis::XyDiagonal,
+            SphereGridRotationAxis::XyDiagonal,
             180.0,
             [0.0, 1.0, 0.0],
             [1.0, 0.0, 0.0],
             [0.0, 0.0, -1.0],
         ),
         (
-            BallActionRotationAxis::XzDiagonal,
+            SphereGridRotationAxis::XzDiagonal,
             180.0,
             [0.0, 0.0, 1.0],
             [0.0, -1.0, 0.0],
             [1.0, 0.0, 0.0],
         ),
         (
-            BallActionRotationAxis::YzDiagonal,
+            SphereGridRotationAxis::YzDiagonal,
             180.0,
             [-1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0],
             [0.0, 1.0, 0.0],
         ),
         (
-            BallActionRotationAxis::XyzDiagonal,
+            SphereGridRotationAxis::XyzDiagonal,
             120.0,
             [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0],
@@ -1608,7 +1608,7 @@ fn rotation_matrix_rotates_basis_vectors_about_all_nine_axes() {
         );
     }
     let xy_anti = rotation_matrix(
-        normalize3(axis_vector(BallActionRotationAxis::XyAntiDiagonal)),
+        normalize3(axis_vector(SphereGridRotationAxis::XyAntiDiagonal)),
         180.0,
     );
     assert_vector_close(
@@ -1627,7 +1627,7 @@ fn rotation_matrix_rotates_basis_vectors_about_all_nine_axes() {
         "XY anti Z",
     );
     let xz_anti = rotation_matrix(
-        normalize3(axis_vector(BallActionRotationAxis::XzAntiDiagonal)),
+        normalize3(axis_vector(SphereGridRotationAxis::XzAntiDiagonal)),
         180.0,
     );
     assert_vector_close(
@@ -1650,7 +1650,7 @@ fn rotation_matrix_rotates_basis_vectors_about_all_nine_axes() {
 #[test]
 fn orientation_composes_axis_rotation_then_twist_in_the_documented_order() {
     // Q = R_axis(rotation) * R_z(twist_angle * q); normals map through Q^T.
-    let axis_rotation = rotation_matrix(axis_vector(BallActionRotationAxis::XAxis), 90.0);
+    let axis_rotation = rotation_matrix(axis_vector(SphereGridRotationAxis::XAxis), 90.0);
     let twist = rotation_matrix([0.0, 0.0, 1.0], 90.0);
     let orientation = mat_mul(axis_rotation, twist);
     let world = [0.0_f64, 0.0, 1.0];
@@ -1785,7 +1785,7 @@ fn rendering_is_deterministic_stateless_and_matches_the_in_place_adapter() {
         checkpoints += 1;
         Ok::<(), &'static str>(())
     };
-    let changed = apply_ball_action_f32_controlled(&mut pixels, 23, 17, &grade, &mut checkpoint);
+    let changed = apply_sphere_grid_f32_controlled(&mut pixels, 23, 17, &grade, &mut checkpoint);
     assert!(
         changed.expect("adapter succeeds"),
         "nonempty frames report a change"
@@ -1817,10 +1817,10 @@ fn cancellation_is_propagated_and_leaves_the_original_frame_untouched() {
             Ok(())
         }
     };
-    let result = apply_ball_action_f32_controlled(&mut pixels, 1024, 1024, &grade, &mut checkpoint);
+    let result = apply_sphere_grid_f32_controlled(&mut pixels, 1024, 1024, &grade, &mut checkpoint);
     assert!(matches!(
         result,
-        Err(BallActionControlledError::Checkpoint("cancelled"))
+        Err(SphereGridControlledError::Checkpoint("cancelled"))
     ));
     assert_eq!(calls, 3);
     assert_eq!(
@@ -1834,11 +1834,11 @@ fn cancellation_is_propagated_and_leaves_the_original_frame_untouched() {
     let short_original = short.clone();
     let mut never_called =
         || -> Result<(), &'static str> { unreachable!("buffer error precedes work") };
-    let result = apply_ball_action_f32_controlled(&mut short, 2, 2, &grade, &mut never_called);
+    let result = apply_sphere_grid_f32_controlled(&mut short, 2, 2, &grade, &mut never_called);
     assert!(matches!(
         result,
-        Err(BallActionControlledError::BallAction(
-            BallActionError::InvalidPixelBuffer
+        Err(SphereGridControlledError::SphereGrid(
+            SphereGridError::InvalidPixelBuffer
         ))
     ));
     assert_eq!(short, short_original);
@@ -1850,7 +1850,7 @@ fn cancellation_is_propagated_and_leaves_the_original_frame_untouched() {
         count += 1;
         Ok::<(), &'static str>(())
     };
-    let result = apply_ball_action_f32_controlled(&mut empty, 0, 5, &grade, &mut checkpoint);
+    let result = apply_sphere_grid_f32_controlled(&mut empty, 0, 5, &grade, &mut checkpoint);
     assert!(matches!(result, Ok(false)));
     assert_eq!(count, 0);
 }
@@ -1923,9 +1923,9 @@ fn saturation_displacement_at_the_nominal_anchor_selects_the_upper_texel_on_a_ti
             ]
         })
         .collect();
-    let grade = BallActionGrade::new(5., 100., 1, -87., 0., -83., 5., 7, 0., 6, 7, 0.).unwrap();
+    let grade = SphereGridGrade::new(5., 100., 1, -87., 0., -83., 5., 7, 0., 6, 7, 0.).unwrap();
     let mut output = pixels.clone();
-    ball_action_frame_f32(&pixels, &mut output, 31, 23, &grade).unwrap();
+    sphere_grid_frame_f32(&pixels, &mut output, 31, 23, &grade).unwrap();
     // At (27.5,2.5) the radial direction is (12,-9)/15. Clamping
     // to the disk puts the vertical lookup exactly at (1-3/5)*5/2 = 1.
     assert_eq!(pixels[29][3], 1.);
@@ -1936,7 +1936,7 @@ fn saturation_displacement_at_the_nominal_anchor_selects_the_upper_texel_on_a_ti
 #[test]
 fn periodic_texture_lattice_is_bounded_by_geometry_and_preserves_tail_lengths() {
     for (pitch, period) in [(5.0, 1), (5.5, 2), (4.25, 4), (7.4, 5)] {
-        let grade = BallActionGrade {
+        let grade = SphereGridGrade {
             grid_spacing: pitch,
             rotation: 90.,
             ..Default::default()
@@ -1973,17 +1973,17 @@ fn periodic_texture_lattice_is_bounded_by_geometry_and_preserves_tail_lengths() 
             );
         }
     }
-    let twist = BallActionGrade { twist_angle: 180., ..Default::default() };
+    let twist = SphereGridGrade { twist_angle: 180., ..Default::default() };
     assert_eq!(twist.gpu_texture_lattice(), (0, 5, 1, 8));
     assert_eq!(
         twist.gpu_texture_coordinates([37, 29]).unwrap().len(),
         8 * 25
     );
     for grade in [
-        BallActionGrade { scatter: 1., ..Default::default() },
-        BallActionGrade { displace: 2., ..Default::default() },
-        BallActionGrade { grid_spacing: 7.123456, ..Default::default() },
-        BallActionGrade {
+        SphereGridGrade { scatter: 1., ..Default::default() },
+        SphereGridGrade { displace: 2., ..Default::default() },
+        SphereGridGrade { grid_spacing: 7.123456, ..Default::default() },
+        SphereGridGrade {
             grid_spacing: 48.125,
             ball_size: 2000.,
             ..Default::default()
@@ -1999,37 +1999,37 @@ use mondrian_core::automation::{ParameterUnit, PropertyMutation, PropertyValue};
 use mondrian_core::types::WorkingColorSpace;
 use mondrian_core::PropertyHost;
 
-const BALL_ACTION_TEST_WORKING_SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec709;
+const SPHERE_GRID_TEST_WORKING_SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec709;
 
 fn timeline_zero() -> mondrian_core::TimelineTime {
     mondrian_core::TimelineTime::new(0, 25).expect("valid frame-zero time")
 }
 
-fn default_ball_action_graph() -> crate::graph::EffectRenderGraph {
-    let node = EffectNodeExt::with_defaults(EffectType::BallAction);
-    crate::build_effect_render_graph(&[node], timeline_zero(), BALL_ACTION_TEST_WORKING_SPACE)
-        .expect("build default Ball Action graph")
+fn default_sphere_grid_graph() -> crate::graph::EffectRenderGraph {
+    let node = EffectNodeExt::with_defaults(EffectType::SphereGrid);
+    crate::build_effect_render_graph(&[node], timeline_zero(), SPHERE_GRID_TEST_WORKING_SPACE)
+        .expect("build default Sphere Grid graph")
 }
 
-fn ball_action_op(graph: &crate::graph::EffectRenderGraph) -> &EffectRenderOp {
+fn sphere_grid_op(graph: &crate::graph::EffectRenderGraph) -> &EffectRenderOp {
     for node in &graph.nodes {
         match &node.kind {
             crate::graph::EffectGraphNodeKind::UnaryEffect { op, .. }
             | crate::graph::EffectGraphNodeKind::DomainEffect { op, .. } => {
-                if matches!(op, EffectRenderOp::BallAction { .. }) {
+                if matches!(op, EffectRenderOp::SphereGrid { .. }) {
                     return op;
                 }
             }
             _ => {}
         }
     }
-    panic!("graph has no BallAction operation");
+    panic!("graph has no SphereGrid operation");
 }
 
-fn authored_ball_action_grade() -> BallActionGrade {
-    match ball_action_op(&default_ball_action_graph()) {
-        EffectRenderOp::BallAction { grade } => *grade,
-        _ => unreachable!("ball_action_op only returns a BallAction operation"),
+fn authored_sphere_grid_grade() -> SphereGridGrade {
+    match sphere_grid_op(&default_sphere_grid_graph()) {
+        EffectRenderOp::SphereGrid { grade } => *grade,
+        _ => unreachable!("sphere_grid_op only returns a SphereGrid operation"),
     }
 }
 
@@ -2048,7 +2048,7 @@ impl AuthoredValue {
     }
 }
 
-fn asserted_authored_grade_has(grade: &BallActionGrade, parameter: &str, authored: AuthoredValue) {
+fn asserted_authored_grade_has(grade: &SphereGridGrade, parameter: &str, authored: AuthoredValue) {
     match (parameter, authored) {
         ("grid_spacing", AuthoredValue::Number(value)) => assert_eq!(grade.grid_spacing(), value),
         ("ball_size", AuthoredValue::Number(value)) => assert_eq!(grade.ball_size(), value),
@@ -2072,43 +2072,43 @@ fn asserted_authored_grade_has(grade: &BallActionGrade, parameter: &str, authore
     }
 }
 
-fn build_ball_action_graph(
+fn build_sphere_grid_graph(
     parameter: &str,
     authored: AuthoredValue,
 ) -> crate::graph::EffectRenderGraph {
-    let mut node: crate::EffectNode = EffectNodeExt::with_defaults(EffectType::BallAction);
+    let mut node: crate::EffectNode = EffectNodeExt::with_defaults(EffectType::SphereGrid);
     node.apply_property_mutation(PropertyMutation::SetStaticValue {
-        path: EffectType::BallAction.property_path(parameter),
+        path: EffectType::SphereGrid.property_path(parameter),
         value: authored.property_value(),
     })
-    .unwrap_or_else(|error| panic!("author Ball Action {parameter}: {error}"));
-    crate::build_effect_render_graph(&[node], timeline_zero(), BALL_ACTION_TEST_WORKING_SPACE)
-        .unwrap_or_else(|error| panic!("build Ball Action {parameter}: {error}"))
+    .unwrap_or_else(|error| panic!("author Sphere Grid {parameter}: {error}"));
+    crate::build_effect_render_graph(&[node], timeline_zero(), SPHERE_GRID_TEST_WORKING_SPACE)
+        .unwrap_or_else(|error| panic!("build Sphere Grid {parameter}: {error}"))
 }
 
 #[test]
 fn identity_registration_and_category_match_the_workbook() {
-    let effect_type = EffectType::BallAction;
-    assert_eq!(effect_type.key(), "builtin.ball_action");
+    let effect_type = EffectType::SphereGrid;
+    assert_eq!(effect_type.key(), "builtin.sphere_grid");
     assert_eq!(effect_type.display_name(), "球阵");
     assert_eq!(effect_type.category_path(), vec!["粒子与模拟"]);
-    assert_eq!(effect_type.property_namespace(), "ball_action");
+    assert_eq!(effect_type.property_namespace(), "sphere_grid");
     assert_eq!(
-        EffectType::from_key("builtin.ball_action"),
-        EffectType::BallAction
+        EffectType::from_key("builtin.sphere_grid"),
+        EffectType::SphereGrid
     );
     assert_eq!(
-        EffectType::BallAction.property_path("grid_spacing"),
-        "effect.ball_action.grid_spacing"
+        EffectType::SphereGrid.property_path("grid_spacing"),
+        "effect.sphere_grid.grid_spacing"
     );
     assert_eq!(
-        EffectType::BallAction.property_path("rotation"),
-        "effect.ball_action.rotation"
+        EffectType::SphereGrid.property_path("rotation"),
+        "effect.sphere_grid.rotation"
     );
 
     let definition =
-        crate::effect_definition(&effect_type).expect("registered Ball Action definition");
-    assert_eq!(definition.key(), "builtin.ball_action");
+        crate::effect_definition(&effect_type).expect("registered Sphere Grid definition");
+    assert_eq!(definition.key(), "builtin.sphere_grid");
     assert_eq!(definition.display_name(), "球阵");
     assert_eq!(definition.category_path(), ["粒子与模拟"]);
     assert!(definition.has_evaluator());
@@ -2125,8 +2125,8 @@ fn identity_registration_and_category_match_the_workbook() {
 
 #[test]
 fn schema_declares_every_control_unit_bounds_default_and_bilingual_enum_table() {
-    let effect_type = EffectType::BallAction;
-    let definition = crate::effect_definition(&effect_type).expect("Ball Action definition");
+    let effect_type = EffectType::SphereGrid;
+    let definition = crate::effect_definition(&effect_type).expect("Sphere Grid definition");
     let properties = definition.default_properties();
 
     type NumericControl = (
@@ -2224,7 +2224,7 @@ fn schema_declares_every_control_unit_bounds_default_and_bilingual_enum_table() 
         assert_eq!(schema.unit, unit, "{parameter} unit");
         assert_eq!(
             schema.message_id,
-            format!("mondrian.effect.builtin.ball_action.{parameter}.label"),
+            format!("mondrian.effect.builtin.sphere_grid.{parameter}.label"),
             "{parameter} label message id"
         );
         assert!(message_ids.insert(schema.message_id.clone()));
@@ -2247,28 +2247,28 @@ fn schema_declares_every_control_unit_bounds_default_and_bilingual_enum_table() 
     struct EnumControl {
         parameter: &'static str,
         default_key: &'static str,
-        options: &'static [BallActionOption],
+        options: &'static [SphereGridOption],
     }
     let enum_controls = [
         EnumControl {
             parameter: "coloring",
             default_key: "2",
-            options: &BALL_ACTION_COLORING_OPTIONS[..],
+            options: &SPHERE_GRID_COLORING_OPTIONS[..],
         },
         EnumControl {
             parameter: "displace_property",
             default_key: "4",
-            options: &BALL_ACTION_DISPLACE_PROPERTY_OPTIONS[..],
+            options: &SPHERE_GRID_DISPLACE_PROPERTY_OPTIONS[..],
         },
         EnumControl {
             parameter: "twist_property",
             default_key: "1",
-            options: &BALL_ACTION_TWIST_PROPERTY_OPTIONS[..],
+            options: &SPHERE_GRID_TWIST_PROPERTY_OPTIONS[..],
         },
         EnumControl {
             parameter: "rotation_axis",
             default_key: "1",
-            options: &BALL_ACTION_ROTATION_AXIS_OPTIONS[..],
+            options: &SPHERE_GRID_ROTATION_AXIS_OPTIONS[..],
         },
     ];
     for control in enum_controls {
@@ -2284,7 +2284,7 @@ fn schema_declares_every_control_unit_bounds_default_and_bilingual_enum_table() 
         assert_eq!(
             schema.message_id,
             format!(
-                "mondrian.effect.builtin.ball_action.{}.label",
+                "mondrian.effect.builtin.sphere_grid.{}.label",
                 control.parameter
             )
         );
@@ -2310,7 +2310,7 @@ fn schema_declares_every_control_unit_bounds_default_and_bilingual_enum_table() 
             assert_eq!(
                 schema_option.message_id,
                 format!(
-                    "mondrian.effect.ball_action.{}.{}",
+                    "mondrian.effect.sphere_grid.{}.{}",
                     control.parameter, expected.code
                 ),
                 "{} option message id",
@@ -2320,40 +2320,40 @@ fn schema_declares_every_control_unit_bounds_default_and_bilingual_enum_table() 
         }
     }
 
-    assert!(properties.property("builtin.ball_action.no_such_parameter").is_none());
+    assert!(properties.property("builtin.sphere_grid.no_such_parameter").is_none());
     // 12 parameter labels plus 34 enumeration captions are the schema's 46 localized addresses.
     assert_eq!(message_ids.len(), 46);
     assert_eq!(message_ids.len() + 2, 48);
 }
 
 #[test]
-fn graph_builder_compiles_defaults_to_one_typed_ball_action_operation() {
-    let graph = default_ball_action_graph();
-    let grade = authored_ball_action_grade();
+fn graph_builder_compiles_defaults_to_one_typed_sphere_grid_operation() {
+    let graph = default_sphere_grid_graph();
+    let grade = authored_sphere_grid_grade();
     assert_eq!(grade, Args::default().grade());
-    let mut ball_action_ops = 0;
+    let mut sphere_grid_ops = 0;
     for node in &graph.nodes {
         if let crate::graph::EffectGraphNodeKind::UnaryEffect { op, .. }
         | crate::graph::EffectGraphNodeKind::DomainEffect { op, .. } = &node.kind
-            && matches!(op, EffectRenderOp::BallAction { .. })
+            && matches!(op, EffectRenderOp::SphereGrid { .. })
         {
-            ball_action_ops += 1;
+            sphere_grid_ops += 1;
         }
     }
-    assert_eq!(ball_action_ops, 1);
-    let compiled = crate::compile_reference_render_graph(graph).expect("compile Ball Action graph");
+    assert_eq!(sphere_grid_ops, 1);
+    let compiled = crate::compile_reference_render_graph(graph).expect("compile Sphere Grid graph");
     assert_ne!(compiled.signature_hash(), 0);
 }
 
 #[test]
 fn graph_builder_wires_all_twelve_controls_and_changes_compiled_signatures() {
-    let baseline = crate::compile_reference_render_graph(default_ball_action_graph())
-        .expect("compile default Ball Action graph");
+    let baseline = crate::compile_reference_render_graph(default_sphere_grid_graph())
+        .expect("compile default Sphere Grid graph");
     let mut signatures = HashSet::from([baseline.signature_hash()]);
     let mut op_hashes = {
-        let graph = default_ball_action_graph();
+        let graph = default_sphere_grid_graph();
         let mut hasher = DefaultHasher::new();
-        ball_action_op(&graph).hash_signature(&mut hasher);
+        sphere_grid_op(&graph).hash_signature(&mut hasher);
         HashSet::from([hasher.finish()])
     };
 
@@ -2372,14 +2372,14 @@ fn graph_builder_wires_all_twelve_controls_and_changes_compiled_signatures() {
         ("rotation", AuthoredValue::Number(30.0)),
     ];
     for (parameter, authored) in cases {
-        let graph = build_ball_action_graph(parameter, authored);
-        let grade = match ball_action_op(&graph) {
-            EffectRenderOp::BallAction { grade } => *grade,
+        let graph = build_sphere_grid_graph(parameter, authored);
+        let grade = match sphere_grid_op(&graph) {
+            EffectRenderOp::SphereGrid { grade } => *grade,
             _ => unreachable!(),
         };
         asserted_authored_grade_has(&grade, parameter, authored);
         let mut hasher = DefaultHasher::new();
-        ball_action_op(&graph).hash_signature(&mut hasher);
+        sphere_grid_op(&graph).hash_signature(&mut hasher);
         assert!(
             op_hashes.insert(hasher.finish()),
             "{parameter} must reach the operation hash"
@@ -2415,7 +2415,7 @@ fn graph_builder_accepts_inclusive_bounds_canonical_negative_zero_and_rejects_in
         ("rotation", -1.0e300),
         ("rotation", 1.0e300),
     ] {
-        let _ = build_ball_action_graph(parameter, AuthoredValue::Number(value));
+        let _ = build_sphere_grid_graph(parameter, AuthoredValue::Number(value));
     }
 
     for parameter in [
@@ -2428,9 +2428,9 @@ fn graph_builder_accepts_inclusive_bounds_canonical_negative_zero_and_rejects_in
         "twist_angle",
         "rotation",
     ] {
-        let graph = build_ball_action_graph(parameter, AuthoredValue::Number(-0.0));
-        let grade = match ball_action_op(&graph) {
-            EffectRenderOp::BallAction { grade } => *grade,
+        let graph = build_sphere_grid_graph(parameter, AuthoredValue::Number(-0.0));
+        let grade = match sphere_grid_op(&graph) {
+            EffectRenderOp::SphereGrid { grade } => *grade,
             _ => unreachable!(),
         };
         let stored = match parameter {
@@ -2477,9 +2477,9 @@ fn graph_builder_accepts_inclusive_bounds_canonical_negative_zero_and_rejects_in
         ),
     ];
     for (parameter, value) in invalid_authors {
-        let mut node: crate::EffectNode = EffectNodeExt::with_defaults(EffectType::BallAction);
+        let mut node: crate::EffectNode = EffectNodeExt::with_defaults(EffectType::SphereGrid);
         let authored = node.apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: EffectType::BallAction.property_path(parameter),
+            path: EffectType::SphereGrid.property_path(parameter),
             value,
         });
         if authored.is_ok() {
@@ -2487,7 +2487,7 @@ fn graph_builder_accepts_inclusive_bounds_canonical_negative_zero_and_rejects_in
                 crate::build_effect_render_graph(
                     &[node],
                     timeline_zero(),
-                    BALL_ACTION_TEST_WORKING_SPACE
+                    SPHERE_GRID_TEST_WORKING_SPACE
                 )
                 .is_err(),
                 "{parameter} with invalid authored state must not build"
@@ -2498,8 +2498,8 @@ fn graph_builder_accepts_inclusive_bounds_canonical_negative_zero_and_rejects_in
 
 #[test]
 fn requirements_charge_the_accumulator_and_only_source_driven_means() {
-    let graph = default_ball_action_graph();
-    let op = ball_action_op(&graph);
+    let graph = default_sphere_grid_graph();
+    let op = sphere_grid_op(&graph);
     let requirements = crate::graph::render_op_requirements(op);
     assert_eq!(
         requirements.execution_modes,
@@ -2526,8 +2526,8 @@ fn requirements_charge_the_accumulator_and_only_source_driven_means() {
         crate::adjustment::render_op_f32_scratch_frame_upper_bound(op),
         2
     );
-    let displaced = EffectRenderOp::BallAction {
-        grade: BallActionGrade { displace: 8.0, ..Default::default() },
+    let displaced = EffectRenderOp::SphereGrid {
+        grade: SphereGridGrade { displace: 8.0, ..Default::default() },
     };
     assert_eq!(
         crate::adjustment::render_op_f32_scratch_frames(&displaced),
@@ -2542,8 +2542,8 @@ fn requirements_charge_the_accumulator_and_only_source_driven_means() {
 #[test]
 fn cpu_f32_adapter_renders_full_frames_and_rejects_partial_roi_without_touching_pixels() {
     use std::convert::Infallible;
-    let graph = default_ball_action_graph();
-    let op = ball_action_op(&graph).clone();
+    let graph = default_sphere_grid_graph();
+    let op = sphere_grid_op(&graph).clone();
     let (width, height) = (9_usize, 7_usize);
     let input = pattern(width, height);
     let expected = render_with(width, height, &input, &Args::default().grade());
@@ -2560,7 +2560,7 @@ fn cpu_f32_adapter_renders_full_frames_and_rejects_partial_roi_without_touching_
     );
     assert!(
         outcome.is_ok(),
-        "full-frame Ball Action must be admitted and run"
+        "full-frame Sphere Grid must be admitted and run"
     );
     assert_eq!(working, expected);
     assert_eq!(working, render(width, height, &input, Args::default()));
@@ -2578,7 +2578,7 @@ fn cpu_f32_adapter_renders_full_frames_and_rejects_partial_roi_without_touching_
     );
     assert!(
         matches!(outcome, Ok(false)),
-        "partial ROI Ball Action must be declined"
+        "partial ROI Sphere Grid must be declined"
     );
     assert_eq!(
         partial_working, before,
@@ -2588,21 +2588,21 @@ fn cpu_f32_adapter_renders_full_frames_and_rejects_partial_roi_without_touching_
 
 #[test]
 fn gpu_route_requires_a_single_full_grid_spatial_stage_and_retains_the_shape_tag() {
-    let graph = default_ball_action_graph();
-    let op = ball_action_op(&graph).clone();
+    let graph = default_sphere_grid_graph();
+    let op = sphere_grid_op(&graph).clone();
     assert_eq!(
         crate::heterogeneous_execution::effect_operation_shape_tag(&op),
         181
     );
-    let compiled = crate::compile_reference_render_graph(graph).expect("compile Ball Action graph");
+    let compiled = crate::compile_reference_render_graph(graph).expect("compile Sphere Grid graph");
     let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
     let [crate::EffectGpuStage::Spatial { node_id, pass }] = pipeline.stages() else {
         panic!("expected one spatial stage")
     };
-    assert_eq!(pass.name(), "ball_action");
+    assert_eq!(pass.name(), "sphere_grid");
     assert_eq!(
         *pass,
-        crate::EffectGpuSpatialPass::BallAction { grade: BallActionGrade::default() }
+        crate::EffectGpuSpatialPass::SphereGrid { grade: SphereGridGrade::default() }
     );
     assert_eq!(
         (pass.horizontal_halo(), pass.vertical_halo()),
@@ -2616,7 +2616,7 @@ fn gpu_route_requires_a_single_full_grid_spatial_stage_and_retains_the_shape_tag
             .expect_err("no fused tail"),
     ] {
         assert!(
-            matches!(err, crate::gpu_plan::EffectGpuPlanBlocker::UnsupportedOperation {node_id: rejected, op:"ball_action"} if rejected == *node_id)
+            matches!(err, crate::gpu_plan::EffectGpuPlanBlocker::UnsupportedOperation {node_id: rejected, op:"sphere_grid"} if rejected == *node_id)
         );
     }
 }

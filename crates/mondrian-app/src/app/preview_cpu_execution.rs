@@ -274,10 +274,10 @@ fn float_execution_is_blocked(mut error: &EffectFloatExecutionError) -> bool {
             | EffectFloatExecutionError::AutoCorrect(_)
             | EffectFloatExecutionError::ShadowHighlight(_)
             | EffectFloatExecutionError::PaintBucket(_)
-            | EffectFloatExecutionError::PixelPolly(_)
-            | EffectFloatExecutionError::BallAction(_)
+            | EffectFloatExecutionError::PixelBurst(_)
+            | EffectFloatExecutionError::SphereGrid(_)
             | EffectFloatExecutionError::Plasma(_)
-            | EffectFloatExecutionError::Vegas(_)
+            | EffectFloatExecutionError::ContourLights(_)
             | EffectFloatExecutionError::Paint(_)
             | EffectFloatExecutionError::Liquify(_)
             | EffectFloatExecutionError::DeadPixelFixer(_)
@@ -285,7 +285,7 @@ fn float_execution_is_blocked(mut error: &EffectFloatExecutionError) -> bool {
             | EffectFloatExecutionError::WaveWorld(_)
             | EffectFloatExecutionError::Fog3D(_)
             | EffectFloatExecutionError::TimeDisplacement(_)
-            | EffectFloatExecutionError::CardDance(_)
+            | EffectFloatExecutionError::CardField(_)
             | EffectFloatExecutionError::Shatter(_)
             | EffectFloatExecutionError::Foam(_)
             | EffectFloatExecutionError::VideoCollage(_) => return false,
@@ -836,7 +836,9 @@ fn duration_us(duration: Duration) -> u64 {
 mod tests {
     use super::*;
     use crate::app::preview_unavailability::PreviewUnavailabilityDisposition;
-    use mondrian_effects::{BallActionError, PaintBucketError, PixelPollyError, VegasError};
+    use mondrian_effects::{
+        ContourLightsError, PaintBucketError, PixelBurstError, SphereGridError,
+    };
 
     #[test]
     fn auxiliary_input_refusals_are_blocked_without_processor_feedback() {
@@ -951,20 +953,20 @@ mod tests {
     }
 
     #[test]
-    fn pixel_polly_errors_are_final_failures_not_capability_blockers() {
+    fn pixel_burst_errors_are_final_failures_not_capability_blockers() {
         use PreviewUnavailabilityDisposition::Failed;
 
         for reason in [
-            PixelPollyError::NonFinite("force"),
-            PixelPollyError::OutOfRange("grid_spacing"),
-            PixelPollyError::InvalidOption { field: "object", code: 9 },
-            PixelPollyError::InvalidFrameRate,
-            PixelPollyError::InvalidPixelBuffer,
-            PixelPollyError::ExtentOverflow,
+            PixelBurstError::NonFinite("force"),
+            PixelBurstError::OutOfRange("grid_spacing"),
+            PixelBurstError::InvalidOption { field: "object", code: 9 },
+            PixelBurstError::InvalidFrameRate,
+            PixelBurstError::InvalidPixelBuffer,
+            PixelBurstError::ExtentOverflow,
         ] {
             let error =
                 PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
-                    reason: EffectFloatExecutionError::PixelPolly(reason),
+                    reason: EffectFloatExecutionError::PixelBurst(reason),
                 });
             let unavailable = error.unavailability();
             assert_eq!(unavailable.disposition(), Failed);
@@ -975,22 +977,22 @@ mod tests {
     }
 
     #[test]
-    fn ball_action_errors_are_final_failures_not_capability_blockers() {
+    fn sphere_grid_errors_are_final_failures_not_capability_blockers() {
         use PreviewUnavailabilityDisposition::Failed;
 
         for reason in [
-            BallActionError::NonFinite("scatter"),
-            BallActionError::OutOfRange("ball_size"),
-            BallActionError::InvalidOption { field: "coloring", code: 9 },
-            BallActionError::InvalidPixelBuffer,
-            BallActionError::ExtentOverflow,
-            BallActionError::AllocationFailed,
-            BallActionError::NonFiniteInput,
-            BallActionError::NonFiniteOutput,
+            SphereGridError::NonFinite("scatter"),
+            SphereGridError::OutOfRange("ball_size"),
+            SphereGridError::InvalidOption { field: "coloring", code: 9 },
+            SphereGridError::InvalidPixelBuffer,
+            SphereGridError::ExtentOverflow,
+            SphereGridError::AllocationFailed,
+            SphereGridError::NonFiniteInput,
+            SphereGridError::NonFiniteOutput,
         ] {
             let error =
                 PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
-                    reason: EffectFloatExecutionError::BallAction(reason),
+                    reason: EffectFloatExecutionError::SphereGrid(reason),
                 });
             let unavailable = error.unavailability();
             assert_eq!(unavailable.disposition(), Failed);
@@ -1022,26 +1024,26 @@ mod tests {
     }
 
     #[test]
-    fn vegas_errors_are_final_failures_not_capability_blockers() {
+    fn contour_lights_errors_are_final_failures_not_capability_blockers() {
         use PreviewUnavailabilityDisposition::Failed;
 
         for reason in [
-            VegasError::NonFinite("width"),
-            VegasError::OutOfRange("segments"),
-            VegasError::InvalidPixelBuffer,
-            VegasError::ExtentOverflow,
-            VegasError::AllocationFailed { resource: "preblur" },
-            VegasError::NonFiniteInput,
-            VegasError::MissingAuxiliary,
-            VegasError::InvalidMaskGeometry(MaskPathStrokeError::InvalidGeometry {
+            ContourLightsError::NonFinite("width"),
+            ContourLightsError::OutOfRange("segments"),
+            ContourLightsError::InvalidPixelBuffer,
+            ContourLightsError::ExtentOverflow,
+            ContourLightsError::AllocationFailed { resource: "preblur" },
+            ContourLightsError::NonFiniteInput,
+            ContourLightsError::MissingAuxiliary,
+            ContourLightsError::InvalidMaskGeometry(MaskPathStrokeError::InvalidGeometry {
                 reason: "test",
             }),
-            VegasError::BudgetExceeded { resource: "mask vertices", limit: 1 },
-            VegasError::InvalidBoundary,
+            ContourLightsError::BudgetExceeded { resource: "mask vertices", limit: 1 },
+            ContourLightsError::InvalidBoundary,
         ] {
             let error =
                 PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
-                    reason: EffectFloatExecutionError::Vegas(reason),
+                    reason: EffectFloatExecutionError::ContourLights(reason),
                 });
             let unavailable = error.unavailability();
             assert_eq!(unavailable.disposition(), Failed);

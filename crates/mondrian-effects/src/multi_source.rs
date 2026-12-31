@@ -19,7 +19,7 @@ pub enum MultiSourceEffect {
     /// Bottom image, water height field and sky image.
     Caustics(Arc<crate::CausticsGrade>),
     /// Back image and two independent gradient fields.
-    CardDance(Arc<crate::CardDanceGrade>),
+    CardField(Arc<crate::CardFieldGrade>),
     /// Fracture labels, release gradient and three independent face materials.
     Shatter(Arc<crate::ShatterGrade>),
     /// Bubble texture, reflected environment and current flow field.
@@ -75,7 +75,7 @@ impl MultiSourceEffect {
             },
             Self::WaveWorld(grade) => EffectRenderOp::WaveWorld { grade: Arc::clone(grade) },
             Self::Fog3D(grade) => EffectRenderOp::Fog3D { grade: *grade },
-            Self::CardDance(grade) => EffectRenderOp::CardDance { grade: Arc::clone(grade) },
+            Self::CardField(grade) => EffectRenderOp::CardField { grade: Arc::clone(grade) },
             Self::Shatter(grade) => EffectRenderOp::Shatter { grade: Arc::clone(grade) },
             Self::Foam(grade) => EffectRenderOp::Foam { grade: Arc::clone(grade) },
         }
@@ -85,7 +85,7 @@ impl MultiSourceEffect {
         match self {
             Self::VideoCollage(_) => "video_collage",
             Self::Caustics(_) => "caustics",
-            Self::CardDance(_) => "card_dance",
+            Self::CardField(_) => "card_field",
             Self::Shatter(_) => "shatter",
             Self::Foam(_) => "foam",
             Self::TimeDisplacement(_) => "time_displacement",
@@ -99,7 +99,7 @@ impl MultiSourceEffect {
         match self {
             Self::VideoCollage(_) => "video_collage_requires_primary_raster",
             Self::Caustics(_)
-            | Self::CardDance(_)
+            | Self::CardField(_)
             | Self::Shatter(_)
             | Self::Foam(_)
             | Self::TexturedParticles(_)
@@ -113,7 +113,7 @@ impl MultiSourceEffect {
         match self {
             Self::VideoCollage(_) => "video collage requires the full input grid",
             Self::Caustics(_)
-            | Self::CardDance(_)
+            | Self::CardField(_)
             | Self::Shatter(_)
             | Self::Foam(_)
             | Self::TexturedParticles(_)
@@ -126,7 +126,7 @@ impl MultiSourceEffect {
     /// The iterator length is the arity, including ports currently left unbound.
     /// Keep indices inside the descriptor so a graph cannot query a missing role.
     pub(crate) fn ports(&self) -> impl ExactSizeIterator<Item = MultiSourcePort> + '_ {
-        use crate::{card_dance::CardDanceSource, caustics::CausticsSource, AuxiliaryRole};
+        use crate::{card_field::CardFieldSource, caustics::CausticsSource, AuxiliaryRole};
         use MultiSourcePort::{Native, Visual};
         let count = match self {
             Self::WaveWorld(_) | Self::TexturedParticles(_) => 1,
@@ -134,7 +134,7 @@ impl MultiSourceEffect {
             Self::VideoCollage(grade) => grade.tile_count(),
             Self::Caustics(_) => CausticsSource::ALL.len(),
             Self::Foam(_) => 3,
-            Self::CardDance(_) => CardDanceSource::ALL.len(),
+            Self::CardField(_) => CardFieldSource::ALL.len(),
             Self::Shatter(_) => crate::ShatterSource::ALL.len(),
         };
         (0..count).map(move |index| match self {
@@ -176,9 +176,9 @@ impl MultiSourceEffect {
             } else {
                 AuxiliaryRole::Layer
             }),
-            Self::CardDance(_) => match CardDanceSource::ALL[index] {
-                CardDanceSource::Back => Visual(AuxiliaryRole::Layer),
-                CardDanceSource::Gradient1 | CardDanceSource::Gradient2 => {
+            Self::CardField(_) => match CardFieldSource::ALL[index] {
+                CardFieldSource::Back => Visual(AuxiliaryRole::Layer),
+                CardFieldSource::Gradient1 | CardFieldSource::Gradient2 => {
                     Visual(AuxiliaryRole::Map)
                 }
             },
@@ -193,7 +193,7 @@ impl MultiSourceEffect {
     /// The frame owners separately charge the actual bound source grids.
     pub(crate) fn scratch_bytes<
         E: From<crate::CausticsError>
-            + From<crate::CardDanceError>
+            + From<crate::CardFieldError>
             + From<crate::ShatterError>
             + From<crate::FoamError>,
     >(
@@ -215,8 +215,8 @@ impl MultiSourceEffect {
             }
             Self::TexturedParticles(p) => Ok(p.scratch_bytes(extent)),
             Self::Foam(grade) => Ok(grade.scratch_bytes(extent)?),
-            Self::CardDance(grade) => {
-                grade.scratch_bytes(extent).ok_or_else(|| crate::CardDanceError::Budget.into())
+            Self::CardField(grade) => {
+                grade.scratch_bytes(extent).ok_or_else(|| crate::CardFieldError::Budget.into())
             }
             Self::Shatter(grade) => {
                 grade.scratch_bytes(extent).ok_or_else(|| crate::ShatterError::Budget.into())
@@ -228,7 +228,7 @@ impl MultiSourceEffect {
         match self {
             Self::VideoCollage(_) => EffectGraphError::InvalidVideoCollageSources { node },
             Self::Caustics(_)
-            | Self::CardDance(_)
+            | Self::CardField(_)
             | Self::Shatter(_)
             | Self::Foam(_)
             | Self::TexturedParticles(_)
@@ -248,7 +248,7 @@ impl MultiSourceEffect {
     where
         E: From<crate::VideoCollageError>
             + From<crate::CausticsError>
-            + From<crate::CardDanceError>
+            + From<crate::CardFieldError>
             + From<crate::ShatterError>
             + From<crate::FoamError>
             + From<crate::time_displacement::DisplacementError>
@@ -284,8 +284,8 @@ impl MultiSourceEffect {
                 crate::caustics::apply_caustics_controlled(primary, sources, grade, checkpoint)
             }
             Self::Foam(grade) => crate::foam::apply_controlled(primary, sources, grade, checkpoint),
-            Self::CardDance(grade) => {
-                crate::card_dance::apply_card_dance_controlled(primary, sources, grade, checkpoint)
+            Self::CardField(grade) => {
+                crate::card_field::apply_card_field_controlled(primary, sources, grade, checkpoint)
             }
             Self::Shatter(grade) => {
                 crate::shatter::apply_controlled(primary, sources, grade, checkpoint)
@@ -321,8 +321,8 @@ impl MultiSourceEffect {
             Self::Caustics(grade) => {
                 EffectGpuSpatialPass::Caustics { grade: Arc::clone(grade), slots, sampling: None }
             }
-            Self::CardDance(grade) => {
-                EffectGpuSpatialPass::CardDance { grade: Arc::clone(grade), slots, sampling: None }
+            Self::CardField(grade) => {
+                EffectGpuSpatialPass::CardField { grade: Arc::clone(grade), slots, sampling: None }
             }
             Self::Shatter(grade) => {
                 EffectGpuSpatialPass::Shatter { grade: Arc::clone(grade), slots, sampling: None }
@@ -414,10 +414,10 @@ mod tests {
     }
 
     #[test]
-    fn multi_source_card_dance_merges_independent_retimes_and_keeps_source_roles() {
+    fn multi_source_card_field_merges_independent_retimes_and_keeps_source_roles() {
         assert_port_contract(
-            crate::EffectType::CardDance,
-            crate::card_dance::CardDanceSource::ALL.map(|port| port.key()),
+            crate::EffectType::CardField,
+            crate::card_field::CardFieldSource::ALL.map(|port| port.key()),
             [AuxiliaryRole::Layer, AuxiliaryRole::Map, AuxiliaryRole::Map],
         );
     }
@@ -467,18 +467,18 @@ mod tests {
         }
     }
 
-    fn card_dance() -> MultiSourceEffect {
-        let params = crate::card_dance::CardDanceParameters {
+    fn card_field() -> MultiSourceEffect {
+        let params = crate::card_field::CardFieldParameters {
             rows: 3,
             columns: 5,
             square_cards: false,
             ..Default::default()
         };
-        MultiSourceEffect::CardDance(Arc::new(crate::CardDanceGrade::new(params).unwrap()))
+        MultiSourceEffect::CardField(Arc::new(crate::CardFieldGrade::new(params).unwrap()))
     }
 
     #[test]
-    fn multi_source_card_dance_shares_one_map_but_rejects_a_conflicting_layer_role() {
+    fn multi_source_card_field_shares_one_map_but_rejects_a_conflicting_layer_role() {
         let mut builder = EffectGraphBuilderState::new();
         let map = builder.append_external_input(
             17,
@@ -490,7 +490,7 @@ mod tests {
             EffectColorDomainContract::SCENE_LINEAR,
         );
         let ports = [None, Some(map), Some(map)];
-        builder.append_multi_source(card_dance(), ports);
+        builder.append_multi_source(card_field(), ports);
         let mut raw = builder.finish();
         let graph = crate::compile_reference_render_graph(raw.clone()).unwrap();
         assert_eq!(graph.auxiliary_inputs().len(), 1);
@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn multi_source_requires_ports_even_when_every_input_is_unbound() {
-        for effect in [card_dance(), caustics()] {
+        for effect in [card_field(), caustics()] {
             let mut builder = EffectGraphBuilderState::new();
             builder.append_unary(effect.render_op());
             let graph = builder.finish();

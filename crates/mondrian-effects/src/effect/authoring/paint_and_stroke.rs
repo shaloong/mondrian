@@ -538,7 +538,7 @@ pub(super) static MASK_PATH_STROKE: Builtin = Builtin {
     }),
 };
 
-pub(super) static VEGAS: Builtin = Builtin {
+pub(super) static CONTOUR_LIGHTS: Builtin = Builtin {
     define: |properties, effect_type| {
         let group = "勾画";
         macro_rules! float_property {
@@ -567,11 +567,11 @@ pub(super) static VEGAS: Builtin = Builtin {
                     $default,
                     $options
                         .iter()
-                        .map(|option: &crate::VegasOption| {
+                        .map(|option: &crate::ContourLightsOption| {
                             ParameterEnumOption::new(
                                 option.code.to_string(),
                                 option.zh.to_string(),
-                                format!("mondrian.effect.vegas.{}.{}", $key, option.code),
+                                format!("mondrian.effect.contour_lights.{}.{}", $key, option.code),
                             )
                         })
                         .collect(),
@@ -581,8 +581,8 @@ pub(super) static VEGAS: Builtin = Builtin {
         option_property!(
             "stroke",
             "轮廓来源",
-            crate::VEGAS_DEFAULT_STROKE,
-            crate::VEGAS_STROKE_OPTIONS
+            crate::CONTOUR_LIGHTS_DEFAULT_STROKE,
+            crate::CONTOUR_LIGHTS_STROKE_OPTIONS
         );
         define_builtin_property(
             properties,
@@ -601,7 +601,7 @@ pub(super) static VEGAS: Builtin = Builtin {
             "invert_input",
             group,
             "反转输入",
-            PropertyValue::Bool(crate::VEGAS_DEFAULT_INVERT_INPUT),
+            PropertyValue::Bool(crate::CONTOUR_LIGHTS_DEFAULT_INVERT_INPUT),
             None,
             None,
             None,
@@ -609,44 +609,44 @@ pub(super) static VEGAS: Builtin = Builtin {
         option_property!(
             "if_layer_size_differs",
             "如果图层大小不同",
-            crate::VEGAS_DEFAULT_IF_LAYER_SIZE_DIFFERS,
-            crate::VEGAS_SIZE_OPTIONS
+            crate::CONTOUR_LIGHTS_DEFAULT_IF_LAYER_SIZE_DIFFERS,
+            crate::CONTOUR_LIGHTS_SIZE_OPTIONS
         );
         option_property!(
             "channel",
             "通道",
-            crate::VEGAS_DEFAULT_CHANNEL,
-            crate::VEGAS_CHANNEL_OPTIONS
+            crate::CONTOUR_LIGHTS_DEFAULT_CHANNEL,
+            crate::CONTOUR_LIGHTS_CHANNEL_OPTIONS
         );
         float_property!(
             "threshold",
             "阈值",
-            crate::VEGAS_DEFAULT_THRESHOLD,
-            Some(crate::VEGAS_MIN_THRESHOLD),
-            Some(crate::VEGAS_MAX_THRESHOLD),
+            crate::CONTOUR_LIGHTS_DEFAULT_THRESHOLD,
+            Some(crate::CONTOUR_LIGHTS_MIN_THRESHOLD),
+            Some(crate::CONTOUR_LIGHTS_MAX_THRESHOLD),
             Some(1.0)
         );
         float_property!(
             "preblur",
             "预模糊",
-            crate::VEGAS_DEFAULT_PREBLUR,
+            crate::CONTOUR_LIGHTS_DEFAULT_PREBLUR,
             Some(0.0),
-            Some(crate::VEGAS_MAX_PREBLUR),
+            Some(crate::CONTOUR_LIGHTS_MAX_PREBLUR),
             Some(0.1)
         );
         float_property!(
             "tolerance",
             "容差",
-            crate::VEGAS_DEFAULT_TOLERANCE,
+            crate::CONTOUR_LIGHTS_DEFAULT_TOLERANCE,
             Some(0.0),
-            Some(crate::VEGAS_MAX_TOLERANCE),
+            Some(crate::CONTOUR_LIGHTS_MAX_TOLERANCE),
             Some(0.01)
         );
         option_property!(
             "render",
             "渲染",
-            crate::VEGAS_DEFAULT_RENDER,
-            crate::VEGAS_RENDER_OPTIONS
+            crate::CONTOUR_LIGHTS_DEFAULT_RENDER,
+            crate::CONTOUR_LIGHTS_RENDER_OPTIONS
         );
         define_builtin_property(
             properties,
@@ -654,16 +654,16 @@ pub(super) static VEGAS: Builtin = Builtin {
             "selected_contour",
             group,
             "选定轮廓",
-            PropertyValue::Int(i64::from(crate::VEGAS_DEFAULT_SELECTED_CONTOUR)),
+            PropertyValue::Int(i64::from(crate::CONTOUR_LIGHTS_DEFAULT_SELECTED_CONTOUR)),
             Some(1.0),
-            Some(f64::from(crate::VEGAS_MAX_SELECTED_CONTOUR)),
+            Some(f64::from(crate::CONTOUR_LIGHTS_MAX_SELECTED_CONTOUR)),
             Some(1.0),
         );
         option_property!(
             "if_shorter_contour",
             "短轮廓处理",
-            crate::VEGAS_DEFAULT_IF_SHORTER_CONTOUR,
-            crate::VEGAS_SHORTER_OPTIONS
+            crate::CONTOUR_LIGHTS_DEFAULT_IF_SHORTER_CONTOUR,
+            crate::CONTOUR_LIGHTS_SHORTER_OPTIONS
         );
         float_property!("path", "路径相位", 0.0, None, None, Some(0.01));
         define_builtin_property(
@@ -672,15 +672,15 @@ pub(super) static VEGAS: Builtin = Builtin {
             "segments",
             group,
             "片段",
-            PropertyValue::Int(i64::from(crate::VEGAS_DEFAULT_SEGMENTS)),
+            PropertyValue::Int(i64::from(crate::CONTOUR_LIGHTS_DEFAULT_SEGMENTS)),
             Some(1.0),
-            Some(f64::from(crate::VEGAS_MAX_SEGMENTS)),
+            Some(f64::from(crate::CONTOUR_LIGHTS_MAX_SEGMENTS)),
             Some(1.0),
         );
         float_property!(
             "length",
             "长度",
-            crate::VEGAS_DEFAULT_LENGTH,
+            crate::CONTOUR_LIGHTS_DEFAULT_LENGTH,
             Some(0.0),
             Some(1.0),
             Some(0.01)
@@ -688,16 +688,16 @@ pub(super) static VEGAS: Builtin = Builtin {
         option_property!(
             "segment_distribution",
             "片段分布",
-            crate::VEGAS_DEFAULT_SEGMENT_DISTRIBUTION,
-            crate::VEGAS_DISTRIBUTION_OPTIONS
+            crate::CONTOUR_LIGHTS_DEFAULT_SEGMENT_DISTRIBUTION,
+            crate::CONTOUR_LIGHTS_DISTRIBUTION_OPTIONS
         );
         float_property!("rotation", "旋转", 0.0, None, None, Some(1.0));
         float_property!(
             "random_phase",
             "随机相位",
-            crate::VEGAS_DEFAULT_RANDOM_PHASE,
+            crate::CONTOUR_LIGHTS_DEFAULT_RANDOM_PHASE,
             Some(0.0),
-            Some(crate::VEGAS_MAX_RANDOM_PHASE),
+            Some(crate::CONTOUR_LIGHTS_MAX_RANDOM_PHASE),
             Some(0.01)
         );
         define_builtin_property(
@@ -706,16 +706,16 @@ pub(super) static VEGAS: Builtin = Builtin {
             "random_seed",
             group,
             "随机种子",
-            PropertyValue::Int(i64::from(crate::VEGAS_DEFAULT_RANDOM_SEED)),
+            PropertyValue::Int(i64::from(crate::CONTOUR_LIGHTS_DEFAULT_RANDOM_SEED)),
             Some(1.0),
-            Some(f64::from(crate::VEGAS_MAX_RANDOM_SEED)),
+            Some(f64::from(crate::CONTOUR_LIGHTS_MAX_RANDOM_SEED)),
             Some(1.0),
         );
         option_property!(
             "blend_mode",
             "混合模式",
-            crate::VEGAS_DEFAULT_BLEND_MODE,
-            crate::VEGAS_BLEND_OPTIONS
+            crate::CONTOUR_LIGHTS_DEFAULT_BLEND_MODE,
+            crate::CONTOUR_LIGHTS_BLEND_OPTIONS
         );
         define_builtin_property(
             properties,
@@ -724,9 +724,9 @@ pub(super) static VEGAS: Builtin = Builtin {
             group,
             "颜色",
             PropertyValue::Color(Color {
-                r: crate::VEGAS_DEFAULT_COLOR[0],
-                g: crate::VEGAS_DEFAULT_COLOR[1],
-                b: crate::VEGAS_DEFAULT_COLOR[2],
+                r: crate::CONTOUR_LIGHTS_DEFAULT_COLOR[0],
+                g: crate::CONTOUR_LIGHTS_DEFAULT_COLOR[1],
+                b: crate::CONTOUR_LIGHTS_DEFAULT_COLOR[2],
                 a: 1.0,
             }),
             None,
@@ -736,23 +736,23 @@ pub(super) static VEGAS: Builtin = Builtin {
         float_property!(
             "width",
             "宽度",
-            crate::VEGAS_DEFAULT_WIDTH,
-            Some(crate::VEGAS_MIN_WIDTH),
-            Some(crate::VEGAS_MAX_WIDTH),
+            crate::CONTOUR_LIGHTS_DEFAULT_WIDTH,
+            Some(crate::CONTOUR_LIGHTS_MIN_WIDTH),
+            Some(crate::CONTOUR_LIGHTS_MAX_WIDTH),
             Some(0.1)
         );
         float_property!(
             "hardness",
             "硬度",
-            crate::VEGAS_DEFAULT_HARDNESS,
+            crate::CONTOUR_LIGHTS_DEFAULT_HARDNESS,
             Some(0.0),
-            Some(crate::VEGAS_MAX_HARDNESS),
+            Some(crate::CONTOUR_LIGHTS_MAX_HARDNESS),
             Some(0.01)
         );
         float_property!(
             "start_opacity",
             "起始点不透明度",
-            crate::VEGAS_DEFAULT_START_OPACITY,
+            crate::CONTOUR_LIGHTS_DEFAULT_START_OPACITY,
             Some(0.0),
             Some(1.0),
             Some(0.01)
@@ -760,7 +760,7 @@ pub(super) static VEGAS: Builtin = Builtin {
         float_property!(
             "mid_opacity",
             "中点不透明度",
-            crate::VEGAS_DEFAULT_MID_OPACITY,
+            crate::CONTOUR_LIGHTS_DEFAULT_MID_OPACITY,
             Some(-1.0),
             Some(1.0),
             Some(0.01)
@@ -768,15 +768,15 @@ pub(super) static VEGAS: Builtin = Builtin {
         float_property!(
             "mid_position",
             "中点位置",
-            crate::VEGAS_DEFAULT_MID_POSITION,
-            Some(crate::VEGAS_MIN_MID_POSITION),
-            Some(crate::VEGAS_MAX_MID_POSITION),
+            crate::CONTOUR_LIGHTS_DEFAULT_MID_POSITION,
+            Some(crate::CONTOUR_LIGHTS_MIN_MID_POSITION),
+            Some(crate::CONTOUR_LIGHTS_MAX_MID_POSITION),
             Some(0.01)
         );
         float_property!(
             "end_opacity",
             "结束点不透明度",
-            crate::VEGAS_DEFAULT_END_OPACITY,
+            crate::CONTOUR_LIGHTS_DEFAULT_END_OPACITY,
             Some(0.0),
             Some(1.0),
             Some(0.01)
@@ -825,7 +825,7 @@ pub(super) static VEGAS: Builtin = Builtin {
              -> Result<f64, EffectGraphBuildError> {
                 match value(id) {
                     Some(PropertyValue::Double(value)) => Ok(value),
-                    Some(_) => Err(invalid(format!("Vegas {name} must be a number"))),
+                    Some(_) => Err(invalid(format!("ContourLights {name} must be a number"))),
                     None => Ok(fallback),
                 }
             };
@@ -835,8 +835,8 @@ pub(super) static VEGAS: Builtin = Builtin {
              -> Result<u32, EffectGraphBuildError> {
                 match value(id) {
                     Some(PropertyValue::Int(value)) => u32::try_from(value)
-                        .map_err(|_| invalid(format!("Vegas {name} is out of range"))),
-                    Some(_) => Err(invalid(format!("Vegas {name} must be an integer"))),
+                        .map_err(|_| invalid(format!("ContourLights {name} is out of range"))),
+                    Some(_) => Err(invalid(format!("ContourLights {name} must be an integer"))),
                     None => Ok(fallback),
                 }
             };
@@ -846,7 +846,7 @@ pub(super) static VEGAS: Builtin = Builtin {
              -> Result<bool, EffectGraphBuildError> {
                 match value(id) {
                     Some(PropertyValue::Bool(value)) => Ok(value),
-                    Some(_) => Err(invalid(format!("Vegas {name} must be a boolean"))),
+                    Some(_) => Err(invalid(format!("ContourLights {name} must be a boolean"))),
                     None => Ok(fallback),
                 }
             };
@@ -856,82 +856,121 @@ pub(super) static VEGAS: Builtin = Builtin {
              -> Result<String, EffectGraphBuildError> {
                 match value(id) {
                     Some(PropertyValue::Enum(key)) => Ok(key),
-                    Some(_) => Err(invalid(format!("Vegas {name} must be an option key"))),
+                    Some(_) => Err(invalid(format!(
+                        "ContourLights {name} must be an option key"
+                    ))),
                     None => Ok(fallback.to_owned()),
                 }
             };
             let option_error =
-                |name: &str| invalid(format!("Vegas {name} is not a declared option"));
-            let stroke_key = enum_key(&ids[0], "stroke", crate::VEGAS_DEFAULT_STROKE)?;
-            let stroke = crate::VegasStrokeSource::from_key(&stroke_key)
+                |name: &str| invalid(format!("ContourLights {name} is not a declared option"));
+            let stroke_key = enum_key(&ids[0], "stroke", crate::CONTOUR_LIGHTS_DEFAULT_STROKE)?;
+            let stroke = crate::ContourLightsStrokeSource::from_key(&stroke_key)
                 .ok_or_else(|| option_error("stroke"))?;
             let Some(input_layer) = effect.evaluate_visual_source_parameter(&ids[1]) else {
                 return Err(invalid(
-                    "Vegas input_layer must be a visual source reference".to_owned(),
+                    "ContourLights input_layer must be a visual source reference".to_owned(),
                 ));
             };
-            let invert_input = boolean(&ids[2], "invert_input", crate::VEGAS_DEFAULT_INVERT_INPUT)?;
+            let invert_input = boolean(
+                &ids[2],
+                "invert_input",
+                crate::CONTOUR_LIGHTS_DEFAULT_INVERT_INPUT,
+            )?;
             let size_fit_key = enum_key(
                 &ids[3],
                 "if_layer_size_differs",
-                crate::VEGAS_DEFAULT_IF_LAYER_SIZE_DIFFERS,
+                crate::CONTOUR_LIGHTS_DEFAULT_IF_LAYER_SIZE_DIFFERS,
             )?;
-            let if_layer_size_differs = crate::VegasSizeFit::from_key(&size_fit_key)
+            let if_layer_size_differs = crate::ContourLightsSizeFit::from_key(&size_fit_key)
                 .ok_or_else(|| option_error("if_layer_size_differs"))?;
-            let channel_key = enum_key(&ids[4], "channel", crate::VEGAS_DEFAULT_CHANNEL)?;
-            let channel = crate::VegasChannel::from_key(&channel_key)
+            let channel_key = enum_key(&ids[4], "channel", crate::CONTOUR_LIGHTS_DEFAULT_CHANNEL)?;
+            let channel = crate::ContourLightsChannel::from_key(&channel_key)
                 .ok_or_else(|| option_error("channel"))?;
-            let threshold = number(&ids[5], "threshold", crate::VEGAS_DEFAULT_THRESHOLD)?;
-            let preblur = number(&ids[6], "preblur", crate::VEGAS_DEFAULT_PREBLUR)?;
-            let tolerance = number(&ids[7], "tolerance", crate::VEGAS_DEFAULT_TOLERANCE)?;
-            let render_key = enum_key(&ids[8], "render", crate::VEGAS_DEFAULT_RENDER)?;
-            let render =
-                crate::VegasRender::from_key(&render_key).ok_or_else(|| option_error("render"))?;
+            let threshold = number(
+                &ids[5],
+                "threshold",
+                crate::CONTOUR_LIGHTS_DEFAULT_THRESHOLD,
+            )?;
+            let preblur = number(&ids[6], "preblur", crate::CONTOUR_LIGHTS_DEFAULT_PREBLUR)?;
+            let tolerance = number(
+                &ids[7],
+                "tolerance",
+                crate::CONTOUR_LIGHTS_DEFAULT_TOLERANCE,
+            )?;
+            let render_key = enum_key(&ids[8], "render", crate::CONTOUR_LIGHTS_DEFAULT_RENDER)?;
+            let render = crate::ContourLightsRender::from_key(&render_key)
+                .ok_or_else(|| option_error("render"))?;
             let selected_contour = integer(
                 &ids[9],
                 "selected_contour",
-                crate::VEGAS_DEFAULT_SELECTED_CONTOUR,
+                crate::CONTOUR_LIGHTS_DEFAULT_SELECTED_CONTOUR,
             )?;
             let short_rule_key = enum_key(
                 &ids[10],
                 "if_shorter_contour",
-                crate::VEGAS_DEFAULT_IF_SHORTER_CONTOUR,
+                crate::CONTOUR_LIGHTS_DEFAULT_IF_SHORTER_CONTOUR,
             )?;
-            let if_shorter_contour = crate::VegasShortRule::from_key(&short_rule_key)
+            let if_shorter_contour = crate::ContourLightsShortRule::from_key(&short_rule_key)
                 .ok_or_else(|| option_error("if_shorter_contour"))?;
             let path = number(&ids[11], "path", 0.0)?;
-            let segments = integer(&ids[12], "segments", crate::VEGAS_DEFAULT_SEGMENTS)?;
-            let length = number(&ids[13], "length", crate::VEGAS_DEFAULT_LENGTH)?;
+            let segments = integer(&ids[12], "segments", crate::CONTOUR_LIGHTS_DEFAULT_SEGMENTS)?;
+            let length = number(&ids[13], "length", crate::CONTOUR_LIGHTS_DEFAULT_LENGTH)?;
             let distribution_key = enum_key(
                 &ids[14],
                 "segment_distribution",
-                crate::VEGAS_DEFAULT_SEGMENT_DISTRIBUTION,
+                crate::CONTOUR_LIGHTS_DEFAULT_SEGMENT_DISTRIBUTION,
             )?;
-            let segment_distribution = crate::VegasDistribution::from_key(&distribution_key)
-                .ok_or_else(|| option_error("segment_distribution"))?;
+            let segment_distribution =
+                crate::ContourLightsDistribution::from_key(&distribution_key)
+                    .ok_or_else(|| option_error("segment_distribution"))?;
             let rotation = number(&ids[15], "rotation", 0.0)?;
-            let random_phase = number(&ids[16], "random_phase", crate::VEGAS_DEFAULT_RANDOM_PHASE)?;
-            let random_seed = integer(&ids[17], "random_seed", crate::VEGAS_DEFAULT_RANDOM_SEED)?;
-            let blend_key = enum_key(&ids[18], "blend_mode", crate::VEGAS_DEFAULT_BLEND_MODE)?;
-            let blend_mode = crate::VegasBlend::from_key(&blend_key)
+            let random_phase = number(
+                &ids[16],
+                "random_phase",
+                crate::CONTOUR_LIGHTS_DEFAULT_RANDOM_PHASE,
+            )?;
+            let random_seed = integer(
+                &ids[17],
+                "random_seed",
+                crate::CONTOUR_LIGHTS_DEFAULT_RANDOM_SEED,
+            )?;
+            let blend_key = enum_key(
+                &ids[18],
+                "blend_mode",
+                crate::CONTOUR_LIGHTS_DEFAULT_BLEND_MODE,
+            )?;
+            let blend_mode = crate::ContourLightsBlend::from_key(&blend_key)
                 .ok_or_else(|| option_error("blend_mode"))?;
             let ink_rgb = match value(&ids[19]) {
                 Some(PropertyValue::Color(color)) => [color.r, color.g, color.b],
-                Some(_) => return Err(invalid("Vegas color must be a color".to_owned())),
-                None => crate::VEGAS_DEFAULT_COLOR,
+                Some(_) => return Err(invalid("ContourLights color must be a color".to_owned())),
+                None => crate::CONTOUR_LIGHTS_DEFAULT_COLOR,
             };
-            let width = number(&ids[20], "width", crate::VEGAS_DEFAULT_WIDTH)?;
-            let hardness = number(&ids[21], "hardness", crate::VEGAS_DEFAULT_HARDNESS)?;
+            let width = number(&ids[20], "width", crate::CONTOUR_LIGHTS_DEFAULT_WIDTH)?;
+            let hardness = number(&ids[21], "hardness", crate::CONTOUR_LIGHTS_DEFAULT_HARDNESS)?;
             let start_opacity = number(
                 &ids[22],
                 "start_opacity",
-                crate::VEGAS_DEFAULT_START_OPACITY,
+                crate::CONTOUR_LIGHTS_DEFAULT_START_OPACITY,
             )?;
-            let mid_opacity = number(&ids[23], "mid_opacity", crate::VEGAS_DEFAULT_MID_OPACITY)?;
-            let mid_position = number(&ids[24], "mid_position", crate::VEGAS_DEFAULT_MID_POSITION)?;
-            let end_opacity = number(&ids[25], "end_opacity", crate::VEGAS_DEFAULT_END_OPACITY)?;
-            let grade = crate::VegasGrade::new(crate::VegasParameters {
-                contours: crate::VegasContours {
+            let mid_opacity = number(
+                &ids[23],
+                "mid_opacity",
+                crate::CONTOUR_LIGHTS_DEFAULT_MID_OPACITY,
+            )?;
+            let mid_position = number(
+                &ids[24],
+                "mid_position",
+                crate::CONTOUR_LIGHTS_DEFAULT_MID_POSITION,
+            )?;
+            let end_opacity = number(
+                &ids[25],
+                "end_opacity",
+                crate::CONTOUR_LIGHTS_DEFAULT_END_OPACITY,
+            )?;
+            let grade = crate::ContourLightsGrade::new(crate::ContourLightsParameters {
+                contours: crate::ContourLightsContours {
                     stroke,
                     input_layer,
                     invert_input,
@@ -944,7 +983,7 @@ pub(super) static VEGAS: Builtin = Builtin {
                     selected_contour,
                     if_shorter_contour,
                 },
-                dashes: crate::VegasDashes {
+                dashes: crate::ContourLightsDashes {
                     path,
                     segments,
                     length,
@@ -953,7 +992,7 @@ pub(super) static VEGAS: Builtin = Builtin {
                     random_phase,
                     random_seed,
                 },
-                ink: crate::VegasInk {
+                ink: crate::ContourLightsInk {
                     blend_mode,
                     ink_rgb,
                     width,
@@ -964,14 +1003,14 @@ pub(super) static VEGAS: Builtin = Builtin {
                     end_opacity,
                 },
             })
-            .map_err(|error| invalid(format!("Vegas: {error}")))?;
+            .map_err(|error| invalid(format!("ContourLights: {error}")))?;
             match stroke {
-                crate::VegasStrokeSource::ImageContours => {
+                crate::ContourLightsStrokeSource::ImageContours => {
                     if grade.is_identity() {
                         return Ok(());
                     }
                     if matches!(input_layer, mondrian_core::VisualSourceReference::Unbound) {
-                        graph.append_unary(EffectRenderOp::Vegas {
+                        graph.append_unary(EffectRenderOp::ContourLights {
                             grade,
                             masks: Vec::new().into(),
                         });
@@ -991,10 +1030,10 @@ pub(super) static VEGAS: Builtin = Builtin {
                         EffectColorDomainContract::SCENE_LINEAR,
                     )?;
                     let sampling = match if_layer_size_differs {
-                        crate::VegasSizeFit::Stretch => {
+                        crate::ContourLightsSizeFit::Stretch => {
                             crate::AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP
                         }
-                        crate::VegasSizeFit::CenterCrop => crate::AuxiliarySampling::new(
+                        crate::ContourLightsSizeFit::CenterCrop => crate::AuxiliarySampling::new(
                             crate::AuxiliaryCoordinateMapping::FrameTransform,
                             crate::AuxiliaryFilter::Linear,
                             crate::AuxiliaryOutOfBounds::Transparent,
@@ -1003,14 +1042,14 @@ pub(super) static VEGAS: Builtin = Builtin {
                     let output = graph.add_auxiliary_effect(
                         graph.current_output(),
                         auxiliary,
-                        EffectRenderOp::Vegas { grade, masks: Vec::new().into() },
+                        EffectRenderOp::ContourLights { grade, masks: Vec::new().into() },
                         crate::AuxiliaryRole::Layer,
                         sampling,
                     );
                     graph.set_current_output(output);
                     Ok(())
                 }
-                crate::VegasStrokeSource::MaskPaths => {
+                crate::ContourLightsStrokeSource::MaskPaths => {
                     // Mask paths are the flattened shape geometry in clip
                     // author order. Mask paint attributes (invert, ghost,
                     // feather, expansion, opacity) are never consulted.
@@ -1022,7 +1061,7 @@ pub(super) static VEGAS: Builtin = Builtin {
                     }
                     let shapes: Arc<[crate::mask::MaskShape]> =
                         masks.into_iter().map(|mask| mask.shape.clone()).collect::<Vec<_>>().into();
-                    graph.append_unary(EffectRenderOp::Vegas { grade, masks: shapes });
+                    graph.append_unary(EffectRenderOp::ContourLights { grade, masks: shapes });
                     Ok(())
                 }
             }

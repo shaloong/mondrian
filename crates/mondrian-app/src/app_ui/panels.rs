@@ -3575,7 +3575,7 @@ fn inspector_grade_hierarchy_model(
                         | EffectType::HighlightRecovery
                         | EffectType::ColorCompressor
                         | EffectType::GamutMapping
-                        | EffectType::LumetriColor
+                        | EffectType::IntegratedColor
                         | EffectType::HueSaturationLightness
                 )
             })

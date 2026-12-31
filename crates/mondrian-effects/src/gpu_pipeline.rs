@@ -274,9 +274,9 @@ pub enum EffectGpuSpatialPass {
         /// Authored fractal shape, noise interpolation, domain, and compositing.
         grade: crate::FractalNoiseGrade,
     },
-    Keylight {
+    ScreenKeyer {
         /// Authored screen colour, matte remap, despill, and matte morphology.
-        grade: crate::KeylightGrade,
+        grade: crate::ScreenKeyerGrade,
     },
     MatteRefine {
         /// Authored matte cleanup, smoothing, morphology, feather, and views.
@@ -297,7 +297,7 @@ pub enum EffectGpuSpatialPass {
     /// Integrated primary grading, secondary keying and vignette.
     IntegratedColor {
         /// Validated author controls and working-space coefficients.
-        grade: Arc<crate::LumetriColorGrade>,
+        grade: Arc<crate::IntegratedColorGrade>,
     },
     /// Complete-frame luma statistics and local shadow/highlight recovery.
     ShadowHighlight {
@@ -563,9 +563,9 @@ pub enum EffectGpuSpatialPass {
         grade: crate::InnerOuterKeyGrade,
     },
     /// Resolve row-ordered moving source fragments in the actual pixel grid.
-    PixelPolly {
+    PixelBurst {
         /// Validated motion, geometry and evaluation time.
-        grade: crate::PixelPollyGrade,
+        grade: crate::PixelBurstGrade,
     },
     /// Composite the frozen live particle set on the actual source grid.
     ParticleSystem {
@@ -579,9 +579,9 @@ pub enum EffectGpuSpatialPass {
         sampling: Option<mondrian_core::ImageSampling>,
     },
     /// Rasterize the authored dashed paths in order on the actual input grid.
-    VegasPath {
+    ContourLightsPath {
         /// Validated dash and ink settings.
-        grade: Arc<crate::VegasGrade>,
+        grade: Arc<crate::ContourLightsGrade>,
         /// Enabled native paths in author order, prior to flattening.
         masks: Arc<[crate::MaskShape]>,
     },
@@ -736,7 +736,7 @@ pub enum EffectGpuSpatialPass {
     /// Global selection, connected region, mask shaping and straight-alpha fill.
     PaintBucket { grade: crate::PaintBucketGrade },
     /// Ordered textured disks projected from a source grid.
-    BallAction { grade: crate::BallActionGrade },
+    SphereGrid { grade: crate::SphereGridGrade },
     /// Whole-frame histogram, cumulative distribution and tone mapping.
     Equalize { grade: crate::EqualizeGrade },
     /// Global levels with optional neutral midtones. Nonzero smoothing
@@ -770,8 +770,8 @@ pub enum EffectGpuSpatialPass {
         sampling: Option<mondrian_core::ImageSampling>,
     },
     /// Projected cards with optional back and two independent gradient images.
-    CardDance {
-        grade: Arc<crate::CardDanceGrade>,
+    CardField {
+        grade: Arc<crate::CardFieldGrade>,
         slots: Arc<[Option<u32>]>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
@@ -873,7 +873,7 @@ impl EffectGpuSpatialPass {
             }
             Self::VideoCollage { slots, .. }
             | Self::Caustics { slots, .. }
-            | Self::CardDance { slots, .. }
+            | Self::CardField { slots, .. }
             | Self::Shatter { slots, .. }
             | Self::Foam { slots, .. }
             | Self::TimeDisplacement { slots, .. }
@@ -938,12 +938,12 @@ impl EffectGpuSpatialPass {
             Self::Deband { .. } => "deband",
             Self::Glow { .. } => "glow",
             Self::FractalNoise { .. } => "fractal_noise",
-            Self::Keylight { .. } => "keylight",
+            Self::ScreenKeyer { .. } => "screen_keyer",
             Self::MatteRefine { .. } => "matte_refine",
             Self::Choker { .. } => "choker",
             Self::Minimax { .. } => "minimax",
             Self::LensFlare { .. } => "lens_flare",
-            Self::IntegratedColor { .. } => "lumetri_color",
+            Self::IntegratedColor { .. } => "integrated_color",
             Self::ShadowHighlight { .. } => "shadow_highlight",
             Self::FilmGrain { .. } => "film_grain",
             Self::Bulge { .. } => "bulge",
@@ -967,7 +967,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { .. } => "cartoon",
             Self::Mosaic { .. } => "mosaic",
             Self::PaintBucket { .. } => "paint_bucket",
-            Self::BallAction { .. } => "ball_action",
+            Self::SphereGrid { .. } => "sphere_grid",
             Self::Equalize { .. } => "equalize",
             Self::AutoCorrect { .. } => "auto_correct",
             Self::MotionTile { .. } => "motion_tile",
@@ -1001,12 +1001,12 @@ impl EffectGpuSpatialPass {
             Self::PictureInPicture { .. } => "picture_in_picture",
             Self::InnerOuterKey { .. } => "inner_outer_key",
             Self::GrowBounds { .. } => "grow_bounds",
-            Self::PixelPolly { .. } => "pixel_polly",
+            Self::PixelBurst { .. } => "pixel_burst",
             Self::ParticleSystem { .. } => "particle_system",
             Self::MotionWarp { .. } => "motion_warp",
             Self::PointTrails { .. } => "point_trails",
             Self::MaskPathStroke { .. } => "mask_path_stroke",
-            Self::VegasPath { .. } => "vegas_path",
+            Self::ContourLightsPath { .. } => "contour_lights_path",
             Self::Smear { .. } => "smear",
             Self::Reshape { .. } => "reshape",
             Self::DetailPreservingUpscale { .. } => "detail_preserving_upscale",
@@ -1030,7 +1030,7 @@ impl EffectGpuSpatialPass {
             Self::LightingEffects { .. } => "lighting_effects",
             Self::VideoCollage { .. } => "video_collage",
             Self::Caustics { .. } => "caustics",
-            Self::CardDance { .. } => "card_dance",
+            Self::CardField { .. } => "card_field",
             Self::Shatter { .. } => "shatter",
             Self::Foam { .. } => "foam",
             Self::TimeDisplacement { .. } => "time_displacement",
@@ -1110,7 +1110,7 @@ impl EffectGpuSpatialPass {
             Self::Deband { .. } => u32::MAX,
             Self::Glow { .. } => u32::MAX,
             Self::FractalNoise { .. } => u32::MAX,
-            Self::Keylight { .. } => u32::MAX,
+            Self::ScreenKeyer { .. } => u32::MAX,
             Self::MatteRefine { .. } => u32::MAX,
             Self::Choker { .. } => u32::MAX,
             Self::Minimax { .. } => u32::MAX,
@@ -1158,7 +1158,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { grade } => grade.input_halo().0,
             // Every block is anchored to the full input's top-left corner.
             Self::PaintBucket { .. }
-            | Self::BallAction { .. }
+            | Self::SphereGrid { .. }
             | Self::Equalize { .. }
             | Self::AutoCorrect { .. }
             | Self::Mosaic { .. }
@@ -1216,7 +1216,7 @@ impl EffectGpuSpatialPass {
             | Self::LightingEffects { .. }
             | Self::VideoCollage { .. }
             | Self::Caustics { .. }
-            | Self::CardDance { .. }
+            | Self::CardField { .. }
             | Self::Shatter { .. }
             | Self::Foam { .. }
             | Self::TimeDisplacement { .. }
@@ -1232,11 +1232,11 @@ impl EffectGpuSpatialPass {
             // read a bounded window, so the halo is the sum of their reaches plus
             // the sample tap of the estimate.
             Self::InnerOuterKey { grade } => grade.halo(),
-            Self::PixelPolly { .. } => u32::MAX,
+            Self::PixelBurst { .. } => u32::MAX,
             Self::PointTrails { .. }
             | Self::MaskPathStroke { .. }
             | Self::ParticleSystem { .. }
-            | Self::VegasPath { .. } => 0,
+            | Self::ContourLightsPath { .. } => 0,
             Self::GrowBounds { grade } => grade.output_outset()[0],
             Self::Smear { .. } | Self::Reshape { .. } | Self::DetailPreservingUpscale { .. } => {
                 u32::MAX
@@ -1298,7 +1298,7 @@ impl EffectGpuSpatialPass {
             Self::Deband { .. } => u32::MAX,
             Self::Glow { .. } => u32::MAX,
             Self::FractalNoise { .. } => u32::MAX,
-            Self::Keylight { .. } => u32::MAX,
+            Self::ScreenKeyer { .. } => u32::MAX,
             Self::MatteRefine { .. } => u32::MAX,
             Self::Choker { .. } => u32::MAX,
             Self::Minimax { .. } => u32::MAX,
@@ -1340,7 +1340,7 @@ impl EffectGpuSpatialPass {
             Self::Cartoon { grade } => grade.input_halo().1,
             // Same unbounded reach as the horizontal halo.
             Self::PaintBucket { .. }
-            | Self::BallAction { .. }
+            | Self::SphereGrid { .. }
             | Self::Equalize { .. }
             | Self::AutoCorrect { .. }
             | Self::Mosaic { .. }
@@ -1392,7 +1392,7 @@ impl EffectGpuSpatialPass {
             | Self::LightingEffects { .. }
             | Self::VideoCollage { .. }
             | Self::Caustics { .. }
-            | Self::CardDance { .. }
+            | Self::CardField { .. }
             | Self::Shatter { .. }
             | Self::Foam { .. }
             | Self::TimeDisplacement { .. }
@@ -1404,11 +1404,11 @@ impl EffectGpuSpatialPass {
             Self::PictureInPicture { .. } => u32::MAX,
             Self::OcioColorSpaceTransform { .. } => 0,
             Self::InnerOuterKey { grade } => grade.halo(),
-            Self::PixelPolly { .. } => u32::MAX,
+            Self::PixelBurst { .. } => u32::MAX,
             Self::PointTrails { .. }
             | Self::MaskPathStroke { .. }
             | Self::ParticleSystem { .. }
-            | Self::VegasPath { .. } => 0,
+            | Self::ContourLightsPath { .. } => 0,
             Self::GrowBounds { grade } => grade.output_outset()[1],
             Self::Smear { .. } | Self::Reshape { .. } | Self::DetailPreservingUpscale { .. } => {
                 u32::MAX
@@ -1707,7 +1707,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::VideoCollage { .. }
                         | EffectGpuSpatialPass::Caustics { .. }
                         | EffectGpuSpatialPass::TimeDisplacement { .. }
-                        | EffectGpuSpatialPass::CardDance { .. }
+                        | EffectGpuSpatialPass::CardField { .. }
                         | EffectGpuSpatialPass::Shatter { .. }
                         | EffectGpuSpatialPass::Foam { .. }
                         | EffectGpuSpatialPass::PointTrails { .. }
@@ -1743,7 +1743,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::VideoCollage { sampling: value, .. }
                     | EffectGpuSpatialPass::Caustics { sampling: value, .. }
                     | EffectGpuSpatialPass::TimeDisplacement { sampling: value, .. }
-                    | EffectGpuSpatialPass::CardDance { sampling: value, .. }
+                    | EffectGpuSpatialPass::CardField { sampling: value, .. }
                     | EffectGpuSpatialPass::Shatter { sampling: value, .. }
                     | EffectGpuSpatialPass::Foam { sampling: value, .. }
                     | EffectGpuSpatialPass::PointTrails { sampling: value, .. }
@@ -2261,8 +2261,8 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::FractalNoise { grade } => {
             Some(EffectGpuSpatialPass::FractalNoise { grade: *grade })
         }
-        EffectRenderOp::Keylight { grade } => {
-            Some(EffectGpuSpatialPass::Keylight { grade: *grade })
+        EffectRenderOp::ScreenKeyer { grade } => {
+            Some(EffectGpuSpatialPass::ScreenKeyer { grade: *grade })
         }
         EffectRenderOp::MatteRefine { grade } => {
             Some(EffectGpuSpatialPass::MatteRefine { grade: *grade })
@@ -2272,7 +2272,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::LensFlare { grade } => {
             Some(EffectGpuSpatialPass::LensFlare { grade: *grade })
         }
-        EffectRenderOp::LumetriColor { grade } => {
+        EffectRenderOp::IntegratedColor { grade } => {
             Some(EffectGpuSpatialPass::IntegratedColor { grade: Arc::new(*grade) })
         }
         EffectRenderOp::ShadowHighlight { grade } => {
@@ -2303,8 +2303,8 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::SelectiveColor { grade } => {
             Some(EffectGpuSpatialPass::SelectiveColor { grade: *grade })
         }
-        EffectRenderOp::PixelPolly { grade } => {
-            Some(EffectGpuSpatialPass::PixelPolly { grade: *grade })
+        EffectRenderOp::PixelBurst { grade } => {
+            Some(EffectGpuSpatialPass::PixelBurst { grade: *grade })
         }
         EffectRenderOp::ParticleSystem { particles, blend } => {
             Some(EffectGpuSpatialPass::ParticleSystem {
@@ -2314,10 +2314,13 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
                 sampling: None,
             })
         }
-        EffectRenderOp::Vegas { grade, masks }
-            if grade.stroke() == crate::VegasStrokeSource::MaskPaths =>
+        EffectRenderOp::ContourLights { grade, masks }
+            if grade.stroke() == crate::ContourLightsStrokeSource::MaskPaths =>
         {
-            Some(EffectGpuSpatialPass::VegasPath { grade: Arc::new(*grade), masks: masks.clone() })
+            Some(EffectGpuSpatialPass::ContourLightsPath {
+                grade: Arc::new(*grade),
+                masks: masks.clone(),
+            })
         }
         EffectRenderOp::MotionWarp { grade } => {
             Some(EffectGpuSpatialPass::MotionWarp { grade: Arc::clone(grade) })
@@ -2370,8 +2373,8 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::PaintBucket { grade } => {
             Some(EffectGpuSpatialPass::PaintBucket { grade: *grade })
         }
-        EffectRenderOp::BallAction { grade } => {
-            Some(EffectGpuSpatialPass::BallAction { grade: *grade })
+        EffectRenderOp::SphereGrid { grade } => {
+            Some(EffectGpuSpatialPass::SphereGrid { grade: *grade })
         }
         EffectRenderOp::Equalize { grade } => {
             Some(EffectGpuSpatialPass::Equalize { grade: *grade })
@@ -2713,14 +2716,14 @@ mod tests {
     #[test]
     fn key_cleaner_between_point_ops_is_three_stages() {
         let grade = crate::KeyCleanerGrade::new(3.0, 0.0, 0.0, 100.0).expect("valid grade");
-        let colorama = || {
-            crate::ColoramaGrade::new(crate::ColoramaSettings::default())
-                .expect("the documented colorama settings are valid")
+        let palette_map = || {
+            crate::PaletteMapGrade::new(crate::PaletteMapSettings::default())
+                .expect("the documented palette_map settings are valid")
         };
         let mut builder = EffectGraphBuilderState::new();
-        builder.append_unary(EffectRenderOp::Colorama { grade: colorama() });
+        builder.append_unary(EffectRenderOp::PaletteMap { grade: palette_map() });
         builder.append_unary(EffectRenderOp::KeyCleaner { grade });
-        builder.append_unary(EffectRenderOp::Colorama { grade: colorama() });
+        builder.append_unary(EffectRenderOp::PaletteMap { grade: palette_map() });
         let graph = compile(builder);
         let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).expect("mixed pipeline");
 

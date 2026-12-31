@@ -1,4 +1,4 @@
-//! Full-frame pixel explosion (`builtin.pixel_polly`, SIM-08).
+//! Full-frame pixel explosion (`builtin.pixel_burst`, SIM-08).
 //!
 //! The CPU rasterizer and device geometry builder share the exact same
 //! kinematics, shape boundaries and source clipping.
@@ -24,69 +24,69 @@ use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 
 /// Default authored force, in pixels per second.
-pub const PIXEL_POLLY_DEFAULT_FORCE: f64 = 100.0;
+pub const PIXEL_BURST_DEFAULT_FORCE: f64 = 100.0;
 /// Lowest authored force.
-pub const PIXEL_POLLY_MIN_FORCE: f64 = -10_000.0;
+pub const PIXEL_BURST_MIN_FORCE: f64 = -10_000.0;
 /// Highest authored force.
-pub const PIXEL_POLLY_MAX_FORCE: f64 = 10_000.0;
+pub const PIXEL_BURST_MAX_FORCE: f64 = 10_000.0;
 /// Default authored gravity, in pixels per nominal frame squared.
-pub const PIXEL_POLLY_DEFAULT_GRAVITY: f64 = 1.0;
+pub const PIXEL_BURST_DEFAULT_GRAVITY: f64 = 1.0;
 /// Lowest authored gravity.
-pub const PIXEL_POLLY_MIN_GRAVITY: f64 = -128.0;
+pub const PIXEL_BURST_MIN_GRAVITY: f64 = -128.0;
 /// Highest authored gravity.
-pub const PIXEL_POLLY_MAX_GRAVITY: f64 = 128.0;
+pub const PIXEL_BURST_MAX_GRAVITY: f64 = 128.0;
 /// Default authored spinning, in degrees per second.
-pub const PIXEL_POLLY_DEFAULT_SPINNING: f64 = 360.0;
+pub const PIXEL_BURST_DEFAULT_SPINNING: f64 = 360.0;
 /// Default authored force center, in working-grid pixels.
-pub const PIXEL_POLLY_DEFAULT_FORCE_CENTER: [f64; 2] = [128.0, 128.0];
+pub const PIXEL_BURST_DEFAULT_FORCE_CENTER: [f64; 2] = [128.0, 128.0];
 /// Default authored direction-randomness proportion.
-pub const PIXEL_POLLY_DEFAULT_DIRECTION_RANDOMNESS: f64 = 0.099_990_844_726_562_5;
+pub const PIXEL_BURST_DEFAULT_DIRECTION_RANDOMNESS: f64 = 0.099_990_844_726_562_5;
 /// Lowest authored direction-randomness proportion.
-pub const PIXEL_POLLY_MIN_DIRECTION_RANDOMNESS: f64 = 0.0;
+pub const PIXEL_BURST_MIN_DIRECTION_RANDOMNESS: f64 = 0.0;
 /// Highest authored direction-randomness proportion.
-pub const PIXEL_POLLY_MAX_DIRECTION_RANDOMNESS: f64 = 1.0;
+pub const PIXEL_BURST_MAX_DIRECTION_RANDOMNESS: f64 = 1.0;
 /// Default authored speed-randomness proportion.
-pub const PIXEL_POLLY_DEFAULT_SPEED_RANDOMNESS: f64 = 0.149_993_896_484_375;
+pub const PIXEL_BURST_DEFAULT_SPEED_RANDOMNESS: f64 = 0.149_993_896_484_375;
 /// Lowest authored speed-randomness proportion.
-pub const PIXEL_POLLY_MIN_SPEED_RANDOMNESS: f64 = 0.0;
+pub const PIXEL_BURST_MIN_SPEED_RANDOMNESS: f64 = 0.0;
 /// Highest authored speed-randomness proportion.
-pub const PIXEL_POLLY_MAX_SPEED_RANDOMNESS: f64 = 1.0;
+pub const PIXEL_BURST_MAX_SPEED_RANDOMNESS: f64 = 1.0;
 /// Default authored grid spacing, in pixels.
-pub const PIXEL_POLLY_DEFAULT_GRID_SPACING: f64 = 25.0;
+pub const PIXEL_BURST_DEFAULT_GRID_SPACING: f64 = 25.0;
 /// Lowest authored grid spacing, in pixels.
-pub const PIXEL_POLLY_MIN_GRID_SPACING: f64 = 1.0;
+pub const PIXEL_BURST_MIN_GRID_SPACING: f64 = 1.0;
 /// Highest authored grid spacing, in pixels.
-pub const PIXEL_POLLY_MAX_GRID_SPACING: f64 = 250.0;
+pub const PIXEL_BURST_MAX_GRID_SPACING: f64 = 250.0;
 /// Lowest authored object code.
-pub const PIXEL_POLLY_MIN_OBJECT: u8 = 1;
+pub const PIXEL_BURST_MIN_OBJECT: u8 = 1;
 /// Highest authored object code.
-pub const PIXEL_POLLY_MAX_OBJECT: u8 = 5;
+pub const PIXEL_BURST_MAX_OBJECT: u8 = 5;
 /// Default authored object code (Square).
-pub const PIXEL_POLLY_DEFAULT_OBJECT: u8 = 2;
+pub const PIXEL_BURST_DEFAULT_OBJECT: u8 = 2;
 /// Default authored start time, in state-owner seconds.
-pub const PIXEL_POLLY_DEFAULT_START_TIME: f64 = 0.0;
+pub const PIXEL_BURST_DEFAULT_START_TIME: f64 = 0.0;
 /// Lowest authored start time, in seconds.
-pub const PIXEL_POLLY_MIN_START_TIME: f64 = -10_000.0;
+pub const PIXEL_BURST_MIN_START_TIME: f64 = -10_000.0;
 /// Highest authored start time, in seconds.
-pub const PIXEL_POLLY_MAX_START_TIME: f64 = 10_000.0;
-/// Nominal frame rate used only by [`PixelPollyGrade::default`].
+pub const PIXEL_BURST_MAX_START_TIME: f64 = 10_000.0;
+/// Nominal frame rate used only by [`PixelBurstGrade::default`].
 ///
 /// The graph builder always uses the frame's `EffectFrameContext`; it never
 /// substitutes this value for a missing or non-positive frame rate.
-pub const PIXEL_POLLY_STANDALONE_DEFAULT_FRAME_RATE: f64 = 24.0;
+pub const PIXEL_BURST_STANDALONE_DEFAULT_FRAME_RATE: f64 = 24.0;
 
 /// Fixed salt for the direction-randomness stream.
-pub const PIXEL_POLLY_SALT_DIRECTION: u32 = 0x08D1_0001;
+pub const PIXEL_BURST_SALT_DIRECTION: u32 = 0x08D1_0001;
 /// Fixed salt for the speed-randomness stream.
-pub const PIXEL_POLLY_SALT_SPEED: u32 = 0x08D1_0002;
+pub const PIXEL_BURST_SALT_SPEED: u32 = 0x08D1_0002;
 /// Fixed salt for the angular-velocity stream.
-pub const PIXEL_POLLY_SALT_SPIN: u32 = 0x08D1_0003;
+pub const PIXEL_BURST_SALT_SPIN: u32 = 0x08D1_0003;
 /// Fixed salt for the zero-ray fallback-angle stream.
-pub const PIXEL_POLLY_SALT_FALLBACK: u32 = 0x08D1_0004;
+pub const PIXEL_BURST_SALT_FALLBACK: u32 = 0x08D1_0004;
 
 /// One bilingual object-shape option label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PixelPollyOption {
+pub struct PixelBurstOption {
     /// The stable numeric schema code.
     pub code: u8,
     /// Chinese label shown in localized UI/schema metadata.
@@ -96,18 +96,18 @@ pub struct PixelPollyOption {
 }
 
 /// The five clean-room shape options in authoritative code order.
-pub const PIXEL_POLLY_OBJECT_OPTIONS: [PixelPollyOption; 5] = [
-    PixelPollyOption { code: 1, zh: "矩形片", en: "Rectangle" },
-    PixelPollyOption { code: 2, zh: "方形片", en: "Square" },
-    PixelPollyOption { code: 3, zh: "三角形", en: "Triangle" },
-    PixelPollyOption { code: 4, zh: "菱形", en: "Diamond" },
-    PixelPollyOption { code: 5, zh: "圆形", en: "Circle" },
+pub const PIXEL_BURST_OBJECT_OPTIONS: [PixelBurstOption; 5] = [
+    PixelBurstOption { code: 1, zh: "矩形片", en: "Rectangle" },
+    PixelBurstOption { code: 2, zh: "方形片", en: "Square" },
+    PixelBurstOption { code: 3, zh: "三角形", en: "Triangle" },
+    PixelBurstOption { code: 4, zh: "菱形", en: "Diamond" },
+    PixelBurstOption { code: 5, zh: "圆形", en: "Circle" },
 ];
 
 /// A validated object-shape code (1..=5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub enum PixelPollyObject {
+pub enum PixelBurstObject {
     /// A centered rectangle, `4s/5` wide by `s/2` high.
     Rectangle = 1,
     /// The full source cell, `s` by `s`.
@@ -120,7 +120,7 @@ pub enum PixelPollyObject {
     Circle = 5,
 }
 
-impl PixelPollyObject {
+impl PixelBurstObject {
     /// Resolves a numeric schema code.
     #[must_use]
     pub const fn from_code(code: u8) -> Option<Self> {
@@ -160,28 +160,28 @@ impl PixelPollyObject {
 
     /// The bilingual option label record for this object.
     #[must_use]
-    pub fn option(self) -> &'static PixelPollyOption {
-        &PIXEL_POLLY_OBJECT_OPTIONS[(self.code() - 1) as usize]
+    pub fn option(self) -> &'static PixelBurstOption {
+        &PIXEL_BURST_OBJECT_OPTIONS[(self.code() - 1) as usize]
     }
 }
 
 /// Resolves a persisted object enum key to its validated shape.
 #[must_use]
-pub fn pixel_polly_object_from_key(key: &str) -> Option<PixelPollyObject> {
-    PixelPollyObject::from_key(key)
+pub fn pixel_burst_object_from_key(key: &str) -> Option<PixelBurstObject> {
+    PixelBurstObject::from_key(key)
 }
 
-/// Why a [`PixelPollyGrade`] or its execution was rejected.
+/// Why a [`PixelBurstGrade`] or its execution was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum PixelPollyError {
+pub enum PixelBurstError {
     /// A named authored field is not finite.
-    #[error("pixel polly {0} must be finite")]
+    #[error("pixel burst {0} must be finite")]
     NonFinite(&'static str),
     /// A named authored field is outside its inclusive authored range.
-    #[error("pixel polly {0} is outside its authored range")]
+    #[error("pixel burst {0} is outside its authored range")]
     OutOfRange(&'static str),
     /// A numeric option code is outside the codes offered by the schema.
-    #[error("pixel polly {field} code {code} is not offered by the schema")]
+    #[error("pixel burst {field} code {code} is not offered by the schema")]
     InvalidOption {
         /// The parameter whose code was rejected.
         field: &'static str,
@@ -189,23 +189,23 @@ pub enum PixelPollyError {
         code: u8,
     },
     /// The nominal frame rate is not positive.
-    #[error("pixel polly frame_rate must be positive")]
+    #[error("pixel burst frame_rate must be positive")]
     InvalidFrameRate,
     /// A pixel slice does not have exactly `width * height` samples.
-    #[error("pixel polly pixel buffer does not match the frame extent")]
+    #[error("pixel burst pixel buffer does not match the frame extent")]
     InvalidPixelBuffer,
     /// The frame extent's linear pixel count does not fit the addressable pixel count.
-    #[error("pixel polly frame extent overflows the addressable pixel count")]
+    #[error("pixel burst frame extent overflows the addressable pixel count")]
     ExtentOverflow,
 }
 
-/// Authorable parameters of one `builtin.pixel_polly` node plus its frame time.
+/// Authorable parameters of one `builtin.pixel_burst` node plus its frame time.
 ///
 /// Fields stay private so only a fully validated value can enter the kernel.
 /// Validation never clamps authored state; the stored doubles are bit-exact
 /// copies of the validated values (negative zero is canonicalized to zero).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PixelPollyGrade {
+pub struct PixelBurstGrade {
     force: f64,
     gravity: f64,
     spinning: f64,
@@ -213,15 +213,15 @@ pub struct PixelPollyGrade {
     direction_randomness: f64,
     speed_randomness: f64,
     grid_spacing: f64,
-    object: PixelPollyObject,
+    object: PixelBurstObject,
     start_time: f64,
     time_seconds: f64,
     frame_rate: f64,
 }
 
-fn validate_finite(value: f64, field: &'static str) -> Result<f64, PixelPollyError> {
+fn validate_finite(value: f64, field: &'static str) -> Result<f64, PixelBurstError> {
     if !value.is_finite() {
-        return Err(PixelPollyError::NonFinite(field));
+        return Err(PixelBurstError::NonFinite(field));
     }
     // Make +0 and -0 one content identity as well as one physical value.
     Ok(if value == 0.0 { 0.0 } else { value })
@@ -232,15 +232,15 @@ fn validate_field(
     field: &'static str,
     min: f64,
     max: f64,
-) -> Result<f64, PixelPollyError> {
+) -> Result<f64, PixelBurstError> {
     let value = validate_finite(value, field)?;
     if !(min..=max).contains(&value) {
-        return Err(PixelPollyError::OutOfRange(field));
+        return Err(PixelBurstError::OutOfRange(field));
     }
     Ok(value)
 }
 
-impl PixelPollyGrade {
+impl PixelBurstGrade {
     /// Builds a grade from the nine authored controls and the current frame.
     ///
     /// The argument order is the schema order
@@ -250,7 +250,7 @@ impl PixelPollyGrade {
     ///
     /// # Errors
     ///
-    /// Returns [`PixelPollyError`] describing the first invalid field.
+    /// Returns [`PixelBurstError`] describing the first invalid field.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         force: f64,
@@ -264,13 +264,13 @@ impl PixelPollyGrade {
         start_time: f64,
         time_seconds: f64,
         frame_rate: f64,
-    ) -> Result<Self, PixelPollyError> {
-        let force = validate_field(force, "force", PIXEL_POLLY_MIN_FORCE, PIXEL_POLLY_MAX_FORCE)?;
+    ) -> Result<Self, PixelBurstError> {
+        let force = validate_field(force, "force", PIXEL_BURST_MIN_FORCE, PIXEL_BURST_MAX_FORCE)?;
         let gravity = validate_field(
             gravity,
             "gravity",
-            PIXEL_POLLY_MIN_GRAVITY,
-            PIXEL_POLLY_MAX_GRAVITY,
+            PIXEL_BURST_MIN_GRAVITY,
+            PIXEL_BURST_MAX_GRAVITY,
         )?;
         let spinning = validate_finite(spinning, "spinning")?;
         let force_center = [
@@ -280,39 +280,39 @@ impl PixelPollyGrade {
         let direction_randomness = validate_field(
             direction_randomness,
             "direction_randomness",
-            PIXEL_POLLY_MIN_DIRECTION_RANDOMNESS,
-            PIXEL_POLLY_MAX_DIRECTION_RANDOMNESS,
+            PIXEL_BURST_MIN_DIRECTION_RANDOMNESS,
+            PIXEL_BURST_MAX_DIRECTION_RANDOMNESS,
         )?;
         let speed_randomness = validate_field(
             speed_randomness,
             "speed_randomness",
-            PIXEL_POLLY_MIN_SPEED_RANDOMNESS,
-            PIXEL_POLLY_MAX_SPEED_RANDOMNESS,
+            PIXEL_BURST_MIN_SPEED_RANDOMNESS,
+            PIXEL_BURST_MAX_SPEED_RANDOMNESS,
         )?;
         let grid_spacing = validate_field(
             grid_spacing,
             "grid_spacing",
-            PIXEL_POLLY_MIN_GRID_SPACING,
-            PIXEL_POLLY_MAX_GRID_SPACING,
+            PIXEL_BURST_MIN_GRID_SPACING,
+            PIXEL_BURST_MAX_GRID_SPACING,
         )?;
-        let object = PixelPollyObject::from_code(object)
-            .ok_or(PixelPollyError::InvalidOption { field: "object", code: object })?;
+        let object = PixelBurstObject::from_code(object)
+            .ok_or(PixelBurstError::InvalidOption { field: "object", code: object })?;
         let start_time = validate_field(
             start_time,
             "start_time",
-            PIXEL_POLLY_MIN_START_TIME,
-            PIXEL_POLLY_MAX_START_TIME,
+            PIXEL_BURST_MIN_START_TIME,
+            PIXEL_BURST_MAX_START_TIME,
         )?;
         let time_seconds = validate_finite(time_seconds, "time_seconds")?;
         let frame_rate = validate_finite(frame_rate, "frame_rate")?;
         if frame_rate <= 0.0 {
-            return Err(PixelPollyError::InvalidFrameRate);
+            return Err(PixelBurstError::InvalidFrameRate);
         }
         // The closed-form kernel needs the elapsed owner time to be a finite
         // f64. Reject the unrepresentable difference here instead of letting
         // an infinite tau disable every tile later.
         if !(time_seconds - start_time).is_finite() {
-            return Err(PixelPollyError::NonFinite("time_seconds"));
+            return Err(PixelBurstError::NonFinite("time_seconds"));
         }
         Ok(Self {
             force,
@@ -373,7 +373,7 @@ impl PixelPollyGrade {
 
     /// The authored object shape.
     #[must_use]
-    pub const fn object(self) -> PixelPollyObject {
+    pub const fn object(self) -> PixelBurstObject {
         self.object
     }
 
@@ -412,42 +412,42 @@ impl PixelPollyGrade {
     }
 }
 
-impl Default for PixelPollyGrade {
+impl Default for PixelBurstGrade {
     fn default() -> Self {
         Self {
-            force: PIXEL_POLLY_DEFAULT_FORCE,
-            gravity: PIXEL_POLLY_DEFAULT_GRAVITY,
-            spinning: PIXEL_POLLY_DEFAULT_SPINNING,
-            force_center: PIXEL_POLLY_DEFAULT_FORCE_CENTER,
-            direction_randomness: PIXEL_POLLY_DEFAULT_DIRECTION_RANDOMNESS,
-            speed_randomness: PIXEL_POLLY_DEFAULT_SPEED_RANDOMNESS,
-            grid_spacing: PIXEL_POLLY_DEFAULT_GRID_SPACING,
-            object: PixelPollyObject::Square,
-            start_time: PIXEL_POLLY_DEFAULT_START_TIME,
+            force: PIXEL_BURST_DEFAULT_FORCE,
+            gravity: PIXEL_BURST_DEFAULT_GRAVITY,
+            spinning: PIXEL_BURST_DEFAULT_SPINNING,
+            force_center: PIXEL_BURST_DEFAULT_FORCE_CENTER,
+            direction_randomness: PIXEL_BURST_DEFAULT_DIRECTION_RANDOMNESS,
+            speed_randomness: PIXEL_BURST_DEFAULT_SPEED_RANDOMNESS,
+            grid_spacing: PIXEL_BURST_DEFAULT_GRID_SPACING,
+            object: PixelBurstObject::Square,
+            start_time: PIXEL_BURST_DEFAULT_START_TIME,
             time_seconds: 0.0,
-            frame_rate: PIXEL_POLLY_STANDALONE_DEFAULT_FRAME_RATE,
+            frame_rate: PIXEL_BURST_STANDALONE_DEFAULT_FRAME_RATE,
         }
     }
 }
 
-impl Hash for PixelPollyGrade {
+impl Hash for PixelBurstGrade {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.hash_signature(state);
     }
 }
 
-/// Error from the cancellable Pixel Polly adapter, preserving both failure kinds.
+/// Error from the cancellable Pixel Burst adapter, preserving both failure kinds.
 #[derive(Debug)]
-pub(crate) enum PixelPollyControlledError<E> {
+pub(crate) enum PixelBurstControlledError<E> {
     /// Domain or frame validation failed before any pixel was changed.
-    PixelPolly(PixelPollyError),
+    PixelBurst(PixelBurstError),
     /// The caller's cancellation checkpoint returned an error.
     Checkpoint(E),
 }
 
-impl<E> From<PixelPollyError> for PixelPollyControlledError<E> {
-    fn from(error: PixelPollyError) -> Self {
-        Self::PixelPolly(error)
+impl<E> From<PixelBurstError> for PixelBurstControlledError<E> {
+    fn from(error: PixelBurstError) -> Self {
+        Self::PixelBurst(error)
     }
 }
 
@@ -475,7 +475,7 @@ struct ShapeGeometry {
 }
 
 impl ShapeGeometry {
-    fn new(object: PixelPollyObject, spacing: f64) -> Self {
+    fn new(object: PixelBurstObject, spacing: f64) -> Self {
         let dummy = PolygonEdge {
             ax: 0.0,
             ay: 0.0,
@@ -494,7 +494,7 @@ impl ShapeGeometry {
         let vertex_count;
         let mut vertices = [(0.0_f64, 0.0_f64); MAX_POLYGON_EDGES];
         match object {
-            PixelPollyObject::Rectangle => {
+            PixelBurstObject::Rectangle => {
                 let half_width = 2.0 * spacing / 5.0;
                 let half_height = spacing / 4.0;
                 vertices = [
@@ -505,12 +505,12 @@ impl ShapeGeometry {
                 ];
                 vertex_count = 4;
             }
-            PixelPollyObject::Square => {
+            PixelBurstObject::Square => {
                 let half = spacing / 2.0;
                 vertices = [(-half, -half), (half, -half), (half, half), (-half, half)];
                 vertex_count = 4;
             }
-            PixelPollyObject::Triangle => {
+            PixelBurstObject::Triangle => {
                 let half_width = 2.0 * spacing / 5.0;
                 let bottom = spacing / 4.0;
                 let top = -spacing / 3.0;
@@ -522,12 +522,12 @@ impl ShapeGeometry {
                 ];
                 vertex_count = 3;
             }
-            PixelPollyObject::Diamond => {
+            PixelBurstObject::Diamond => {
                 let radius = 2.0 * spacing / 5.0;
                 vertices = [(0.0, -radius), (radius, 0.0), (0.0, radius), (-radius, 0.0)];
                 vertex_count = 4;
             }
-            PixelPollyObject::Circle => {
+            PixelBurstObject::Circle => {
                 let radius = 2.0 * spacing / 5.0;
                 geometry.is_circle = true;
                 geometry.circle_radius = radius;
@@ -608,7 +608,7 @@ fn random_unit(x: u32, y: u32, salt: u32) -> f64 {
     (f64::from(crate::noise::noise_hash(x, y, salt)) + 0.5) / 4_294_967_296.0
 }
 
-fn tile_kinematics(i: u32, j: u32, grade: &PixelPollyGrade, tau: f64) -> Option<TileKinematics> {
+fn tile_kinematics(i: u32, j: u32, grade: &PixelBurstGrade, tau: f64) -> Option<TileKinematics> {
     if !tau.is_finite() {
         return None;
     }
@@ -621,10 +621,10 @@ fn tile_kinematics(i: u32, j: u32, grade: &PixelPollyGrade, tau: f64) -> Option<
         center[0] - grade.force_center[0],
         center[1] - grade.force_center[1],
     ];
-    let xi_direction = random_unit(i, j, PIXEL_POLLY_SALT_DIRECTION);
-    let xi_speed = random_unit(i, j, PIXEL_POLLY_SALT_SPEED);
-    let xi_spin = random_unit(i, j, PIXEL_POLLY_SALT_SPIN);
-    let xi_fallback = random_unit(i, j, PIXEL_POLLY_SALT_FALLBACK);
+    let xi_direction = random_unit(i, j, PIXEL_BURST_SALT_DIRECTION);
+    let xi_speed = random_unit(i, j, PIXEL_BURST_SALT_SPEED);
+    let xi_spin = random_unit(i, j, PIXEL_BURST_SALT_SPIN);
+    let xi_fallback = random_unit(i, j, PIXEL_BURST_SALT_FALLBACK);
     let ray_angle = if ray[0] == 0.0 && ray[1] == 0.0 {
         TAU * xi_fallback
     } else {
@@ -699,12 +699,12 @@ fn tile_kinematics(i: u32, j: u32, grade: &PixelPollyGrade, tau: f64) -> Option<
     })
 }
 
-fn frame_pixel_count(width: usize, height: usize) -> Result<usize, PixelPollyError> {
+fn frame_pixel_count(width: usize, height: usize) -> Result<usize, PixelBurstError> {
     let total_u64 = (width as u64)
         .checked_mul(height as u64)
-        .ok_or(PixelPollyError::ExtentOverflow)?;
+        .ok_or(PixelBurstError::ExtentOverflow)?;
     if total_u64 > u64::from(u32::MAX) {
-        return Err(PixelPollyError::ExtentOverflow);
+        return Err(PixelBurstError::ExtentOverflow);
     }
     Ok(total_u64 as usize)
 }
@@ -818,7 +818,7 @@ fn finite_straight_f32(value: f32) -> f32 {
 /// Frame-independent allocation is unnecessary. A frame keeps one shape
 /// and reconstructs each rigid transform from its stable source ordinal.
 struct Scene<'a> {
-    grade: &'a PixelPollyGrade,
+    grade: &'a PixelBurstGrade,
     geometry: ShapeGeometry,
     width: usize,
     height: usize,
@@ -835,7 +835,7 @@ struct Piece {
 }
 
 impl<'a> Scene<'a> {
-    fn new(width: usize, height: usize, grade: &'a PixelPollyGrade) -> Self {
+    fn new(width: usize, height: usize, grade: &'a PixelBurstGrade) -> Self {
         let spacing = grade.grid_spacing;
         let columns = (width as f64 / spacing).ceil() as usize;
         let rows = (height as f64 / spacing).ceil() as usize;
@@ -922,7 +922,7 @@ impl<'a> Scene<'a> {
 }
 
 mod packet;
-pub use packet::PixelPollyPacket;
+pub use packet::PixelBurstPacket;
 
 struct Band<'a> {
     start: usize,
@@ -936,7 +936,7 @@ impl Band<'_> {
         scene: &Scene<'_>,
         piece: Piece,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<(), PixelPollyControlledError<E>> {
+    ) -> Result<(), PixelBurstControlledError<E>> {
         let width = scene.width;
         let height_f64 = scene.height as f64;
         let width_f64 = width as f64;
@@ -959,7 +959,7 @@ impl Band<'_> {
         let y_start = y_start.max(self.start);
         let y_end = y_end.min(self.start + self.accum.len() / width);
         for y in y_start..y_end {
-            checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+            checkpoint().map_err(PixelBurstControlledError::Checkpoint)?;
             let sample_y_base = y as f64;
             for x in x_start..x_end {
                 let mut sum = [0.0_f64; 4];
@@ -1029,10 +1029,10 @@ impl Band<'_> {
         output: &mut [[f32; 4]],
         width: usize,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<bool, PixelPollyControlledError<E>> {
+    ) -> Result<bool, PixelBurstControlledError<E>> {
         let mut changed = false;
         for (y, row) in self.accum.chunks_exact(width).enumerate() {
-            checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+            checkpoint().map_err(PixelBurstControlledError::Checkpoint)?;
             for (x, acc) in row.iter().enumerate() {
                 let index = (self.start + y) * width + x;
                 let premultiplied = [
@@ -1061,19 +1061,19 @@ impl Band<'_> {
     }
 }
 
-fn render_pixel_polly<E>(
+fn render_pixel_burst<E>(
     input: &[[f32; 4]],
     output: &mut [[f32; 4]],
     width: usize,
     height: usize,
-    grade: &PixelPollyGrade,
+    grade: &PixelBurstGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<bool, PixelPollyControlledError<E>> {
+) -> Result<bool, PixelBurstControlledError<E>> {
     let total = frame_pixel_count(width, height)?;
     if input.len() != total || output.len() != total {
-        return Err(PixelPollyError::InvalidPixelBuffer.into());
+        return Err(PixelBurstError::InvalidPixelBuffer.into());
     }
-    checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+    checkpoint().map_err(PixelBurstControlledError::Checkpoint)?;
     if total == 0 {
         return Ok(false);
     }
@@ -1081,7 +1081,7 @@ fn render_pixel_polly<E>(
         for row in 0..height {
             let start = row * width;
             output[start..start + width].copy_from_slice(&input[start..start + width]);
-            checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+            checkpoint().map_err(PixelBurstControlledError::Checkpoint)?;
         }
         return Ok(false);
     }
@@ -1094,7 +1094,7 @@ fn render_pixel_polly<E>(
     if height < rows * 3 || scene.count > u32::MAX as usize / 2 {
         let mut band = Band { start: 0, accum: &mut vec![[0.0; 4]; total] };
         for index in 0..scene.count {
-            checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+            checkpoint().map_err(PixelBurstControlledError::Checkpoint)?;
             if let Some(piece) = scene.piece(index) {
                 band.draw(input, &scene, piece, checkpoint)?;
             }
@@ -1110,7 +1110,7 @@ fn render_pixel_polly<E>(
     let mut lists = vec![[NONE; 2]; height.div_ceil(rows)];
     let mut links = Vec::<[u32; 2]>::with_capacity(2 * scene.count);
     for index in 0..scene.count {
-        checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+        checkpoint().map_err(PixelBurstControlledError::Checkpoint)?;
         if let Some(piece) = scene.piece(index) {
             let [_, y0, _, y1] = piece.bounds;
             for [first, last] in &mut lists[y0 / rows..=(y1 - 1) / rows] {
@@ -1144,7 +1144,7 @@ fn render_pixel_polly<E>(
     Ok(changed)
 }
 
-/// Applies Pixel Polly from immutable input into a separately allocated output.
+/// Applies Pixel Burst from immutable input into a separately allocated output.
 ///
 /// Both slices must have exactly `width * height` samples. The input is never
 /// mutated. `time_seconds < start_time` copies the input bit-for-bit and
@@ -1153,23 +1153,23 @@ fn render_pixel_polly<E>(
 ///
 /// # Errors
 ///
-/// Returns [`PixelPollyError::InvalidPixelBuffer`] when a slice does not match
-/// the frame extent, [`PixelPollyError::ExtentOverflow`] when the extent's
+/// Returns [`PixelBurstError::InvalidPixelBuffer`] when a slice does not match
+/// the frame extent, [`PixelBurstError::ExtentOverflow`] when the extent's
 /// linear pixel count exceeds `u32::MAX`, or an authored-field error from a
 /// validated grade (defensive; grades constructed via `new` cannot hold one).
-pub fn pixel_polly_frame_f32(
+pub fn pixel_burst_frame_f32(
     input: &[[f32; 4]],
     output: &mut [[f32; 4]],
     width: usize,
     height: usize,
-    grade: &PixelPollyGrade,
-) -> Result<bool, PixelPollyError> {
-    match render_pixel_polly(input, output, width, height, grade, &mut || {
+    grade: &PixelBurstGrade,
+) -> Result<bool, PixelBurstError> {
+    match render_pixel_burst(input, output, width, height, grade, &mut || {
         Ok::<(), Infallible>(())
     }) {
         Ok(changed) => Ok(changed),
-        Err(PixelPollyControlledError::PixelPolly(error)) => Err(error),
-        Err(PixelPollyControlledError::Checkpoint(never)) => match never {},
+        Err(PixelBurstControlledError::PixelBurst(error)) => Err(error),
+        Err(PixelBurstControlledError::Checkpoint(never)) => match never {},
     }
 }
 
@@ -1177,23 +1177,23 @@ pub fn pixel_polly_frame_f32(
 ///
 /// Only output is staged, so an error or cancellation never publishes a
 /// partial frame. The checkpoint is called at frame/tile/pixel-row boundaries.
-pub(crate) fn apply_pixel_polly_f32_controlled<E>(
+pub(crate) fn apply_pixel_burst_f32_controlled<E>(
     pixels: &mut [[f32; 4]],
     width: usize,
     height: usize,
-    grade: &PixelPollyGrade,
+    grade: &PixelBurstGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<bool, PixelPollyControlledError<E>> {
+) -> Result<bool, PixelBurstControlledError<E>> {
     let total = frame_pixel_count(width, height)?;
     if pixels.len() != total {
-        return Err(PixelPollyError::InvalidPixelBuffer.into());
+        return Err(PixelBurstError::InvalidPixelBuffer.into());
     }
-    checkpoint().map_err(PixelPollyControlledError::Checkpoint)?;
+    checkpoint().map_err(PixelBurstControlledError::Checkpoint)?;
     if grade.time_seconds < grade.start_time || total == 0 {
         return Ok(false);
     }
     let mut output = vec![[0.0_f32; 4]; total];
-    let changed = render_pixel_polly(pixels, &mut output, width, height, grade, checkpoint)?;
+    let changed = render_pixel_burst(pixels, &mut output, width, height, grade, checkpoint)?;
     if changed {
         pixels.copy_from_slice(&output);
     }
@@ -1201,5 +1201,5 @@ pub(crate) fn apply_pixel_polly_f32_controlled<E>(
 }
 
 #[cfg(test)]
-#[path = "pixel_polly_tests.rs"]
+#[path = "pixel_burst_tests.rs"]
 mod tests;

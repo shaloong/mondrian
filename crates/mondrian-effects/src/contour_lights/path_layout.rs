@@ -15,9 +15,9 @@ type Edge = [u32; 18];
 /// Prepared native paths. Each record holds exact endpoint and projection
 /// data for a single edge, plus a dash id and conservative pixel bounds.
 #[derive(Clone, Debug, PartialEq)]
-pub struct VegasPathLayout {
+pub struct ContourLightsPathLayout {
     extent: EffectFrameExtent,
-    grade: VegasGrade,
+    grade: ContourLightsGrade,
     edges: Vec<Edge>,
     tiles: Option<OrderedTileIndex>,
     scalar_tests: u64,
@@ -32,9 +32,9 @@ fn bounds(
     tips: &[Tip],
     extent: EffectFrameExtent,
     support: f64,
-) -> Result<Option<[u32; 4]>, VegasError> {
+) -> Result<Option<[u32; 4]>, ContourLightsError> {
     let (x0, x1, y0, y1) =
-        contour_point_count_bounds(tips, support).ok_or(VegasError::NonFiniteInput)?;
+        contour_point_count_bounds(tips, support).ok_or(ContourLightsError::NonFiniteInput)?;
     let Some((a, b)) = candidate_bounds(x0, x1, extent.width() as usize) else {
         return Ok(None);
     };
@@ -44,23 +44,23 @@ fn bounds(
     Ok(Some([a as u32, c as u32, b as u32 + 1, d as u32 + 1]))
 }
 
-impl VegasPathLayout {
+impl ContourLightsPathLayout {
     /// Prepare only enabled native paths, preserving the original ordinal
     /// even when the selected contour is not the first. No image analysis.
     pub fn prepare<E>(
         extent: EffectFrameExtent,
-        grade: VegasGrade,
+        grade: ContourLightsGrade,
         masks: &[MaskShape],
         checkpoint: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Self, VegasControlledError<E>> {
-        if grade.stroke() != VegasStrokeSource::MaskPaths {
-            return Err(VegasError::OutOfRange("stroke").into());
+    ) -> Result<Self, ContourLightsControlledError<E>> {
+        if grade.stroke() != ContourLightsStrokeSource::MaskPaths {
+            return Err(ContourLightsError::OutOfRange("stroke").into());
         }
         if extent.is_empty() || extent.width().max(extent.height()) > u16::MAX as u32 {
-            return Err(VegasError::ExtentOverflow.into());
+            return Err(ContourLightsError::ExtentOverflow.into());
         }
         if masks.len() > MASK_PATH_STROKE_MAX_PATHS {
-            return Err(VegasError::BudgetExceeded {
+            return Err(ContourLightsError::BudgetExceeded {
                 resource: "native paths",
                 limit: MASK_PATH_STROKE_MAX_PATHS,
             }
@@ -83,7 +83,7 @@ impl VegasPathLayout {
         for (ordinal, shape) in masks.iter().enumerate() {
             // Validate even non-selected geometry as the CPU does.
             let path = flatten_mask_path(shape, size, ordinal, checkpoint)?;
-            if grade.render() == VegasRender::Selected
+            if grade.render() == ContourLightsRender::Selected
                 && ordinal + 1 != grade.selected_contour() as usize
             {
                 continue;
@@ -98,8 +98,8 @@ impl VegasPathLayout {
                     .scalar_tests
                     .saturating_add(u64::from(r - x) * u64::from(b - y) * (tips.len() - 1) as u64);
                 for (i, pair) in tips.windows(2).enumerate() {
-                    if i % VEGAS_SCALAR_CHECKPOINT_STRIDE == 0 {
-                        checkpoint().map_err(VegasControlledError::Checkpoint)?;
+                    if i % CONTOUR_LIGHTS_SCALAR_CHECKPOINT_STRIDE == 0 {
+                        checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
                     }
                     let Some(rect) = bounds(pair, extent, support)? else {
                         continue;
@@ -110,15 +110,15 @@ impl VegasPathLayout {
             })?;
         }
         if !result.edges.is_empty() {
-            checkpoint().map_err(VegasControlledError::Checkpoint)?;
+            checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
             result.tiles = Some(
                 OrderedTileIndex::build(extent, TILE, &regions, MAX_REFERENCES, MAX_TILE_LOAD)
-                    .ok_or(VegasError::BudgetExceeded {
+                    .ok_or(ContourLightsError::BudgetExceeded {
                         resource: "path tile references or per-tile load",
                         limit: MAX_REFERENCES as usize,
                     })?,
             );
-            checkpoint().map_err(VegasControlledError::Checkpoint)?;
+            checkpoint().map_err(ContourLightsControlledError::Checkpoint)?;
         }
         Ok(result)
     }
@@ -130,7 +130,7 @@ impl VegasPathLayout {
         dash: u32,
         [left, top, right, bottom]: [u32; 4],
         regions: &mut Vec<[u32; 4]>,
-    ) -> Result<(), VegasError> {
+    ) -> Result<(), ContourLightsError> {
         let d = b.point - a.point;
         let len2 = d.length_squared();
         let mut edge = [0; 18];
@@ -138,7 +138,7 @@ impl VegasPathLayout {
             [a.point.x, a.point.y, d.x, d.y, len2, a.t, b.t - a.t].into_iter().enumerate()
         {
             if !value.is_finite() {
-                return Err(VegasError::NonFiniteInput);
+                return Err(ContourLightsError::NonFiniteInput);
             }
             edge[2 * i..2 * i + 2].copy_from_slice(&pack(value));
         }
@@ -166,20 +166,20 @@ impl VegasPathLayout {
             }
             if x < r {
                 if self.edges.len() >= MASK_PATH_STROKE_MAX_PRIMITIVES {
-                    return Err(VegasError::BudgetExceeded {
+                    return Err(ContourLightsError::BudgetExceeded {
                         resource: "native dash edge strips",
                         limit: MASK_PATH_STROKE_MAX_PRIMITIVES,
                     });
                 }
-                self.edges.try_reserve(1).map_err(|_| VegasError::AllocationFailed {
+                self.edges.try_reserve(1).map_err(|_| ContourLightsError::AllocationFailed {
                     resource: "native dash geometry",
                 })?;
-                regions
-                    .try_reserve(1)
-                    .map_err(|_| VegasError::AllocationFailed { resource: "native dash bounds" })?;
+                regions.try_reserve(1).map_err(|_| ContourLightsError::AllocationFailed {
+                    resource: "native dash bounds",
+                })?;
                 self.device_tests += u64::from(r - x) * u64::from(end - y);
                 if self.device_tests > MAX_PROJECTIONS {
-                    return Err(VegasError::BudgetExceeded {
+                    return Err(ContourLightsError::BudgetExceeded {
                         resource: "dash projection candidates",
                         limit: MAX_PROJECTIONS as usize,
                     });
@@ -253,52 +253,52 @@ impl VegasPathLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn native() -> VegasGrade {
-        let mut params = VegasParameters::default();
-        params.contours.stroke = VegasStrokeSource::MaskPaths;
-        params.contours.render = VegasRender::All;
-        VegasGrade::new(params).unwrap()
+    fn native() -> ContourLightsGrade {
+        let mut params = ContourLightsParameters::default();
+        params.contours.stroke = ContourLightsStrokeSource::MaskPaths;
+        params.contours.render = ContourLightsRender::All;
+        ContourLightsGrade::new(params).unwrap()
     }
 
     #[test]
-    fn vegas_path_layout_rejects_images_excessive_paths_and_cancellation() {
+    fn contour_lights_path_layout_rejects_images_excessive_paths_and_cancellation() {
         let extent = EffectFrameExtent::new(4096, 2160);
         let ok = &mut || Ok::<_, ()>(());
         assert!(matches!(
-            VegasPathLayout::prepare(
+            ContourLightsPathLayout::prepare(
                 extent,
-                VegasGrade::new(VegasParameters::default()).unwrap(),
+                ContourLightsGrade::new(ContourLightsParameters::default()).unwrap(),
                 &[],
                 ok
             ),
-            Err(VegasControlledError::Vegas(VegasError::OutOfRange(
-                "stroke"
-            )))
+            Err(ContourLightsControlledError::ContourLights(
+                ContourLightsError::OutOfRange("stroke")
+            ))
         ));
         let paths = vec![MaskShape::default(); MASK_PATH_STROKE_MAX_PATHS + 1];
         assert!(matches!(
-            VegasPathLayout::prepare(extent, native(), &paths, ok),
-            Err(VegasControlledError::Vegas(
-                VegasError::BudgetExceeded { .. }
+            ContourLightsPathLayout::prepare(extent, native(), &paths, ok),
+            Err(ContourLightsControlledError::ContourLights(
+                ContourLightsError::BudgetExceeded { .. }
             ))
         ));
         assert!(matches!(
-            VegasPathLayout::prepare(extent, native(), &paths[..1], &mut || Err(42)),
-            Err(VegasControlledError::Checkpoint(42))
+            ContourLightsPathLayout::prepare(extent, native(), &paths[..1], &mut || Err(42)),
+            Err(ContourLightsControlledError::Checkpoint(42))
         ));
-        let layout = VegasPathLayout::prepare(extent, native(), &[], ok).unwrap();
+        let layout = ContourLightsPathLayout::prepare(extent, native(), &[], ok).unwrap();
         assert!(layout.is_empty());
         assert!(layout.tile_words().is_empty());
         assert_eq!(layout.coverage_work(), (0, 0));
     }
 
     #[test]
-    fn vegas_path_tile_load_is_bounded_and_layout_is_stable() {
+    fn contour_lights_path_tile_load_is_bounded_and_layout_is_stable() {
         let ok = &mut || Ok::<_, ()>(());
         let extent = EffectFrameExtent::new(4096, 2160);
         let paths = [MaskShape::default()];
-        let layout = VegasPathLayout::prepare(extent, native(), &paths, ok).unwrap();
-        let again = VegasPathLayout::prepare(extent, native(), &paths, ok).unwrap();
+        let layout = ContourLightsPathLayout::prepare(extent, native(), &paths, ok).unwrap();
+        let again = ContourLightsPathLayout::prepare(extent, native(), &paths, ok).unwrap();
         assert_eq!(layout, again);
         assert!(!layout.is_empty());
         assert_eq!(layout.tile_words()[0], 256 * 135 + 1);
@@ -306,9 +306,9 @@ mod tests {
         let extent = EffectFrameExtent::new(16, 16);
         let paths = vec![MaskShape::default(); 100];
         assert!(matches!(
-            VegasPathLayout::prepare(extent, native(), &paths, ok),
-            Err(VegasControlledError::Vegas(
-                VegasError::BudgetExceeded { .. }
+            ContourLightsPathLayout::prepare(extent, native(), &paths, ok),
+            Err(ContourLightsControlledError::ContourLights(
+                ContourLightsError::BudgetExceeded { .. }
             ))
         ));
     }

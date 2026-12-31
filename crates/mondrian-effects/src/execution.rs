@@ -342,14 +342,14 @@ pub enum EffectFloatExecutionError {
     ShadowHighlight(crate::ShadowHighlightError),
     /// Paint Bucket admission or Float32 frame execution failed.
     PaintBucket(crate::PaintBucketError),
-    /// Pixel Polly admission or Float32 frame execution failed.
-    PixelPolly(crate::PixelPollyError),
-    /// Ball Action admission or Float32 frame execution failed.
-    BallAction(crate::BallActionError),
+    /// Pixel Burst admission or Float32 frame execution failed.
+    PixelBurst(crate::PixelBurstError),
+    /// Sphere Grid admission or Float32 frame execution failed.
+    SphereGrid(crate::SphereGridError),
     /// Plasma admission or Float32 frame execution failed.
     Plasma(crate::PlasmaError),
-    /// Vegas admission or Float32 frame execution failed.
-    Vegas(crate::VegasError),
+    /// ContourLights admission or Float32 frame execution failed.
+    ContourLights(crate::ContourLightsError),
     /// The full-frame Paint pass could not prepare its brush layout.
     Paint(crate::paint::PaintRasterError),
     /// The full-frame Liquify pass could not prepare its brush layout.
@@ -361,7 +361,7 @@ pub enum EffectFloatExecutionError {
     /// Invalid water projection, source geometry or accumulation workspace.
     Caustics(crate::CausticsError),
     /// Invalid card grid, projection or index workspace.
-    CardDance(crate::CardDanceError),
+    CardField(crate::CardFieldError),
     /// Invalid fracture mesh, material or projection.
     Shatter(crate::ShatterError),
     /// Invalid film sources or replay workspace.
@@ -430,9 +430,9 @@ impl From<crate::fog3d::Fog3DError> for EffectFloatExecutionError {
     }
 }
 
-impl From<crate::CardDanceError> for EffectFloatExecutionError {
-    fn from(error: crate::CardDanceError) -> Self {
-        Self::CardDance(error)
+impl From<crate::CardFieldError> for EffectFloatExecutionError {
+    fn from(error: crate::CardFieldError) -> Self {
+        Self::CardField(error)
     }
 }
 impl From<crate::FoamError> for EffectFloatExecutionError {
@@ -3342,8 +3342,8 @@ fn execute_scalar_float_graph_on_bank<'a>(
                             frame.sampling(),
                             displaced,
                         )
-                    } else if let EffectRenderOp::Vegas { grade, .. } = op {
-                        crate::vegas::execute_vegas_auxiliary_controlled(
+                    } else if let EffectRenderOp::ContourLights { grade, .. } = op {
+                        crate::contour_lights::execute_contour_lights_auxiliary_controlled(
                             frame.allocation_mut(),
                             source_extent.width() as usize,
                             source_extent.height() as usize,
@@ -3353,10 +3353,12 @@ fn execute_scalar_float_graph_on_bank<'a>(
                             &mut || scalar_checkpoint(control),
                         )
                         .map_err(|error| match error {
-                            crate::vegas::VegasControlledError::Vegas(error) => {
-                                EffectFloatExecutionError::Vegas(error)
-                            }
-                            crate::vegas::VegasControlledError::Checkpoint(error) => error,
+                            crate::contour_lights::ContourLightsControlledError::ContourLights(
+                                error,
+                            ) => EffectFloatExecutionError::ContourLights(error),
+                            crate::contour_lights::ContourLightsControlledError::Checkpoint(
+                                error,
+                            ) => error,
                         })?;
                         frame
                     } else {
@@ -4577,7 +4579,7 @@ fn effect_render_op_supports_rgba_f32(op: &EffectRenderOp) -> bool {
         | EffectRenderOp::DisplacementMap { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
-        | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::CardField { .. }
         | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::Foam { .. }
         | EffectRenderOp::TimeDisplacement { .. }
@@ -4630,7 +4632,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ShadowHighlightTemporal { .. } => "shadow_highlight_temporal",
         EffectRenderOp::ColorCompressor { .. } => "color_compressor",
         EffectRenderOp::GamutMapping { .. } => "gamut_mapping",
-        EffectRenderOp::LumetriColor { .. } => "lumetri_color",
+        EffectRenderOp::IntegratedColor { .. } => "integrated_color",
         EffectRenderOp::Invert { .. } => "invert",
         EffectRenderOp::BoxBlur { .. } => "box_blur",
         EffectRenderOp::HueSaturation { .. } => "hue_saturation",
@@ -4658,7 +4660,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Deband { .. } => "deband",
         EffectRenderOp::Glow { .. } => "glow",
         EffectRenderOp::FractalNoise { .. } => "fractal_noise",
-        EffectRenderOp::Keylight { .. } => "keylight",
+        EffectRenderOp::ScreenKeyer { .. } => "screen_keyer",
         EffectRenderOp::MatteRefine { .. } => "matte_refine",
         EffectRenderOp::Ramp { .. } => "ramp",
         EffectRenderOp::Arithmetic { .. } => "arithmetic",
@@ -4677,12 +4679,12 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::AutoCorrect { .. } => "auto_correct",
         EffectRenderOp::AutoCorrectTemporal { .. } => "auto_correct_temporal",
         EffectRenderOp::PaintBucket { .. } => "paint_bucket",
-        EffectRenderOp::PixelPolly { .. } => "pixel_polly",
-        EffectRenderOp::BallAction { .. } => "ball_action",
+        EffectRenderOp::PixelBurst { .. } => "pixel_burst",
+        EffectRenderOp::SphereGrid { .. } => "sphere_grid",
         EffectRenderOp::Plasma { .. } => "plasma",
-        EffectRenderOp::Vegas { .. } => "vegas",
+        EffectRenderOp::ContourLights { .. } => "contour_lights",
         EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
-        EffectRenderOp::Colorama { .. } => "colorama",
+        EffectRenderOp::PaletteMap { .. } => "palette_map",
         EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",
         EffectRenderOp::Grid { .. } => "grid",
         EffectRenderOp::CircleEllipse { .. } => "circle_ellipse",
@@ -4747,7 +4749,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::Caustics { .. } => "caustics",
-        EffectRenderOp::CardDance { .. } => "card_dance",
+        EffectRenderOp::CardField { .. } => "card_field",
         EffectRenderOp::Shatter { .. } => "shatter",
         EffectRenderOp::Foam { .. } => "foam",
         EffectRenderOp::TimeDisplacement { .. } => "time_displacement",

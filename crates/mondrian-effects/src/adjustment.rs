@@ -222,9 +222,9 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
-        EffectRenderOp::LumetriColor { .. } => {
+        EffectRenderOp::IntegratedColor { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
-                op: "lumetri_color",
+                op: "integrated_color",
                 parameter: "requires_float32",
             });
         }
@@ -381,9 +381,9 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
-        EffectRenderOp::Keylight { .. } => {
+        EffectRenderOp::ScreenKeyer { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
-                op: "keylight",
+                op: "screen_keyer",
                 parameter: "requires_float32",
             });
         }
@@ -501,15 +501,15 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
-        EffectRenderOp::PixelPolly { .. } => {
+        EffectRenderOp::PixelBurst { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
-                op: "pixel_polly",
+                op: "pixel_burst",
                 parameter: "requires_float32",
             });
         }
-        EffectRenderOp::BallAction { .. } => {
+        EffectRenderOp::SphereGrid { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
-                op: "ball_action",
+                op: "sphere_grid",
                 parameter: "requires_float32",
             });
         }
@@ -519,9 +519,9 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
-        EffectRenderOp::Vegas { .. } => {
+        EffectRenderOp::ContourLights { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
-                op: "vegas",
+                op: "contour_lights",
                 parameter: "requires_float32",
             });
         }
@@ -531,9 +531,9 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
-        EffectRenderOp::Colorama { .. } => {
+        EffectRenderOp::PaletteMap { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
-                op: "colorama",
+                op: "palette_map",
                 parameter: "requires_float32",
             });
         }
@@ -640,7 +640,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
-        | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::CardField { .. }
         | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::Foam { .. }
         | EffectRenderOp::TimeDisplacement { .. }
@@ -1841,7 +1841,7 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
 pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
-    if let EffectRenderOp::BallAction { grade } = op {
+    if let EffectRenderOp::SphereGrid { grade } = op {
         return 1 + usize::from(grade.needs_mean());
     }
     if let EffectRenderOp::ThreeWayColor { grade } = op {
@@ -1892,7 +1892,7 @@ pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
     if let EffectRenderOp::Qualifier { qualifier } = op {
         return usize::from(qualifier.mode() != crate::QualifierMode::ColorMatch);
     }
-    if let EffectRenderOp::PixelPolly { grade } = op {
+    if let EffectRenderOp::PixelBurst { grade } = op {
         return if grade.time_seconds() < grade.start_time() {
             0
         } else {
@@ -1932,7 +1932,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // Stage B sharpen and Stage C passes (mask refine, box blur, local
         // sharpen). Point-only grades allocate none; the spatial path peaks at
         // eight f32 planes = two RGBA-f32 equivalents, this declared ceiling.
-        EffectRenderOp::LumetriColor { .. } => 2,
+        EffectRenderOp::IntegratedColor { .. } => 2,
         // Two f32 coverage grids and an inclusive f64 scanline fit in one
         // RGBA32F frame, even at the more expensive single-row aspect ratio.
         EffectRenderOp::DropShadow { grade } => (!grade.is_identity()) as usize,
@@ -1963,7 +1963,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Deband { .. } => 2,
         EffectRenderOp::Glow { .. } => 2,
         EffectRenderOp::FractalNoise { .. } => 0,
-        EffectRenderOp::Keylight { .. } => 4,
+        EffectRenderOp::ScreenKeyer { .. } => 4,
         EffectRenderOp::MatteRefine { .. } => 4,
         EffectRenderOp::Ramp { .. } => 0,
         EffectRenderOp::Arithmetic { .. } => 0,
@@ -1988,14 +1988,14 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::PaintBucket { .. } => 1,
         // Atomic publication uses one staged output, plus at most two
         // f32 frames for f64 band accumulation and stable source lists.
-        EffectRenderOp::PixelPolly { .. } => 3,
+        EffectRenderOp::PixelBurst { .. } => 3,
         // The private accumulator and, for source-driven projection,
         // at most one mean per source pixel (pitch is at least one).
-        EffectRenderOp::BallAction { .. } => 2,
+        EffectRenderOp::SphereGrid { .. } => 2,
         // The cancellable generator publishes its private output only on success.
         EffectRenderOp::Plasma { .. } => 1,
         EffectRenderOp::JpegDamage { .. } => 0,
-        EffectRenderOp::Colorama { .. } => 0,
+        EffectRenderOp::PaletteMap { .. } => 0,
         EffectRenderOp::ChannelCombiner { .. } => 0,
         EffectRenderOp::Grid { .. } => 0,
         // Both circle dialects are scalar pixel-local generators; no full-frame
@@ -2093,7 +2093,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // The graph owns the disjoint output raster and charges it directly.
         EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
-        | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::CardField { .. }
         | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::Foam { .. }
         | EffectRenderOp::TimeDisplacement { .. }
@@ -2231,9 +2231,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // The staged result survives until the last cancellation checkpoint.
         // Image analysis additionally holds a pair of scalar f64 planes.
         // A bound input has its own sampled auxiliary frame.
-        EffectRenderOp::Vegas { grade, .. } => match grade.stroke() {
-            crate::VegasStrokeSource::MaskPaths => 1,
-            crate::VegasStrokeSource::ImageContours => 2,
+        EffectRenderOp::ContourLights { grade, .. } => match grade.stroke() {
+            crate::ContourLightsStrokeSource::MaskPaths => 1,
+            crate::ContourLightsStrokeSource::ImageContours => 2,
         },
         // The two blur passes each keep one full-frame plane.
         EffectRenderOp::Abstraction { .. } => 2,
@@ -2410,10 +2410,10 @@ pub(crate) enum ControlledRenderOpF32Error<E> {
     AutoCorrect(crate::AutoCorrectError),
     ShadowHighlight(crate::ShadowHighlightError),
     PaintBucket(crate::PaintBucketError),
-    PixelPolly(crate::PixelPollyError),
-    BallAction(crate::BallActionError),
+    PixelBurst(crate::PixelBurstError),
+    SphereGrid(crate::SphereGridError),
     Plasma(crate::PlasmaError),
-    Vegas(crate::VegasError),
+    ContourLights(crate::ContourLightsError),
     Frame(crate::EffectFloatFrameError),
     Checkpoint(E),
 }
@@ -2452,10 +2452,10 @@ macro_rules! impl_render_op_error {
                     Kernel::AutoCorrect(e) => Self::AutoCorrect(e),
                     Kernel::ShadowHighlight(e) => Self::ShadowHighlight(e),
                     Kernel::PaintBucket(e) => Self::PaintBucket(e),
-                    Kernel::PixelPolly(e) => Self::PixelPolly(e),
-                    Kernel::BallAction(e) => Self::BallAction(e),
+                    Kernel::PixelBurst(e) => Self::PixelBurst(e),
+                    Kernel::SphereGrid(e) => Self::SphereGrid(e),
                     Kernel::Plasma(e) => Self::Plasma(e),
-                    Kernel::Vegas(e) => Self::Vegas(e),
+                    Kernel::ContourLights(e) => Self::ContourLights(e),
                     Kernel::Frame(e) => e.into(),
                     Kernel::Checkpoint(e) => e,
                 }
@@ -2675,11 +2675,11 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             let _ = changed;
             Ok(true)
         }
-        EffectRenderOp::PixelPolly { grade } => {
+        EffectRenderOp::PixelBurst { grade } => {
             if !region.is_complete_image() {
                 return Ok(false);
             }
-            let changed = crate::pixel_polly::apply_pixel_polly_f32_controlled(
+            let changed = crate::pixel_burst::apply_pixel_burst_f32_controlled(
                 working.as_mut_slice(),
                 region.width as usize,
                 region.height as usize,
@@ -2687,21 +2687,21 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 checkpoint,
             )
             .map_err(|error| match error {
-                crate::pixel_polly::PixelPollyControlledError::PixelPolly(error) => {
-                    ControlledRenderOpF32Error::PixelPolly(error)
+                crate::pixel_burst::PixelBurstControlledError::PixelBurst(error) => {
+                    ControlledRenderOpF32Error::PixelBurst(error)
                 }
-                crate::pixel_polly::PixelPollyControlledError::Checkpoint(error) => {
+                crate::pixel_burst::PixelBurstControlledError::Checkpoint(error) => {
                     ControlledRenderOpF32Error::Checkpoint(error)
                 }
             })?;
             let _ = changed;
             Ok(true)
         }
-        EffectRenderOp::BallAction { grade } => {
+        EffectRenderOp::SphereGrid { grade } => {
             if !region.is_complete_image() {
                 return Ok(false);
             }
-            let changed = crate::ball_action::apply_ball_action_f32_controlled(
+            let changed = crate::sphere_grid::apply_sphere_grid_f32_controlled(
                 working.as_mut_slice(),
                 region.width as usize,
                 region.height as usize,
@@ -2709,10 +2709,10 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 checkpoint,
             )
             .map_err(|error| match error {
-                crate::ball_action::BallActionControlledError::BallAction(error) => {
-                    ControlledRenderOpF32Error::BallAction(error)
+                crate::sphere_grid::SphereGridControlledError::SphereGrid(error) => {
+                    ControlledRenderOpF32Error::SphereGrid(error)
                 }
-                crate::ball_action::BallActionControlledError::Checkpoint(error) => {
+                crate::sphere_grid::SphereGridControlledError::Checkpoint(error) => {
                     ControlledRenderOpF32Error::Checkpoint(error)
                 }
             })?;
@@ -2741,11 +2741,11 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             let _ = changed;
             Ok(true)
         }
-        EffectRenderOp::Vegas { grade, masks } => {
+        EffectRenderOp::ContourLights { grade, masks } => {
             if !region.is_complete_image() {
                 return Ok(false);
             }
-            let changed = crate::vegas::execute_vegas_f32_controlled(
+            let changed = crate::contour_lights::execute_contour_lights_f32_controlled(
                 working.as_mut_slice(),
                 region.width as usize,
                 region.height as usize,
@@ -2755,10 +2755,10 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 checkpoint,
             )
             .map_err(|error| match error {
-                crate::vegas::VegasControlledError::Vegas(error) => {
-                    ControlledRenderOpF32Error::Vegas(error)
+                crate::contour_lights::ContourLightsControlledError::ContourLights(error) => {
+                    ControlledRenderOpF32Error::ContourLights(error)
                 }
-                crate::vegas::VegasControlledError::Checkpoint(error) => {
+                crate::contour_lights::ContourLightsControlledError::Checkpoint(error) => {
                     ControlledRenderOpF32Error::Checkpoint(error)
                 }
             })?;
@@ -2856,13 +2856,13 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             })?;
             Ok(true)
         }
-        EffectRenderOp::LumetriColor { grade } => {
+        EffectRenderOp::IntegratedColor { grade } => {
             // COL-01 Stage A+B+C is FullFrame: a partial region is unreachable
             // in a planned graph and fails closed without touching the buffer.
             if !region.is_complete_image() {
                 return Ok(false);
             }
-            crate::apply_lumetri_color_rgba_f32_controlled(
+            crate::apply_integrated_color_rgba_f32_controlled(
                 working.as_mut_slice(),
                 region.width as usize,
                 region.height as usize,
@@ -2870,13 +2870,13 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 checkpoint,
             )
             .map_err(|error| match error {
-                crate::LumetriColorExecutionError::Checkpoint(error) => {
+                crate::IntegratedColorExecutionError::Checkpoint(error) => {
                     ControlledRenderOpF32Error::Checkpoint(error)
                 }
-                crate::LumetriColorExecutionError::ExtentOverflow => {
+                crate::IntegratedColorExecutionError::ExtentOverflow => {
                     ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
                 }
-                crate::LumetriColorExecutionError::FrameTooSmall { expected, actual } => {
+                crate::IntegratedColorExecutionError::FrameTooSmall { expected, actual } => {
                     ControlledRenderOpF32Error::Frame(
                         crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
                     )
@@ -3195,8 +3195,8 @@ fn apply_render_op_f32_region_impl<E>(
             )?;
             Ok(true)
         }
-        EffectRenderOp::Keylight { grade } => {
-            crate::keylight::apply_keylight_f32_controlled(
+        EffectRenderOp::ScreenKeyer { grade } => {
+            crate::screen_keyer::apply_screen_keyer_f32_controlled(
                 working,
                 region.width as usize,
                 region.height as usize,
@@ -3280,12 +3280,12 @@ fn apply_render_op_f32_region_impl<E>(
         // Paint Bucket reads the whole frame while flood-filling and is
         // intercepted by the region wrapper before the unary path is reached.
         EffectRenderOp::PaintBucket { .. } => Ok(false),
-        // Pixel Polly is full-frame only and is intercepted by the region
+        // Pixel Burst is full-frame only and is intercepted by the region
         // wrapper before the unary path is reached.
-        EffectRenderOp::PixelPolly { .. } => Ok(false),
-        // Ball Action is full-frame only and is intercepted by the region
+        EffectRenderOp::PixelBurst { .. } => Ok(false),
+        // Sphere Grid is full-frame only and is intercepted by the region
         // wrapper before the unary path is reached.
-        EffectRenderOp::BallAction { .. } => Ok(false),
+        EffectRenderOp::SphereGrid { .. } => Ok(false),
         // Plasma is a full-frame generator and is intercepted by the region
         // wrapper before the unary path is reached.
         EffectRenderOp::Plasma { .. } => Ok(false),
@@ -3301,8 +3301,8 @@ fn apply_render_op_f32_region_impl<E>(
             )?;
             Ok(true)
         }
-        EffectRenderOp::Colorama { grade } => {
-            crate::colorama::apply_colorama_f32_controlled(working, grade, checkpoint)?;
+        EffectRenderOp::PaletteMap { grade } => {
+            crate::palette_map::apply_palette_map_f32_controlled(working, grade, checkpoint)?;
             Ok(true)
         }
         EffectRenderOp::ChannelCombiner { grade } => {
@@ -3448,7 +3448,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
-        | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::CardField { .. }
         | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::Foam { .. }
         | EffectRenderOp::TimeDisplacement { .. }
@@ -4426,7 +4426,7 @@ fn apply_render_op_f32_region_impl<E>(
         // Mask path geometry is prepared by the region dispatcher so it can
         // distinguish a geometry error from an execution checkpoint.
         EffectRenderOp::MaskPathStroke { .. }
-        | EffectRenderOp::Vegas { .. }
+        | EffectRenderOp::ContourLights { .. }
         | EffectRenderOp::ParticleSystem { .. }
         | EffectRenderOp::PointTrails { .. }
         | EffectRenderOp::MotionWarp { .. }
@@ -4440,7 +4440,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::LumaKeyMatte { .. }
         | EffectRenderOp::QualifierKeyer { .. }
         | EffectRenderOp::ThreeWayColor { .. }
-        | EffectRenderOp::LumetriColor { .. } => Ok(false),
+        | EffectRenderOp::IntegratedColor { .. } => Ok(false),
     }
 }
 

@@ -371,10 +371,10 @@ fn foam_preview_samples_texture_reflection_and_flow_at_their_own_times() {
 }
 
 #[test]
-fn card_dance_preview_samples_the_back_and_scales_it_with_a_second_gradient() {
+fn card_field_preview_samples_the_back_and_scales_it_with_a_second_gradient() {
     use mondrian_core::Color;
     let output = render_three_sequence_ports(
-        EffectType::CardDance,
+        EffectType::CardField,
         ["back_layer", "gradient_1", "gradient_2"],
         [Color::WHITE, Color::BLACK, Color::BLACK],
         [

@@ -88,7 +88,7 @@ layouts keep their existing order.
 | `GlowGrade` | `new(GlowParameters, weights)` or `for_space(GlowParameters, space)` |
 | `MatteRefineGrade` | `MatteRefineParameters` |
 | `PlasmaGrade` | `PlasmaParameters` with four ordered `PlasmaCircleParameters` |
-| `VegasGrade` | `VegasParameters` containing `VegasContours`, `VegasDashes` and `VegasInk` |
+| `ContourLightsGrade` | `ContourLightsParameters` containing `ContourLightsContours`, `ContourLightsDashes` and `ContourLightsInk` |
 
 Use the corresponding Fractal enum's `from_index` at numeric menu boundaries.
 The first valid position is one. Named keys already decoded by an authoring

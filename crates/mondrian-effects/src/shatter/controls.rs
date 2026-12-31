@@ -137,7 +137,7 @@ impl ShatterGrade {
                 && p.render == RenderMode::All
                 && p.camera == CardCamera::default()
                 && (p.lighting == CardLighting::default()
-                    || p.lighting.kind == crate::card_dance::CardLight::Unlit)
+                    || p.lighting.kind == crate::card_field::CardLight::Unlit)
                 && p.surfaces[0] == Surface::Original
                 && p.opacity == 1.,
         );

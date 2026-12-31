@@ -686,7 +686,7 @@ fn registration_counters_tags_cost_scratch_and_requirements_use_the_reserved_fre
     assert!(builtins.contains("builtin.gamut_mapping"));
     assert!(builtins.contains("builtin.gamut_compression"));
     assert!(builtins.contains("builtin.color_compressor"));
-    assert!(builtins.contains("builtin.lumetri_color"));
+    assert!(builtins.contains("builtin.integrated_color"));
     assert_eq!(
         effect_library_types()
             .into_iter()

@@ -13,12 +13,12 @@ use std::hash::{Hash, Hasher};
 /// Stable roles shared by authoring, source discovery and frame execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(usize)]
-pub enum CardDanceSource {
+pub enum CardFieldSource {
     Back,
     Gradient1,
     Gradient2,
 }
-impl CardDanceSource {
+impl CardFieldSource {
     pub const ALL: [Self; 3] = [Self::Back, Self::Gradient1, Self::Gradient2];
     pub const fn key(self) -> &'static str {
         match self {
@@ -60,7 +60,7 @@ impl CardAxis {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CardDanceParameters {
+pub struct CardFieldParameters {
     pub rows: u32,
     pub columns: u32,
     pub square_cards: bool,
@@ -72,7 +72,7 @@ pub struct CardDanceParameters {
     pub lighting: CardLighting,
     pub luminance: [f32; 3],
 }
-impl Default for CardDanceParameters {
+impl Default for CardFieldParameters {
     fn default() -> Self {
         let mut axes = [CardAxis::fixed(1., 0.); 8];
         axes[3..6].fill(CardAxis::fixed(90., 0.));
@@ -92,7 +92,7 @@ impl Default for CardDanceParameters {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum CardDanceError {
+pub enum CardFieldError {
     #[error("card grid dimensions must be in 1..=1000")]
     Grid,
     #[error("invalid card animation parameter")]
@@ -106,26 +106,26 @@ pub enum CardDanceError {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct CardDanceGrade(CardDanceParameters);
+pub struct CardFieldGrade(CardFieldParameters);
 
-impl CardDanceGrade {
-    pub fn new(p: CardDanceParameters) -> Result<Self, CardDanceError> {
+impl CardFieldGrade {
+    pub fn new(p: CardFieldParameters) -> Result<Self, CardFieldError> {
         if !(1..=1000).contains(&p.rows) || !(1..=1000).contains(&p.columns) {
-            return Err(CardDanceError::Grid);
+            return Err(CardFieldError::Grid);
         }
         for (i, a) in p.axes.iter().enumerate() {
             let limit = if (3..6).contains(&i) { 1800. } else { 1000. };
             if !(-limit..=limit).contains(&a.multiplier) || !(-limit..=limit).contains(&a.offset) {
-                return Err(CardDanceError::Parameter);
+                return Err(CardFieldError::Parameter);
             }
         }
         if !crate::surface_scene::valid_scene(p.camera, p.lighting, p.luminance) {
-            return Err(CardDanceError::Scene);
+            return Err(CardFieldError::Scene);
         }
         Ok(Self(p))
     }
 
-    pub fn parameters(&self) -> &CardDanceParameters {
+    pub fn parameters(&self) -> &CardFieldParameters {
         &self.0
     }
 
@@ -212,29 +212,29 @@ impl CardDanceGrade {
         extent: EffectFrameExtent,
         sampling: ImageSampling,
         transforms: [Option<[f32; 6]>; 3],
-    ) -> Result<CardDanceControls, CardDanceError> {
-        CardDanceControls::new(self.0, extent, sampling, transforms)
+    ) -> Result<CardFieldControls, CardFieldError> {
+        CardFieldControls::new(self.0, extent, sampling, transforms)
     }
 }
 
 /// Four inverse projection rows, shading and four links into the hierarchy.
 pub const CARD_BYTES: u64 = 96;
 #[derive(Debug, Clone, Copy)]
-pub struct CardDanceControls {
+pub struct CardFieldControls {
     words: [[u32; 4]; 32],
     heads: u32,
 }
 
-impl CardDanceControls {
+impl CardFieldControls {
     fn new(
-        p: CardDanceParameters,
+        p: CardFieldParameters,
         extent: EffectFrameExtent,
         sampling: ImageSampling,
         transforms: [Option<[f32; 6]>; 3],
-    ) -> Result<Self, CardDanceError> {
+    ) -> Result<Self, CardFieldError> {
         let size = [extent.width(), extent.height()];
         if size.contains(&0) || size.into_iter().max().unwrap() > 1 << 20 {
-            return Err(CardDanceError::Budget);
+            return Err(CardFieldError::Budget);
         }
         let [sx, sy] = sampling.render_scale();
         let par = sampling.sample_aspect_ratio();
@@ -243,7 +243,7 @@ impl CardDanceControls {
             * sy.to_f64()
             / sx.to_f64()) as f32;
         if !(1e-6..=1e6).contains(&aspect) {
-            return Err(CardDanceError::Sources);
+            return Err(CardFieldError::Sources);
         }
         let cols = if p.square_cards {
             (aspect * p.rows as f32).round().clamp(1., 1000.) as u32
@@ -275,7 +275,7 @@ impl CardDanceControls {
         for (i, t) in transforms.into_iter().enumerate() {
             if let Some([a, b, c, d, e, f]) = t {
                 if ![a, b, c, d, e, f].into_iter().all(f32::is_finite) {
-                    return Err(CardDanceError::Sources);
+                    return Err(CardFieldError::Sources);
                 }
                 words[4][3] |= 1 << i;
                 words[20 + 2 * i] = [a, b, c, 0.].map(f32::to_bits);
@@ -292,7 +292,7 @@ impl CardDanceControls {
                 stationary && axis.offset == if i < 6 { 0. } else { 1. }
             });
         words[3][2] = identity as u32;
-        let heads = head_count(size).ok_or(CardDanceError::Budget)?;
+        let heads = head_count(size).ok_or(CardFieldError::Budget)?;
         Ok(Self { words, heads })
     }
 
@@ -316,25 +316,25 @@ impl CardDanceControls {
     }
 }
 
-pub fn card_dance_frame_f32(
+pub fn card_field_frame_f32(
     primary: EffectFloatFrameView<'_>,
     sources: &[Option<AuxiliaryFloatFrame<'_>>],
-    grade: &CardDanceGrade,
+    grade: &CardFieldGrade,
 ) -> Result<Vec<[f32; 4]>, crate::EffectFloatExecutionError> {
     primary.validate()?;
     for source in sources.iter().flatten() {
         source.frame.validate()?
     }
-    apply_card_dance_controlled(primary, sources, grade, &mut || Ok(()))
+    apply_card_field_controlled(primary, sources, grade, &mut || Ok(()))
 }
 
-pub(crate) fn apply_card_dance_controlled<E: From<CardDanceError> + From<EffectFloatFrameError>>(
+pub(crate) fn apply_card_field_controlled<E: From<CardFieldError> + From<EffectFloatFrameError>>(
     primary: EffectFloatFrameView<'_>,
     sources: &[Option<AuxiliaryFloatFrame<'_>>],
-    grade: &CardDanceGrade,
+    grade: &CardFieldGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<[f32; 4]>, E> {
-    let sources: &[_; 3] = sources.try_into().map_err(|_| CardDanceError::Sources)?;
+    let sources: &[_; 3] = sources.try_into().map_err(|_| CardFieldError::Sources)?;
     if primary.extent().is_empty() {
         return Ok(Vec::new());
     }

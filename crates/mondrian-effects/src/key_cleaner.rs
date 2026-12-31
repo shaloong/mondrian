@@ -61,8 +61,8 @@
 //! splices into the `SpatialPassUniform` cells of four records:
 //!
 //! ```text
-//! A  fs_keylight_erode   source      -> scratch[0]   params [R, 0, 0, 1]
-//! B  fs_keylight_erode   scratch[0]  -> scratch[1]   params [R, 1, 0, 0]
+//! A  fs_screen_keyer_erode   source      -> scratch[0]   params [R, 0, 0, 1]
+//! B  fs_screen_keyer_erode   scratch[0]  -> scratch[1]   params [R, 1, 0, 0]
 //! C  fs_box_blur         scratch[1]  -> scratch[2]   params [0, 0, F, 0]
 //! D  fs_key_cleaner_composite  source + scratch[2 or 1] -> scratch[0]
 //!                                                    params [F, K, S, 0]

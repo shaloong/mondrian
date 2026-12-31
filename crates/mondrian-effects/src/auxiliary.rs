@@ -505,10 +505,10 @@ pub(crate) fn supports_auxiliary_f32(op: &EffectRenderOp) -> bool {
             | EffectRenderOp::EnvironmentMap { .. }
             | EffectRenderOp::SurfaceMap { .. }
             | EffectRenderOp::LightingEffects { .. }
-            // Vegas has a dedicated CPU Float32 auxiliary sampling stage. Its
+            // ContourLights has a dedicated CPU Float32 auxiliary sampling stage. Its
             // spatial/double-stroke controls remain CPU-only, so the contract
             // intersection still admits nothing on the GPU.
-            | EffectRenderOp::Vegas { .. }
+            | EffectRenderOp::ContourLights { .. }
     )
 }
 

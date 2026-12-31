@@ -6,9 +6,9 @@ use mondrian_core::automation::PropertyMutation;
 use mondrian_core::{PropertyHost, PropertyValue, TimelineTime, WorkingColorSpace};
 use mondrian_effects::{
     build_effect_render_graph, instantiate_effect_node, CellPatternGrade, CellPatternParameters,
-    EffectGraphNodeKind, EffectRenderOp, EffectType, FractalGrade, FractalNoiseGrade,
-    FractalNoiseParameters, FractalParameters, GlowGrade, GlowParameters, MatteRefineGrade,
-    MatteRefineParameters, PlasmaGrade, PlasmaParameters, VegasGrade, VegasParameters,
+    ContourLightsGrade, ContourLightsParameters, EffectGraphNodeKind, EffectRenderOp, EffectType,
+    FractalGrade, FractalNoiseGrade, FractalNoiseParameters, FractalParameters, GlowGrade,
+    GlowParameters, MatteRefineGrade, MatteRefineParameters, PlasmaGrade, PlasmaParameters,
 };
 
 fn authored(kind: EffectType, space: WorkingColorSpace) -> EffectRenderOp {
@@ -87,11 +87,15 @@ fn generators_use_the_same_defaults_as_an_external_grade_caller() {
         grade,
         PlasmaGrade::new(PlasmaParameters::default()).unwrap()
     );
-    let EffectRenderOp::Vegas { grade, masks } = authored(EffectType::Vegas, space) else {
-        panic!("expected vegas")
+    let EffectRenderOp::ContourLights { grade, masks } = authored(EffectType::ContourLights, space)
+    else {
+        panic!("expected contour_lights")
     };
     assert!(masks.is_empty());
-    assert_eq!(grade, VegasGrade::new(VegasParameters::default()).unwrap());
+    assert_eq!(
+        grade,
+        ContourLightsGrade::new(ContourLightsParameters::default()).unwrap()
+    );
 }
 
 #[test]

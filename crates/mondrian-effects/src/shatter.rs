@@ -1,7 +1,7 @@
 //! Persistent fracture topology and deterministic, clip-relative impact
 //! samples. The scene and bank layout are identical on both executors.
 use crate::{
-    card_dance::{CardCamera, CardLighting, CardProjection},
+    card_field::{CardCamera, CardLighting, CardProjection},
     surface_scene as scene, AuxiliaryFloatFrame, EffectFloatFrameError, EffectFloatFrameView,
     EffectFrameExtent,
 };

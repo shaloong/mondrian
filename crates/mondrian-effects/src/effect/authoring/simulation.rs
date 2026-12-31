@@ -16,9 +16,9 @@ pub(super) static FOAM: Builtin = Builtin {
     factory: Factory::Prepared(|_| Arc::new(|effect, _, _| foam::prepare(effect))),
 };
 
-pub(super) static CARD_DANCE: Builtin = Builtin {
-    define: card_dance::define_properties,
-    factory: Factory::Frame(card_dance::graph_builder),
+pub(super) static CARD_FIELD: Builtin = Builtin {
+    define: card_field::define_properties,
+    factory: Factory::Frame(card_field::graph_builder),
 };
 
 pub(super) static RADIO_WAVES: Builtin = Builtin {
@@ -169,7 +169,7 @@ pub(super) static STAR_BURST: Builtin = Builtin {
     }),
 };
 
-pub(super) static PIXEL_POLLY: Builtin = Builtin {
+pub(super) static PIXEL_BURST: Builtin = Builtin {
     define: |properties, effect_type| {
         define_builtin_property(
             properties,
@@ -177,9 +177,9 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
             "force",
             "像素爆散",
             "初速度（像素/秒）",
-            PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_FORCE),
-            Some(crate::PIXEL_POLLY_MIN_FORCE),
-            Some(crate::PIXEL_POLLY_MAX_FORCE),
+            PropertyValue::Double(crate::PIXEL_BURST_DEFAULT_FORCE),
+            Some(crate::PIXEL_BURST_MIN_FORCE),
+            Some(crate::PIXEL_BURST_MAX_FORCE),
             Some(1.0),
         );
         define_builtin_property(
@@ -188,9 +188,9 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
             "gravity",
             "像素爆散",
             "重力加速度（像素/帧²）",
-            PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_GRAVITY),
-            Some(crate::PIXEL_POLLY_MIN_GRAVITY),
-            Some(crate::PIXEL_POLLY_MAX_GRAVITY),
+            PropertyValue::Double(crate::PIXEL_BURST_DEFAULT_GRAVITY),
+            Some(crate::PIXEL_BURST_MIN_GRAVITY),
+            Some(crate::PIXEL_BURST_MAX_GRAVITY),
             Some(0.1),
         );
         define_builtin_property(
@@ -199,7 +199,7 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
             "spinning",
             "像素爆散",
             "旋转速度（度/秒）",
-            PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_SPINNING),
+            PropertyValue::Double(crate::PIXEL_BURST_DEFAULT_SPINNING),
             None,
             None,
             Some(1.0),
@@ -210,7 +210,7 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
             "force_center",
             "像素爆散",
             "力中心",
-            PropertyValue::DoubleVec2(crate::PIXEL_POLLY_DEFAULT_FORCE_CENTER),
+            PropertyValue::DoubleVec2(crate::PIXEL_BURST_DEFAULT_FORCE_CENTER),
             None,
             None,
             Some(1.0),
@@ -221,9 +221,9 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
             "direction_randomness",
             "像素爆散",
             "方向随机性",
-            PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_DIRECTION_RANDOMNESS),
-            Some(crate::PIXEL_POLLY_MIN_DIRECTION_RANDOMNESS),
-            Some(crate::PIXEL_POLLY_MAX_DIRECTION_RANDOMNESS),
+            PropertyValue::Double(crate::PIXEL_BURST_DEFAULT_DIRECTION_RANDOMNESS),
+            Some(crate::PIXEL_BURST_MIN_DIRECTION_RANDOMNESS),
+            Some(crate::PIXEL_BURST_MAX_DIRECTION_RANDOMNESS),
             Some(0.01),
         );
         define_builtin_property(
@@ -232,9 +232,9 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
             "speed_randomness",
             "像素爆散",
             "速度随机性",
-            PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_SPEED_RANDOMNESS),
-            Some(crate::PIXEL_POLLY_MIN_SPEED_RANDOMNESS),
-            Some(crate::PIXEL_POLLY_MAX_SPEED_RANDOMNESS),
+            PropertyValue::Double(crate::PIXEL_BURST_DEFAULT_SPEED_RANDOMNESS),
+            Some(crate::PIXEL_BURST_MIN_SPEED_RANDOMNESS),
+            Some(crate::PIXEL_BURST_MAX_SPEED_RANDOMNESS),
             Some(0.01),
         );
         define_builtin_property(
@@ -243,9 +243,9 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
             "grid_spacing",
             "像素爆散",
             "网格间距",
-            PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_GRID_SPACING),
-            Some(crate::PIXEL_POLLY_MIN_GRID_SPACING),
-            Some(crate::PIXEL_POLLY_MAX_GRID_SPACING),
+            PropertyValue::Double(crate::PIXEL_BURST_DEFAULT_GRID_SPACING),
+            Some(crate::PIXEL_BURST_MIN_GRID_SPACING),
+            Some(crate::PIXEL_BURST_MAX_GRID_SPACING),
             Some(1.0),
         );
         define_builtin_enum_property(
@@ -254,14 +254,14 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
             "object",
             "像素爆散",
             "碎片形状",
-            &crate::PIXEL_POLLY_DEFAULT_OBJECT.to_string(),
-            crate::PIXEL_POLLY_OBJECT_OPTIONS
+            &crate::PIXEL_BURST_DEFAULT_OBJECT.to_string(),
+            crate::PIXEL_BURST_OBJECT_OPTIONS
                 .iter()
                 .map(|option| {
                     ParameterEnumOption::new(
                         option.code.to_string(),
                         option.zh.to_string(),
-                        format!("mondrian.effect.pixel_polly.object.{}", option.code),
+                        format!("mondrian.effect.pixel_burst.object.{}", option.code),
                     )
                 })
                 .collect(),
@@ -272,9 +272,9 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
             "start_time",
             "像素爆散",
             "开始时间（秒）",
-            PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_START_TIME),
-            Some(crate::PIXEL_POLLY_MIN_START_TIME),
-            Some(crate::PIXEL_POLLY_MAX_START_TIME),
+            PropertyValue::Double(crate::PIXEL_BURST_DEFAULT_START_TIME),
+            Some(crate::PIXEL_BURST_MIN_START_TIME),
+            Some(crate::PIXEL_BURST_MAX_START_TIME),
             Some(1.0),
         );
     },
@@ -300,7 +300,7 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
              -> Result<f64, EffectGraphBuildError> {
                 match effect.evaluate_parameter(id, context.time) {
                     Some(PropertyValue::Double(value)) => Ok(value),
-                    Some(_) => Err(invalid(format!("pixel polly {name} must be a number"))),
+                    Some(_) => Err(invalid(format!("pixel burst {name} must be a number"))),
                     None => Ok(fallback),
                 }
             };
@@ -310,73 +310,73 @@ pub(super) static PIXEL_POLLY: Builtin = Builtin {
              -> Result<[f64; 2], EffectGraphBuildError> {
                 match effect.evaluate_parameter(id, context.time) {
                     Some(PropertyValue::DoubleVec2(value)) => Ok(value),
-                    Some(_) => Err(invalid(format!("pixel polly {name} must be a 2D vector"))),
+                    Some(_) => Err(invalid(format!("pixel burst {name} must be a 2D vector"))),
                     None => Ok(fallback),
                 }
             };
             let option = |id: &ParameterId, name: &str| -> Result<u8, EffectGraphBuildError> {
                 match effect.evaluate_parameter(id, context.time) {
-                    Some(PropertyValue::Enum(key)) => crate::pixel_polly_object_from_key(&key)
-                        .map(crate::PixelPollyObject::code)
+                    Some(PropertyValue::Enum(key)) => crate::pixel_burst_object_from_key(&key)
+                        .map(crate::PixelBurstObject::code)
                         .ok_or_else(|| {
-                            invalid(format!("pixel polly {name} has an unknown option code"))
+                            invalid(format!("pixel burst {name} has an unknown option code"))
                         }),
                     Some(_) => Err(invalid(format!(
-                        "pixel polly {name} must be an enumeration"
+                        "pixel burst {name} must be an enumeration"
                     ))),
-                    None => Ok(crate::PIXEL_POLLY_DEFAULT_OBJECT),
+                    None => Ok(crate::PIXEL_BURST_DEFAULT_OBJECT),
                 }
             };
             let frame_context = context.frame_context.ok_or_else(|| {
-                invalid("pixel polly requires frame context for its frame_rate".to_owned())
+                invalid("pixel burst requires frame context for its frame_rate".to_owned())
             })?;
             let frame_rate = frame_context.frame_rate().to_f64();
             let time_seconds = context.time.to_f64();
-            let grade = crate::PixelPollyGrade::new(
-                number(&force_id, "force", crate::PIXEL_POLLY_DEFAULT_FORCE)?,
-                number(&gravity_id, "gravity", crate::PIXEL_POLLY_DEFAULT_GRAVITY)?,
+            let grade = crate::PixelBurstGrade::new(
+                number(&force_id, "force", crate::PIXEL_BURST_DEFAULT_FORCE)?,
+                number(&gravity_id, "gravity", crate::PIXEL_BURST_DEFAULT_GRAVITY)?,
                 number(
                     &spinning_id,
                     "spinning",
-                    crate::PIXEL_POLLY_DEFAULT_SPINNING,
+                    crate::PIXEL_BURST_DEFAULT_SPINNING,
                 )?,
                 point(
                     &force_center_id,
                     "force_center",
-                    crate::PIXEL_POLLY_DEFAULT_FORCE_CENTER,
+                    crate::PIXEL_BURST_DEFAULT_FORCE_CENTER,
                 )?,
                 number(
                     &direction_randomness_id,
                     "direction_randomness",
-                    crate::PIXEL_POLLY_DEFAULT_DIRECTION_RANDOMNESS,
+                    crate::PIXEL_BURST_DEFAULT_DIRECTION_RANDOMNESS,
                 )?,
                 number(
                     &speed_randomness_id,
                     "speed_randomness",
-                    crate::PIXEL_POLLY_DEFAULT_SPEED_RANDOMNESS,
+                    crate::PIXEL_BURST_DEFAULT_SPEED_RANDOMNESS,
                 )?,
                 number(
                     &grid_spacing_id,
                     "grid_spacing",
-                    crate::PIXEL_POLLY_DEFAULT_GRID_SPACING,
+                    crate::PIXEL_BURST_DEFAULT_GRID_SPACING,
                 )?,
                 option(&object_id, "object")?,
                 number(
                     &start_time_id,
                     "start_time",
-                    crate::PIXEL_POLLY_DEFAULT_START_TIME,
+                    crate::PIXEL_BURST_DEFAULT_START_TIME,
                 )?,
                 time_seconds,
                 frame_rate,
             )
-            .map_err(|error| invalid(format!("pixel polly: {error}")))?;
-            graph.append_unary(EffectRenderOp::PixelPolly { grade });
+            .map_err(|error| invalid(format!("pixel burst: {error}")))?;
+            graph.append_unary(EffectRenderOp::PixelBurst { grade });
             Ok(())
         })
     }),
 };
 
-pub(super) static BALL_ACTION: Builtin = Builtin {
+pub(super) static SPHERE_GRID: Builtin = Builtin {
     define: |properties, effect_type| {
         let group = "球阵";
         define_builtin_property(
@@ -385,9 +385,9 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             "grid_spacing",
             group,
             "网格间距",
-            PropertyValue::Double(crate::BALL_ACTION_DEFAULT_GRID_SPACING),
-            Some(crate::BALL_ACTION_MIN_GRID_SPACING),
-            Some(crate::BALL_ACTION_MAX_GRID_SPACING),
+            PropertyValue::Double(crate::SPHERE_GRID_DEFAULT_GRID_SPACING),
+            Some(crate::SPHERE_GRID_MIN_GRID_SPACING),
+            Some(crate::SPHERE_GRID_MAX_GRID_SPACING),
             Some(1.0),
         );
         define_builtin_property(
@@ -396,9 +396,9 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             "ball_size",
             group,
             "球体大小",
-            PropertyValue::Double(crate::BALL_ACTION_DEFAULT_BALL_SIZE),
-            Some(crate::BALL_ACTION_MIN_BALL_SIZE),
-            Some(crate::BALL_ACTION_MAX_BALL_SIZE),
+            PropertyValue::Double(crate::SPHERE_GRID_DEFAULT_BALL_SIZE),
+            Some(crate::SPHERE_GRID_MIN_BALL_SIZE),
+            Some(crate::SPHERE_GRID_MAX_BALL_SIZE),
             Some(1.0),
         );
         define_builtin_enum_property(
@@ -408,13 +408,13 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             group,
             "纹理采样",
             "2",
-            crate::BALL_ACTION_COLORING_OPTIONS
+            crate::SPHERE_GRID_COLORING_OPTIONS
                 .iter()
                 .map(|option| {
                     ParameterEnumOption::new(
                         option.code.to_string(),
                         option.zh.to_string(),
-                        format!("mondrian.effect.ball_action.coloring.{}", option.code),
+                        format!("mondrian.effect.sphere_grid.coloring.{}", option.code),
                     )
                 })
                 .collect(),
@@ -425,9 +425,9 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             "shading",
             group,
             "凹凸强度",
-            PropertyValue::Double(crate::BALL_ACTION_DEFAULT_SHADING),
-            Some(crate::BALL_ACTION_MIN_SHADING),
-            Some(crate::BALL_ACTION_MAX_SHADING),
+            PropertyValue::Double(crate::SPHERE_GRID_DEFAULT_SHADING),
+            Some(crate::SPHERE_GRID_MIN_SHADING),
+            Some(crate::SPHERE_GRID_MAX_SHADING),
             Some(1.0),
         );
         define_builtin_property(
@@ -436,9 +436,9 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             "scatter",
             group,
             "散布半径",
-            PropertyValue::Double(crate::BALL_ACTION_DEFAULT_SCATTER),
-            Some(crate::BALL_ACTION_MIN_SCATTER),
-            Some(crate::BALL_ACTION_MAX_SCATTER),
+            PropertyValue::Double(crate::SPHERE_GRID_DEFAULT_SCATTER),
+            Some(crate::SPHERE_GRID_MIN_SCATTER),
+            Some(crate::SPHERE_GRID_MAX_SCATTER),
             Some(1.0),
         );
         define_builtin_property(
@@ -447,7 +447,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             "scatter_motion",
             group,
             "散布角度",
-            PropertyValue::Double(crate::BALL_ACTION_DEFAULT_SCATTER_MOTION),
+            PropertyValue::Double(crate::SPHERE_GRID_DEFAULT_SCATTER_MOTION),
             None,
             None,
             Some(1.0),
@@ -458,9 +458,9 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             "displace",
             group,
             "径向位移",
-            PropertyValue::Double(crate::BALL_ACTION_DEFAULT_DISPLACE),
-            Some(crate::BALL_ACTION_MIN_DISPLACE),
-            Some(crate::BALL_ACTION_MAX_DISPLACE),
+            PropertyValue::Double(crate::SPHERE_GRID_DEFAULT_DISPLACE),
+            Some(crate::SPHERE_GRID_MIN_DISPLACE),
+            Some(crate::SPHERE_GRID_MAX_DISPLACE),
             Some(1.0),
         );
         define_builtin_enum_property(
@@ -470,14 +470,14 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             group,
             "位移依据",
             "4",
-            crate::BALL_ACTION_DISPLACE_PROPERTY_OPTIONS
+            crate::SPHERE_GRID_DISPLACE_PROPERTY_OPTIONS
                 .iter()
                 .map(|option| {
                     ParameterEnumOption::new(
                         option.code.to_string(),
                         option.zh.to_string(),
                         format!(
-                            "mondrian.effect.ball_action.displace_property.{}",
+                            "mondrian.effect.sphere_grid.displace_property.{}",
                             option.code
                         ),
                     )
@@ -490,7 +490,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             "twist_angle",
             group,
             "扭转角度",
-            PropertyValue::Double(crate::BALL_ACTION_DEFAULT_TWIST_ANGLE),
+            PropertyValue::Double(crate::SPHERE_GRID_DEFAULT_TWIST_ANGLE),
             None,
             None,
             Some(1.0),
@@ -502,13 +502,13 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             group,
             "扭转依据",
             "1",
-            crate::BALL_ACTION_TWIST_PROPERTY_OPTIONS
+            crate::SPHERE_GRID_TWIST_PROPERTY_OPTIONS
                 .iter()
                 .map(|option| {
                     ParameterEnumOption::new(
                         option.code.to_string(),
                         option.zh.to_string(),
-                        format!("mondrian.effect.ball_action.twist_property.{}", option.code),
+                        format!("mondrian.effect.sphere_grid.twist_property.{}", option.code),
                     )
                 })
                 .collect(),
@@ -520,13 +520,13 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             group,
             "旋转轴",
             "1",
-            crate::BALL_ACTION_ROTATION_AXIS_OPTIONS
+            crate::SPHERE_GRID_ROTATION_AXIS_OPTIONS
                 .iter()
                 .map(|option| {
                     ParameterEnumOption::new(
                         option.code.to_string(),
                         option.zh.to_string(),
-                        format!("mondrian.effect.ball_action.rotation_axis.{}", option.code),
+                        format!("mondrian.effect.sphere_grid.rotation_axis.{}", option.code),
                     )
                 })
                 .collect(),
@@ -537,7 +537,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
             "rotation",
             group,
             "旋转角度",
-            PropertyValue::Double(crate::BALL_ACTION_DEFAULT_ROTATION),
+            PropertyValue::Double(crate::SPHERE_GRID_DEFAULT_ROTATION),
             None,
             None,
             Some(1.0),
@@ -568,7 +568,7 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
              -> Result<f64, EffectGraphBuildError> {
                 match effect.evaluate_parameter(id, context.time) {
                     Some(PropertyValue::Double(value)) => Ok(value),
-                    Some(_) => Err(invalid(format!("ball action {name} must be a number"))),
+                    Some(_) => Err(invalid(format!("sphere grid {name} must be a number"))),
                     None => Ok(fallback),
                 }
             };
@@ -578,80 +578,80 @@ pub(super) static BALL_ACTION: Builtin = Builtin {
              -> Result<u8, EffectGraphBuildError> {
                 match effect.evaluate_parameter(id, context.time) {
                     Some(PropertyValue::Enum(key)) => match name {
-                        "coloring" => crate::BallActionColoring::from_key(&key)
-                            .map(crate::BallActionColoring::code),
-                        "displace_property" => crate::BallActionDisplaceProperty::from_key(&key)
-                            .map(crate::BallActionDisplaceProperty::code),
-                        "twist_property" => crate::BallActionTwistProperty::from_key(&key)
-                            .map(crate::BallActionTwistProperty::code),
-                        _ => crate::BallActionRotationAxis::from_key(&key)
-                            .map(crate::BallActionRotationAxis::code),
+                        "coloring" => crate::SphereGridColoring::from_key(&key)
+                            .map(crate::SphereGridColoring::code),
+                        "displace_property" => crate::SphereGridDisplaceProperty::from_key(&key)
+                            .map(crate::SphereGridDisplaceProperty::code),
+                        "twist_property" => crate::SphereGridTwistProperty::from_key(&key)
+                            .map(crate::SphereGridTwistProperty::code),
+                        _ => crate::SphereGridRotationAxis::from_key(&key)
+                            .map(crate::SphereGridRotationAxis::code),
                     }
                     .ok_or_else(|| {
-                        invalid(format!("ball action {name} has an unknown option code"))
+                        invalid(format!("sphere grid {name} has an unknown option code"))
                     }),
                     Some(_) => Err(invalid(format!(
-                        "ball action {name} must be an enumeration"
+                        "sphere grid {name} must be an enumeration"
                     ))),
                     None => Ok(fallback),
                 }
             };
-            let grade = crate::BallActionGrade::new(
+            let grade = crate::SphereGridGrade::new(
                 number(
                     &grid_spacing_id,
                     "grid_spacing",
-                    crate::BALL_ACTION_DEFAULT_GRID_SPACING,
+                    crate::SPHERE_GRID_DEFAULT_GRID_SPACING,
                 )?,
                 number(
                     &ball_size_id,
                     "ball_size",
-                    crate::BALL_ACTION_DEFAULT_BALL_SIZE,
+                    crate::SPHERE_GRID_DEFAULT_BALL_SIZE,
                 )?,
                 option(
                     &coloring_id,
                     "coloring",
-                    crate::BALL_ACTION_DEFAULT_COLORING,
+                    crate::SPHERE_GRID_DEFAULT_COLORING,
                 )?,
-                number(&shading_id, "shading", crate::BALL_ACTION_DEFAULT_SHADING)?,
-                number(&scatter_id, "scatter", crate::BALL_ACTION_DEFAULT_SCATTER)?,
+                number(&shading_id, "shading", crate::SPHERE_GRID_DEFAULT_SHADING)?,
+                number(&scatter_id, "scatter", crate::SPHERE_GRID_DEFAULT_SCATTER)?,
                 number(
                     &scatter_motion_id,
                     "scatter_motion",
-                    crate::BALL_ACTION_DEFAULT_SCATTER_MOTION,
+                    crate::SPHERE_GRID_DEFAULT_SCATTER_MOTION,
                 )?,
                 number(
                     &displace_id,
                     "displace",
-                    crate::BALL_ACTION_DEFAULT_DISPLACE,
+                    crate::SPHERE_GRID_DEFAULT_DISPLACE,
                 )?,
                 option(
                     &displace_property_id,
                     "displace_property",
-                    crate::BALL_ACTION_DEFAULT_DISPLACE_PROPERTY,
+                    crate::SPHERE_GRID_DEFAULT_DISPLACE_PROPERTY,
                 )?,
                 number(
                     &twist_angle_id,
                     "twist_angle",
-                    crate::BALL_ACTION_DEFAULT_TWIST_ANGLE,
+                    crate::SPHERE_GRID_DEFAULT_TWIST_ANGLE,
                 )?,
                 option(
                     &twist_property_id,
                     "twist_property",
-                    crate::BALL_ACTION_DEFAULT_TWIST_PROPERTY,
+                    crate::SPHERE_GRID_DEFAULT_TWIST_PROPERTY,
                 )?,
                 option(
                     &rotation_axis_id,
                     "rotation_axis",
-                    crate::BALL_ACTION_DEFAULT_ROTATION_AXIS,
+                    crate::SPHERE_GRID_DEFAULT_ROTATION_AXIS,
                 )?,
                 number(
                     &rotation_id,
                     "rotation",
-                    crate::BALL_ACTION_DEFAULT_ROTATION,
+                    crate::SPHERE_GRID_DEFAULT_ROTATION,
                 )?,
             )
-            .map_err(|error| invalid(format!("ball action: {error}")))?;
-            graph.append_unary(EffectRenderOp::BallAction { grade });
+            .map_err(|error| invalid(format!("sphere grid: {error}")))?;
+            graph.append_unary(EffectRenderOp::SphereGrid { grade });
             Ok(())
         })
     }),

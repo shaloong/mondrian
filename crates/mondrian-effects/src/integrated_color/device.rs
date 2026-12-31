@@ -47,7 +47,7 @@ impl ColorGradePlan {
 /// Uniform rows in the order consumed by the grading shader.
 pub type ColorGradeControls = [[f32; 4]; 18];
 
-impl LumetriColorGrade {
+impl IntegratedColorGrade {
     /// Eliminate unused neighbourhoods, including the local correction behind
     /// a constant zero mask and all local corrections in show-mask mode.
     #[must_use]
@@ -82,7 +82,7 @@ impl LumetriColorGrade {
         let p = self.parameters();
         let plan = self.device_plan();
         let profile = p.look.profile();
-        let mix = if p.look == LumetriColorLook::None {
+        let mix = if p.look == IntegratedColorLook::None {
             0.
         } else {
             p.look_intensity / 100.
@@ -108,7 +108,7 @@ impl LumetriColorGrade {
                     0.
                 },
                 p.hdr_specular / 150.,
-                LUMETRI_COLOR_PIVOT,
+                INTEGRATED_COLOR_PIVOT,
             ],
             row(
                 temperature_gains(profile.temperature, profile.tint),
@@ -169,8 +169,8 @@ mod tests {
 
     #[test]
     fn integrated_grade_plan_prunes_unobserved_work_and_freezes_anchors() {
-        let compile = |p| LumetriColorGrade::new(p, WorkingColorSpace::LinearRec709).unwrap();
-        let mut p = LumetriColorParameters {
+        let compile = |p| IntegratedColorGrade::new(p, WorkingColorSpace::LinearRec709).unwrap();
+        let mut p = IntegratedColorParameters {
             hsl_denoise: 0.25,
             hsl_blur: 1000.,
             hsl_set_color: [0., 1., 0., 0.],

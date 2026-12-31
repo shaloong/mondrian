@@ -949,7 +949,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "焦散" => Some("parameter-group-caustics"),
         "碎片" => Some("parameter-group-shatter"),
         "泡沫" => Some("parameter-group-foam"),
-        "卡片动画" => Some("parameter-group-card-dance"),
+        "卡片动画" => Some("parameter-group-card-field"),
         "深度模糊" => Some("parameter-group-depth-blur"),
         "高级闪电" => Some("parameter-group-advanced-lightning"),
         "光照环境" => Some("parameter-group-lighting-effects-surface"),
@@ -960,9 +960,9 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "胶片模糊与偏色" => Some("parameter-group-film-damage-softening"),
         "清洁板" => Some("parameter-group-clean-plate"),
         "坏点修复" => Some("parameter-group-dead-pixel-fixer"),
-        "像素爆散" => Some("parameter-group-pixel-polly"),
-        "球阵" => Some("parameter-group-ball-action"),
-        "勾画" => Some("parameter-group-vegas"),
+        "像素爆散" => Some("parameter-group-pixel-burst"),
+        "球阵" => Some("parameter-group-sphere-grid"),
+        "勾画" => Some("parameter-group-contour-lights"),
         "胶片暗角" => Some("parameter-group-film-damage-vignette"),
         "胶片污迹" => Some("parameter-group-film-damage-dirt"),
         "胶片划痕 1" => Some("parameter-group-film-damage-scratch-1"),
@@ -1038,11 +1038,11 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "色域映射" => Some("parameter-group-gamut-mapping"),
 
         "棱镜模糊" => Some("parameter-group-prism-blur"),
-        "输入相位" => Some("parameter-group-colorama-input-phase"),
-        "输出循环" => Some("parameter-group-colorama-output-cycle"),
-        "修改" => Some("parameter-group-colorama-modify"),
-        "像素选择" => Some("parameter-group-colorama-pixel-selection"),
-        "遮罩" => Some("parameter-group-colorama-masking"),
+        "输入相位" => Some("parameter-group-palette-map-input-phase"),
+        "输出循环" => Some("parameter-group-palette-map-output-cycle"),
+        "修改" => Some("parameter-group-palette-map-modify"),
+        "像素选择" => Some("parameter-group-palette-map-pixel-selection"),
+        "遮罩" => Some("parameter-group-palette-map-masking"),
         "色彩浮雕" => Some("parameter-group-color-emboss"),
         "色相饱和度" => Some("parameter-group-hue-saturation"),
         "色调" => Some("parameter-group-tint"),
@@ -1179,10 +1179,10 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "简易祛线" => Some("parameter-group-simple-wire-removal"),
         "油漆桶" => Some("parameter-group-paint-bucket"),
         "色彩压缩" => Some("parameter-group-color-compressor"),
-        "基本校正" => Some("parameter-group-lumetri-basic"),
-        "创意" => Some("parameter-group-lumetri-creative"),
-        "HSL 辅助" => Some("parameter-group-lumetri-hsl"),
-        "晕影" => Some("parameter-group-lumetri-vignette"),
+        "基本校正" => Some("parameter-group-integrated-basic"),
+        "创意" => Some("parameter-group-integrated-creative"),
+        "HSL 辅助" => Some("parameter-group-integrated-hsl"),
+        "晕影" => Some("parameter-group-integrated-vignette"),
         _ => None,
     }
 }
@@ -1307,7 +1307,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-const EXPECTED_MESSAGE_COUNT: usize = 6788;
+    const EXPECTED_MESSAGE_COUNT: usize = 6788;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2523,13 +2523,13 @@ mod tests {
         assert!(universe.contains("builtin.ambient_occlusion"));
         assert!(universe.contains("builtin.fog_3d"));
         assert!(universe.contains("builtin.multi_id_matte"));
-        assert!(universe.contains("builtin.card_dance"));
+        assert!(universe.contains("builtin.card_field"));
         assert!(universe.contains("builtin.shatter"));
         assert!(universe.contains("builtin.foam"));
         assert!(universe.contains("builtin.caustics"));
         assert!(universe.contains("builtin.depth_blur"));
         assert!(universe.contains("builtin.surface_map"));
-        assert!(universe.contains("builtin.lumetri_color"));
+        assert!(universe.contains("builtin.integrated_color"));
         assert!(universe.contains("builtin.color_compressor"));
         assert!(universe.contains("builtin.gamut_mapping"));
         assert!(universe.contains("builtin.auto_correct"));
@@ -2538,10 +2538,10 @@ mod tests {
         assert!(universe.contains("builtin.motion_deblur"));
         assert!(universe.contains("builtin.simple_wire_removal"));
         assert!(universe.contains("builtin.paint_bucket"));
-        assert!(universe.contains("builtin.pixel_polly"));
+        assert!(universe.contains("builtin.pixel_burst"));
         assert!(universe.contains("builtin.plasma"));
         assert!(universe.contains("builtin.object_removal"));
-        assert!(universe.contains("builtin.vegas"));
+        assert!(universe.contains("builtin.contour_lights"));
 
         assert_eq!(
             builtin_parameter_group_message_id("自动校正"),
@@ -2649,8 +2649,8 @@ mod tests {
         );
     }
     #[test]
-    fn card_dance_visual_ports_expose_distinct_localized_sources() {
-        let kind = mondrian_effects::EffectType::CardDance;
+    fn card_field_visual_ports_expose_distinct_localized_sources() {
+        let kind = mondrian_effects::EffectType::CardField;
         let effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
         let en = Localizer::new(AppUiLocale::EnUs).unwrap();
         let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
@@ -2673,7 +2673,7 @@ mod tests {
             assert_eq!(en.parameter_text(&schema.message_id, "missing"), english);
             assert_eq!(
                 en.parameter_group_text(&schema.message_id, "卡片动画"),
-                "Card Dance"
+                "Card Field"
             );
         }
     }
@@ -3294,7 +3294,7 @@ mod tests {
     }
 
     #[test]
-    fn sim08_pixel_polly_localization_covers_labels_and_all_object_options_in_both_locales() {
+    fn sim08_pixel_burst_localization_covers_labels_and_all_object_options_in_both_locales() {
         use std::collections::BTreeSet;
 
         let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
@@ -3302,50 +3302,50 @@ mod tests {
         let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
 
         for (key, zh_value, en_value) in [
-            ("effect-pixel-polly", "像素爆散", "Pixel Polly"),
-            ("parameter-group-pixel-polly", "像素爆散", "Pixel Polly"),
+            ("effect-pixel-burst", "像素爆散", "Pixel Burst"),
+            ("parameter-group-pixel-burst", "像素爆散", "Pixel Burst"),
             (
-                "parameter-mondrian-effect-builtin-pixel-polly-force-label",
+                "parameter-mondrian-effect-builtin-pixel-burst-force-label",
                 "初速度（像素/秒）",
                 "Launch Speed (px/s)",
             ),
             (
-                "parameter-mondrian-effect-builtin-pixel-polly-gravity-label",
+                "parameter-mondrian-effect-builtin-pixel-burst-gravity-label",
                 "重力加速度（像素/帧²）",
                 "Gravity (px/frame²)",
             ),
             (
-                "parameter-mondrian-effect-builtin-pixel-polly-spinning-label",
+                "parameter-mondrian-effect-builtin-pixel-burst-spinning-label",
                 "旋转速度（度/秒）",
                 "Spin (°/s)",
             ),
             (
-                "parameter-mondrian-effect-builtin-pixel-polly-force-center-label",
+                "parameter-mondrian-effect-builtin-pixel-burst-force-center-label",
                 "力中心",
                 "Force Center",
             ),
             (
-                "parameter-mondrian-effect-builtin-pixel-polly-direction-randomness-label",
+                "parameter-mondrian-effect-builtin-pixel-burst-direction-randomness-label",
                 "方向随机性",
                 "Direction Randomness",
             ),
             (
-                "parameter-mondrian-effect-builtin-pixel-polly-speed-randomness-label",
+                "parameter-mondrian-effect-builtin-pixel-burst-speed-randomness-label",
                 "速度随机性",
                 "Speed Randomness",
             ),
             (
-                "parameter-mondrian-effect-builtin-pixel-polly-grid-spacing-label",
+                "parameter-mondrian-effect-builtin-pixel-burst-grid-spacing-label",
                 "网格间距",
                 "Grid Spacing",
             ),
             (
-                "parameter-mondrian-effect-builtin-pixel-polly-object-label",
+                "parameter-mondrian-effect-builtin-pixel-burst-object-label",
                 "碎片形状",
                 "Object",
             ),
             (
-                "parameter-mondrian-effect-builtin-pixel-polly-start-time-label",
+                "parameter-mondrian-effect-builtin-pixel-burst-start-time-label",
                 "开始时间（秒）",
                 "Start Time (sec)",
             ),
@@ -3361,15 +3361,15 @@ mod tests {
         let mut zh_labels = BTreeSet::new();
         let mut en_labels = BTreeSet::new();
         for key in [
-            "parameter-mondrian-effect-builtin-pixel-polly-force-label",
-            "parameter-mondrian-effect-builtin-pixel-polly-gravity-label",
-            "parameter-mondrian-effect-builtin-pixel-polly-spinning-label",
-            "parameter-mondrian-effect-builtin-pixel-polly-force-center-label",
-            "parameter-mondrian-effect-builtin-pixel-polly-direction-randomness-label",
-            "parameter-mondrian-effect-builtin-pixel-polly-speed-randomness-label",
-            "parameter-mondrian-effect-builtin-pixel-polly-grid-spacing-label",
-            "parameter-mondrian-effect-builtin-pixel-polly-object-label",
-            "parameter-mondrian-effect-builtin-pixel-polly-start-time-label",
+            "parameter-mondrian-effect-builtin-pixel-burst-force-label",
+            "parameter-mondrian-effect-builtin-pixel-burst-gravity-label",
+            "parameter-mondrian-effect-builtin-pixel-burst-spinning-label",
+            "parameter-mondrian-effect-builtin-pixel-burst-force-center-label",
+            "parameter-mondrian-effect-builtin-pixel-burst-direction-randomness-label",
+            "parameter-mondrian-effect-builtin-pixel-burst-speed-randomness-label",
+            "parameter-mondrian-effect-builtin-pixel-burst-grid-spacing-label",
+            "parameter-mondrian-effect-builtin-pixel-burst-object-label",
+            "parameter-mondrian-effect-builtin-pixel-burst-start-time-label",
         ] {
             assert!(
                 zh_labels.insert(zh.text(key)),
@@ -3385,13 +3385,13 @@ mod tests {
 
         let expected_codes = [1_u8, 2, 3, 4, 5];
         assert_eq!(
-            mondrian_effects::PIXEL_POLLY_OBJECT_OPTIONS.map(|option| option.code),
+            mondrian_effects::PIXEL_BURST_OBJECT_OPTIONS.map(|option| option.code),
             expected_codes
         );
         let mut expected_options = BTreeSet::new();
-        for option in mondrian_effects::PIXEL_POLLY_OBJECT_OPTIONS {
+        for option in mondrian_effects::PIXEL_BURST_OBJECT_OPTIONS {
             let key = format!(
-                "parameter-mondrian-effect-pixel-polly-object-{}",
+                "parameter-mondrian-effect-pixel-burst-object-{}",
                 option.code
             );
             assert_eq!(zh.text(&key), option.zh);
@@ -3402,7 +3402,7 @@ mod tests {
             );
             assert!(
                 expected_options.insert(key),
-                "duplicate expected Pixel Polly option key"
+                "duplicate expected Pixel Burst option key"
             );
         }
         assert_eq!(expected_options.len(), 5);
@@ -3415,21 +3415,21 @@ mod tests {
         );
         assert_eq!(
             builtin_parameter_group_message_id("像素爆散"),
-            Some("parameter-group-pixel-polly")
+            Some("parameter-group-pixel-burst")
         );
         assert_eq!(
             zh.parameter_group_text(
-                "mondrian.effect.builtin.pixel_polly.grid_spacing",
+                "mondrian.effect.builtin.pixel_burst.grid_spacing",
                 "像素爆散"
             ),
             "像素爆散"
         );
         assert_eq!(
             en.parameter_group_text(
-                "mondrian.effect.builtin.pixel_polly.grid_spacing",
+                "mondrian.effect.builtin.pixel_burst.grid_spacing",
                 "像素爆散"
             ),
-            "Pixel Polly"
+            "Pixel Burst"
         );
 
         for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
@@ -3444,25 +3444,25 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             let actual_options = keys
                 .iter()
-                .filter(|key| key.starts_with("parameter-mondrian-effect-pixel-polly-object-"))
+                .filter(|key| key.starts_with("parameter-mondrian-effect-pixel-burst-object-"))
                 .map(|key| (*key).to_owned())
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 actual_options, expected_options,
-                "{locale} Pixel Polly option keys differ from the authoritative option table"
+                "{locale} Pixel Burst option keys differ from the authoritative option table"
             );
-            let pixel_polly_keys = keys
+            let pixel_burst_keys = keys
                 .iter()
                 .filter(|key| {
-                    key.starts_with("effect-pixel-polly")
-                        || key.starts_with("parameter-group-pixel-polly")
-                        || key.starts_with("parameter-mondrian-effect-pixel-polly-")
-                        || key.starts_with("parameter-mondrian-effect-builtin-pixel-polly-")
+                    key.starts_with("effect-pixel-burst")
+                        || key.starts_with("parameter-group-pixel-burst")
+                        || key.starts_with("parameter-mondrian-effect-pixel-burst-")
+                        || key.starts_with("parameter-mondrian-effect-builtin-pixel-burst-")
                 })
                 .count();
             assert_eq!(
-                pixel_polly_keys, 16,
-                "{locale} Pixel Polly key count (2 identity + 9 labels + 5 options)"
+                pixel_burst_keys, 16,
+                "{locale} Pixel Burst key count (2 identity + 9 labels + 5 options)"
             );
             assert_eq!(
                 keys.iter().filter(|key| **key == "effect-category-simulation").count(),
@@ -3472,7 +3472,7 @@ mod tests {
     }
 
     #[test]
-    fn sim07_ball_action_localization_covers_labels_and_all_option_tables_in_both_locales() {
+    fn sim07_sphere_grid_localization_covers_labels_and_all_option_tables_in_both_locales() {
         use std::collections::BTreeSet;
 
         let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
@@ -3480,65 +3480,65 @@ mod tests {
         let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
 
         for (key, zh_value, en_value) in [
-            ("effect-ball-action", "球阵", "Ball Action"),
-            ("parameter-group-ball-action", "球阵", "Ball Action"),
+            ("effect-sphere-grid", "球阵", "Sphere Grid"),
+            ("parameter-group-sphere-grid", "球阵", "Sphere Grid"),
             (
-                "parameter-mondrian-effect-builtin-ball-action-grid-spacing-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-grid-spacing-label",
                 "网格间距",
                 "Grid Spacing",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-ball-size-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-ball-size-label",
                 "球体大小",
                 "Ball Size",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-coloring-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-coloring-label",
                 "纹理采样",
                 "Texture Sampling",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-shading-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-shading-label",
                 "凹凸强度",
                 "Relief",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-scatter-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-scatter-label",
                 "散布半径",
                 "Scatter Radius",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-scatter-motion-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-scatter-motion-label",
                 "散布角度",
                 "Scatter Angle",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-displace-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-displace-label",
                 "径向位移",
                 "Radial Displacement",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-displace-property-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-displace-property-label",
                 "位移依据",
                 "Displacement Source",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-twist-angle-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-twist-angle-label",
                 "扭转角度",
                 "Twist Angle",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-twist-property-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-twist-property-label",
                 "扭转依据",
                 "Twist Source",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-rotation-axis-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-rotation-axis-label",
                 "旋转轴",
                 "Rotation Axis",
             ),
             (
-                "parameter-mondrian-effect-builtin-ball-action-rotation-label",
+                "parameter-mondrian-effect-builtin-sphere-grid-rotation-label",
                 "旋转角度",
                 "Rotation Angle",
             ),
@@ -3551,26 +3551,26 @@ mod tests {
             );
         }
 
-        let groups: [(&str, &[mondrian_effects::BallActionOption]); 4] = [
-            ("coloring", &mondrian_effects::BALL_ACTION_COLORING_OPTIONS),
+        let groups: [(&str, &[mondrian_effects::SphereGridOption]); 4] = [
+            ("coloring", &mondrian_effects::SPHERE_GRID_COLORING_OPTIONS),
             (
                 "displace-property",
-                &mondrian_effects::BALL_ACTION_DISPLACE_PROPERTY_OPTIONS,
+                &mondrian_effects::SPHERE_GRID_DISPLACE_PROPERTY_OPTIONS,
             ),
             (
                 "twist-property",
-                &mondrian_effects::BALL_ACTION_TWIST_PROPERTY_OPTIONS,
+                &mondrian_effects::SPHERE_GRID_TWIST_PROPERTY_OPTIONS,
             ),
             (
                 "rotation-axis",
-                &mondrian_effects::BALL_ACTION_ROTATION_AXIS_OPTIONS,
+                &mondrian_effects::SPHERE_GRID_ROTATION_AXIS_OPTIONS,
             ),
         ];
         let mut expected_options = BTreeSet::new();
         for (group, options) in groups {
             for option in options {
                 let key = format!(
-                    "parameter-mondrian-effect-ball-action-{group}-{}",
+                    "parameter-mondrian-effect-sphere-grid-{group}-{}",
                     option.code
                 );
                 assert_eq!(zh.text(&key), option.zh, "zh-CN {key}");
@@ -3581,7 +3581,7 @@ mod tests {
                 );
                 assert!(
                     expected_options.insert(key),
-                    "duplicate Ball Action option key"
+                    "duplicate Sphere Grid option key"
                 );
             }
         }
@@ -3591,7 +3591,7 @@ mod tests {
         assert_eq!(en.text("effect-category-simulation"), "Simulation");
         assert_eq!(
             builtin_parameter_group_message_id("球阵"),
-            Some("parameter-group-ball-action")
+            Some("parameter-group-sphere-grid")
         );
 
         for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
@@ -3610,25 +3610,25 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             let actual_options = keys
                 .iter()
-                .filter(|key| key.starts_with("parameter-mondrian-effect-ball-action-"))
+                .filter(|key| key.starts_with("parameter-mondrian-effect-sphere-grid-"))
                 .map(|key| (*key).to_owned())
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 actual_options, expected_options,
-                "{locale} Ball Action option keys differ from the authoritative option tables"
+                "{locale} Sphere Grid option keys differ from the authoritative option tables"
             );
-            let ball_action_keys = keys
+            let sphere_grid_keys = keys
                 .iter()
                 .filter(|key| {
-                    key.starts_with("effect-ball-action")
-                        || key.starts_with("parameter-group-ball-action")
-                        || key.starts_with("parameter-mondrian-effect-ball-action-")
-                        || key.starts_with("parameter-mondrian-effect-builtin-ball-action-")
+                    key.starts_with("effect-sphere-grid")
+                        || key.starts_with("parameter-group-sphere-grid")
+                        || key.starts_with("parameter-mondrian-effect-sphere-grid-")
+                        || key.starts_with("parameter-mondrian-effect-builtin-sphere-grid-")
                 })
                 .count();
             assert_eq!(
-                ball_action_keys, 48,
-                "{locale} Ball Action key count (2 identity + 12 labels + 34 options)"
+                sphere_grid_keys, 48,
+                "{locale} Sphere Grid key count (2 identity + 12 labels + 34 options)"
             );
             let trailing: Vec<&str> = catalog.lines().rev().take(8).collect();
             assert!(
@@ -3683,7 +3683,7 @@ mod tests {
     }
 
     #[test]
-    fn gen16_vegas_localization_covers_labels_and_all_option_tables_in_both_locales() {
+    fn gen16_contour_lights_localization_covers_labels_and_all_option_tables_in_both_locales() {
         use std::collections::BTreeSet;
 
         let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
@@ -3724,7 +3724,8 @@ mod tests {
         ];
         let mut expected_labels = BTreeSet::new();
         for (key, zh_value, en_value) in labels {
-            let message_id = format!("parameter-mondrian-effect-builtin-vegas-{key}-label");
+            let message_id =
+                format!("parameter-mondrian-effect-builtin-contour-lights-{key}-label");
             assert_eq!(zh.text(&message_id), zh_value, "zh-CN {message_id}");
             assert_eq!(en.text(&message_id), en_value, "en-US {message_id}");
             assert!(
@@ -3733,12 +3734,12 @@ mod tests {
             );
             assert!(
                 expected_labels.insert(message_id.clone()),
-                "duplicate Vegas label key {message_id}"
+                "duplicate ContourLights label key {message_id}"
             );
             // The Inspector resolves the parameter's schema message, including the label
             // suffix, rather than synthesizing the message id from the parameter id.
             let address = format!(
-                "mondrian.effect.builtin.vegas.{}.label",
+                "mondrian.effect.builtin.contour_lights.{}.label",
                 key.replace('-', "_")
             );
             assert_eq!(
@@ -3755,8 +3756,8 @@ mod tests {
         assert_eq!(expected_labels.len(), 26);
 
         for (key, zh_value, en_value) in [
-            ("effect-vegas", "勾画", "Vegas"),
-            ("parameter-group-vegas", "勾画", "Vegas"),
+            ("effect-contour-lights", "勾画", "Contour Lights"),
+            ("parameter-group-contour-lights", "勾画", "Contour Lights"),
         ] {
             assert_eq!(zh.text(key), zh_value, "zh-CN {key}");
             assert_eq!(en.text(key), en_value, "en-US {key}");
@@ -3766,28 +3767,34 @@ mod tests {
             );
         }
 
-        let groups: [(&str, &[mondrian_effects::VegasOption]); 7] = [
-            ("stroke", &mondrian_effects::VEGAS_STROKE_OPTIONS),
+        let groups: [(&str, &[mondrian_effects::ContourLightsOption]); 7] = [
+            ("stroke", &mondrian_effects::CONTOUR_LIGHTS_STROKE_OPTIONS),
             (
                 "if-layer-size-differs",
-                &mondrian_effects::VEGAS_SIZE_OPTIONS,
+                &mondrian_effects::CONTOUR_LIGHTS_SIZE_OPTIONS,
             ),
-            ("channel", &mondrian_effects::VEGAS_CHANNEL_OPTIONS),
-            ("render", &mondrian_effects::VEGAS_RENDER_OPTIONS),
+            ("channel", &mondrian_effects::CONTOUR_LIGHTS_CHANNEL_OPTIONS),
+            ("render", &mondrian_effects::CONTOUR_LIGHTS_RENDER_OPTIONS),
             (
                 "if-shorter-contour",
-                &mondrian_effects::VEGAS_SHORTER_OPTIONS,
+                &mondrian_effects::CONTOUR_LIGHTS_SHORTER_OPTIONS,
             ),
             (
                 "segment-distribution",
-                &mondrian_effects::VEGAS_DISTRIBUTION_OPTIONS,
+                &mondrian_effects::CONTOUR_LIGHTS_DISTRIBUTION_OPTIONS,
             ),
-            ("blend-mode", &mondrian_effects::VEGAS_BLEND_OPTIONS),
+            (
+                "blend-mode",
+                &mondrian_effects::CONTOUR_LIGHTS_BLEND_OPTIONS,
+            ),
         ];
         let mut expected_options = BTreeSet::new();
         for (group, options) in groups {
             for option in options {
-                let key = format!("parameter-mondrian-effect-vegas-{group}-{}", option.code);
+                let key = format!(
+                    "parameter-mondrian-effect-contour-lights-{group}-{}",
+                    option.code
+                );
                 assert_eq!(zh.text(&key), option.zh, "zh-CN {key}");
                 assert_eq!(en.text(&key), option.en, "en-US {key}");
                 assert!(
@@ -3796,10 +3803,10 @@ mod tests {
                 );
                 assert!(
                     expected_options.insert(key.clone()),
-                    "duplicate Vegas option key {key}"
+                    "duplicate ContourLights option key {key}"
                 );
                 let address = format!(
-                    "mondrian.effect.vegas.{}.{}",
+                    "mondrian.effect.contour_lights.{}.{}",
                     group.replace('-', "_"),
                     option.code
                 );
@@ -3821,19 +3828,19 @@ mod tests {
         // unbound input_layer default has no extra option message.
         assert_eq!(
             builtin_parameter_group_message_id("勾画"),
-            Some("parameter-group-vegas")
+            Some("parameter-group-contour-lights")
         );
         assert_eq!(
-            zh.parameter_group_text("mondrian.effect.builtin.vegas.stroke", "勾画"),
+            zh.parameter_group_text("mondrian.effect.builtin.contour_lights.stroke", "勾画"),
             "勾画"
         );
         assert_eq!(
-            en.parameter_group_text("mondrian.effect.builtin.vegas.stroke", "勾画"),
-            "Vegas"
+            en.parameter_group_text("mondrian.effect.builtin.contour_lights.stroke", "勾画"),
+            "Contour Lights"
         );
         assert_eq!(
             en.parameter_text(
-                "mondrian.effect.builtin.vegas.input_layer.label",
+                "mondrian.effect.builtin.contour_lights.input_layer.label",
                 "输入图层",
             ),
             "Input Layer"
@@ -3853,16 +3860,16 @@ mod tests {
             let lines: Vec<&str> = catalog
                 .lines()
                 .filter(|line| {
-                    line.starts_with("effect-vegas")
-                        || line.starts_with("parameter-group-vegas")
-                        || line.starts_with("parameter-mondrian-effect-vegas-")
-                        || line.starts_with("parameter-mondrian-effect-builtin-vegas-")
+                    line.starts_with("effect-contour-lights")
+                        || line.starts_with("parameter-group-contour-lights")
+                        || line.starts_with("parameter-mondrian-effect-contour-lights-")
+                        || line.starts_with("parameter-mondrian-effect-builtin-contour-lights-")
                 })
                 .collect();
             assert_eq!(
                 lines.len(),
                 51,
-                "{locale} Vegas key count (2 identity + 26 labels + 23 options)"
+                "{locale} ContourLights key count (2 identity + 26 labels + 23 options)"
             );
             let keys = catalog
                 .lines()
@@ -5586,7 +5593,7 @@ fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both
 }
 
 #[test]
-fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_look_options_in_both_locales(
+fn col01_integrated_color_localization_covers_title_groups_thirty_six_labels_and_look_options_in_both_locales(
 ) {
     use std::collections::BTreeSet;
 
@@ -5594,56 +5601,56 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
     let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
     let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
 
-    let effect_type = mondrian_effects::EffectType::LumetriColor;
+    let effect_type = mondrian_effects::EffectType::IntegratedColor;
     let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
-        .expect("Lumetri Color definition");
+        .expect("Integrated Color definition");
     assert_eq!(
         effect.properties.iter().count(),
         36,
-        "fresh Lumetri Color carries exactly the thirty-six Stage A+B+C workbook controls"
+        "fresh Integrated Color carries exactly the thirty-six Stage A+B+C workbook controls"
     );
-    assert_eq!(effect_type.key(), "builtin.lumetri_color");
+    assert_eq!(effect_type.key(), "builtin.integrated_color");
     assert_eq!(effect_type.display_name(), "综合调色");
-    assert_eq!(effect_type.property_namespace(), "lumetri_color");
+    assert_eq!(effect_type.property_namespace(), "integrated_color");
     assert_eq!(effect_type.category_path(), ["颜色", "调色"]);
 
     // The new effect title localizes directly in both catalogs and in Pseudo.
     assert_eq!(
         builtin_effect_message_id(&effect_type),
-        Some("effect-lumetri-color".to_owned())
+        Some("effect-integrated-color".to_owned())
     );
-    assert_eq!(zh.text("effect-lumetri-color"), "综合调色");
-    assert_eq!(en.text("effect-lumetri-color"), "Lumetri Color");
+    assert_eq!(zh.text("effect-integrated-color"), "综合调色");
+    assert_eq!(en.text("effect-integrated-color"), "Integrated Color");
     assert!(
-        pseudo.requested.get_message("effect-lumetri-color").is_some(),
+        pseudo.requested.get_message("effect-integrated-color").is_some(),
         "missing Pseudo effect title"
     );
-    assert!(zh.requested.get_message("effect-lumetri-color").is_some());
-    assert!(en.requested.get_message("effect-lumetri-color").is_some());
+    assert!(zh.requested.get_message("effect-integrated-color").is_some());
+    assert!(en.requested.get_message("effect-integrated-color").is_some());
 
     // All four groups map to their FTL ids and localize in both locales.
     for (literal, message_id, zh_label, en_label) in [
         (
             "基本校正",
-            "parameter-group-lumetri-basic",
+            "parameter-group-integrated-basic",
             "基本校正",
             "Basic Correction",
         ),
         (
             "创意",
-            "parameter-group-lumetri-creative",
+            "parameter-group-integrated-creative",
             "创意",
             "Creative",
         ),
         (
             "HSL 辅助",
-            "parameter-group-lumetri-hsl",
+            "parameter-group-integrated-hsl",
             "HSL 辅助",
             "HSL Secondary",
         ),
         (
             "晕影",
-            "parameter-group-lumetri-vignette",
+            "parameter-group-integrated-vignette",
             "晕影",
             "Vignette",
         ),
@@ -5661,50 +5668,56 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
     }
     assert_eq!(
         zh.parameter_group_text(
-            "mondrian.effect.builtin.lumetri_color.temperature.label",
+            "mondrian.effect.builtin.integrated_color.temperature.label",
             "基本校正",
         ),
         "基本校正"
     );
     assert_eq!(
         en.parameter_group_text(
-            "mondrian.effect.builtin.lumetri_color.temperature.label",
+            "mondrian.effect.builtin.integrated_color.temperature.label",
             "基本校正",
         ),
         "Basic Correction"
     );
     assert_eq!(
-        zh.parameter_group_text("mondrian.effect.builtin.lumetri_color.look.label", "创意"),
+        zh.parameter_group_text(
+            "mondrian.effect.builtin.integrated_color.look.label",
+            "创意"
+        ),
         "创意"
     );
     assert_eq!(
-        en.parameter_group_text("mondrian.effect.builtin.lumetri_color.look.label", "创意"),
+        en.parameter_group_text(
+            "mondrian.effect.builtin.integrated_color.look.label",
+            "创意"
+        ),
         "Creative"
     );
     assert_eq!(
         zh.parameter_group_text(
-            "mondrian.effect.builtin.lumetri_color.hsl_denoise.label",
+            "mondrian.effect.builtin.integrated_color.hsl_denoise.label",
             "HSL 辅助",
         ),
         "HSL 辅助"
     );
     assert_eq!(
         en.parameter_group_text(
-            "mondrian.effect.builtin.lumetri_color.hsl_denoise.label",
+            "mondrian.effect.builtin.integrated_color.hsl_denoise.label",
             "HSL 辅助",
         ),
         "HSL Secondary"
     );
     assert_eq!(
         zh.parameter_group_text(
-            "mondrian.effect.builtin.lumetri_color.vignette_amount.label",
+            "mondrian.effect.builtin.integrated_color.vignette_amount.label",
             "晕影",
         ),
         "晕影"
     );
     assert_eq!(
         en.parameter_group_text(
-            "mondrian.effect.builtin.lumetri_color.vignette_amount.label",
+            "mondrian.effect.builtin.integrated_color.vignette_amount.label",
             "晕影",
         ),
         "Vignette"
@@ -5995,7 +6008,7 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
     assert_eq!(labels.len(), 36);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _, _)| *parameter).collect::<Vec<_>>(),
-        mondrian_effects::LUMETRI_COLOR_PARAMETER_IDS.to_vec()
+        mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS.to_vec()
     );
     let mut label_keys = BTreeSet::new();
     for (index, (parameter, zh_label, en_label, default, animatable)) in
@@ -6010,7 +6023,7 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
         } else {
             "晕影"
         };
-        let address = format!("mondrian.effect.builtin.lumetri_color.{parameter}.label");
+        let address = format!("mondrian.effect.builtin.integrated_color.{parameter}.label");
         assert_eq!(
             zh.parameter_text(&address, "missing"),
             zh_label,
@@ -6027,14 +6040,14 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
             "missing Pseudo {message}"
         );
         assert!(
-            message.starts_with("parameter-mondrian-effect-builtin-lumetri-color-"),
+            message.starts_with("parameter-mondrian-effect-builtin-integrated-color-"),
             "unexpected label message id {message}"
         );
         label_keys.insert(message);
         let row = effect
             .properties
             .property(&effect_type.property_path(parameter))
-            .expect("fresh Lumetri Color row");
+            .expect("fresh Integrated Color row");
         assert_eq!(
             row.descriptor.ui_metadata.group_name.as_deref(),
             Some(expected_group),
@@ -6122,7 +6135,7 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
     let mut option_keys = BTreeSet::new();
     for ((option, zh_label), en_label) in look_schema.enum_options.iter().zip(look_zh).zip(look_en)
     {
-        let address = format!("builtin.lumetri_color.look.{}", option.key);
+        let address = format!("builtin.integrated_color.look.{}", option.key);
         assert_eq!(option.message_id, address, "look option message id");
         assert_eq!(option.display_name, zh_label, "{address} display name");
         assert_eq!(
@@ -6137,7 +6150,7 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
         );
         let message = format!("parameter-{}", address.replace(['.', '_'], "-"));
         assert!(
-            message.starts_with("parameter-builtin-lumetri-color-look-"),
+            message.starts_with("parameter-builtin-integrated-color-look-"),
             "unexpected look option message id {message}"
         );
         assert!(
@@ -6148,24 +6161,24 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
     }
     assert_eq!(option_keys.len(), 8, "eight look option message ids");
 
-    // No Stage C option menu copy, no short Lumetri alias, no stale legacy
+    // No Stage C option menu copy, no short Integrated alias, no stale legacy
     // look-message family beyond the eight clean-room keys.
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
         let look_id_count = catalog
             .lines()
-            .filter(|line| line.starts_with("parameter-builtin-lumetri-color-look-"))
+            .filter(|line| line.starts_with("parameter-builtin-integrated-color-look-"))
             .count();
         assert_eq!(
             look_id_count, 8,
             "{locale} must carry exactly eight look option ids"
         );
         for forbidden in [
-            "parameter-group-lumetri-hsl",
-            "parameter-group-lumetri-vignette",
-            "effect-lumetri",
+            "parameter-group-integrated-hsl",
+            "parameter-group-integrated-vignette",
+            "effect-integrated",
         ] {
             let present = catalog.lines().any(|line| line.starts_with(&format!("{forbidden} =")));
-            if forbidden.starts_with("parameter-group-lumetri-") {
+            if forbidden.starts_with("parameter-group-integrated-") {
                 assert!(
                     present,
                     "{locale} must carry the Stage C group copy {forbidden}"
@@ -6175,8 +6188,8 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
             }
         }
         for forbidden_prefix in [
-            "parameter-builtin-lumetri-color-hsl-",
-            "parameter-builtin-lumetri-color-vignette-",
+            "parameter-builtin-integrated-color-hsl-",
+            "parameter-builtin-integrated-color-vignette-",
         ] {
             assert!(
                 !catalog.lines().any(|line| line.starts_with(forbidden_prefix)),
@@ -6191,11 +6204,11 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
     let mut new_keys = label_keys;
     new_keys.extend(option_keys);
     for key in [
-        "effect-lumetri-color",
-        "parameter-group-lumetri-basic",
-        "parameter-group-lumetri-creative",
-        "parameter-group-lumetri-hsl",
-        "parameter-group-lumetri-vignette",
+        "effect-integrated-color",
+        "parameter-group-integrated-basic",
+        "parameter-group-integrated-creative",
+        "parameter-group-integrated-hsl",
+        "parameter-group-integrated-vignette",
     ] {
         new_keys.insert(key.to_owned());
     }
