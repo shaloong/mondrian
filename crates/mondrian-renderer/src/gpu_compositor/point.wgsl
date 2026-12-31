@@ -1907,13 +1907,17 @@ fn cineon_converter_normalize_range(value: f32, low: f32, high: f32) -> f32 {
     return (value - low) / (high - low);
 }
 
-fn cineon_converter_shoulder(value: f32, highlight: f32) -> f32 {
-    // The decoding direction rolls highlights off instead of clipping them
-    // flat, so values above the white point stay below one.
-    if (highlight <= 0.0 || value <= 1.0) {
+fn cineon_converter_shoulder(value: f32, width: f32) -> f32 {
+    let knee = 1.0 - width;
+    let above = value - knee;
+    if (width <= 0.0 || above <= 0.0) {
         return value;
     }
-    return value / (1.0 + highlight * (value - 1.0));
+    let fraction = width / (width + above);
+    if (above <= width) {
+        return knee + above * fraction;
+    }
+    return 1.0 - width * fraction;
 }
 
 fn cineon_converter_decode(value: f32, black: f32, white: f32, effect: EffectUniform) -> f32 {

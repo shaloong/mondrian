@@ -11129,22 +11129,30 @@ mod tests {
             CineonConverterParameters, EffectGraphBuilderState, EffectRenderOp,
         };
 
-        let Ok(context) = crate::GpuContext::new().await.map(PointParityContext::new) else {
-            eprintln!("skipping GPU Cineon converter parity test: no GPU adapter available");
-            return;
-        };
+        let gpu = crate::GpuContext::new().await.expect("GPU required for fused point parity");
+        assert!(matches!(
+            gpu.adapter.get_info().device_type,
+            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+        ));
+        let context = PointParityContext::new(gpu);
         const WIDTH: u32 = 12;
-        const HEIGHT: u32 = 9;
+        const HEIGHT: u32 = 10;
         let mut data = Vec::with_capacity((WIDTH * HEIGHT) as usize);
-        for row in 0..HEIGHT {
+        for row in 0..HEIGHT - 1 {
             for column in 0..WIDTH {
                 let u = column as f32 / (WIDTH - 1) as f32;
-                let v = row as f32 / (HEIGHT - 1) as f32;
+                let v = row as f32 / (HEIGHT - 2) as f32;
                 // The converter only remaps colour, but a never-zero coverage
                 // keeps the straight to premultiplied round trip comparable.
                 let alpha = if column == 2 { 0.3 } else { 0.55 };
                 data.push([0.05 + 0.85 * u, 0.10 + 0.70 * v, 0.35 - 0.30 * u, alpha]);
             }
+        }
+        // Include both sides of the knee and white point at low coverage.
+        for code in [
+            -512., 200., 349., 350., 351., 499., 500., 501., 685., 700., 1023., 2048.,
+        ] {
+            data.push([code / 1023., 1.5, -0.125, 1. / 64.]);
         }
         let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
             sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
@@ -11192,9 +11200,35 @@ mod tests {
                     ..CineonConverterParameters::default()
                 },
             ),
+            (
+                "partial shoulder",
+                CineonConverterParameters { highlight: 75., gamma: 1.2, ..Default::default() },
+            ),
+            (
+                "collapsed input",
+                CineonConverterParameters {
+                    black_point: 600.,
+                    white_point: 600.,
+                    ..Default::default()
+                },
+            ),
+            (
+                "full shoulder",
+                CineonConverterParameters {
+                    black_point: 200.,
+                    white_point: 300.,
+                    gamma: 1.,
+                    highlight: 150.,
+                    ..Default::default()
+                },
+            ),
+            (
+                "zero width",
+                CineonConverterParameters { highlight: 0., ..Default::default() },
+            ),
         ];
         for (label, parameters) in cases {
-            let grade = CineonConverterGrade::new(parameters).expect("valid converter grade");
+            let grade = CineonConverterGrade::new(parameters).unwrap();
             let mut builder = EffectGraphBuilderState::new();
             builder.append_unary(EffectRenderOp::CineonConverter { grade });
             let graph = compile_reference_render_graph(builder.finish()).expect("valid graph");
@@ -11244,6 +11278,7 @@ mod tests {
                 report.within_budget,
                 "GPU Cineon converter accuracy budget exceeded for {label}: {report:#?}"
             );
+            assert_eq!(diagnostics.cpu_fallback_composites, 0);
         }
     }
 
