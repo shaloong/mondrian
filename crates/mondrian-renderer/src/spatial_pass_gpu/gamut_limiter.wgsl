@@ -138,7 +138,7 @@ fn encode_hlg(rgb: vec3<f32>) -> vec3<f32> {
     let s = root(y, 6u);
     return vec3<f32>(oetf(div_pair(l.r, s)), oetf(div_pair(l.g, s)), oetf(div_pair(l.b, s)));
 }
-// The transfer tags are GamutLimiterGamma::as_u8, including the two
+// The transfer tags are GamutTransfer::as_u8, including the two
 // independent authored selections for current linear timeline and linear.
 fn power(tag: u32) -> f32 {
     switch tag {

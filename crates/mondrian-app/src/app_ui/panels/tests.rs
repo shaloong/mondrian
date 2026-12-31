@@ -19513,7 +19513,7 @@ fn inspector_exposes_gamut_mapping_fourteen_rows_and_add_node_action() {
             .collect::<Vec<_>>(),
         [
             PropertyValue::Enum("timeline".to_owned()),
-            PropertyValue::Enum("davinci".to_owned()),
+            PropertyValue::Enum("adaptive_chroma".to_owned()),
             PropertyValue::Float(100.0),
             PropertyValue::Float(100.0),
             PropertyValue::Float(9.0),
@@ -19532,7 +19532,7 @@ fn inspector_exposes_gamut_mapping_fourteen_rows_and_add_node_action() {
 
     // Four localized menus with their exact 7/6/2/3 option tables.
     let gamma = &effect.properties[0];
-    assert_eq!(gamma.enum_labels.len(), 11);
+    assert_eq!(gamma.enum_labels.len(), 14);
     assert_eq!(gamma.enum_labels["timeline"], "使用时间线");
     assert_eq!(gamma.enum_labels["linear"], "线性");
     assert_eq!(gamma.enum_labels["srgb"], "sRGB");
@@ -19550,7 +19550,7 @@ fn inspector_exposes_gamut_mapping_fourteen_rows_and_add_node_action() {
     assert_eq!(tone.enum_labels["clip"], "裁切");
     assert_eq!(tone.enum_labels["simple"], "简单");
     assert_eq!(tone.enum_labels["luminance_mapping"], "亮度映射");
-    assert_eq!(tone.enum_labels["davinci"], "自适应色度");
+    assert_eq!(tone.enum_labels["adaptive_chroma"], "自适应色度");
     assert_eq!(tone.enum_labels["saturation_preserving"], "保留饱和度");
     let dynamic_range = &effect.properties[5];
     assert_eq!(dynamic_range.enum_labels.len(), 2);

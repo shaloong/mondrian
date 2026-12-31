@@ -5552,14 +5552,17 @@ fn effect_uniforms_for_ops(
             }
             EffectGpuPointOp::GamutMapping { grade } => {
                 let [params, color, extra0, extra1, extra2] = grade.gpu_controls();
+                // The point layout reserves three header lanes for op-specific data.
+                let (extra3, cuts) = grade.parameters().gamma.gpu_log_curve().unwrap_or_default();
+                let [offset, code_cut, linear_cut] = cuts.map(f32::to_bits);
                 GpuEffectUniform {
-                    header: [65, 0, 0, 0],
+                    header: [65, offset, code_cut, linear_cut],
                     params,
                     color,
                     extra0,
                     extra1,
                     extra2,
-                    extra3: [0.0; 4],
+                    extra3,
                 }
             }
             EffectGpuPointOp::ColorSpaceTransform { grade } => {

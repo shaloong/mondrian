@@ -3,7 +3,7 @@ use mondrian_core::{PropertyValue, TimelineTime};
 use mondrian_effects::{
     apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph,
     lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView, EffectNode, EffectNodeExt,
-    EffectType, EffectValueFormat, EffectWorkingPrecision, GamutLimiterGamma, GamutLimiterGamut,
+    EffectType, EffectValueFormat, EffectWorkingPrecision, GamutLimiterGamut, GamutTransfer,
 };
 
 #[test]
@@ -26,7 +26,7 @@ fn spatial_chain_gamut_limiter_executes_every_transfer_in_authored_graphs() {
         WorkingColorSpace::LinearRec2020,
         WorkingColorSpace::LinearP3D65,
     ];
-    for (index, gamma) in GamutLimiterGamma::ALL.into_iter().enumerate() {
+    for (index, gamma) in GamutTransfer::ALL.into_iter().enumerate() {
         let space = spaces[index % spaces.len()];
         // Exercise all four ordered conversions, D60/D65 adaptation and clipping.
         compare(
@@ -40,11 +40,11 @@ fn spatial_chain_gamut_limiter_executes_every_transfer_in_authored_graphs() {
     }
     // Isolated primaries exercise cancellation at the transfer knees.
     for gamma in [
-        GamutLimiterGamma::Gamma22,
-        GamutLimiterGamma::Gamma24,
-        GamutLimiterGamma::Gamma25,
-        GamutLimiterGamma::Gamma26,
-        GamutLimiterGamma::St2084,
+        GamutTransfer::Gamma22,
+        GamutTransfer::Gamma24,
+        GamutTransfer::Gamma25,
+        GamutTransfer::Gamma26,
+        GamutTransfer::St2084,
     ] {
         compare(
             &context,
@@ -60,7 +60,7 @@ fn spatial_chain_gamut_limiter_executes_every_transfer_in_authored_graphs() {
         &compositor,
         spaces[3],
         GamutLimiterGamut::ALL[9],
-        GamutLimiterGamma::Rec709,
+        GamutTransfer::Rec709,
         GamutLimiterGamut::ALL[10],
     );
     for gamut in GamutLimiterGamut::ALL {
@@ -69,13 +69,13 @@ fn spatial_chain_gamut_limiter_executes_every_transfer_in_authored_graphs() {
             &compositor,
             spaces[1],
             gamut,
-            GamutLimiterGamma::Linear,
+            GamutTransfer::Linear,
             GamutLimiterGamut::Timeline,
         );
     }
     // Extended log codes can produce opposing terms many orders larger
     // than the surviving light in a neighbouring channel.
-    for gamma in &GamutLimiterGamma::ALL[8..] {
+    for gamma in &GamutTransfer::ALL[8..] {
         compare(
             &context,
             &compositor,
@@ -85,7 +85,7 @@ fn spatial_chain_gamut_limiter_executes_every_transfer_in_authored_graphs() {
             GamutLimiterGamut::P3Dci,
         );
     }
-    for gamma in [GamutLimiterGamma::Rec2100Hlg, GamutLimiterGamma::St2084] {
+    for gamma in [GamutTransfer::Rec2100Hlg, GamutTransfer::St2084] {
         compare(
             &context,
             &compositor,
@@ -110,7 +110,7 @@ fn compare(
     compositor: &GpuFrameCompositor,
     space: WorkingColorSpace,
     current: GamutLimiterGamut,
-    gamma: GamutLimiterGamma,
+    gamma: GamutTransfer,
     limiting: GamutLimiterGamut,
 ) {
     let mut node = EffectNode::with_defaults(EffectType::GamutCompression);

@@ -2350,13 +2350,18 @@ fn mapping_hlg_excitation(v: f32) -> f32 {
 fn mapping_decode_channel(value: f32, gamma: u32) -> f32 {
     switch gamma {
         case 7u: { return color_space_transform_signed_pow(value, 2.5); }
-        case 8u: { return aces_transform_decode_acescct(value); }
         case 10u: { return mapping_decode_pq(value); }
         default: { return color_space_transform_decode(value, gamma); }
     }
 }
 
-fn mapping_decode(code: vec3<f32>, gamma: u32) -> vec3<f32> {
+fn mapping_decode(code: vec3<f32>, gamma: u32, effect: EffectUniform) -> vec3<f32> {
+    let curve = effect.extra3;
+    if (curve.x > 0.0) {
+        let cuts = bitcast<vec3<f32>>(effect.header.yzw);
+        let toe = (code - curve.y) / curve.x;
+        return select(exp2(curve.z * code + curve.w) + cuts.x, toe, code <= vec3<f32>(cuts.y));
+    }
     if (gamma == 11u) {
         let c = saturate(code);
         let e = vec3<f32>(mapping_hlg_excitation(c.r), mapping_hlg_excitation(c.g),
@@ -2372,16 +2377,19 @@ fn mapping_decode(code: vec3<f32>, gamma: u32) -> vec3<f32> {
 fn mapping_encode_channel(value: f32, gamma: u32) -> f32 {
     switch gamma {
         case 7u: { return color_space_transform_signed_pow(value, 0.4); }
-        case 8u: {
-            if (value <= 0.0078125) { return 10.540238 * value + 0.072905534; }
-            return (log2(value) + 9.72) / 17.52;
-        }
         case 10u: { return encode_pq(value); }
         default: { return color_space_transform_encode(value, gamma); }
     }
 }
 
-fn mapping_encode(rgb: vec3<f32>, gamma: u32) -> vec3<f32> {
+fn mapping_encode(rgb: vec3<f32>, gamma: u32, effect: EffectUniform) -> vec3<f32> {
+    let curve = effect.extra3;
+    if (curve.x > 0.0) {
+        let cuts = bitcast<vec3<f32>>(effect.header.yzw);
+        let toe = curve.x * rgb + curve.y;
+        let log_code = (log2(max(rgb - cuts.x, vec3<f32>(1e-30))) - curve.w) / curve.z;
+        return select(log_code, toe, rgb <= vec3<f32>(cuts.z));
+    }
     if (gamma == 11u) { return finish_hlg(rgb); }
     return vec3<f32>(mapping_encode_channel(rgb.r, gamma),
         mapping_encode_channel(rgb.g, gamma), mapping_encode_channel(rgb.b, gamma));
@@ -2392,7 +2400,7 @@ fn gamut_mapping_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
         return pixel;
     }
     let gamma = u32(effect.params.x);
-    let decoded = mapping_decode(pixel.rgb, gamma);
+    let decoded = mapping_decode(pixel.rgb, gamma, effect);
     if (gamma >= 7u && !point_rgb_finite(decoded)) { return pixel; }
     var rgb = gamut_mapping_limit(gamut_mapping_tone(decoded, effect), effect);
     let direction = effect.color.w;
@@ -2407,7 +2415,7 @@ fn gamut_mapping_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
             }
         }
     }
-    let encoded = mapping_encode(rgb, gamma);
+    let encoded = mapping_encode(rgb, gamma, effect);
     if (gamma >= 7u && !point_rgb_finite(encoded)) { return pixel; }
     return vec4<f32>(encoded, pixel.a);
 }

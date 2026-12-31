@@ -312,7 +312,7 @@ fn decide(gpu_ns: f64, cpu_ns: f64, preference: SpatialChainPreference) -> Spati
 /// Estimated GPU and CPU nanoseconds per pixel. HLG requires two extra
 /// transfers to limit encoded RGB, but equal primaries reduce it to a clamp.
 fn gamut_limiter_rates(grade: &mondrian_effects::GamutLimiterGrade) -> (f64, f64) {
-    use mondrian_effects::GamutLimiterResolvedGamma as Transfer;
+    use mondrian_effects::ResolvedGamutTransfer as Transfer;
     match grade.resolved_current_gamma() {
         Transfer::Rec2100Hlg
             if grade.resolved_current_gamut() == grade.resolved_limiting_gamut() =>

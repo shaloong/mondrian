@@ -1307,7 +1307,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6807;
+    const EXPECTED_MESSAGE_COUNT: usize = 6810;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -6932,7 +6932,7 @@ fn cmt07_gamut_mapping_localization_covers_title_group_labels_and_options_in_bot
             "tone_mapping_method",
             "色调映射方式",
             "Tone Mapping Method",
-            PropertyValue::Enum("davinci".to_owned()),
+            PropertyValue::Enum("adaptive_chroma".to_owned()),
             false,
         ),
         (
@@ -7084,15 +7084,22 @@ fn cmt07_gamut_mapping_localization_covers_title_group_labels_and_options_in_bot
         ("gamma_2_6", "Gamma 2.6", "Gamma 2.6"),
         ("gamma_2_5", "Gamma 2.5", "Gamma 2.5"),
         ("acescct", "ACEScct", "ACEScct"),
+        (
+            "davinci_intermediate",
+            "DaVinci Intermediate",
+            "DaVinci Intermediate",
+        ),
         ("st2084", "ST2084", "ST2084"),
         ("rec2100_hlg", "Rec.2100 HLG", "Rec.2100 HLG"),
+        ("arri_logc3", "ARRI LogC3", "ARRI LogC3"),
+        ("arri_logc4", "ARRI LogC4", "ARRI LogC4"),
     ];
     let tone_options = [
         ("none", "无", "None"),
         ("clip", "裁切", "Clip"),
         ("simple", "简单", "Simple"),
         ("luminance_mapping", "亮度映射", "Luminance Mapping"),
-        ("davinci", "自适应色度", "Adaptive Chroma"),
+        ("adaptive_chroma", "自适应色度", "Adaptive Chroma"),
         (
             "saturation_preserving",
             "保留饱和度",
@@ -7166,8 +7173,8 @@ fn cmt07_gamut_mapping_localization_covers_title_group_labels_and_options_in_bot
     }
     assert_eq!(
         option_keys.len(),
-        22,
-        "11 + 6 + 2 + 3 option copy addresses"
+        25,
+        "14 + 6 + 2 + 3 option copy addresses"
     );
 
     // Existing limiter and compression keys must stay unchanged.
@@ -7175,7 +7182,7 @@ fn cmt07_gamut_mapping_localization_covers_title_group_labels_and_options_in_bot
     new_keys.extend(option_keys);
     new_keys.insert("effect-gamut-mapping".to_owned());
     new_keys.insert("parameter-group-gamut-mapping".to_owned());
-    assert_eq!(new_keys.len(), 38, "title + group + 14 labels + 22 options");
+    assert_eq!(new_keys.len(), 41, "title + group + 14 labels + 25 options");
     let mut catalog_key_sets = Vec::new();
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
         assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");

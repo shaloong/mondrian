@@ -4,8 +4,8 @@ use mondrian_effects::{
     apply_compiled_effect_graph_rgba_f32, compile_reference_render_graph,
     lower_effect_graph_to_gpu_plan, EffectColorDomain, EffectFloatFrameView, EffectFrameExtent,
     EffectGraphBuilderState, EffectRenderOp, EffectValueFormat, EffectWorkingPrecision,
-    GamutMappingDynamicRange, GamutMappingGamma, GamutMappingGrade, GamutMappingMethod,
-    GamutMappingParameters, GamutMappingToneMapping,
+    GamutMappingDynamicRange, GamutMappingGrade, GamutMappingMethod, GamutMappingParameters,
+    GamutMappingToneMapping, GamutTransfer,
 };
 
 const SPACES: [WorkingColorSpace; 4] = [
@@ -269,7 +269,7 @@ async fn gpu_gamut_mapping_matches_the_cpu_kernel() {
                 tone == GamutMappingToneMapping::Simple && gamut != GamutMappingMethod::None;
             let params = GamutMappingParameters {
                 // Preserve every SDR combination from the original parity matrix.
-                gamma: GamutMappingGamma::ALL[i % 7],
+                gamma: GamutTransfer::ALL[i % 7],
                 tone_mapping_method: tone,
                 gamut_mapping_method: gamut,
                 dynamic_range: if expand {
@@ -302,7 +302,7 @@ async fn gpu_gamut_mapping_matches_the_cpu_kernel() {
     }
     // Exercise every appended transfer in each working space with both
     // luminance and per-channel paths, without recompiling the pipeline.
-    for gamma in GamutMappingGamma::ALL.into_iter().skip(7) {
+    for gamma in GamutTransfer::ALL.into_iter().skip(7) {
         for (i, space) in SPACES.into_iter().enumerate() {
             let params = GamutMappingParameters {
                 gamma,
@@ -313,7 +313,7 @@ async fn gpu_gamut_mapping_matches_the_cpu_kernel() {
                     GamutMappingToneMapping::SaturationPreserving,
                 ][i],
                 gamut_mapping_method: GamutMappingMethod::ALL[i % 3],
-                max_input_luminance: if gamma == GamutMappingGamma::St2084 {
+                max_input_luminance: if gamma == GamutTransfer::St2084 {
                     10000.
                 } else {
                     1000.
