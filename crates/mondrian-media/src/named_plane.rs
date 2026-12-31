@@ -6,7 +6,7 @@
 
 mod decode;
 mod projection;
-pub use projection::{PlaneProjection, PlaneViews};
+pub use projection::{PlaneProjection, PlaneViewChannel, PlaneViews};
 mod header;
 mod weighted;
 

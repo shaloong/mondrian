@@ -35,6 +35,10 @@ fn prefix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     name[..start].strip_suffix('.').filter(|p| !p.is_empty())
 }
 
+pub(super) fn is_depth(name: &str) -> bool {
+    prefix(name, "Z").is_some() && prefix(name, "N.Z").is_none()
+}
+
 fn unique<T>(
     name: &'static str,
     mut matches: impl Iterator<Item = T>,
@@ -47,7 +51,7 @@ fn unique<T>(
 }
 
 pub(super) fn select(
-    channels: &[PlaneChannel],
+    catalog: &PlaneCatalog,
     kind: PlaneKind,
     encoded: [u32; 2],
 ) -> Result<Vec<usize>, NativePlaneError> {
@@ -59,15 +63,16 @@ pub(super) fn select(
         kind,
         PlaneKind::ObjectId { .. } | PlaneKind::MaterialId { .. }
     );
-    let first = channels.iter().enumerate().filter_map(|(index, ch)| {
-        if matches!(kind, PlaneKind::Depth | PlaneKind::FogDepth)
-            && prefix(&ch.name, "N.Z").is_some()
-        {
+    let channels = catalog.channels();
+    let default = catalog.projection(0)?.views.default_name();
+    let viewed = catalog.channels_for_view(default)?;
+    let first = viewed.iter().filter_map(|ch| {
+        if matches!(kind, PlaneKind::Depth | PlaneKind::FogDepth) && !is_depth(&ch.name) {
             return None;
         }
         groups
             .iter()
-            .find_map(|names| prefix(&ch.name, names[0]).map(|layer| (index, layer, *names)))
+            .find_map(|names| prefix(&ch.name, names[0]).map(|layer| (ch.index, layer, *names)))
     });
     let (index, layer, names) = unique(groups[0][0], first)?;
     let primary = &channels[index];
@@ -79,8 +84,9 @@ pub(super) fn select(
     for &name in &names[1..] {
         let next = unique(
             name,
-            channels.iter().enumerate().filter_map(|(i, ch)| {
-                (ch.part == primary.part && prefix(&ch.name, name) == Some(layer)).then_some(i)
+            viewed.iter().filter_map(|ch| {
+                (ch.channel.part == primary.part && prefix(&ch.name, name) == Some(layer))
+                    .then_some(ch.index)
             }),
         )?;
         let channel = &channels[next];

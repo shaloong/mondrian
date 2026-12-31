@@ -14,7 +14,11 @@ struct Metadata<'a> {
 
 pub(super) fn layers(catalog: &PlaneCatalog) -> Result<Vec<IdLayer<'_>>, PlaneError> {
     let mut directory = BTreeMap::<[u8; 7], Metadata<'_>>::new();
-    for header in &catalog.0.metadata.headers {
+    let primary = catalog.projection(0)?.views.default_name();
+    for (part, header) in catalog.0.metadata.headers.iter().enumerate() {
+        if catalog.projection(part)?.views.default_name() != primary {
+            continue;
+        }
         for (attribute, value) in &header.own_attributes.other {
             let Some(key) = attribute.bytes().strip_prefix(b"cryptomatte/") else {
                 continue;
@@ -73,10 +77,10 @@ fn rank(prefix: &str, stream: &str) -> Option<usize> {
 
 // Flat channels use <stream>NN.R, while a named part may own an entire rank
 // and use R as its channel. Never combine unrelated view or namespace prefixes.
-fn component(channel: &PlaneChannel, stream: &str) -> Option<(usize, usize)> {
-    let (prefix, leaf) = match channel.name.rsplit_once('.') {
+fn component(channel: &PlaneChannel, name: &str, stream: &str) -> Option<(usize, usize)> {
+    let (prefix, leaf) = match name.rsplit_once('.') {
         Some(pair) => pair,
-        None => (channel.layer.as_deref()?, channel.name.as_str()),
+        None => (channel.layer.as_deref()?, name),
     };
     let rank = rank(prefix, stream)?;
     let lane = [("R", "red"), ("G", "green"), ("B", "blue"), ("A", "alpha")].iter().position(
@@ -88,8 +92,11 @@ fn component(channel: &PlaneChannel, stream: &str) -> Option<(usize, usize)> {
 pub(super) fn channels(catalog: &PlaneCatalog, name: &str) -> Result<Vec<usize>, PlaneError> {
     let mut slots = [[None; 4]; MAX_RANKS];
     let mut count = 0;
-    for (index, channel) in catalog.channels().iter().enumerate() {
-        let Some((rank, lane)) = component(channel, name) else {
+    let view = catalog.projection(0)?.views.default_name();
+    for viewed in catalog.channels_for_view(view)? {
+        let channel = viewed.channel;
+        let index = viewed.index;
+        let Some((rank, lane)) = component(channel, &viewed.name, name) else {
             continue;
         };
         if slots[rank][lane].replace(index).is_some() {

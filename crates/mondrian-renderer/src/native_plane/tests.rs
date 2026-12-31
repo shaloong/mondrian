@@ -1,4 +1,5 @@
 mod occlusion;
+mod views;
 use tempfile::TempDir;
 
 use super::*;

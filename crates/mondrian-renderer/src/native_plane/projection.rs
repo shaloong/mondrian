@@ -5,44 +5,12 @@ use mondrian_effects::ambient_occlusion::camera::{
 };
 use mondrian_media::named_plane::PlaneViews;
 
-fn default_name<'a>(views: &PlaneViews<'a>) -> Option<&'a str> {
-    match views {
-        PlaneViews::Unspecified => None,
-        PlaneViews::Part(name) => Some(name),
-        PlaneViews::Multi(names) => names.first().copied(),
-    }
-}
-
-fn candidate(views: &PlaneViews<'_>, name: &str, requested: Option<&str>) -> bool {
-    let mut tokens = name.rsplit('.');
-    if !tokens.next().is_some_and(|leaf| leaf.eq_ignore_ascii_case("Z")) {
-        return false;
-    }
-    let nearest = tokens.next();
-    if nearest.is_some_and(|leaf| leaf.eq_ignore_ascii_case("N")) {
-        return false;
-    }
-    match views {
-        PlaneViews::Unspecified => requested.is_none(),
-        PlaneViews::Part(part) => Some(*part) == requested,
-        PlaneViews::Multi(names) => {
-            let eye = nearest.or_else(|| names.first().copied());
-            // In a multi-view part a dotted name without a declared
-            // eye token does not belong to any eye.
-            eye == requested
-                && eye.is_some_and(|name| names.contains(&name))
-                && !tokens.next().is_some_and(|leaf| leaf.eq_ignore_ascii_case("N"))
-        }
-    }
-}
-
 pub(super) fn select(
     catalog: &PlaneCatalog,
     request: CameraRequest,
     encoded: [u32; 2],
 ) -> Result<(usize, Intrinsics), NativePlaneError> {
-    let first = catalog.projection(0)?;
-    let default = default_name(&first.views);
+    let default = catalog.projection(0)?.views.default_name();
     let requested = match request.eye {
         Eye::Default => default,
         Eye::Left => Some("left"),
@@ -52,14 +20,8 @@ pub(super) fn select(
         return Err(NativePlaneError::EyeMismatch);
     }
     let mut selected = None;
-    let mut part = 0;
-    let mut projection = first;
-    for (index, ch) in catalog.channels().iter().enumerate() {
-        if ch.part != part {
-            part = ch.part;
-            projection = catalog.projection(part)?;
-        }
-        if candidate(&projection.views, &ch.name, requested) && selected.replace(index).is_some() {
+    for ch in catalog.channels_for_view(requested)? {
+        if layout::is_depth(&ch.name) && selected.replace(ch.index).is_some() {
             return Err(NativePlaneError::Ambiguous("camera Z"));
         }
     }
@@ -119,6 +81,9 @@ mod tests {
     use super::*;
     #[test]
     fn ambient_occlusion_eyes_follow_the_part_or_documented_view_token() {
+        let candidate = |views: &PlaneViews<'_>, name: &str, requested: Option<&str>| {
+            views.channel_for_view(name, requested).is_some_and(|c| layout::is_depth(&c))
+        };
         let views = PlaneViews::Multi(vec!["right", "left"]);
         assert!(candidate(&views, "Z", Some("right")));
         assert!(!candidate(&views, "Z", Some("left")));

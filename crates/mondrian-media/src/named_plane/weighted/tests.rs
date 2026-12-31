@@ -226,6 +226,28 @@ fn multi_id_named_plane_rejects_corrupt_weight_or_identifier_even_on_other_objec
 }
 
 #[test]
+fn multi_id_named_plane_never_mixes_view_manifests_or_ranks() {
+    let mut main = part("base", Some(MANIFEST), layers());
+    main.attributes.view_name = Some(Text::from("left"));
+    let mut other = part("secondary", Some(r#"{"floor":"40000000"}"#), layers());
+    other.attributes.view_name = Some(Text::from("right"));
+    let (_dir, path, catalog) = write(vec![main, other]);
+    let plan = catalog.id_layers().unwrap()[0].resolve(&[IdSelector::Name("floor")]).unwrap();
+    assert_eq!(plan.id_bits(), &[0x3f800000]);
+    assert_eq!(
+        plan.decode(&path, usize::MAX, || false).unwrap(),
+        [0.125; N]
+    );
+
+    let mut main = part("base", Some(MANIFEST), rank("Other00.", [0; 2], [0.; 2]));
+    main.attributes.view_name = Some(Text::from("left"));
+    let mut other = part("secondary", Some(MANIFEST), layers());
+    other.attributes.view_name = Some(Text::from("right"));
+    let (_dir, _path, catalog) = write(vec![main, other]);
+    assert!(catalog.id_layers().unwrap()[0].resolve(&[IdSelector::Name("floor")]).is_err());
+}
+
+#[test]
 fn multi_id_named_plane_stops_before_publishing_a_partial_or_stale_reduction() {
     let (_dir, path, catalog) = write(vec![part("Scene", Some(MANIFEST), layers())]);
     let plan = catalog.id_layers().unwrap()[0].resolve(&[IdSelector::Name("floor")]).unwrap();

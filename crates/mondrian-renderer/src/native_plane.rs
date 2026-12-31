@@ -16,8 +16,8 @@ use mondrian_effects::data_plane::{
     PlaneKind,
 };
 use mondrian_media::named_plane::{
-    IdSelection, IdSelector, PlaneCatalog, PlaneChannel, PlaneError, PlaneKind as SampleKind,
-    PlaneSamples, PlaneWindow,
+    IdSelection, IdSelector, PlaneCatalog, PlaneError, PlaneKind as SampleKind, PlaneSamples,
+    PlaneWindow,
 };
 use thiserror::Error;
 
@@ -137,7 +137,7 @@ impl NativePlaneSource {
                 let bytes = catalog.working_set_bytes(&[index])?;
                 (PlaneInput::Projected { catalog, index, intrinsics }, bytes)
             } else {
-                let indices = layout::select(catalog.channels(), kind, self.encoded)?;
+                let indices = layout::select(&catalog, kind, self.encoded)?;
                 let bytes = catalog.working_set_bytes(&indices)?;
                 (PlaneInput::Channels { catalog, indices }, bytes)
             }
