@@ -248,6 +248,7 @@ operation_tags! {
     MotionBlur => (218, 216),
     AmbientOcclusion => (219, 217),
     MotionDeblur => (220, 218),
+    TimeDisplacement => (221, 219),
 }
 
 impl SignatureTag {
@@ -1424,6 +1425,7 @@ impl EffectRenderOp {
             EffectRenderOp::DataMatte { grade } => grade.hash(state),
             EffectRenderOp::ChannelExtract { grade } => grade.hash(state),
             EffectRenderOp::AmbientOcclusion { grade } => grade.hash(state),
+            EffectRenderOp::TimeDisplacement { grade } => grade.hash(state),
             EffectRenderOp::Fog3D { grade } => grade.hash(state),
             EffectRenderOp::FieldDepth { grade } => grade.hash(state),
             EffectRenderOp::VideoCollage { grade } => {

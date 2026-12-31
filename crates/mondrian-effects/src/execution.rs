@@ -362,6 +362,8 @@ pub enum EffectFloatExecutionError {
     Caustics(crate::CausticsError),
     /// Invalid card grid, projection or index workspace.
     CardDance(crate::CardDanceError),
+    /// A time-selected result is absent or on a different grid.
+    TimeDisplacement(crate::time_displacement::DisplacementError),
     /// Fog depth or color layer is invalid.
     Fog3D(crate::fog3d::Fog3DError),
     /// The graph contains a node shape or render op that cannot execute in float.
@@ -396,6 +398,12 @@ impl From<crate::EffectFloatFrameError> for EffectFloatExecutionError {
 impl From<crate::EffectImageSupportError> for EffectFloatExecutionError {
     fn from(error: crate::EffectImageSupportError) -> Self {
         Self::ImageSupport(error)
+    }
+}
+
+impl From<crate::time_displacement::DisplacementError> for EffectFloatExecutionError {
+    fn from(error: crate::time_displacement::DisplacementError) -> Self {
+        Self::TimeDisplacement(error)
     }
 }
 
@@ -4541,6 +4549,7 @@ fn effect_render_op_supports_rgba_f32(op: &EffectRenderOp) -> bool {
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
         | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::TimeDisplacement { .. }
         | EffectRenderOp::Fog3D { .. } => false,
         _ => true,
     }
@@ -4706,6 +4715,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::Caustics { .. } => "caustics",
         EffectRenderOp::CardDance { .. } => "card_dance",
+        EffectRenderOp::TimeDisplacement { .. } => "time_displacement",
         EffectRenderOp::Fog3D { .. } => "fog_3d",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",

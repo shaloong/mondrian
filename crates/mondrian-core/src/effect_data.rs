@@ -402,6 +402,8 @@ pub enum EffectType {
     AmbientOcclusion,
     /// Restore local detail from motion-registered neighboring frames.
     MotionDeblur,
+    /// Sample the entering clip stage at times selected by a visual map.
+    TimeDisplacement,
 }
 
 mod catalog;

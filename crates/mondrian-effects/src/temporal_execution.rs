@@ -1559,6 +1559,9 @@ pub enum EffectTemporalExecutionError {
     /// Invalid card grid, projection or index workspace.
     #[error(transparent)]
     CardDance(#[from] crate::CardDanceError),
+    /// A time-selected result is absent or on a different grid.
+    #[error(transparent)]
+    TimeDisplacement(#[from] crate::time_displacement::DisplacementError),
     /// Fog depth or color layer is invalid.
     #[error(transparent)]
     Fog3D(#[from] crate::fog3d::Fog3DError),

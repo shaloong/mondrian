@@ -20,6 +20,8 @@ pub enum MultiSourceEffect {
     Caustics(Arc<crate::CausticsGrade>),
     /// Back image and two independent gradient fields.
     CardDance(Arc<crate::CardDanceGrade>),
+    /// Required authored map followed by its complete stage result.
+    TimeDisplacement(crate::time_displacement::TimeDisplacementGrade),
     /// Native depth followed by an optional color gradient.
     Fog3D(crate::fog3d::Fog3DGrade),
 }
@@ -30,19 +32,25 @@ pub enum MultiSourceEffect {
 pub(crate) enum MultiSourcePort {
     Visual(crate::AuxiliaryRole),
     Native(crate::data_plane::PlaneKind),
+    TimeMap(crate::AuxiliarySampling),
+    TimeResult,
 }
 
 impl MultiSourcePort {
     pub(crate) fn role(self) -> crate::AuxiliaryRole {
         match self {
             Self::Visual(role) => role,
-            Self::Native(_) => crate::AuxiliaryRole::Map,
+            Self::Native(_) | Self::TimeMap(_) => crate::AuxiliaryRole::Map,
+            Self::TimeResult => crate::AuxiliaryRole::Layer,
         }
     }
     pub(crate) fn sampling(self) -> crate::AuxiliarySampling {
         match self {
             Self::Visual(_) => crate::AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP,
-            Self::Native(_) => crate::AuxiliarySampling::PRIMARY_GRID_NEAREST_CLAMP,
+            Self::TimeMap(sampling) => sampling,
+            Self::Native(_) | Self::TimeResult => {
+                crate::AuxiliarySampling::PRIMARY_GRID_NEAREST_CLAMP
+            }
         }
     }
 }
@@ -52,6 +60,7 @@ impl MultiSourceEffect {
         match self {
             Self::VideoCollage(grade) => EffectRenderOp::VideoCollage { grade: *grade },
             Self::Caustics(grade) => EffectRenderOp::Caustics { grade: Arc::clone(grade) },
+            Self::TimeDisplacement(grade) => EffectRenderOp::TimeDisplacement { grade: *grade },
             Self::Fog3D(grade) => EffectRenderOp::Fog3D { grade: *grade },
             Self::CardDance(grade) => EffectRenderOp::CardDance { grade: Arc::clone(grade) },
         }
@@ -62,6 +71,7 @@ impl MultiSourceEffect {
             Self::VideoCollage(_) => "video_collage",
             Self::Caustics(_) => "caustics",
             Self::CardDance(_) => "card_dance",
+            Self::TimeDisplacement(_) => "time_displacement",
             Self::Fog3D(_) => "fog_3d",
         }
     }
@@ -69,7 +79,7 @@ impl MultiSourceEffect {
     pub(crate) fn primary_raster_requirement(&self) -> &'static str {
         match self {
             Self::VideoCollage(_) => "video_collage_requires_primary_raster",
-            Self::Caustics(_) | Self::CardDance(_) | Self::Fog3D(_) => {
+            Self::Caustics(_) | Self::CardDance(_) | Self::TimeDisplacement(_) | Self::Fog3D(_) => {
                 "multi_source_requires_primary_raster"
             }
         }
@@ -78,7 +88,7 @@ impl MultiSourceEffect {
     pub(crate) fn full_grid_requirement(&self) -> &'static str {
         match self {
             Self::VideoCollage(_) => "video collage requires the full input grid",
-            Self::Caustics(_) | Self::CardDance(_) | Self::Fog3D(_) => {
+            Self::Caustics(_) | Self::CardDance(_) | Self::TimeDisplacement(_) | Self::Fog3D(_) => {
                 "multi-source kernels require the full input grid"
             }
         }
@@ -94,12 +104,16 @@ impl MultiSourceEffect {
         use crate::{card_dance::CardDanceSource, caustics::CausticsSource, AuxiliaryRole};
         use MultiSourcePort::{Native, Visual};
         let count = match self {
-            Self::Fog3D(_) => 2,
+            Self::TimeDisplacement(_) | Self::Fog3D(_) => 2,
             Self::VideoCollage(grade) => grade.tile_count(),
             Self::Caustics(_) => CausticsSource::ALL.len(),
             Self::CardDance(_) => CardDanceSource::ALL.len(),
         };
         (0..count).map(move |index| match self {
+            Self::TimeDisplacement(grade) => [
+                MultiSourcePort::TimeMap(grade.sampling()),
+                MultiSourcePort::TimeResult,
+            ][index],
             Self::Fog3D(_) => [
                 Native(crate::data_plane::PlaneKind::FogDepth),
                 Visual(AuxiliaryRole::Layer),
@@ -126,7 +140,7 @@ impl MultiSourceEffect {
         sources: &[Option<EffectGraphNodeId>],
     ) -> Result<usize, E> {
         match self {
-            Self::VideoCollage(_) | Self::Fog3D(_) => Ok(0),
+            Self::VideoCollage(_) | Self::TimeDisplacement(_) | Self::Fog3D(_) => Ok(0),
             Self::Caustics(grade) => {
                 // Validate the raster ceiling even for the flat-water path.
                 let bytes = grade.scratch_bytes(extent).ok_or(crate::CausticsError::Budget)?;
@@ -143,7 +157,7 @@ impl MultiSourceEffect {
     pub(crate) fn invalid_sources(&self, node: EffectGraphNodeId) -> EffectGraphError {
         match self {
             Self::VideoCollage(_) => EffectGraphError::InvalidVideoCollageSources { node },
-            Self::Caustics(_) | Self::CardDance(_) | Self::Fog3D(_) => {
+            Self::Caustics(_) | Self::CardDance(_) | Self::TimeDisplacement(_) | Self::Fog3D(_) => {
                 EffectGraphError::InvalidMultiSourceInputs { node }
             }
         }
@@ -160,10 +174,14 @@ impl MultiSourceEffect {
         E: From<crate::VideoCollageError>
             + From<crate::CausticsError>
             + From<crate::CardDanceError>
+            + From<crate::time_displacement::DisplacementError>
             + From<crate::fog3d::Fog3DError>
             + From<EffectFloatFrameError>,
     {
         match self {
+            Self::TimeDisplacement(grade) => {
+                crate::time_displacement::publish(primary, sources, *grade, checkpoint)
+            }
             Self::Fog3D(grade) => {
                 crate::fog3d::apply_controlled(primary, sources, *grade, checkpoint)
             }
@@ -197,6 +215,9 @@ impl MultiSourceEffect {
     ) -> Result<EffectGpuSpatialPass, E> {
         let slots = Arc::from(resolve_sources(sources, resolve)?);
         Ok(match self {
+            Self::TimeDisplacement(_) => {
+                EffectGpuSpatialPass::TimeDisplacement { slots, sampling: None }
+            }
             Self::Fog3D(grade) => EffectGpuSpatialPass::Fog3D { grade: *grade, slots },
             Self::VideoCollage(grade) => {
                 EffectGpuSpatialPass::VideoCollage { grade: *grade, slots, sampling: None }

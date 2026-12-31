@@ -8,6 +8,7 @@ pub mod dense_flow;
 pub mod motion_blur;
 pub mod motion_deblur;
 pub mod motion_window;
+pub mod time_displacement;
 pub use deflicker::{
     apply_deflicker_f32_controlled, deflicker_frame_with_reference_f32, sample_statistic,
     DeflickerControlledError, DeflickerError, DeflickerGrade, DeflickerSampling,
@@ -83,7 +84,7 @@ mod scene_lighting;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 209;
+const EXPECTED_BUILTIN_COUNT: usize = 210;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,

@@ -447,6 +447,7 @@ mod tests {
             EffectType::FieldDepth,
             EffectType::ChannelExtract,
             EffectType::AmbientOcclusion,
+            EffectType::TimeDisplacement,
             EffectType::Fog3D,
             EffectType::MultiIdMatte,
         ] {

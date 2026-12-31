@@ -2243,6 +2243,10 @@ fn specialize_builtin_definition(
             temporal_input: crate::motion_blur::author_time_extent(effect, frame_context),
             ..contract
         },
+        crate::EffectType::TimeDisplacement => EffectExecutionContract {
+            temporal_input: time_displacement_author_extent(effect, frame_context),
+            ..contract
+        },
         crate::EffectType::Timewarp => EffectExecutionContract {
             temporal_input: frame_context.map_or(EffectTemporalInputExtent::UNBOUNDED, |frame| {
                 let span = crate::EffectTemporalSpan::Finite(frame.available_range().duration);
@@ -2384,6 +2388,36 @@ fn specialize_builtin_definition(
         return definition;
     }
     Arc::new(definition.as_ref().clone().with_execution_contract(specialized))
+}
+
+fn time_displacement_author_extent(
+    effect: &EffectNode,
+    frame: Option<EffectFrameContext>,
+) -> EffectTemporalInputExtent {
+    let parameter =
+        |key| effect.effect_type.parameter_id(key).expect("time displacement parameter");
+    let maximum = parameter("max_displacement_time");
+    let animated = effect.properties.iter().any(|(_, property)| {
+        property.descriptor.parameter_id() == &maximum
+            && property.is_enabled()
+            && property.is_animated()
+    });
+    if !animated && effect.evaluate_f32_parameter(&maximum, TimelineTime::ZERO, 1.) == 0. {
+        return EffectTemporalInputExtent::CURRENT_FRAME;
+    }
+    let Some(frame) = frame else {
+        return EffectTemporalInputExtent::UNBOUNDED;
+    };
+    let span = crate::EffectTemporalSpan::Finite(frame.available_range().duration);
+    let owner = EffectTemporalInputExtent { past: span, future: span };
+    effect
+        .evaluate_visual_source_parameter(&parameter("map_source"))
+        .and_then(mondrian_core::VisualSourceReference::retime)
+        .map_or(owner, |retime| {
+            owner.merge(crate::graph::temporal_input_extent_for_sample_offset(
+                retime.time_offset,
+            ))
+        })
 }
 
 fn posterize_time_author_time_extent(effect: &EffectNode) -> EffectTemporalInputExtent {
@@ -2602,11 +2636,14 @@ fn evaluate_instance_into_builder(
             .with_native_fill_matte(
                 instance.definition.is_registered_builtin() && fill_may_use_masks(&instance.effect),
             )
-            // Denoise declares the full animation envelope. Its active kernel
-            // explicitly carries all primary time edges on each sampled graph.
+            // These definitions declare the full animation envelope. Each sampled
+            // graph carries its active time edges or bypasses the stage entirely.
             .with_explicit_primary_history(
                 instance.definition.is_registered_builtin()
-                    && instance.effect.effect_type == crate::EffectType::Denoise,
+                    && matches!(
+                        instance.effect.effect_type,
+                        crate::EffectType::Denoise | crate::EffectType::TimeDisplacement
+                    ),
             );
             if binding.contract().state_model == EffectStateModel::StatefulSequential {
                 binding.sequential_sample = frame_context.map(|context| Arc::new((context, time)));
@@ -3108,6 +3145,8 @@ pub enum EffectVisualSourceWindow {
     Selected,
     ClipStart(usize),
     WholeClip,
+    /// Bounds arbitrary sub-frame instants, including the final fractional cell.
+    ContinuousClip,
 }
 
 impl PreparedEffectProgram {
@@ -3186,6 +3225,12 @@ impl PreparedEffectProgram {
         let mut echo = EffectTemporalInputExtent::CURRENT_FRAME;
         let mut window = EffectVisualSourceWindow::Selected;
         for instance in instances.into_iter().rev() {
+            if instance.effect.effect_type == crate::EffectType::TimeDisplacement
+                && instance.definition.execution_contract().temporal_input
+                    == EffectTemporalInputExtent::CURRENT_FRAME
+            {
+                continue;
+            }
             if instance.effect.effect_type == crate::EffectType::VideoCollage {
                 let mut local = TimelineTime::ZERO;
                 let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
@@ -3224,6 +3269,12 @@ impl PreparedEffectProgram {
                             reason: error.to_string(),
                         },
                     )?;
+                }
+                if instance.effect.effect_type == crate::EffectType::TimeDisplacement {
+                    // Any earlier visual reference may be sampled at a time
+                    // selected by the map. Only dependency auditing uses this
+                    // conservative window, never image acquisition.
+                    window = EffectVisualSourceWindow::ContinuousClip;
                 }
                 if instance.effect.effect_type == crate::EffectType::CleanPlate {
                     use mondrian_core::PropertyValue;

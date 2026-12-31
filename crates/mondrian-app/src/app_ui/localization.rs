@@ -1156,6 +1156,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "下拉阴影" => Some("parameter-group-blanking-fill-shadow"),
         "边缘拉伸" => Some("parameter-group-blanking-fill-edge-stretch"),
         "抽帧" => Some("parameter-group-posterize-time"),
+        "时间置换" => Some("parameter-group-time-displacement"),
         "时间扭曲" => Some("parameter-group-timewarp"),
         "运动模糊" => Some("parameter-group-motion-blur"),
         "运动去模糊" => Some("parameter-group-motion-deblur"),
@@ -1332,7 +1333,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6464;
+    const EXPECTED_MESSAGE_COUNT: usize = 6470;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2517,7 +2518,8 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 209);
+        assert_eq!(registered.len(), 210);
+        assert!(registered.contains("builtin.time_displacement"));
         assert_eq!(universe, registered);
         assert!(universe.contains("builtin.spherical_stabilizer"));
         assert!(universe.contains("builtin.depth_matte"));
@@ -2733,6 +2735,25 @@ mod tests {
                     ("preserve_edges", "保留边缘", "Preserve Edges"),
                     ("show_matte", "显示遮罩", "Show Matte"),
                     ("edge_expansion", "边缘扩边", "Edge Expansion"),
+                ][..],
+            ),
+            (
+                EffectType::TimeDisplacement,
+                "时间置换",
+                "Time Displacement",
+                &[
+                    ("map_source", "时间置换图层", "Time Displacement Map"),
+                    (
+                        "max_displacement_time",
+                        "最大移位时间（秒）",
+                        "Maximum Displacement (s)",
+                    ),
+                    (
+                        "time_resolution",
+                        "时间分辨率（帧/秒）",
+                        "Time Resolution (fps)",
+                    ),
+                    ("stretch_map", "拉伸置换图以适应画面", "Stretch Map to Fit"),
                 ][..],
             ),
             (

@@ -30,6 +30,7 @@ mod simulation;
 mod stylization;
 mod textures;
 mod time;
+mod time_displacement;
 mod transforms;
 
 use super::*;
@@ -187,6 +188,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::IdMatte => &mattes::ID_MATTE,
         EffectType::ChannelExtract => &channel_extract::CHANNEL_EXTRACT,
         EffectType::AmbientOcclusion => &ambient_occlusion::AMBIENT_OCCLUSION,
+        EffectType::TimeDisplacement => &time_displacement::TIME_DISPLACEMENT,
         EffectType::Fog3D => &fog3d::FOG_3D,
         EffectType::FieldDepth => &mattes::FIELD_DEPTH,
         EffectType::CleanPlate => &mattes::CLEAN_PLATE,

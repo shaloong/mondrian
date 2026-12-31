@@ -6492,6 +6492,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::VideoCollage { .. }
             | crate::EffectRenderOp::Caustics { .. }
             | crate::EffectRenderOp::CardDance { .. }
+            | crate::EffectRenderOp::TimeDisplacement { .. }
             | crate::EffectRenderOp::Fog3D { .. }
             | crate::EffectRenderOp::Custom { processor: None, .. } => {
                 Err(PreparedHeterogeneousEffectWorkError::UnsupportedCpuOperation { node: node.id })

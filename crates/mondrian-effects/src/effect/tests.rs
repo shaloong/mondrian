@@ -1477,6 +1477,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::FieldDepth,
         EffectType::ChannelExtract,
         EffectType::AmbientOcclusion,
+        EffectType::TimeDisplacement,
         EffectType::Fog3D,
         EffectType::MultiIdMatte,
         EffectType::Caustics,

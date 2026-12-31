@@ -1200,6 +1200,7 @@ enum StageAuxiliary<'a> {
         crate::data_plane::PlaneKind,
         &'a std::sync::Arc<crate::data_plane::multi_id::MultiIdList>,
     ),
+    TimeResult(crate::time_displacement::TimeDisplacementGrade, u32),
     Plate(crate::clean_plate::CleanPlateGrade),
     Plane(crate::data_plane::PlaneKind),
 }
@@ -1843,6 +1844,22 @@ impl CompiledEffectGraph {
         }
     }
 
+    /// Resolve the result slot to its exact stage and map. The map slot
+    /// itself remains an authored visual source, with its own retiming.
+    pub fn time_displacement_binding(
+        &self,
+        slot: u32,
+    ) -> Option<(
+        &CompiledEffectStageBinding,
+        crate::time_displacement::TimeDisplacementGrade,
+        u32,
+    )> {
+        match self.stage_auxiliary(slot)? {
+            (stage, StageAuxiliary::TimeResult(grade, map)) => Some((stage, grade, map)),
+            _ => None,
+        }
+    }
+
     fn stage_auxiliary(
         &self,
         slot: u32,
@@ -1871,6 +1888,24 @@ impl CompiledEffectGraph {
                         }
                         _ => return None,
                     }
+                }
+                EffectGraphNodeKind::MultiSource {
+                    sources,
+                    effect: crate::MultiSourceEffect::TimeDisplacement(grade),
+                    ..
+                } => {
+                    let [Some(map), Some(result)] = sources.as_ref() else {
+                        return None;
+                    };
+                    if !owns(*result) {
+                        return None;
+                    }
+                    let EffectGraphNodeKind::ExternalInput { slot: map_slot, .. } =
+                        &self.graph.node(*map)?.kind
+                    else {
+                        return None;
+                    };
+                    StageAuxiliary::TimeResult(*grade, *map_slot)
                 }
                 EffectGraphNodeKind::MultiSource { sources, effect, .. } => {
                     sources.iter().zip(effect.ports()).find_map(|(source, port)| match port {
@@ -2613,6 +2648,18 @@ fn derive_implementation_requirements<'a>(
             } => requirement_for(*input, &requirements)
                 .merge_branches(requirement_for(*auxiliary, &requirements))
                 .compose_node(auxiliary_effect_node_requirements(op, *role, *sampling)),
+            // The map is read at its own authored offset from the owner
+            // instant. Only the entering picture travels through the selected
+            // times. Adding the map offset to each such time invents reads.
+            EffectGraphNodeKind::MultiSource {
+                input,
+                sources,
+                effect: effect @ crate::MultiSourceEffect::TimeDisplacement(_),
+            } => sources.iter().flatten().fold(
+                requirement_for(*input, &requirements)
+                    .compose_node(render_op_requirements(&effect.render_op())),
+                |merged, id| merged.merge_branches(requirement_for(*id, &requirements)),
+            ),
             EffectGraphNodeKind::MultiSource { input, sources, effect } => sources
                 .iter()
                 .flatten()
@@ -3594,6 +3641,21 @@ impl EffectGraphBuilderState {
         Ok(())
     }
 
+    /// A sparse map may not recursively generate a second displacement
+    /// demand. Every selected prefix picture must retain the same pixel grid.
+    pub(crate) fn supports_time_displacement_prefix(&self) -> bool {
+        self.graph.nodes.iter().all(|node| {
+            node.raster_change().is_identity()
+                && !matches!(
+                    node.kind,
+                    EffectGraphNodeKind::MultiSource {
+                        effect: crate::MultiSourceEffect::TimeDisplacement(_),
+                        ..
+                    }
+                )
+        })
+    }
+
     /// Required leaf owned by a definition, outside the authored visual references.
     pub(crate) fn append_stage_input(
         &mut self,
@@ -4391,6 +4453,12 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::FilmDamage { .. }
         | EffectRenderOp::DifferenceMatte { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
+            ..cpu_float
+        },
+        EffectRenderOp::TimeDisplacement { grade } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: grade.temporal_extent(),
             roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
@@ -5470,6 +5538,7 @@ fn auxiliary_slot_declarations(
                     op,
                     EffectRenderOp::Caustics { .. }
                         | EffectRenderOp::CardDance { .. }
+                        | EffectRenderOp::TimeDisplacement { .. }
                         | EffectRenderOp::Fog3D { .. }
                 ) =>
             {
@@ -5588,9 +5657,13 @@ fn auxiliary_slot_declarations(
                     return Err(invalid);
                 }
                 for (source, port) in sources.iter().zip(ports) {
-                    let native = matches!(port, crate::multi_source::MultiSourcePort::Native(_));
+                    use crate::multi_source::MultiSourcePort;
+                    let stage_owned = matches!(
+                        port,
+                        MultiSourcePort::Native(_) | MultiSourcePort::TimeResult
+                    );
                     let Some(source) = source else {
-                        if native {
+                        if !matches!(port, MultiSourcePort::Visual(_)) {
                             return Err(invalid);
                         }
                         continue;
@@ -5605,9 +5678,13 @@ fn auxiliary_slot_declarations(
                     else {
                         return Err(invalid);
                     };
-                    if native
+                    if stage_owned
                         && (*time_offset != TimelineTime::ZERO
                             || *domain != EffectColorDomainContract::SCENE_LINEAR)
+                        || matches!(effect, crate::MultiSourceEffect::TimeDisplacement(_))
+                            && (*domain != EffectColorDomainContract::SCENE_LINEAR
+                                || format.alpha()
+                                    != mondrian_core::ColorFrameAlpha::StraightCoverage)
                         || format.precision() != crate::EffectWorkingPrecision::Float32
                         || format.domain() != EffectColorDomain::SceneLinearRgb
                         || !format.alpha().is_straight_compatible()

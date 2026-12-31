@@ -6936,6 +6936,13 @@ parameter-mondrian-effect-builtin-ambient-occlusion-output-description = Display
 parameter-mondrian-effect-ambient-occlusion-output-multiply = Multiply over Source
 parameter-mondrian-effect-ambient-occlusion-output-visibility = Visibility Map
 
+effect-time-displacement = Time Displacement
+parameter-group-time-displacement = Time Displacement
+parameter-mondrian-effect-builtin-time-displacement-map-source-label = Time Displacement Map
+parameter-mondrian-effect-builtin-time-displacement-max-displacement-time-label = Maximum Displacement (s)
+parameter-mondrian-effect-builtin-time-displacement-time-resolution-label = Time Resolution (fps)
+parameter-mondrian-effect-builtin-time-displacement-stretch-map-label = Stretch Map to Fit
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (s)

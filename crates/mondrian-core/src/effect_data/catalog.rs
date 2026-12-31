@@ -188,6 +188,7 @@ builtin_catalog! {
     Basic3D => ("basic_3d", "基本 3D", ["变换"]),
     CameraView => ("camera_view", "摄像机视图", ["变换"]),
     BlankingFill => ("blanking_fill", "遮幅填充", ["变换"]),
+    TimeDisplacement => ("time_displacement", "时间置换", ["时间"]),
     PosterizeTime => ("posterize_time", "抽帧", ["时间"]),
     Timewarp => ("timewarp", "时间扭曲", ["时间"]),
     MotionDeblur => ("motion_deblur", "运动去模糊", ["颜色", "模糊与锐化"]),
@@ -285,6 +286,7 @@ impl EffectType {
                 | Self::IdMatte
                 | Self::FieldDepth
                 | Self::ChannelExtract
+                | Self::TimeDisplacement
                 | Self::Fog3D
                 | Self::MultiIdMatte
                 | Self::AmbientOcclusion

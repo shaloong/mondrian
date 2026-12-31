@@ -6864,6 +6864,13 @@ parameter-mondrian-effect-builtin-ambient-occlusion-output-description = 单独�
 parameter-mondrian-effect-ambient-occlusion-output-multiply = 叠加到原片
 parameter-mondrian-effect-ambient-occlusion-output-visibility = 可见度图
 
+effect-time-displacement = 时间置换
+parameter-group-time-displacement = 时间置换
+parameter-mondrian-effect-builtin-time-displacement-map-source-label = 时间置换图层
+parameter-mondrian-effect-builtin-time-displacement-max-displacement-time-label = 最大移位时间（秒）
+parameter-mondrian-effect-builtin-time-displacement-time-resolution-label = 时间分辨率（帧/秒）
+parameter-mondrian-effect-builtin-time-displacement-stretch-map-label = 拉伸置换图以适应画面
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 时域平滑（秒）
