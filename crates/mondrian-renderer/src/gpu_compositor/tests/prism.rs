@@ -3,24 +3,21 @@ use mondrian_core::{PropertyValue, TimelineTime};
 use mondrian_effects::{
     apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph, instantiate_effect_node,
     lower_effect_graph_to_gpu_pipeline, CompiledEffectGraph, EffectFloatFrameView, EffectType,
-    EffectValueFormat, EffectWorkingPrecision, PrismBlurGrade, PRISM_BLUR_V2_PARAMETER_IDS,
+    EffectValueFormat, EffectWorkingPrecision, PrismBlurGrade,
 };
 
 fn authored(pass: &EffectGpuSpatialPass) -> std::sync::Arc<CompiledEffectGraph> {
-    let kind = EffectType::ChromaticAberration;
-    let mut node = instantiate_effect_node(kind.clone()).unwrap();
-    match pass {
+    let graph = match pass {
         EffectGpuSpatialPass::ChromaticAberration { amount } => {
-            for key in PRISM_BLUR_V2_PARAMETER_IDS {
-                node.properties.remove_property(&kind.property_path(key)).unwrap();
-            }
-            node.set_static_value_by_parameter(
-                &kind.parameter_id("amount").unwrap(),
-                PropertyValue::Float(*amount),
-            )
-            .unwrap();
+            let mut builder = mondrian_effects::EffectGraphBuilderState::new();
+            builder.append_unary(mondrian_effects::EffectRenderOp::ChromaticAberration {
+                amount: *amount,
+            });
+            mondrian_effects::compile_reference_render_graph(builder.finish()).unwrap()
         }
         EffectGpuSpatialPass::PrismBlur { grade } => {
+            let kind = EffectType::ChromaticAberration;
+            let mut node = instantiate_effect_node(kind.clone()).unwrap();
             node.set_static_value_by_parameter(
                 &kind.parameter_id("position").unwrap(),
                 PropertyValue::Vec2(glam::Vec2::from_array(grade.position())),
@@ -39,16 +36,16 @@ fn authored(pass: &EffectGpuSpatialPass) -> std::sync::Arc<CompiledEffectGraph> 
                 )
                 .unwrap();
             }
+            compile_clip_effect_graph(
+                &[node],
+                &[],
+                TimelineTime::ZERO,
+                WorkingColorSpace::LinearRec709,
+            )
+            .unwrap()
         }
         _ => unreachable!(),
-    }
-    let graph = compile_clip_effect_graph(
-        &[node],
-        &[],
-        TimelineTime::ZERO,
-        WorkingColorSpace::LinearRec709,
-    )
-    .unwrap();
+    };
     let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
     assert!(
         matches!(pipeline.stages(), [EffectGpuStage::Spatial {pass: actual,..}] if actual == pass)
@@ -71,7 +68,7 @@ fn prism_blur_budget_includes_both_axes_and_both_tap_packets() {
 }
 
 #[test]
-fn spatial_chain_prism_blur_and_legacy_aberration_match_raw_and_composited_graphs() {
+fn spatial_chain_prism_blur_and_radial_aberration_match_raw_and_composited_graphs() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for prism blur");
     assert!(matches!(

@@ -3609,6 +3609,12 @@ fn admit_gpu_readback_frame(
 }
 
 #[cfg(test)]
+use mondrian_effects as tracer_effects;
+#[cfg(test)]
+#[path = "../../mondrian-effects/tests/support/heterogeneous_tracer.rs"]
+pub(crate) mod tracer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mondrian_core::automation::{
@@ -3650,29 +3656,7 @@ mod tests {
     }
 
     fn tracer_graph() -> Arc<CompiledEffectGraph> {
-        let blur = EffectNode::with_defaults(EffectType::GaussianBlur);
-        let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
-        correction
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::BasicCorrection.property_path("master_exposure"),
-                value: PropertyValue::Float(0.25),
-            })
-            .expect("set Basic Correction exposure");
-        let mut grain = EffectNode::with_defaults(EffectType::Grain);
-        // This heterogeneous tracer deliberately exercises the frozen legacy
-        // amount-only Grain dialect (GPU point tail); fresh Grain is v2 CPU-only.
-        grain.properties = mondrian_effects::legacy_grain_properties();
-        grain
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::Grain.property_path("amount"),
-                value: PropertyValue::Float(0.1),
-            })
-            .expect("set Grain amount");
-        let effects = [blur, correction, grain];
-        PreparedEffectProgram::prepare(&effects, &[], WORKING_SPACE)
-            .expect("prepare heterogeneous test program")
-            .evaluate(TimelineTime::ZERO)
-            .expect("compile heterogeneous test graph")
+        tracer::blur_exposure_grain(0.1)
     }
 
     fn gpu_dag_graph() -> Arc<CompiledEffectGraph> {
@@ -3808,53 +3792,79 @@ mod tests {
     }
 
     fn qualifier_graph(
-        mode: &str,
+        mode: mondrian_effects::QualifierMode,
         matte_preview: bool,
         invert: bool,
-        denoise_radius: i64,
+        denoise_radius: u32,
         blur_radius: f32,
+        feather_radius: f32,
     ) -> Arc<CompiledEffectGraph> {
-        let mut qualifier = EffectNode::with_defaults(EffectType::Qualifier);
-        // KEY-14: this tracer deliberately exercises the frozen legacy 19-key
-        // Qualifier dialect (tag 14/15, old CPU/GPU lane). Fresh nodes carry the
-        // 41-key HSL Keyer bag with its own dispatch (`QualifierKeyer`, tag 202).
-        qualifier.properties = mondrian_effects::legacy_qualifier_properties();
+        // Exercise the shared matte primitive used by colour range and
+        // grain selection, independently of the HSL Keyer authoring schema.
+        use mondrian_effects::{
+            EffectColorDomainContract, EffectGraphBuilderState, EffectRenderOp, PreparedQualifier,
+            QualifierAuthoring, QualifierMode,
+        };
         let samples = QualifierSampleSet::new(vec![
             QualifierSample::new([0.0, 1.0, 0.0], QualifierSampleOperation::Include),
             QualifierSample::new([1.0, 0.0, 0.0], QualifierSampleOperation::Exclude),
             QualifierSample::new([0.1, 0.8, 0.2], QualifierSampleOperation::Include),
         ])
         .expect("valid qualifier samples");
-        for (parameter, value) in [
-            ("mode", PropertyValue::Enum(mode.to_owned())),
-            ("samples", PropertyValue::QualifierSamples(samples)),
-            ("three_d_tolerance", PropertyValue::Float(0.2)),
-            ("three_d_softness", PropertyValue::Float(0.15)),
-            ("denoise_radius", PropertyValue::Int(denoise_radius)),
-            ("blur_radius", PropertyValue::Float(blur_radius)),
-            ("clean_black", PropertyValue::Float(0.08)),
-            ("clean_white", PropertyValue::Float(0.12)),
-            ("invert", PropertyValue::Bool(invert)),
-            ("matte_preview", PropertyValue::Bool(matte_preview)),
-        ] {
-            qualifier
-                .set_static_value_by_parameter(
-                    &EffectType::Qualifier.parameter_id(parameter).expect("qualifier parameter ID"),
-                    value,
-                )
-                .expect("set qualifier parameter");
+        let qualifier = PreparedQualifier::new(
+            QualifierAuthoring {
+                mode,
+                hue_center_degrees: 120.,
+                hue_width_degrees: 80.,
+                hue_softness_degrees: 20.,
+                saturation_low: 0.2,
+                saturation_high: 1.,
+                saturation_softness: 0.1,
+                luminance_low: 0.,
+                luminance_high: 1.,
+                luminance_softness: 0.1,
+                samples: (mode == QualifierMode::ThreeDimensional).then_some(&samples),
+                three_d_tolerance: 0.2,
+                three_d_softness: 0.15,
+                denoise_radius,
+                blur_radius,
+                clean_black: 0.08,
+                clean_white: 0.12,
+            },
+            WORKING_SPACE,
+        )
+        .unwrap();
+        let mut builder = EffectGraphBuilderState::new();
+        let source = builder.append_unary(EffectRenderOp::GaussianBlur { radius: 2. });
+        builder.append_unary_in_domain(
+            EffectRenderOp::Qualifier { qualifier: Arc::new(qualifier) },
+            EffectColorDomainContract {
+                input: EffectColorDomain::SceneLinearRgb,
+                output: EffectColorDomain::AlphaMask,
+            },
+        );
+        if feather_radius > 0. {
+            builder.append_matte_feather(feather_radius).unwrap();
         }
-        let cpu_frontier = EffectNode::with_defaults(EffectType::GaussianBlur);
-        PreparedEffectProgram::prepare(&[cpu_frontier, qualifier], &[], WORKING_SPACE)
-            .expect("prepare qualifier program")
-            .evaluate(TimelineTime::ZERO)
-            .expect("compile qualifier graph")
+        if matte_preview {
+            builder.append_unary_in_domain(
+                EffectRenderOp::MattePreview { invert },
+                EffectColorDomainContract {
+                    input: EffectColorDomain::AlphaMask,
+                    output: EffectColorDomain::SceneLinearRgb,
+                },
+            );
+        } else {
+            let matte = builder.current_output();
+            let output = builder.add_mask(source, matte, invert, mondrian_effects::MaskOp::Add);
+            builder.set_current_output(output);
+        }
+        mondrian_effects::compile_reference_render_graph(builder.finish())
+            .expect("compile qualifier primitive")
     }
 
     #[test]
-    fn fresh_hsl_keyer_routes_both_dialects_to_the_typed_device_suffix() {
-        // Both the frozen Stage-A bag and today's Stage-B controls are HSL
-        // Keyer inputs. Neither may dispatch the legacy GPU qualifier.
+    fn full_hsl_keyer_routes_to_the_typed_device_suffix_and_rejects_partial_controls() {
         let fresh = EffectNode::with_defaults(EffectType::Qualifier);
         let filters = ["pre_filter", "post_filter"]
             .map(|name| EffectType::Qualifier.parameter_id(name).unwrap());
@@ -3867,47 +3877,50 @@ mod tests {
         }
         assert_eq!(fresh.properties.iter().count(), 41);
         assert_eq!(stage_a.properties.iter().count(), 39);
-        for fresh in [fresh, stage_a] {
-            let compiled = mondrian_effects::compile_clip_effect_graph(
-                &[EffectNode::with_defaults(EffectType::GaussianBlur), fresh],
-                &[],
-                TimelineTime::ZERO,
-                WORKING_SPACE,
-            )
-            .expect("compile fresh HSL Keyer");
-            assert!(
-                mondrian_effects::compiled_effect_graph_supports_rgba_f32(&compiled),
-                "fresh HSL Keyer must execute on the CPU Float32 path"
-            );
-            let capability = HeterogeneousGpuExecutionCapability::scene_linear_f32()
-                .expect("renderer capability");
-            let prepared = PreparedHeterogeneousEffectWork::prepare(
-                compiled,
-                capability.environment(),
-                capability.request(EXTENT, generous_graph_budget()),
-            )
-            .expect("fresh HSL Keyer plans after a single CPU blur");
-            assert_eq!(prepared.cpu_nodes().len(), 1);
-            let suffix = prepared.gpu_suffix();
-            assert_eq!(suffix.node_ids().len(), 2);
-            assert!(suffix.steps().iter().any(|step| matches!(
-                step,
-                PreparedHeterogeneousGpuStep::Dispatch(
-                    PreparedHeterogeneousGpuDispatch::KeyMatte {
-                        producer: mondrian_effects::GpuMatteSelection::QualifierKeyer(_),
-                        ..
-                    }
-                )
-            )));
-            assert_eq!(
-                prepared.plan().output_materialization(),
-                suffix.output_materialization()
-            );
-            let demand = gpu_recording_device_demand(prepared.plan(), suffix).unwrap();
-            let image = u64::from(EXTENT.width()) * u64::from(EXTENT.height()) * 16;
-            assert_eq!(demand.materializations, 3);
-            assert_eq!(demand.bytes, 3 * image + 512);
-        }
+        assert!(mondrian_effects::compile_clip_effect_graph(
+            &[stage_a],
+            &[],
+            TimelineTime::ZERO,
+            WORKING_SPACE
+        )
+        .is_err());
+        let compiled = mondrian_effects::compile_clip_effect_graph(
+            &[EffectNode::with_defaults(EffectType::GaussianBlur), fresh],
+            &[],
+            TimelineTime::ZERO,
+            WORKING_SPACE,
+        )
+        .expect("compile fresh HSL Keyer");
+        assert!(
+            mondrian_effects::compiled_effect_graph_supports_rgba_f32(&compiled),
+            "fresh HSL Keyer must execute on the CPU Float32 path"
+        );
+        let capability =
+            HeterogeneousGpuExecutionCapability::scene_linear_f32().expect("renderer capability");
+        let prepared = PreparedHeterogeneousEffectWork::prepare(
+            compiled,
+            capability.environment(),
+            capability.request(EXTENT, generous_graph_budget()),
+        )
+        .expect("fresh HSL Keyer plans after a single CPU blur");
+        assert_eq!(prepared.cpu_nodes().len(), 1);
+        let suffix = prepared.gpu_suffix();
+        assert_eq!(suffix.node_ids().len(), 2);
+        assert!(suffix.steps().iter().any(|step| matches!(
+            step,
+            PreparedHeterogeneousGpuStep::Dispatch(PreparedHeterogeneousGpuDispatch::KeyMatte {
+                producer: mondrian_effects::GpuMatteSelection::QualifierKeyer(_),
+                ..
+            })
+        )));
+        assert_eq!(
+            prepared.plan().output_materialization(),
+            suffix.output_materialization()
+        );
+        let demand = gpu_recording_device_demand(prepared.plan(), suffix).unwrap();
+        let image = u64::from(EXTENT.width()) * u64::from(EXTENT.height()) * 16;
+        assert_eq!(demand.materializations, 3);
+        assert_eq!(demand.bytes, 3 * image + 512);
     }
 
     fn test_input() -> Vec<[f32; 4]> {
@@ -5733,10 +5746,42 @@ mod tests {
         )
         .expect("heterogeneous GPU runtime");
         let cases = [
-            ("hsl", false, false, 0, 0.0, 1_u64, 0.0),
-            ("three_dimensional", false, true, 1, 1.0, 4_u64, 0.0),
-            ("three_dimensional", true, true, 1, 1.0, 4_u64, 0.0),
-            ("three_dimensional", true, false, 0, 0.0, 1_u64, 100.0),
+            (
+                mondrian_effects::QualifierMode::Hsl,
+                false,
+                false,
+                0,
+                0.0,
+                1_u64,
+                0.0,
+            ),
+            (
+                mondrian_effects::QualifierMode::ThreeDimensional,
+                false,
+                true,
+                1,
+                1.0,
+                4_u64,
+                0.0,
+            ),
+            (
+                mondrian_effects::QualifierMode::ThreeDimensional,
+                true,
+                true,
+                1,
+                1.0,
+                4_u64,
+                0.0,
+            ),
+            (
+                mondrian_effects::QualifierMode::ThreeDimensional,
+                true,
+                false,
+                0,
+                0.0,
+                1_u64,
+                100.0,
+            ),
         ];
 
         for (
@@ -5749,41 +5794,14 @@ mod tests {
             feather_radius,
         ) in cases
         {
-            let graph = qualifier_graph(mode, matte_preview, invert, denoise_radius, blur_radius);
-            let graph = if feather_radius > 0.0 {
-                use mondrian_effects::{
-                    EffectColorDomainContract, EffectGraphBuilderState, EffectGraphNodeKind,
-                    EffectRenderOp,
-                };
-                let qualifier = graph
-                    .graph()
-                    .nodes
-                    .iter()
-                    .find_map(|node| match &node.kind {
-                        EffectGraphNodeKind::DomainEffect {
-                            op: op @ EffectRenderOp::Qualifier { .. },
-                            domain_contract,
-                            ..
-                        } => Some((op.clone(), *domain_contract)),
-                        _ => None,
-                    })
-                    .expect("authored qualifier");
-                let mut builder = EffectGraphBuilderState::new();
-                builder.append_unary(EffectRenderOp::GaussianBlur { radius: 2.0 });
-                builder.append_unary_in_domain(qualifier.0, qualifier.1);
-                builder.append_matte_feather(feather_radius).unwrap();
-                builder.append_unary_in_domain(
-                    EffectRenderOp::MattePreview { invert },
-                    EffectColorDomainContract {
-                        input: EffectColorDomain::AlphaMask,
-                        output: EffectColorDomain::SceneLinearRgb,
-                    },
-                );
-                mondrian_effects::compile_reference_render_graph(builder.finish())
-                    .expect("feathered qualifier graph")
-            } else {
-                graph
-            };
+            let graph = qualifier_graph(
+                mode,
+                matte_preview,
+                invert,
+                denoise_radius,
+                blur_radius,
+                feather_radius,
+            );
             let expected = apply_compiled_effect_graph_rgba_f32(
                 mondrian_effects::EffectFloatFrameView::new(
                     mondrian_effects::EffectFrameExtent::new(EXTENT.width(), EXTENT.height()),
@@ -5932,7 +5950,7 @@ mod tests {
                 for channel in 0..4 {
                     assert!(
                         (actual[channel] - expected[channel]).abs() <= 1.0e-4,
-                        "mode={mode} preview={matte_preview} invert={invert} channel {channel}: actual={} expected={}",
+                        "mode={mode:?} preview={matte_preview} invert={invert} channel {channel}: actual={} expected={}",
                         actual[channel],
                         expected[channel]
                     );

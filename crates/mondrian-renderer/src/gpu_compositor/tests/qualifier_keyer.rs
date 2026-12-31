@@ -16,9 +16,8 @@ fn spatial_chain_qualifier_keyer_preserves_authored_branches_and_private_plane_b
         "physical GPU required: {adapter:?}"
     );
     let cases = [
-        (false, vec![], 1, 0),
+        (vec![], 1, 0),
         (
-            true,
             vec![
                 ("matte_preview", Bool(true)),
                 ("blur_radius", Float(11.125)),
@@ -27,7 +26,6 @@ fn spatial_chain_qualifier_keyer_preserves_authored_branches_and_private_plane_b
             2,
         ),
         (
-            false,
             vec![
                 ("matte_preview", Bool(true)),
                 ("post_filter", Float(0.75)),
@@ -37,7 +35,6 @@ fn spatial_chain_qualifier_keyer_preserves_authored_branches_and_private_plane_b
             1,
         ),
         (
-            false,
             vec![
                 ("mode", Enum("three_dimensional".into())),
                 ("three_d_tolerance", Float(0.45)),
@@ -53,7 +50,6 @@ fn spatial_chain_qualifier_keyer_preserves_authored_branches_and_private_plane_b
             3,
         ),
         (
-            false,
             vec![
                 ("invert", Bool(false)),
                 ("use_hue", Bool(false)),
@@ -80,22 +76,9 @@ fn spatial_chain_qualifier_keyer_preserves_authored_branches_and_private_plane_b
             3,
         ),
     ];
-    for (stage_a, controls, draws, planes) in cases {
+    for (controls, draws, planes) in cases {
         let mut effect = EffectNode::with_defaults(EffectType::Qualifier);
-        if stage_a {
-            let filters = ["pre_filter", "post_filter"]
-                .map(|name| EffectType::Qualifier.parameter_id(name).unwrap());
-            let original = std::mem::take(&mut effect.properties);
-            for (_, p) in original.iter() {
-                if !filters.contains(p.descriptor.parameter_id()) {
-                    effect.properties.upsert(p.clone());
-                }
-            }
-        }
-        assert_eq!(
-            effect.properties.iter().count(),
-            if stage_a { 39 } else { 41 }
-        );
+        assert_eq!(effect.properties.iter().count(), 41);
         for (name, value) in controls {
             effect
                 .set_static_value_by_parameter(

@@ -7,7 +7,7 @@ use mondrian_effects::{
 };
 
 #[test]
-fn spatial_chain_chroma_key_maps_authored_controls_and_legacy_mask_polarity() {
+fn spatial_chain_chroma_key_maps_authored_controls_and_direct_mask_polarity() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for chroma key");
     assert!(matches!(

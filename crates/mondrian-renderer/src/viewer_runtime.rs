@@ -3337,21 +3337,18 @@ mod tests {
         HeterogeneousGpuContinuationRequest, HeterogeneousGpuResourceGrant,
         PreparedHeterogeneousEffectRoute, RenderInputTransform, TimelineSolidColorLayer,
     };
-    use mondrian_core::automation::{PropertyHost, PropertyMutation, PropertyValue};
     use mondrian_core::display_calibration::{
         IccProfileFingerprint, DEFAULT_DISPLAY_CALIBRATION_LUT_EDGE,
     };
     use mondrian_core::{
-        effect_data::{EffectNode, EffectType},
-        ensure_mondrian_default_ocio_loaded, ColorEngine, ColorSpace, TimelineTime, WaveformMode,
+        ensure_mondrian_default_ocio_loaded, ColorEngine, ColorSpace, WaveformMode,
         WorkingRgbaF32Frame,
     };
     use mondrian_effects::{
         compile_reference_effect_graph_in_domain, compile_reference_render_graph,
         lower_effect_graph_to_gpu_plan, EffectColorDomain, EffectColorDomainContract,
         EffectExecutionSessionConfig, EffectFrameExtent, EffectGraphBuilderState,
-        EffectGraphExecutionBudget, EffectNodeExt, EffectRenderOp, EffectRenderPlan,
-        PreparedEffectProgram,
+        EffectGraphExecutionBudget, EffectRenderOp, EffectRenderPlan,
     };
     use mondrian_media::{
         DecodedGpuFrameHandleKind, DecodedVideoSampling, DecodedVideoSurfaceFormat,
@@ -5379,28 +5376,7 @@ mod tests {
         const WIDTH: u32 = 4;
         const HEIGHT: u32 = 3;
         const WORKING_SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec2020;
-        let blur = EffectNode::with_defaults(EffectType::GaussianBlur);
-        let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
-        correction
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::BasicCorrection.property_path("master_exposure"),
-                value: PropertyValue::Float(0.25),
-            })
-            .expect("set Basic Correction exposure");
-        let mut grain = EffectNode::with_defaults(EffectType::Grain);
-        // This viewer tracer deliberately exercises the frozen legacy
-        // amount-only Grain dialect (GPU point tail); fresh Grain is v2 CPU-only.
-        grain.properties = mondrian_effects::legacy_grain_properties();
-        grain
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::Grain.property_path("amount"),
-                value: PropertyValue::Float(0.1),
-            })
-            .expect("set Grain amount");
-        let graph = PreparedEffectProgram::prepare(&[blur, correction, grain], &[], WORKING_SPACE)
-            .expect("prepare heterogeneous tracer")
-            .evaluate(TimelineTime::ZERO)
-            .expect("compile heterogeneous tracer");
+        let graph = crate::heterogeneous_gpu::tracer::blur_exposure_grain(0.1);
         let graph_budget = EffectGraphExecutionBudget::new(16 << 20, 16 << 20, 16 << 20, 32, 64);
         let cpu_grant = HeterogeneousCpuPrefixBatchGrant::new(
             EffectExecutionSessionConfig::uncached(16 << 20),

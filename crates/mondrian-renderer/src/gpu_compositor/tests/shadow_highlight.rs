@@ -5,13 +5,23 @@ use mondrian_effects::{
     EffectType,
 };
 
-fn node(auto: bool, stage_a: bool) -> EffectNode {
+fn node(auto: bool, inactive_time_control: bool) -> EffectNode {
     let kind = EffectType::HighlightRecovery;
     let mut effect = EffectNode::with_defaults(kind.clone());
-    if stage_a {
-        for parameter in ["temporal_smoothing", "scene_detection"] {
-            assert!(effect.properties.remove_property(&kind.property_path(parameter)).is_some());
-        }
+    // Exercise both static routing decisions: positive smoothing with
+    // automatic amounts off, and scene cuts without smoothing.
+    if inactive_time_control {
+        let key = if auto {
+            "scene_detection"
+        } else {
+            "temporal_smoothing"
+        };
+        effect
+            .set_static_value_by_parameter(
+                &kind.parameter_id(key).unwrap(),
+                PropertyValue::Float(0.9),
+            )
+            .unwrap();
     }
     for (parameter, value) in [
         ("auto_amounts", PropertyValue::Bool(auto)),
@@ -34,16 +44,16 @@ fn node(auto: bool, stage_a: bool) -> EffectNode {
 }
 
 #[test]
-fn spatial_chain_shadow_highlight_preserves_old_and_new_static_bags() {
+fn spatial_chain_shadow_highlight_preserves_manual_and_automatic_static_grades() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU required");
     assert!(matches!(
         context.adapter.get_info().device_type,
         wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
     ));
-    for (auto, old) in [(false, true), (true, true), (false, false), (true, false)] {
+    for (auto, inactive) in [(false, true), (true, true), (false, false), (true, false)] {
         let graph = compile_clip_effect_graph(
-            &[node(auto, old)],
+            &[node(auto, inactive)],
             &[],
             TimelineTime::ZERO,
             WorkingColorSpace::LinearRec709,

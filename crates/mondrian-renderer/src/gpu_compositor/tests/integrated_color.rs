@@ -5,12 +5,15 @@ use mondrian_effects::{
     EffectType, LUMETRI_COLOR_PARAMETER_IDS,
 };
 
-fn authored(count: usize) -> EffectNode {
+enum Grade {
+    Basic,
+    Creative,
+    Selective,
+}
+
+fn authored(grade: Grade) -> EffectNode {
     let kind = EffectType::LumetriColor;
     let mut node = EffectNode::with_defaults(kind.clone());
-    for parameter in &LUMETRI_COLOR_PARAMETER_IDS[count..] {
-        assert!(node.properties.remove_property(&kind.property_path(parameter)).is_some());
-    }
     let mut set = |parameter: &str, value| {
         node.set_static_value_by_parameter(&kind.parameter_id(parameter).unwrap(), value)
             .unwrap();
@@ -20,12 +23,12 @@ fn authored(count: usize) -> EffectNode {
     set("exposure", PropertyValue::Float(0.75));
     set("hdr_specular", PropertyValue::Float(21.));
     set("shadows", PropertyValue::Float(-18.));
-    if count >= 20 {
+    if matches!(grade, Grade::Creative | Grade::Selective) {
         set("look", PropertyValue::Enum("cool_film".into()));
         set("creative_sharpen", PropertyValue::Float(32.));
         set("faded_film", PropertyValue::Float(15.));
     }
-    if count == 36 {
+    if matches!(grade, Grade::Selective) {
         set(
             "hsl_set_color",
             PropertyValue::Color(Color { r: 0.3, g: 0.5, b: 0.65, a: 0.5 }),
@@ -41,7 +44,29 @@ fn authored(count: usize) -> EffectNode {
 }
 
 #[test]
-fn spatial_chain_integrated_color_preserves_all_three_authoring_dialects() {
+fn spatial_chain_integrated_color_rejects_incomplete_grades_before_lowering() {
+    for count in [13, 20] {
+        let mut node = authored(Grade::Selective);
+        for parameter in &LUMETRI_COLOR_PARAMETER_IDS[count..] {
+            let path = EffectType::LumetriColor.property_path(parameter);
+            assert!(node.properties.remove_property(&path).is_some());
+        }
+        let result = compile_clip_effect_graph(
+            &[node],
+            &[],
+            TimelineTime::ZERO,
+            WorkingColorSpace::LinearRec709,
+        );
+        assert!(matches!(
+            result,
+            Err(mondrian_effects::EffectGraphBuildError::InvalidAuthorState { reason, .. })
+                if reason.contains("missing") && reason.contains("hsl_blur")
+        ));
+    }
+}
+
+#[test]
+fn spatial_chain_integrated_color_allocates_only_the_active_stages() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU required");
     let adapter = context.adapter.get_info();
@@ -52,9 +77,13 @@ fn spatial_chain_integrated_color_preserves_all_three_authoring_dialects() {
         ),
         "{adapter:?}"
     );
-    for (count, draws, bytes_per_pixel) in [(13, 1, 0), (20, 2, 16), (36, 7, 24)] {
+    for (grade, draws, bytes_per_pixel) in [
+        (Grade::Basic, 1, 0),
+        (Grade::Creative, 2, 16),
+        (Grade::Selective, 7, 24),
+    ] {
         let graph = compile_clip_effect_graph(
-            &[authored(count)],
+            &[authored(grade)],
             &[],
             TimelineTime::ZERO,
             WorkingColorSpace::LinearRec709,
@@ -88,8 +117,13 @@ fn compare_expanded(context: &crate::GpuContext) {
         )
         .unwrap();
     let space = WorkingColorSpace::LinearRec709;
-    let graph =
-        compile_clip_effect_graph(&[expand, authored(36)], &[], TimelineTime::ZERO, space).unwrap();
+    let graph = compile_clip_effect_graph(
+        &[expand, authored(Grade::Selective)],
+        &[],
+        TimelineTime::ZERO,
+        space,
+    )
+    .unwrap();
     let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
     let (width, height) = (23, 15);
     let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
@@ -138,7 +172,7 @@ fn compare_expanded(context: &crate::GpuContext) {
 #[test]
 fn spatial_chain_integrated_color_budgets_the_real_output_grid_and_all_temporaries() {
     let graph = compile_clip_effect_graph(
-        &[authored(36)],
+        &[authored(Grade::Selective)],
         &[],
         TimelineTime::ZERO,
         WorkingColorSpace::LinearRec709,

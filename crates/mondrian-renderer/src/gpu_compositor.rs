@@ -16534,7 +16534,7 @@ mod tests {
             data,
         });
         let cases: [(&str, Lut3DOptions, f32); 8] = [
-            ("legacy tetrahedral/auto", Lut3DOptions::default(), 0.7),
+            ("default tetrahedral/auto", Lut3DOptions::default(), 0.7),
             (
                 "trilinear/auto",
                 Lut3DOptions {

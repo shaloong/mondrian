@@ -3,7 +3,7 @@ use mondrian_core::{Color, PropertyValue, TimelineTime};
 use mondrian_effects::{
     apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph, instantiate_effect_node,
     lower_effect_graph_to_gpu_pipeline, CompiledEffectGraph, EffectFloatFrameView, EffectType,
-    EffectValueFormat, EffectWorkingPrecision, THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS,
+    EffectValueFormat, EffectWorkingPrecision,
 };
 
 enum Case {
@@ -16,14 +16,6 @@ enum Case {
 fn authored(case: Case, split: Option<(&str, f32)>) -> std::sync::Arc<CompiledEffectGraph> {
     let kind = EffectType::ColorWheel;
     let mut node = instantiate_effect_node(kind.clone()).unwrap();
-    if matches!(case, Case::Primary) {
-        for key in THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS
-            .into_iter()
-            .chain(mondrian_effects::three_way_color::THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS)
-        {
-            node.properties.remove_property(&kind.property_path(key)).unwrap();
-        }
-    }
     let mut set = |key: &str, v| {
         node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), v).unwrap()
     };
@@ -136,6 +128,85 @@ fn spatial_chain_three_way_color_matches_raw_and_composited_authored_graphs() {
         context.adapter.get_info().device_type,
         wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
     ));
+    let mut node = instantiate_effect_node(EffectType::ColorWheel).unwrap();
+    for (name, value) in [
+        (
+            "gain",
+            PropertyValue::Vec3(glam::Vec3::new(1.5, 0.75, 1.25)),
+        ),
+        (
+            "offset",
+            PropertyValue::Vec3(glam::Vec3::new(-0.25, 0.5, 0.125)),
+        ),
+        ("master_saturation", PropertyValue::Float(45.)),
+        ("saturation_start_threshold", PropertyValue::Float(25.)),
+        ("saturation_start_softness", PropertyValue::Float(15.)),
+    ] {
+        node.set_static_value_by_parameter(
+            &EffectType::ColorWheel.parameter_id(name).unwrap(),
+            value,
+        )
+        .unwrap();
+    }
+    let graph = compile_clip_effect_graph(
+        &[node],
+        &[],
+        TimelineTime::ZERO,
+        WorkingColorSpace::LinearRec709,
+    )
+    .unwrap();
+    let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+    let (width, height) = (89, 37);
+    let plan = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, width, height).unwrap();
+    assert_eq!(plan.point_stages, 1);
+    assert_eq!(plan.spatial_passes, 1);
+    let space = WorkingColorSpace::LinearRec709;
+    let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
+    let mut pixels = spatial_test_pixels(width, height);
+    pixels[1] = [2.5, -0.125, 1.25, 0.25];
+    pixels[2] = [-1., 2., 1.5, 0.];
+    let expected = apply_compiled_effect_graph_rgba_f32(
+        EffectFloatFrameView::new(
+            EffectFrameExtent::new(width, height),
+            EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                EffectColorDomain::SceneLinearRgb,
+                ColorFrameAlpha::StraightCoverage,
+            ),
+            sampling,
+            &pixels,
+        ),
+        &graph,
+        0,
+    )
+    .unwrap();
+    assert!(max_spatial_float_error(expected.pixels(), &pixels) > 0.1);
+    let composed = expected
+        .pixels()
+        .iter()
+        .map(|p| mondrian_effects::blend_rgba_f32_pixel([0.; 4], *p, 1., BlendMode::Normal))
+        .collect::<Vec<_>>();
+    let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+        width,
+        height,
+        sampling,
+        color_space: space,
+        alpha: ColorFrameAlpha::StraightCoverage,
+        data: pixels,
+    });
+    let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+        &context,
+        &[GpuCompositeSpatialLayer {
+            layer: spatial_test_layer(&frame),
+            spatial_plan: Some(&pipeline),
+        }],
+        width,
+        height,
+        space,
+    );
+    assert_eq!(diagnostics.cpu_fallback_composites, 0);
+    assert_eq!(diagnostics.spatial_effect_passes, 1);
+    assert_spatial_chain_matches(&composed, &actual);
     let executor = crate::spatial_pass_gpu::EffectSpatialGpu::new(&context.device);
     for (case, split, width, height, draws, halo, bytes) in [
         (Case::Primary, None, 47, 53, 1, 0, 320),
