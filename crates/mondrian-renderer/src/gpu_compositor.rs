@@ -27264,6 +27264,34 @@ colorspaces:
 
     #[tokio::test]
     async fn gpu_compositor_decorated_basic_title_matches_working_float_reference() {
+        let (_, error) = composite_decorated_title(Default::default()).await;
+        assert!(error <= 0.002);
+    }
+
+    #[tokio::test]
+    async fn gpu_compositor_vector_motion_transforms_decorated_outlines_before_upload() {
+        let (still, _) = composite_decorated_title(Default::default()).await;
+        let (moved, error) = composite_decorated_title(mondrian_core::VectorMotionParameters {
+            position: [0.55, 0.47],
+            anchor: [0.51, 0.52],
+            rotation: -23.0,
+            uniform_scale: false,
+            scale: 78.0,
+            scale_width: 106.0,
+        })
+        .await;
+        assert_eq!(still.len(), moved.len());
+        let changed = still.iter().zip(&moved).filter(|(a, b)| (a[3] - b[3]).abs() > 0.02).count();
+        assert!(
+            changed > 100,
+            "vector motion changed only {changed} coverage samples"
+        );
+        assert!(error <= 1e-4, "vector motion composite error {error}");
+    }
+
+    async fn composite_decorated_title(
+        motion: mondrian_core::VectorMotionParameters,
+    ) -> (Vec<[f32; 4]>, f32) {
         use crate::{
             composite_timeline_elements_color_frame, project_basic_title_transform,
             BasicTitleRasterizer, TimelineCompositeElement, TimelineCompositeOptions,
@@ -27289,6 +27317,7 @@ colorspaces:
         title.appearance.background_color = Color::from_rgba8(20, 150, 80, 170);
         title.appearance.background_opacity = 0.45;
         title.appearance.opacity = 0.73;
+        title.vector_transform = motion.project(canvas, SampleAspectRatio::SQUARE).unwrap();
         let title = BasicTitleRasterizer::new()
             .rasterize(
                 &title,
@@ -27380,6 +27409,7 @@ colorspaces:
         assert_eq!(diagnostics.gpu_with_upload_composites, 1);
         assert_eq!(diagnostics.cpu_fallback_composites, 0);
         assert!(actual.iter().any(|pixel| pixel[3] > 0.85));
+        assert_eq!(actual.len(), cpu.rgba_f32().data.len());
         let associated = |[r, g, b, a]: [f32; 4]| [r * a, g * a, b * a, a];
         let error = cpu
             .rgba_f32()
@@ -27390,7 +27420,7 @@ colorspaces:
             .map(|(cpu, gpu)| (cpu - gpu).abs())
             .fold(0.0_f32, f32::max);
         eprintln!("Decorated Basic Title premultiplied Float32 absolute error {error:.9e}");
-        assert!(error <= 0.002);
+        (actual, error)
     }
 
     #[tokio::test]
