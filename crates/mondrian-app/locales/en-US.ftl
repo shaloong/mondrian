@@ -5179,6 +5179,7 @@ parameter-mondrian-effect-builtin-particle-system-emitter-position-label = Emitt
 parameter-mondrian-effect-builtin-particle-system-emitter-shape-label = Emitter Shape
 parameter-mondrian-effect-builtin-particle-system-color-label = Particle Color
 parameter-mondrian-effect-builtin-particle-system-blend-label = Blend Mode
+parameter-mondrian-effect-builtin-particle-system-texture-layer-label = Texture Layer
 parameter-mondrian-effect-builtin-particle-system-seed-label = Random Seed
 parameter-mondrian-effect-builtin-particle-system-emitter-size-label = Emitter Size
 parameter-mondrian-effect-builtin-particle-system-rate-label = Particles per Second

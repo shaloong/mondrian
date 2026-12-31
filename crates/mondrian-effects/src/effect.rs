@@ -4614,6 +4614,17 @@ fn define_particle_properties(properties: &mut PropertyBag, kind: &EffectType) {
                 .collect(),
         );
     }
+    define_builtin_property(
+        properties,
+        kind,
+        "texture_layer",
+        PARTICLE_GROUP,
+        "贴图图层",
+        PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Unbound),
+        None,
+        None,
+        None,
+    );
     let defaults = crate::particle_system::ParticleEmitter::default();
     for scalar in PARTICLE_SCALARS {
         define_builtin_property(
@@ -5128,7 +5139,7 @@ fn define_video_collage_properties(properties: &mut PropertyBag, effect_type: &E
 /// Bind same-frame picture ports in declaration order. Sharing is local to the
 /// consumer and compares the sampling, role and reference (including retime). Missing
 /// ports retain their positions so the kernel can apply each role's default.
-fn visual_source_ports<const N: usize>(
+pub(crate) fn visual_source_ports<const N: usize>(
     graph: &mut EffectGraphBuilderState,
     effect: &EffectNode,
     op: &crate::MultiSourceEffect,
@@ -7680,6 +7691,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::MultiIdMatte
         | EffectType::ChannelExtract
         | EffectType::AmbientOcclusion
+        | EffectType::ParticleSystem
         | EffectType::WaveWorld
         | EffectType::Fog3D
         | EffectType::DepthBlur
@@ -7733,12 +7745,10 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_linear
         },
-        EffectType::ParticleSystem | EffectType::WriteOn | EffectType::RadioWaves => {
-            EffectExecutionContract {
-                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-                ..cpu_linear
-            }
-        }
+        EffectType::WriteOn | EffectType::RadioWaves => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
         EffectType::Stabilizer
         | EffectType::PointTracker
         | EffectType::PlanarTracker

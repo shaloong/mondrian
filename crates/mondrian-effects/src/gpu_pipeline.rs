@@ -573,6 +573,8 @@ pub enum EffectGpuSpatialPass {
         particles: Arc<[crate::particle_system::Particle]>,
         /// Compositing at the requested author time.
         blend: crate::particle_system::ParticleBlend,
+        /// A required picture slot for textured ellipses. Absent on procedural kernels.
+        texture: Option<u32>,
         /// Proven sampling of the actual input grid.
         sampling: Option<mondrian_core::ImageSampling>,
     },
@@ -866,6 +868,9 @@ impl EffectGpuSpatialPass {
     /// `Some` identifies the kernel even when no external images are bound.
     pub fn multi_source_slots(&self) -> Option<&[Option<u32>]> {
         match self {
+            Self::ParticleSystem { texture: slot @ Some(_), .. } => {
+                Some(std::slice::from_ref(slot))
+            }
             Self::VideoCollage { slots, .. }
             | Self::Caustics { slots, .. }
             | Self::CardDance { slots, .. }
@@ -2303,6 +2308,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }
         EffectRenderOp::ParticleSystem { particles, blend } => {
             Some(EffectGpuSpatialPass::ParticleSystem {
+                texture: None,
                 particles: Arc::clone(particles),
                 blend: *blend,
                 sampling: None,

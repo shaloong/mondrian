@@ -2038,6 +2038,14 @@ fn specialize_builtin_definition(
             ..contract
         },
         crate::EffectType::DepthBlur if crate::effect::uses_source_z(effect) => contract,
+        crate::EffectType::ParticleSystem if !effect.properties.iter().any(|(_,p)| {
+            matches!(p.static_value(),PropertyValue::VisualSource(value) if *value != mondrian_core::VisualSourceReference::Unbound)
+        }) => EffectExecutionContract {
+            // Procedural particles need only the primary tile and a linear stack.
+            topology: EffectGraphTopology::LinearChain,
+            roi_propagation:EffectRoiPropagation::PixelLocal,
+            ..contract
+        },
         crate::EffectType::SetMatte
         | crate::EffectType::Glass
         | crate::EffectType::VectorBlur
@@ -2050,6 +2058,7 @@ fn specialize_builtin_definition(
         | crate::EffectType::EnvironmentMap
         | crate::EffectType::Shatter
         | crate::EffectType::Foam
+        | crate::EffectType::ParticleSystem
         | crate::EffectType::WaveWorld => {
             // A fixed bank of independent visual sources is sampled in
             // parallel. Merge offsets, never accumulate one port onto another.

@@ -2751,7 +2751,7 @@ fn derive_implementation_requirements<'a>(
                 effect: effect @ crate::MultiSourceEffect::TimeDisplacement(_),
             } => sources.iter().flatten().fold(
                 requirement_for(*input, &requirements)
-                    .compose_node(render_op_requirements(&effect.render_op())),
+                    .compose_node(multi_source_requirements(effect)),
                 |merged, id| merged.merge_branches(requirement_for(*id, &requirements)),
             ),
             EffectGraphNodeKind::MultiSource { input, sources, effect } => sources
@@ -2760,7 +2760,7 @@ fn derive_implementation_requirements<'a>(
                 .fold(requirement_for(*input, &requirements), |merged, id| {
                     merged.merge_branches(requirement_for(*id, &requirements))
                 })
-                .compose_node(render_op_requirements(&effect.render_op())),
+                .compose_node(multi_source_requirements(effect)),
         };
         requirements.insert(node.id, derived);
     }
@@ -2849,9 +2849,7 @@ fn raw_node_implementation_requirements(
         EffectGraphNodeKind::AuxiliaryEffect { op, role, sampling, .. } => {
             Some(auxiliary_effect_node_requirements(op, *role, *sampling))
         }
-        EffectGraphNodeKind::MultiSource { effect, .. } => {
-            Some(render_op_requirements(&effect.render_op()))
-        }
+        EffectGraphNodeKind::MultiSource { effect, .. } => Some(multi_source_requirements(effect)),
     }
 }
 
@@ -3983,6 +3981,17 @@ pub(crate) fn cpu_only_test_processor() -> EffectRenderOp {
                 Ok(())
             },
         ))),
+    }
+}
+
+fn multi_source_requirements(
+    effect: &crate::MultiSourceEffect,
+) -> EffectImplementationRequirements {
+    // Multi-source execution borrows full raster leaves. A particle ellipse is
+    // pixel-local only in its unary form: any covered pixel can sample the layer.
+    EffectImplementationRequirements {
+        roi_from_effect_input: EffectRoiPropagation::FullFrame,
+        ..render_op_requirements(&effect.render_op())
     }
 }
 

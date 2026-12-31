@@ -5107,6 +5107,7 @@ parameter-mondrian-effect-builtin-particle-system-emitter-position-label = 发�
 parameter-mondrian-effect-builtin-particle-system-emitter-shape-label = 发射形状
 parameter-mondrian-effect-builtin-particle-system-color-label = 粒子颜色
 parameter-mondrian-effect-builtin-particle-system-blend-label = 混合方式
+parameter-mondrian-effect-builtin-particle-system-texture-layer-label = 贴图图层
 parameter-mondrian-effect-builtin-particle-system-seed-label = 随机种子
 parameter-mondrian-effect-builtin-particle-system-emitter-size-label = 发射区域大小
 parameter-mondrian-effect-builtin-particle-system-rate-label = 每秒粒子数

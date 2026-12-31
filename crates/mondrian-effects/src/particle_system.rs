@@ -7,6 +7,8 @@ use crate::{
     adjustment::blend_rgba_f32_pixel, coverage::has_positive_coverage, EffectFrameExtent,
     EffectPixelRoi,
 };
+mod texture;
+pub use texture::TexturedParticles;
 mod wave;
 use wave::WaveSamples;
 pub use wave::{WaveOutline, WaveProfile};
@@ -23,8 +25,8 @@ pub const PARTICLE_BRUSH_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
 // Coverage work, rather than buffer size alone, bounds a single draw.
 // Apply the same preflight before CPU evaluation and GPU admission.
-const MAX_WAVE_PIXELS: u64 = 1 << 27;
-const MAX_WAVE_SAMPLES_PER_PIXEL: u64 = 16_384;
+const MAX_COVERAGE_PIXELS: u64 = 1 << 27;
+const MAX_SAMPLES_PER_PIXEL: u64 = 16_384;
 const MAX_WAVE_RECORDS: usize = 1 << 20;
 
 pub(crate) const PARTICLE_GROUP: &str = "粒子系统";
@@ -171,6 +173,7 @@ pub(crate) fn graph_builder() -> crate::EffectGraphBuilder {
         let position = property("emitter_position")?;
         let color = property("color")?;
         let seed = property("seed")?;
+        let texture_id = property("texture_layer")?.descriptor.parameter_id();
         let shape = match shape.evaluate(context.time) {
             PropertyValue::Enum(key) => match key.as_str() {
                 "point" => ParticleEmitterShape::Point,
@@ -272,10 +275,16 @@ pub(crate) fn graph_builder() -> crate::EffectGraphBuilder {
                 ControlledParticleError::Caller(error) => error,
             })?;
         if !particles.is_empty() {
-            graph.append_unary(crate::EffectRenderOp::ParticleSystem {
+            let op = crate::MultiSourceEffect::TexturedParticles(TexturedParticles {
                 particles: particles.into(),
                 blend,
             });
+            let ports = crate::effect::visual_source_ports(graph, effect, &op, [texture_id])?;
+            if ports[0].is_some() {
+                graph.append_multi_source(op, ports);
+            } else {
+                graph.append_unary(op.render_op());
+            }
         }
         Ok(())
     })
@@ -438,6 +447,9 @@ pub enum ParticleError {
     /// Projected echoes or their per-pixel sample loops exceed the draw budget.
     #[error("radio wave projection exceeds the coverage budget")]
     WaveBudget,
+    /// A textured draw exceeds the per-pixel or whole-frame sample ceiling.
+    #[error("particle texture exceeds the coverage budget")]
+    TextureBudget,
     /// The admitted scene payload could not be allocated.
     #[error("could not allocate particle raster storage")]
     Allocation,
@@ -937,6 +949,24 @@ impl ParticleRaster {
     pub fn tile_index<E>(
         &self,
         max_bytes: u64,
+        checkpoint: impl FnMut() -> Result<(), E>,
+    ) -> Result<ParticleTileIndex, ControlledParticleError<E>> {
+        self.build_index(max_bytes, false, checkpoint)
+    }
+
+    /// Build the candidates for a textured layer with bounded bilinear work.
+    pub fn textured_tile_index<E>(
+        &self,
+        max_bytes: u64,
+        checkpoint: impl FnMut() -> Result<(), E>,
+    ) -> Result<ParticleTileIndex, ControlledParticleError<E>> {
+        self.build_index(max_bytes.min(PARTICLE_BRUSH_INDEX_BYTES), true, checkpoint)
+    }
+
+    fn build_index<E>(
+        &self,
+        max_bytes: u64,
+        textured: bool,
         mut checkpoint: impl FnMut() -> Result<(), E>,
     ) -> Result<ParticleTileIndex, ControlledParticleError<E>> {
         let columns = self.extent.width().div_ceil(PARTICLE_TILE_SIZE);
@@ -977,9 +1007,15 @@ impl ParticleRaster {
             }
             near_squared <= p.wave_band[1].powi(2) && far_squared >= p.wave_band[0].powi(2)
         };
-        let mut offsets = vec![0_u32; header as usize];
-        let mut wave_tests = 0_u64;
-        let quality = self.wave_samples.entries().len() as u64;
+        let zeros = |len| {
+            let mut v = Vec::new();
+            v.try_reserve_exact(len).map_err(|_| ParticleError::Allocation)?;
+            v.resize(len, 0u32);
+            Ok::<_, ParticleError>(v)
+        };
+        let mut offsets = zeros(header as usize)?;
+        let mut total_tests = 0_u64;
+        let quality = self.wave_samples.entries().len().max(1) as u64;
         for p in &self.particles {
             checkpoint().map_err(ControlledParticleError::Caller)?;
             let (xs, ys) = tile_span(p.bounds);
@@ -1000,22 +1036,24 @@ impl ParticleRaster {
                         }
                         let slot = (y * columns + x) as usize + 1;
                         offsets[slot] += 1;
-                        if p.wave.is_some() {
-                            let tile_work = u64::from(offsets[slot])
-                                .checked_mul(quality)
-                                .ok_or(ParticleError::WaveBudget)?;
+                        if p.wave.is_some() || textured {
+                            let budget = if textured {
+                                ParticleError::TextureBudget
+                            } else {
+                                ParticleError::WaveBudget
+                            };
+                            let tile_work =
+                                u64::from(offsets[slot]).checked_mul(quality).ok_or(budget)?;
                             let w = (self.extent.width() - x * PARTICLE_TILE_SIZE)
                                 .min(PARTICLE_TILE_SIZE);
                             let h = (self.extent.height() - y * PARTICLE_TILE_SIZE)
                                 .min(PARTICLE_TILE_SIZE);
                             let area = u64::from(w) * u64::from(h);
-                            wave_tests = wave_tests
-                                .checked_add(area * quality)
-                                .ok_or(ParticleError::WaveBudget)?;
-                            if tile_work > MAX_WAVE_SAMPLES_PER_PIXEL
-                                || wave_tests > MAX_WAVE_PIXELS
+                            total_tests = total_tests.checked_add(area * quality).ok_or(budget)?;
+                            if tile_work > MAX_SAMPLES_PER_PIXEL
+                                || total_tests > MAX_COVERAGE_PIXELS
                             {
-                                return Err(ParticleError::WaveBudget.into());
+                                return Err(budget.into());
                             }
                         }
                     }
@@ -1027,7 +1065,7 @@ impl ParticleRaster {
         for tile in 1..offsets.len() {
             offsets[tile] += offsets[tile - 1];
         }
-        let mut words = vec![0; capacity as usize];
+        let mut words = zeros(capacity as usize)?;
         words[..offsets.len()].copy_from_slice(&offsets);
         for (index, p) in self.particles.iter().enumerate() {
             checkpoint().map_err(ControlledParticleError::Caller)?;
@@ -1092,7 +1130,7 @@ impl ParticleRaster {
             return Ok(());
         }
         if mode.uses_tiled_cpu() && !self.particles.is_empty() {
-            return self.apply_tiled_region(pixels, roi, mode, checkpoint);
+            return self.apply_tiled_region(pixels, roi, mode, None, checkpoint);
         }
         if mode.clears_unpainted() {
             for row in pixels.chunks_exact_mut(width) {
@@ -1160,9 +1198,14 @@ impl ParticleRaster {
         pixels: &mut [[f32; 4]],
         roi: EffectPixelRoi,
         mode: ParticleBlend,
+        texture: Option<crate::AuxiliaryFloatFrame<'_>>,
         mut checkpoint: impl FnMut() -> Result<(), E>,
     ) -> Result<(), ControlledParticleError<E>> {
-        let index = self.tile_index(PARTICLE_BRUSH_INDEX_BYTES, &mut checkpoint)?;
+        let index = if texture.is_some() {
+            self.textured_tile_index(PARTICLE_BRUSH_INDEX_BYTES, &mut checkpoint)?
+        } else {
+            self.tile_index(PARTICLE_BRUSH_INDEX_BYTES, &mut checkpoint)?
+        };
         let width = roi.width() as usize;
         for (line, row) in pixels.chunks_exact_mut(width).enumerate() {
             let y = roi.y() + line as u32;
@@ -1172,7 +1215,7 @@ impl ParticleRaster {
                 let slot =
                     ((y / PARTICLE_TILE_SIZE) * index.columns() + x / PARTICLE_TILE_SIZE) as usize;
                 let mut coverage = 0.0;
-                let mut painted = [0.0; 4];
+                let mut painted = if texture.is_some() { *pixel } else { [0.0; 4] };
                 let candidates =
                     &index.words()[index.words()[slot] as usize..index.words()[slot + 1] as usize];
                 for batch in candidates.chunks(4096) {
@@ -1184,11 +1227,16 @@ impl ParticleRaster {
                             let alpha = alpha * particle.color[3];
                             coverage = alpha + coverage * (1.0 - alpha);
                         } else if alpha > 0.0 {
-                            painted = blend_particle(painted, particle.color, alpha, mode);
+                            let color = if let Some(layer) = texture {
+                                self.textured_ink(particle, [x as f32 + 0.5, y as f32 + 0.5], layer)
+                            } else {
+                                particle.color
+                            };
+                            painted = blend_particle(painted, color, alpha, mode);
                         }
                     }
                 }
-                if mode == ParticleBlend::WaveIsolate {
+                if texture.is_some() || mode == ParticleBlend::WaveIsolate {
                     *pixel = painted;
                 } else if coverage > 0.0 {
                     pixel[3] *= coverage;

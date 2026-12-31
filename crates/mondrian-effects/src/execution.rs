@@ -413,6 +413,12 @@ impl From<crate::time_displacement::DisplacementError> for EffectFloatExecutionE
     }
 }
 
+impl From<crate::particle_system::ParticleError> for EffectFloatExecutionError {
+    fn from(error: crate::particle_system::ParticleError) -> Self {
+        Self::ParticleSystem(error)
+    }
+}
+
 impl From<crate::wave_world::WaveWorldError> for EffectFloatExecutionError {
     fn from(error: crate::wave_world::WaveWorldError) -> Self {
         Self::WaveWorld(error)

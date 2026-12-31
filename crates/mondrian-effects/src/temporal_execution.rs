@@ -1511,7 +1511,7 @@ pub enum EffectTemporalExecutionError {
     MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
     /// Particle layout preparation or application failed.
     #[error(transparent)]
-    ParticleSystem(crate::particle_system::ParticleError),
+    ParticleSystem(#[from] crate::particle_system::ParticleError),
     /// The point overlay did not fit the raster or its execution budget.
     #[error(transparent)]
     PointTrails(crate::point_trails::PointTrailsError),
