@@ -101,10 +101,11 @@ fn spatial_chain_integrated_color_allocates_only_the_active_stages() {
             },
         );
     }
-    compare_expanded(&context);
+    compare_expanded(&context, false);
+    compare_expanded(&context, true);
 }
 
-fn compare_expanded(context: &crate::GpuContext) {
+fn compare_expanded(context: &crate::GpuContext, with_curve: bool) {
     use mondrian_effects::{
         EffectExecutionSession, EffectFloatFrameView, EffectProcessorControl, EffectValueFormat,
         EffectWorkingPrecision,
@@ -117,13 +118,15 @@ fn compare_expanded(context: &crate::GpuContext) {
         )
         .unwrap();
     let space = WorkingColorSpace::LinearRec709;
-    let graph = compile_clip_effect_graph(
-        &[expand, authored(Grade::Selective)],
-        &[],
-        TimelineTime::ZERO,
-        space,
-    )
-    .unwrap();
+    let mut node = authored(Grade::Selective);
+    if with_curve {
+        node.set_static_value_by_parameter(
+            &EffectType::IntegratedColor.parameter_id("hue_vs_saturation").unwrap(),
+            PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.7).unwrap()),
+        )
+        .unwrap();
+    }
+    let graph = compile_clip_effect_graph(&[expand, node], &[], TimelineTime::ZERO, space).unwrap();
     let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
     let (width, height) = (23, 15);
     let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
@@ -161,7 +164,10 @@ fn compare_expanded(context: &crate::GpuContext) {
     let expected = EffectExecutionSession::default()
         .apply_compiled_rgba_f32(input, &graph, 0, &mut EffectProcessorControl::uncancelled())
         .unwrap();
-    assert_eq!(diagnostics.spatial_effect_passes, 8);
+    assert_eq!(
+        diagnostics.spatial_effect_passes,
+        if with_curve { 10 } else { 8 }
+    );
     assert_eq!(diagnostics.cpu_fallback_composites, 0);
     assert_eq!(expected.extent(), bounds.extent());
     assert_eq!(actual[0], [0.; 4]);

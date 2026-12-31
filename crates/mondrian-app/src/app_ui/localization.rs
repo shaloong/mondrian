@@ -1307,7 +1307,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6872;
+    const EXPECTED_MESSAGE_COUNT: usize = 6877;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -5593,7 +5593,7 @@ fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both
 }
 
 #[test]
-fn col01_integrated_color_localization_covers_title_groups_thirty_six_labels_and_look_options_in_both_locales(
+fn col01_integrated_color_localization_covers_title_groups_forty_one_labels_and_look_options_in_both_locales(
 ) {
     use std::collections::BTreeSet;
 
@@ -5606,8 +5606,8 @@ fn col01_integrated_color_localization_covers_title_groups_thirty_six_labels_and
         .expect("Integrated Color definition");
     assert_eq!(
         effect.properties.iter().count(),
-        36,
-        "fresh Integrated Color carries exactly the thirty-six Stage A+B+C workbook controls"
+        41,
+        "fresh Integrated Color carries exactly the forty-one Stage A+B+C workbook controls"
     );
     assert_eq!(effect_type.key(), "builtin.integrated_color");
     assert_eq!(effect_type.display_name(), "综合调色");
@@ -5731,7 +5731,7 @@ fn col01_integrated_color_localization_covers_title_groups_thirty_six_labels_and
         &str,
         mondrian_core::automation::PropertyValue,
         bool,
-    ); 36] = [
+    ); 41] = [
         (
             "high_dynamic_range",
             "高动态范围",
@@ -5878,6 +5878,41 @@ fn col01_integrated_color_localization_covers_title_groups_thirty_six_labels_and
             true,
         ),
         (
+            "hue_vs_saturation",
+            "色相对饱和度",
+            "Hue vs Saturation",
+            mondrian_core::PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.5).unwrap()),
+            false,
+        ),
+        (
+            "hue_vs_hue",
+            "色相对色相",
+            "Hue vs Hue",
+            mondrian_core::PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.5).unwrap()),
+            false,
+        ),
+        (
+            "hue_vs_luma",
+            "色相对亮度",
+            "Hue vs Luma",
+            mondrian_core::PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.5).unwrap()),
+            false,
+        ),
+        (
+            "luma_vs_saturation",
+            "亮度对饱和度",
+            "Luma vs Saturation",
+            mondrian_core::PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.5).unwrap()),
+            false,
+        ),
+        (
+            "saturation_vs_saturation",
+            "饱和度对饱和度",
+            "Saturation vs Saturation",
+            mondrian_core::PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.5).unwrap()),
+            false,
+        ),
+        (
             "hsl_set_color",
             "设置颜色",
             "Set Color",
@@ -6005,7 +6040,7 @@ fn col01_integrated_color_localization_covers_title_groups_thirty_six_labels_and
             true,
         ),
     ];
-    assert_eq!(labels.len(), 36);
+    assert_eq!(labels.len(), 41);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _, _)| *parameter).collect::<Vec<_>>(),
         mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS.to_vec()
@@ -6018,7 +6053,9 @@ fn col01_integrated_color_localization_covers_title_groups_thirty_six_labels_and
             "基本校正"
         } else if index < 20 {
             "创意"
-        } else if index < 32 {
+        } else if index < 25 {
+            "曲线"
+        } else if index < 37 {
             "HSL 辅助"
         } else {
             "晕影"
@@ -6070,7 +6107,7 @@ fn col01_integrated_color_localization_covers_title_groups_thirty_six_labels_and
             "{parameter} animation flag"
         );
     }
-    assert_eq!(label_keys.len(), 36, "thirty-six label ids");
+    assert_eq!(label_keys.len(), 41, "forty-one label ids");
 
     // The eight clean-room Look options: stable key order, message ids, FTL
     // copy and Pseudo coverage in both locales.

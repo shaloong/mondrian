@@ -20422,6 +20422,11 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         "自然饱和度",
         "调整·饱和度",
         "色调平衡",
+        "色相对饱和度",
+        "色相对色相",
+        "色相对亮度",
+        "亮度对饱和度",
+        "饱和度对饱和度",
         "设置颜色",
         "添加颜色",
         "移除颜色",
@@ -20457,6 +20462,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         {
             let mut groups = vec![Some("基本校正"); 13];
             groups.extend(vec![Some("创意"); 7]);
+            groups.extend(vec![Some("曲线"); 5]);
             groups.extend(vec![Some("HSL 辅助"); 12]);
             groups.extend(vec![Some("晕影"); 4]);
             groups
@@ -20474,7 +20480,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
             flags.extend(vec![true; 12]);
             flags.push(false);
             flags.extend(vec![true; 6]);
-            flags.extend(vec![true; 3]);
+            flags.extend(vec![false; 5]);flags.extend(vec![true; 3]);
             flags.extend(vec![false; 2]);
             flags.extend(vec![true; 11]);
             flags
@@ -20490,7 +20496,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         {
             let g0 = 192.0 / 255.0;
             let anchor = |r: f32, g: f32, b: f32| PropertyValue::Color(Color { r, g, b, a: 1.0 });
-            let values = vec![
+            let mut values = vec![
                 PropertyValue::Bool(false),
                 PropertyValue::Float(100.0),
                 PropertyValue::Color(Color { r: g0, g: g0, b: g0, a: 1.0 }),
@@ -20528,7 +20534,11 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
                 PropertyValue::Float(0.0),
                 PropertyValue::Float(50.0),
             ];
-            assert_eq!(values.len(), 36);
+            values.splice(
+                20..20,
+                vec![PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.5).unwrap()); 5],
+            );
+            assert_eq!(values.len(), 41);
             values
         },
         "workbook defaults in schema order"
@@ -20566,7 +20576,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         .collect();
     assert_eq!(
         color_rows.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
-        vec![2, 20, 21, 22],
+        vec![2, 25, 26, 27],
         "exactly four Color picker rows: white_balance plus the three HSL anchors"
     );
     assert_eq!(
@@ -20621,13 +20631,13 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         mondrian_effects::INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.into_iter().enumerate()
     {
         assert!(
-            effect.properties[20 + index]
+            effect.properties[25 + index]
                 .schema
                 .parameter_id
                 .as_str()
                 .ends_with(&format!(".{parameter}")),
             "Stage C row {parameter} must be shown at schema index {}",
-            20 + index
+            25 + index
         );
     }
 
@@ -20664,7 +20674,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
 
     // A Stage C HSL anchor Color edit also round-trips through the same typed
     // Inspector property action and undo.
-    let anchor_index = 20;
+    let anchor_index = 25;
     let anchor_picker = &undone.inspector.effects[0].properties[anchor_index];
     assert_eq!(anchor_picker.label, "设置颜色");
     let anchor_edited = Color { r: 0.9, g: 0.2, b: 0.1, a: 1.0 };
@@ -20692,7 +20702,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
 
     // The Show Mask Bool round-trips through the Inspector property action and
     // undo (generic static toggle, not a color picker).
-    let mask_index = 23;
+    let mask_index = 28;
     let mask_property = &undone.inspector.effects[0].properties[mask_index];
     assert_eq!(mask_property.label, "显示蒙版");
     assert_eq!(mask_property.value, PropertyValue::Bool(false));
@@ -20873,7 +20883,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
             .expect("fresh Integrated Color")
             .properties;
-        for parameter in mondrian_effects::INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS {
+        for &parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[20..] {
             assert!(
                 properties
                     .remove_property(&EffectType::IntegratedColor.property_path(parameter))
@@ -21007,7 +21017,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
         let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
             .expect("fresh Integrated Color")
             .properties;
-        for parameter in mondrian_effects::INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS {
+        for &parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[20..] {
             if parameter == "hsl_show_mask" {
                 continue;
             }
