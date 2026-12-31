@@ -418,3 +418,99 @@ fn timewarp_midpoint_reconstructs_a_pan_and_cuts_to_the_nearest_frame() {
         assert!(op.frame(SIZE, &[&a, &b], budget - 1, || Ok::<_, ()>(())).is_err());
     }
 }
+
+#[test]
+fn wider_support_follows_translated_detail_across_a_guide_exposure_shift() {
+    // Invert the guide shoulder to synthesize an exactly additive offset in
+    // that space. Analysis may remove the bias, final color must retain it.
+    let image = |shift: i32, lift: f32| {
+        build(SIZE, |x, y| {
+            let level = 24.0 + (texture(x - shift, y, 42)[0] * 70.0).round() + lift;
+            let gray = 0.5 * level / (191.0 - level);
+            [gray, gray, gray, 1.0]
+        })
+    };
+    let a = image(0, 0.);
+    let b = image(3, 14.);
+    let base = FlowPlan::new(SIZE, 35).unwrap();
+    let plan = base.with_match_support(MatchSupport::new(17, true).unwrap());
+    assert_eq!(plan.peak_bytes(), base.peak_bytes());
+    assert!(plan.work_units() > base.work_units());
+    assert_eq!(plan.levels().next().unwrap().support.radii(), [4, 8]);
+    assert_eq!(base.levels().next().unwrap().support.radii(), [1, 2]);
+    assert!(MatchSupport::new(3, false).is_none());
+    assert!(MatchSupport::new(1001, false).is_none());
+    let pair = plan.estimate(&a, &b, LUMA, plan.peak_bytes(), || false).unwrap();
+    assert!(!pair.is_cut());
+    let mut exact = 0;
+    for y in 25..75 {
+        for x in 32..132 {
+            if let Ok((motion, pixel)) = pair.warp(Forward, [x, y])
+                && motion.displacement == [3., 0.]
+            {
+                assert_eq!(pixel, b[(y * SIZE[0] + x + 3) as usize]);
+                exact += 1;
+            }
+        }
+    }
+    assert_eq!(
+        exact, 5000,
+        "every visible interior correspondence is exact"
+    );
+}
+
+#[test]
+fn retime_display_encodes_both_directions_and_zeroes_cut_confidence() {
+    use crate::motion_window::{FlowView, InterpolationGrade, MotionFilter, WarpPolicy};
+    use mondrian_core::TimelineTime;
+    let a = translated(0, 0);
+    let b = translated(4, -2);
+    let black = vec![[0., 0., 0., 1.]; a.len()];
+    for (view, dx, dy) in [
+        (FlowView::Forward, 4., -2.),
+        (FlowView::Backward, -4., 2.),
+        (FlowView::Confidence, 0., 0.),
+    ] {
+        let g = InterpolationGrade::new(
+            [TimelineTime::ZERO, TimelineTime::ONE],
+            0.5,
+            FlowAlgorithm::PyramidalBlock,
+            75,
+            mondrian_core::WorkingColorSpace::LinearRec709,
+            LUMA,
+        )
+        .with_warp(WarpPolicy { view, ..Default::default() });
+        let op = MotionFilter::Interpolate(&g);
+        let render = |endpoint: &[Pixel]| {
+            op.frame(
+                SIZE,
+                &[&a, endpoint],
+                op.scratch_bytes(SIZE).unwrap(),
+                || Ok::<_, ()>(()),
+            )
+            .unwrap()
+        };
+        let result = render(&b);
+        let mut exact = 0;
+        for y in 25..75 {
+            for x in 32..132 {
+                let [r, g, b, alpha] = result[y * SIZE[0] as usize + x];
+                assert_eq!(alpha, 1.);
+                assert!((0.0..=1.).contains(&b));
+                let expected = if view == FlowView::Confidence {
+                    [b, b]
+                } else {
+                    [0.5 + dx / 64., 0.5 + dy / 64.]
+                };
+                exact += usize::from(b > 0. && [r, g] == expected);
+            }
+        }
+        assert!(exact > 4500, "{view:?} {exact}");
+        let empty = if view == FlowView::Confidence {
+            [0., 0., 0., 1.]
+        } else {
+            [0.5, 0.5, 0., 1.]
+        };
+        assert!(render(&black).iter().all(|&pixel| pixel == empty));
+    }
+}

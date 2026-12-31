@@ -99,9 +99,21 @@ struct ExposureSegment {
     phases: Box<[f32]>,
 }
 
-/// Authored projection controls, independent of the reusable pair solve.
+/// One direction of the field or its reliability at a single pair in time.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub(crate) enum FlowView {
+    #[default]
+    Result,
+    Forward,
+    Backward,
+    Confidence,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WarpPolicy {
+    pub view: FlowView,
+    pub support: crate::dense_flow::MatchSupport,
     pub bounds: [f32; 4], // left, bottom, right, top (percent)
     pub error_pixels: f32,
     pub one_sided: bool,
@@ -111,6 +123,8 @@ pub(crate) struct WarpPolicy {
 impl Default for WarpPolicy {
     fn default() -> Self {
         Self {
+            view: FlowView::Result,
+            support: Default::default(),
             bounds: [0., 0., 100., 100.],
             error_pixels: 1.,
             one_sided: false,
@@ -123,10 +137,39 @@ impl Default for WarpPolicy {
 /// bottom-up, while the working raster is addressed from the top.
 #[derive(Clone, Copy)]
 pub(crate) struct WarpWindow {
+    view: FlowView,
     pub bounds: [u32; 4],
     pub limit_squared: f32,
     pub one_sided: bool,
     pub nearest: bool,
+}
+
+impl WarpWindow {
+    fn diagnostic(self, pair: &crate::dense_flow::FlowPair<'_>, p: [u32; 2]) -> Pixel {
+        use crate::dense_flow::Direction;
+        let direction = if self.view == FlowView::Backward {
+            Direction::Backward
+        } else {
+            Direction::Forward
+        };
+        let [l, t, r, b] = self.bounds;
+        let motion = if (l..r).contains(&p[0]) && (t..b).contains(&p[1]) {
+            pair.warp_with_tolerance(direction, p, self.limit_squared).ok()
+        } else {
+            None
+        };
+        let (d, q) = motion.map_or(([0.; 2], 0.), |(m, _)| (m.displacement, m.confidence));
+        if self.view == FlowView::Confidence {
+            [q, q, q, 1.]
+        } else {
+            [
+                (0.5 + d[0] / 64.).clamp(0., 1.),
+                (0.5 + d[1] / 64.).clamp(0., 1.),
+                q,
+                1.,
+            ]
+        }
+    }
 }
 
 impl WarpPolicy {
@@ -134,6 +177,7 @@ impl WarpPolicy {
         let edge = |v: f32, n: u32| (f64::from(v) * f64::from(n) / 100. - 0.5).ceil() as u32;
         let [l, b, r, t] = self.bounds;
         WarpWindow {
+            view: self.view,
             bounds: [edge(l, w), edge(100. - t, h), edge(r, w), edge(100. - b, h)],
             limit_squared: self.error_pixels * self.error_pixels,
             one_sided: self.one_sided,
@@ -223,6 +267,8 @@ impl InterpolationGrade {
         self.smoothing.hash(state);
         self.warp.bounds.map(f32::to_bits).hash(state);
         self.warp.error_pixels.to_bits().hash(state);
+        self.warp.support.hash(state);
+        self.warp.view.hash(state);
         self.warp.one_sided.hash(state);
         self.warp.nearest.hash(state);
         for segment in &self.segments {
@@ -314,7 +360,7 @@ impl<'a> MotionFilter<'a> {
                 warp.limit_squared.to_bits(),
                 u32::from(warp.one_sided),
                 u32::from(warp.nearest),
-                0,
+                warp.view as u32,
             ],
         ]
     }
@@ -365,7 +411,9 @@ impl<'a> MotionFilter<'a> {
         };
         let plan = FlowPlan::with_algorithm(extent, self.detail(), algorithm)?;
         Ok(match self {
-            Self::Interpolate(g) => plan.with_smoothing(g.smoothing),
+            Self::Interpolate(g) => {
+                plan.with_match_support(g.warp.support).with_smoothing(g.smoothing)
+            }
             _ => plan,
         })
     }
@@ -463,6 +511,18 @@ impl<'a> MotionFilter<'a> {
             let endpoint = frames[segment.to];
             let origin = frames[segment.from];
             if !self.needs_flow(&segment) {
+                if warp.view != FlowView::Result {
+                    let empty = if warp.view == FlowView::Confidence {
+                        [0., 0., 0., 1.]
+                    } else {
+                        [0.5, 0.5, 0., 1.]
+                    };
+                    for block in delta.chunks_mut(4096) {
+                        checkpoint().map_err(Checkpoint)?;
+                        block.fill(empty);
+                    }
+                    return Ok(delta);
+                }
                 accumulate_linear(
                     &mut delta,
                     current,
@@ -482,6 +542,16 @@ impl<'a> MotionFilter<'a> {
                 return Err(Checkpoint(e));
             }
             let pair = flow.map_err(Analysis)?;
+            if warp.view != FlowView::Result {
+                for (i, pixel) in delta.iter_mut().enumerate() {
+                    if i % 256 == 0 {
+                        checkpoint().map_err(Checkpoint)?;
+                    }
+                    *pixel = warp.diagnostic(&pair, [i as u32 % extent[0], i as u32 / extent[0]]);
+                }
+                checkpoint().map_err(Checkpoint)?;
+                return Ok(delta);
+            }
             if pair.is_cut() {
                 if let Self::Interpolate(g) = self {
                     if g.samples == 1 {

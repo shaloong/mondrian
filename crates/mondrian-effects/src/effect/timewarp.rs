@@ -4,6 +4,7 @@ use super::{
     builtin_parameter_id, define_builtin_enum_property, define_builtin_property, EffectEvalContext,
     EffectGraphBuildError, PreparedEffectEvaluator,
 };
+use crate::motion_window::FlowView;
 use crate::{EffectGraphBuilderState, EffectNode, EffectRenderOp, EffectType};
 use mondrian_core::{
     automation::{
@@ -32,6 +33,17 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
                 ("whole_frames", "整帧保持"),
                 ("frame_mix", "帧混合"),
                 ("pixel_motion", "像素运动"),
+            ][..],
+        ),
+        (
+            "flow_view",
+            "光流显示",
+            "result",
+            &[
+                ("result", "结果"),
+                ("forward", "正向运动"),
+                ("backward", "反向运动"),
+                ("confidence", "正向置信度"),
             ][..],
         ),
         (
@@ -100,6 +112,17 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
     define_builtin_property(
         properties,
         &EffectType::Timewarp,
+        "adapt_brightness",
+        GROUP,
+        "适应亮度变化",
+        PropertyValue::Bool(false),
+        None,
+        None,
+        None,
+    );
+    define_builtin_property(
+        properties,
+        &EffectType::Timewarp,
         "one_sided",
         GROUP,
         "仅从起始帧变形",
@@ -127,6 +150,14 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
             .collect(),
     );
     for (key, label, value, lo, hi, step) in [
+        (
+            "block_size",
+            "匹配块大小",
+            PropertyValue::Int(6),
+            4.,
+            1000.,
+            1.,
+        ),
         (
             "global_smoothing",
             "全局平滑度",
@@ -245,7 +276,12 @@ fn invalid(effect: &EffectNode, reason: impl ToString) -> EffectGraphBuildError 
 enum Method {
     Hold,
     Mix,
-    Motion(crate::dense_flow::FlowAlgorithm),
+    Motion(crate::dense_flow::FlowAlgorithm, FlowView),
+}
+impl Method {
+    fn diagnostic(self) -> bool {
+        matches!(self, Self::Motion(_, view) if view != FlowView::Result)
+    }
 }
 
 pub(crate) fn requires_full_frame(effect: &EffectNode) -> bool {
@@ -260,6 +296,7 @@ pub(crate) fn requires_full_frame(effect: &EffectNode) -> bool {
 }
 
 fn warp_policy(
+    view: FlowView,
     effect: &EffectNode,
     time: TimelineTime,
 ) -> Result<crate::motion_window::WarpPolicy, EffectGraphBuildError> {
@@ -283,7 +320,18 @@ fn warp_policy(
         Some("nearest") => true,
         _ => return Err(invalid(effect, "unknown warp filter")),
     };
+    let Some(PropertyValue::Bool(compensate)) =
+        effect.evaluate_parameter(&id("adapt_brightness"), time)
+    else {
+        return Err(invalid(effect, "invalid brightness adaptation"));
+    };
+    let support = u16::try_from(integer(effect, time, "block_size", 6)?)
+        .ok()
+        .and_then(|v| crate::dense_flow::MatchSupport::new(v, compensate))
+        .ok_or_else(|| invalid(effect, "invalid motion block size"))?;
     Ok(crate::motion_window::WarpPolicy {
+        view,
+        support,
         bounds,
         error_pixels: scalar("error_threshold")?,
         one_sided,
@@ -314,9 +362,18 @@ struct Exposure {
 }
 
 impl Exposure {
-    fn read(effect: &EffectNode, time: TimelineTime) -> Result<Self, EffectGraphBuildError> {
+    fn read(
+        effect: &EffectNode,
+        time: TimelineTime,
+        method: Method,
+    ) -> Result<Self, EffectGraphBuildError> {
         let id = |key| builtin_parameter_id(&EffectType::Timewarp, key);
         let instant = Self { samples: 1, angle: 0., control: 1, phase: 0. };
+        // A diagnostic shows one physical displacement field. Mixing fields
+        // over a shutter would obscure direction changes and confidence.
+        if method.diagnostic() {
+            return Ok(instant);
+        }
         match effect.evaluate_parameter(&id("motion_blur"), time) {
             None | Some(PropertyValue::Bool(false)) => return Ok(instant),
             Some(PropertyValue::Bool(true)) => {}
@@ -357,7 +414,16 @@ fn selection(effect: &EffectNode) -> Result<(Method, bool), EffectGraphBuildErro
     let method = match option("method").as_deref() {
         Some("whole_frames") => Method::Hold,
         Some("frame_mix") | None => Method::Mix,
-        Some("pixel_motion") => Method::Motion(super::flow::algorithm(effect)?),
+        Some("pixel_motion") => Method::Motion(
+            super::flow::algorithm(effect)?,
+            match option("flow_view").as_deref() {
+                Some("result") => FlowView::Result,
+                Some("forward") => FlowView::Forward,
+                Some("backward") => FlowView::Backward,
+                Some("confidence") => FlowView::Confidence,
+                _ => return Err(invalid(effect, "invalid optical flow display")),
+            },
+        ),
         _ => return Err(invalid(effect, "invalid Timewarp interpolation method")),
     };
     let use_speed = match option("adjust_by").as_deref() {
@@ -396,13 +462,19 @@ pub(crate) fn source_window(
                 &builtin_parameter_id(&EffectType::Timewarp, key),
             )
         });
-    let shutter = Exposure::read(effect, TimelineTime::ZERO)?;
+    let shutter = Exposure::read(effect, TimelineTime::ZERO, method)?;
     let value = effect.evaluate_f32_parameter(
         &id,
         TimelineTime::ZERO,
         if use_speed { DEFAULT_SPEED } else { 0. },
     );
-    if use_speed && !animated && value == 100. && shutter.samples == 1 && shutter.offset(0) == 0. {
+    if use_speed
+        && !method.diagnostic()
+        && !animated
+        && value == 100.
+        && shutter.samples == 1
+        && shutter.offset(0) == 0.
+    {
         return Ok(None);
     }
     let grid = frame.available_range();
@@ -458,10 +530,11 @@ pub(super) fn prepare(
     let retained_bytes = curve.as_ref().map_or(0, PreparedPropertyQuery::retained_bytes_estimate);
     Ok(
         PreparedEffectEvaluator::new(Arc::new(move |effect, context, graph| {
-            let exposure = Exposure::read(effect, context.time)?;
+            let exposure = Exposure::read(effect, context.time, method)?;
             let constant = effect.evaluate_f32_parameter(&speed, context.time, DEFAULT_SPEED);
             if use_speed
                 && curve.is_none()
+                && !method.diagnostic()
                 && constant == 100.0
                 && exposure.samples == 1
                 && exposure.offset(0) == 0.
@@ -607,6 +680,12 @@ fn source_samples(
         .and_then(|time| range.start.checked_add(time))
         .map_err(|error| invalid(effect, error))
     };
+    // Use the outgoing pair at an exact source tick and the last valid
+    // incoming pair at the end. A one-frame range has no correspondence.
+    if method.diagnostic() && last > 0 {
+        let start = frame_index.min(last - 1);
+        return Ok((instant(start)?, Some(instant(start + 1)?), 0.0));
+    }
     let (first, following, weight) =
         if !matches!(method, Method::Hold) && frame_index < last && weight > 0.0 {
             if weight == 1.0 {
@@ -633,13 +712,16 @@ fn append_samples(
 ) -> Result<(), EffectGraphBuildError> {
     let (first, following, weight) = samples[0];
     let repeated = samples.iter().all(|v| *v == samples[0]);
-    if repeated && (following.is_none() || !matches!(method, Method::Motion(_))) {
+    if repeated
+        && !method.diagnostic()
+        && (following.is_none() || !matches!(method, Method::Motion(..)))
+    {
         if !first.is_zero() || following.is_some() {
             graph.append_unary(EffectRenderOp::TemporalFrameResample { first, following, weight });
         }
         return Ok(());
     }
-    let (algorithm, detail, smoothing) = if let Method::Motion(algorithm) = method {
+    let (algorithm, detail, smoothing) = if let Method::Motion(algorithm, _) = method {
         let detail = integer(effect, context.time, "vector_detail", 20)?;
         if !(5..=100).contains(&detail) {
             return Err(invalid(effect, "invalid motion vector detail"));
@@ -669,8 +751,8 @@ fn append_samples(
         guide_weights(effect, context),
         smoothing,
     );
-    let grade = if algorithm.is_some() {
-        grade.with_warp(warp_policy(effect, context.time)?)
+    let grade = if let Method::Motion(_, view) = method {
+        grade.with_warp(warp_policy(view, effect, context.time)?)
     } else {
         grade
     };
@@ -934,6 +1016,39 @@ mod tests {
     }
 
     #[test]
+    fn timewarp_flow_views_request_one_real_pair_at_exact_speed_even_with_a_shutter() {
+        for (index, view) in ["forward", "backward", "confidence"].into_iter().enumerate() {
+            let node = authored(&[
+                ("method", PropertyValue::Enum("pixel_motion".into())),
+                ("flow_view", PropertyValue::Enum(view.into())),
+                ("speed", PropertyValue::Float(100.)),
+                ("motion_blur", PropertyValue::Bool(true)),
+                ("shutter_samples", PropertyValue::Int(21)),
+            ]);
+            let execution = frozen(
+                &program(&[node], Rational::FPS_25, TimelineTime::ZERO),
+                TimelineTime::new(8, 25).unwrap(),
+            );
+            let gpu = execution.plan_gpu_execution().unwrap();
+            let TemporalGpuStepOperation::Motion { grade, inputs, .. } =
+                gpu.steps().last().unwrap().operation()
+            else {
+                panic!("diagnostic skipped");
+            };
+            assert_eq!(inputs.len(), 2);
+            let filter = grade.filter();
+            assert_eq!(
+                filter.projection_controls([60, 40])[1][3],
+                (index + 1) as u32
+            );
+            assert_eq!(
+                filter.window().shifts(),
+                [TimelineTime::ZERO, TimelineTime::new(1, 25).unwrap()]
+            );
+        }
+    }
+
+    #[test]
     fn timewarp_projection_rounds_percent_edges_at_actual_pixel_centers() {
         let node = authored(&[
             ("adjust_by", PropertyValue::Enum("source_frame".into())),
@@ -942,6 +1057,8 @@ mod tests {
             ("error_threshold", PropertyValue::Float(1.5)),
             ("one_sided", PropertyValue::Bool(true)),
             ("warp_filter", PropertyValue::Enum("nearest".into())),
+            ("block_size", PropertyValue::Int(21)),
+            ("adapt_brightness", PropertyValue::Bool(true)),
             ("warp_left", PropertyValue::Float(25.)),
             ("warp_right", PropertyValue::Float(75.)),
             ("warp_bottom", PropertyValue::Float(20.)),
@@ -958,6 +1075,10 @@ mod tests {
             panic!("missing projection")
         };
         let filter = grade.filter();
+        assert_eq!(
+            filter.flow_plan([6, 4]).unwrap().levels().next().unwrap().support,
+            crate::dense_flow::MatchSupport::new(21, true).unwrap()
+        );
         assert_eq!(
             filter.projection_controls([6, 4]),
             [[1, 2, 4, 3], [2.25_f32.to_bits(), 1, 1, 0]]

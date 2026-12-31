@@ -107,8 +107,54 @@ impl fmt::Display for FlowError {
 
 impl std::error::Error for FlowError {}
 
+/// Per-level support of the bounded five-by-five matcher. The neighborhood
+/// changes the distance between probes, never the number of candidate reads.
+/// Differencing always uses a one-pixel baseline at the selected locations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MatchSupport {
+    inner: u16,
+    outer: u16,
+    compensate: bool,
+}
+
+impl Default for MatchSupport {
+    fn default() -> Self {
+        Self { inner: 1, outer: 2, compensate: false }
+    }
+}
+
+impl MatchSupport {
+    /// Width of the full-resolution neighborhood including the derivative
+    /// samples. Symmetric sampling rounds each radius to the closest texel.
+    pub fn new(width: u16, compensate: bool) -> Option<Self> {
+        (4..=1000).contains(&width).then(|| Self {
+            inner: width / 4,
+            outer: (width - 1) / 2,
+            compensate,
+        })
+    }
+
+    /// Inner and outer radii of the five symmetric taps on each axis.
+    pub fn radii(self) -> [u32; 2] {
+        [u32::from(self.inner), u32::from(self.outer)]
+    }
+
+    pub fn compensates_brightness(self) -> bool {
+        self.compensate
+    }
+
+    fn coarser(self) -> Self {
+        Self {
+            inner: self.inner.div_ceil(2).max(1),
+            outer: self.outer.div_ceil(2).max(2),
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Level {
+    support: MatchSupport,
     search: FlowSearch,
     width: usize,
     height: usize,
@@ -122,6 +168,7 @@ struct Level {
 impl Level {
     fn new([width, height]: [usize; 2], step: usize, offset: usize) -> Self {
         Self {
+            support: MatchSupport::default(),
             search: FlowSearch::default(),
             width,
             height,
@@ -172,6 +219,7 @@ pub struct FlowPlan {
 /// Both execution backends derive bounds and sampling from this plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlowLevel {
+    pub support: MatchSupport,
     pub search: FlowSearch,
     pub extent: [u32; 2],
     pub grid: [u32; 2],
@@ -182,6 +230,7 @@ pub struct FlowLevel {
 impl FlowPlan {
     pub fn levels(&self) -> impl ExactSizeIterator<Item = FlowLevel> + DoubleEndedIterator + '_ {
         self.levels[..self.depth].iter().map(|level| FlowLevel {
+            support: level.support,
             search: level.search,
             extent: [level.width as u32, level.height as u32],
             grid: [level.columns as u32, level.rows as u32],
@@ -257,6 +306,16 @@ impl FlowPlan {
         })
     }
 
+    /// Set the guide neighborhood on a new analysis plan without rebuilding
+    /// pyramid geometry. Coarser levels still see at least a 5x5 footprint.
+    pub fn with_match_support(mut self, mut support: MatchSupport) -> Self {
+        for level in &mut self.levels[..self.depth] {
+            level.support = support;
+            support = support.coarser();
+        }
+        self
+    }
+
     /// Apply the same regularizer to either solver's final grid.
     pub fn with_smoothing(mut self, smoothing: FlowSmoothing) -> Self {
         self.smoothing = smoothing;
@@ -275,7 +334,13 @@ impl FlowPlan {
     }
     /// Upper bound on matching and local refinement taps for both directions.
     pub fn work_units(&self) -> u64 {
-        self.work + 2 * self.levels[0].len() as u64 * 5 * u64::from(self.smoothing.iterations())
+        // The optional cross samples add five reads per 25-probe comparison.
+        let matching = if self.levels[0].support.compensate {
+            self.work + self.work.div_ceil(5)
+        } else {
+            self.work
+        };
+        matching + 2 * self.levels[0].len() as u64 * 5 * u64::from(self.smoothing.iterations())
     }
 
     /// The cancellation callback is polled between bounded groups of pixels

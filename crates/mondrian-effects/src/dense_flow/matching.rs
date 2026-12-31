@@ -133,6 +133,7 @@ struct Search<'a> {
     best_cost: i32,
     residual: i32,
     alternate: i32,
+    bias: i32,
 }
 
 const MAX_COST: i32 = 25 * 96;
@@ -155,8 +156,51 @@ impl<'a> Search<'a> {
             best_cost: NO_MATCH,
             residual: 0,
             alternate: NO_MATCH,
+            bias: 0,
         }
     }
+    // An additive offset in the compressed guide domain approximates a
+    // small exposure change. Keep chroma and alpha as independent evidence.
+    fn luma_bias(&self, other: usize) -> i32 {
+        if !self.level.support.compensate {
+            return 0;
+        }
+        let stride = self.level.stride;
+        let y = |data: &[Guide], i: usize| {
+            [i, i - 1, i + 1, i - stride, i + stride]
+                .into_iter()
+                .map(|j| i32::from(data[j].0[0]))
+                .sum::<i32>()
+        };
+        ((y(self.a, self.center) - y(self.b, other)) / 5).clamp(-48, 48)
+    }
+
+    fn sparse_cost(&self, candidate: [i32; 2], bias: i32) -> Option<i32> {
+        let level = self.level;
+        let [u, v] = level.support.radii().map(|r| r as i32);
+        let offsets = [-v, -u, 0, u, v];
+        let sample = |p: [i32; 2], dx: i32, dy: i32| {
+            level.index(
+                (p[0] + dx).clamp(0, level.width as i32 - 1) as usize,
+                (p[1] + dy).clamp(0, level.height as i32 - 1) as usize,
+            )
+        };
+        let mut cost = 0;
+        for dy in offsets {
+            for dx in offsets {
+                let a = self.a[sample(self.origin, dx, dy)].0;
+                let b = self.b[sample(candidate, dx, dy)].0;
+                let y = (i32::from(a[0]) - i32::from(b[0]) - bias).abs();
+                let chroma = i32::from(a[1].abs_diff(b[1])) + i32::from(a[2].abs_diff(b[2]));
+                cost += (y + (chroma >> 1) + i32::from(a[3].abs_diff(b[3]))).min(96);
+            }
+            if cost >= self.alternate {
+                return None;
+            }
+        }
+        Some(cost)
+    }
+
     #[inline]
     fn consider(&mut self, d: [i32; 2]) {
         if self.best_cost != NO_MATCH && d == self.best {
@@ -167,22 +211,31 @@ impl<'a> Search<'a> {
         if !self.level.contains([x, y]) {
             return;
         }
-        let stride = self.level.stride;
-        let source = self.center - 2 * stride - 2;
-        let target = self.level.index(x as usize, y as usize) - 2 * stride - 2;
-        let mut cost = 0;
-        for row in 0..5 {
-            let src = source + row * stride;
-            let dst = target + row * stride;
-            let left = &self.a[src..src + 5];
-            let right = &self.b[dst..dst + 5];
-            for i in 0..5 {
-                cost += left[i].residual(right[i]);
+        let bias = self.luma_bias(self.level.index(x as usize, y as usize));
+        let mut cost = if self.level.support == super::MatchSupport::default() {
+            let stride = self.level.stride;
+            let source = self.center - 2 * stride - 2;
+            let target = self.level.index(x as usize, y as usize) - 2 * stride - 2;
+            let mut cost = 0;
+            for row in 0..5 {
+                let src = source + row * stride;
+                let dst = target + row * stride;
+                let left = &self.a[src..src + 5];
+                let right = &self.b[dst..dst + 5];
+                for i in 0..5 {
+                    cost += left[i].residual(right[i]);
+                }
+                if cost >= self.alternate {
+                    return;
+                }
             }
-            if cost >= self.alternate {
+            cost
+        } else {
+            let Some(cost) = self.sparse_cost([x, y], bias) else {
                 return;
-            }
-        }
+            };
+            cost
+        };
         let residual = cost;
         cost = rank(cost, d);
         let far = d[0].abs_diff(self.best[0]).max(d[1].abs_diff(self.best[1])) > 1;
@@ -192,6 +245,7 @@ impl<'a> Search<'a> {
             }
             self.best_cost = cost;
             self.residual = residual;
+            self.bias = bias;
             self.best = d;
         } else if far && cost < self.alternate {
             self.alternate = cost;
@@ -202,7 +256,7 @@ impl<'a> Search<'a> {
         let [x, y] = self.origin;
         let [dx, dy] = self.best;
         let j = self.level.index((x + dx) as usize, (y + dy) as usize);
-        let fit = Refinement::solve(self.a, self.b, self.center, j, self.level.stride);
+        let fit = Refinement::solve(self.a, self.b, self.center, j, self.level.stride, self.bias);
         let error = self.residual / 25;
         let margin = (self.alternate - self.best_cost).max(0);
         let distinct = (255 * margin / (self.alternate + 25)).min(255);
@@ -228,7 +282,7 @@ struct Refinement {
 impl Refinement {
     // Sum a symmetric central difference in each frame. Pick the locally
     // strongest channel so iso-luminant color and coverage edges survive.
-    fn solve(a: &[Guide], b: &[Guide], i: usize, j: usize, stride: usize) -> Self {
+    fn solve(a: &[Guide], b: &[Guide], i: usize, j: usize, stride: usize, bias: i32) -> Self {
         let mut xx = 0i32;
         let mut yy = 0i32;
         let mut xy = 0i32;
@@ -250,7 +304,13 @@ impl Refinement {
                     let mag = gx.abs() + gy.abs();
                     if mag > strength {
                         strength = mag;
-                        selected = (gx, gy, 4 * (a[m].0[k] as i32 - b[n].0[k] as i32));
+                        selected = (
+                            gx,
+                            gy,
+                            4 * (a[m].0[k] as i32
+                                - b[n].0[k] as i32
+                                - if k == 0 { bias } else { 0 }),
+                        );
                     }
                 }
                 let (gx, gy, gt) = selected;
@@ -275,5 +335,33 @@ impl Refinement {
         let shift = [xt * yy - yt * xy, yt * xx - xt * xy]
             .map(|v| ((v * FRACTIONS + v.signum() * (det / 2)) / det).clamp(-12, 12));
         Self { textured, shift }
+    }
+}
+
+#[cfg(test)]
+mod support_tests {
+    use super::*;
+    use crate::dense_flow::MatchSupport;
+
+    #[test]
+    fn matching_support_separates_exposure_from_coverage_and_clamps_large_taps() {
+        let mut level = Level::new([7, 5], 2, 0);
+        let area = level.area();
+        let guide = |y, alpha| vec![Guide([y, 128, 128, alpha]); area];
+        let a = guide(64, 255);
+        let b = guide(84, 255);
+        let transparent = guide(84, 0);
+        let origin = [0, 0];
+        let center = level.index(0, 0);
+        for width in [4, 6, 11, 1000] {
+            level.support = MatchSupport::new(width, true).unwrap();
+            let search = Search::new(level, &a, &b, origin, center);
+            let bias = search.luma_bias(center);
+            assert_eq!(bias, -20);
+            assert_eq!(search.sparse_cost(origin, bias), Some(0));
+            assert_eq!(search.sparse_cost(origin, 0), Some(25 * 20));
+            let alpha = Search::new(level, &a, &transparent, origin, center);
+            assert_eq!(alpha.sparse_cost(origin, bias), Some(25 * 96));
+        }
     }
 }
