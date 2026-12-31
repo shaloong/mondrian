@@ -379,6 +379,110 @@ fn device_timewarp_interpolates_the_selected_pair_for_both_solvers() {
     }
 }
 
+fn bit(value: bool) -> f32 {
+    u8::from(value) as f32
+}
+struct WarpLayers;
+impl EffectTemporalAuxiliaryProvider for WarpLayers {
+    fn source_identity(&self) -> EffectTemporalSourceIdentity {
+        EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([93; 32])
+    }
+    fn retained_coverage_bytes(&self) -> usize {
+        0
+    }
+    fn auxiliary_image(
+        &self,
+        time: TimelineTime,
+        slot: u32,
+    ) -> Option<(EffectFrameExtent, ImageSampling, EffectValueFormat)> {
+        assert!(time == tt(3) || time == tt(4));
+        (slot < 2).then_some((
+            EffectFrameExtent::new(WIDTH, HEIGHT),
+            ImageSampling::UNIT_SQUARE,
+            EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                EffectColorDomain::SceneLinearRgb,
+                ColorFrameAlpha::StraightCoverage,
+            ),
+        ))
+    }
+    fn copy_auxiliary(
+        &mut self,
+        request: EffectTemporalAuxiliaryRequest,
+        _: &ExecutionCancellationToken,
+        destination: &mut Vec<[f32; 4]>,
+    ) -> Result<(), EffectTemporalFrameProviderError> {
+        destination.clear();
+        let next = bit(request.context_time() == tt(4));
+        for _ in 0..HEIGHT {
+            for x in 0..WIDTH {
+                destination.push(if request.slot() == 0 {
+                    [
+                        2. + next,
+                        if (x + 2 * u32::from(next == 0.)) % 8 < 4 {
+                            1.
+                        } else {
+                            0.
+                        },
+                        -0.5,
+                        1.,
+                    ]
+                } else {
+                    [if x < 16 { 0. } else { 0.75 + 0.25 * next }, 0., 0., 1.]
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn timewarp_samples_an_independent_picture_and_motion_mask_on_the_device() {
+    use mondrian_core::{SequenceId, VisualSourceReference};
+    let mut runtime = hardware();
+    let kind = EffectType::Timewarp;
+    let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+    let layer = || {
+        PropertyValue::VisualSource(VisualSourceReference::Sequence {
+            sequence_id: SequenceId::new(),
+            retime: Default::default(),
+        })
+    };
+    for (k, v) in [
+        ("adjust_by", PropertyValue::Enum("source_frame".into())),
+        ("source_frame", PropertyValue::Float(3.5)),
+        ("method", PropertyValue::Enum("pixel_motion".into())),
+        ("warp_source", layer()),
+        ("mask_source", layer()),
+        ("mask_channel", PropertyValue::Enum("red".into())),
+    ] {
+        effect.set_static_value_by_parameter(&kind.parameter_id(k).unwrap(), v).unwrap();
+    }
+    let pixels = Case {
+        name: "motion_interpolate",
+        case: 40,
+        n: 20,
+        count: 6,
+        cut: false,
+        image,
+        program: prepare(effect),
+    }
+    .compare_layers(&mut runtime, &mut WarpLayers);
+    // No motion is permitted in the masked-out strip, including transparent guide pixels.
+    for row in pixels.chunks_exact(WIDTH as usize) {
+        for (x, px) in row[..16].iter().enumerate() {
+            let green = (bit((x + 2) % 8 < 4) + bit(x % 8 < 4)) * 0.5;
+            assert_eq!(*px, [2.5, green, -0.5, 1.]);
+        }
+    }
+    assert!(pixels
+        .chunks_exact(WIDTH as usize)
+        .any(|row| row.iter().enumerate().skip(16).any(|(x, p)| {
+            let simple = (bit((x + 2) % 8 < 4) + bit(x % 8 < 4)) * 0.5;
+            (simple - p[1]).abs() > 0.01
+        })));
+}
+
 struct Case {
     name: &'static str,
     case: usize,
@@ -390,6 +494,13 @@ struct Case {
 }
 impl Case {
     fn compare(self, runtime: &mut HeterogeneousGpuContinuationRuntime) {
+        self.compare_layers(runtime, &mut EmptyMatte);
+    }
+    fn compare_layers(
+        self,
+        runtime: &mut HeterogeneousGpuContinuationRuntime,
+        layers: &mut dyn EffectTemporalAuxiliaryProvider,
+    ) -> Vec<[f32; 4]> {
         let Self { name, case, n, count, cut, image, program } = self;
         let extent = EffectFrameExtent::new(WIDTH, HEIGHT);
         let request = EffectTemporalExecutionRequest::new(
@@ -414,7 +525,7 @@ impl Case {
         let plan =
             crate::motion_gpu::Plan::new([WIDTH, HEIGHT], grade.filter(), &wgpu::Limits::default())
                 .unwrap();
-        let demand = estimate_temporal_demand(&schedule, &EmptyMatte, &[None], |_| false).unwrap();
+        let demand = estimate_temporal_demand(&schedule, layers, &[None], |_| false).unwrap();
         assert_eq!(demand.textures, count as u64 + 1 + plan.textures);
         assert_eq!(
             demand.bytes,
@@ -448,7 +559,7 @@ impl Case {
             .execute_prepared_temporal_f32_with_auxiliary(
                 &execution,
                 &mut frames.clone(),
-                &mut EmptyMatte,
+                layers,
                 &mut EffectProcessorControl::uncancelled(),
             )
             .unwrap();
@@ -456,7 +567,7 @@ impl Case {
             .execute_temporal_schedule(
                 &schedule,
                 &mut frames,
-                &mut EmptyMatte,
+                layers,
                 SPACE,
                 Instant::now() + Duration::from_secs(90),
                 &ExecutionCancellationToken::new(),
@@ -492,5 +603,6 @@ impl Case {
                 "case {case} pixel {index}: {a:?} vs {b:?}"
             );
         }
+        actual.to_vec()
     }
 }

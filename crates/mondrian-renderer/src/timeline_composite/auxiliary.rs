@@ -14,17 +14,16 @@ use mondrian_effects::{
 type ImageDomain = (EffectFrameExtent, ImageSampling);
 
 /// Maps and layers retain the source grid for reconstruction by the effect.
-/// Mattes register coverage on the actual primary grid.
+/// Mattes and registered layers share the actual primary grid.
 pub fn timeline_auxiliary_registration_geometry(
     role: AuxiliaryRole,
     primary: ImageDomain,
     source: ImageDomain,
 ) -> (ImageDomain, AuxiliaryPolicy) {
-    match role {
-        AuxiliaryRole::Matte => (primary, AuxiliaryPolicy::MATCH_PRIMARY),
-        AuxiliaryRole::Map | AuxiliaryRole::Layer => {
-            (source, AuxiliaryPolicy::new(AuxiliaryResolution::Authored))
-        }
+    if role.registers_on_primary() {
+        (primary, AuxiliaryPolicy::MATCH_PRIMARY)
+    } else {
+        (source, AuxiliaryPolicy::new(AuxiliaryResolution::Authored))
     }
 }
 

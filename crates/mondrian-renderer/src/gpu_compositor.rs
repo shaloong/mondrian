@@ -408,7 +408,7 @@ impl<'a> MotionInput<'a> {
         space: mondrian_core::WorkingColorSpace,
         stop: &'a dyn Fn() -> bool,
     ) -> Result<Self, GpuCompositeError> {
-        if frames.len() != grade.window().shifts().len() || !grade.accepts_working_space(space) {
+        if frames.len() != grade.input_count() || !grade.accepts_working_space(space) {
             return Err(GpuCompositeError::SpatialChainFailed {
                 pass: grade.name(),
                 detail: "motion window or working space changed".into(),

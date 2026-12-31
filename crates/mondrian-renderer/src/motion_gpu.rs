@@ -43,12 +43,12 @@ impl Plan {
             || limits.max_compute_workgroups_per_dimension < longest.div_ceil(8)
             || limits.max_texture_dimension_2d < longest
             || limits.max_buffer_size < UNUSED_FIELD_BYTES.max(size_of::<Controls>() as u64)
-            || limits.max_bindings_per_bind_group < 8
+            || limits.max_bindings_per_bind_group < 12
             || limits.max_storage_buffers_per_shader_stage < 2
             || limits.max_uniform_buffers_per_shader_stage < 1
             || limits.max_uniform_buffer_binding_size < size_of::<Controls>() as u64
             || limits.max_storage_buffer_binding_size < UNUSED_FIELD_BYTES
-            || limits.max_sampled_textures_per_shader_stage < 4
+            || limits.max_sampled_textures_per_shader_stage < 8
             || limits.max_storage_textures_per_shader_stage < 1
         {
             return None;
@@ -123,7 +123,7 @@ impl MotionGpu {
         stop: impl Fn() -> bool,
     ) -> Option<()> {
         let Window { frames, output, grade } = window;
-        if frames.len() != grade.window().shifts().len()
+        if frames.len() != grade.input_count()
             || frames.contains(&output)
             || output.format() != wgpu::TextureFormat::Rgba32Float
             || !output.usage().contains(
@@ -182,7 +182,7 @@ impl MotionGpu {
             usage: wgpu::BufferUsages::STORAGE,
         });
         let views = frames.iter().map(|f| f.create_view(&Default::default())).collect::<Vec<_>>();
-        let center = &views[grade.window().current()];
+        let center = &views[grade.picture_index(grade.window().current())];
         let dst = output.create_view(&Default::default());
         let temp = scratch.map(|s| s.create_view(&Default::default()));
         let mut previous = center;
@@ -258,6 +258,7 @@ impl MotionGpu {
                         ];
                     }
                 }
+                data[7][3] |= grade.mask_code() << 8;
                 let controls = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(LABEL),
                     contents: bytemuck::bytes_of(&data),
@@ -265,19 +266,34 @@ impl MotionGpu {
                 });
                 let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
                 let view = wgpu::BindingResource::TextureView;
+                let bindings = [
+                    entry(0, view(center)),
+                    entry(1, view(&views[grade.picture_index(segment.from)])),
+                    entry(2, view(&views[grade.picture_index(segment.to)])),
+                    entry(3, view(previous)),
+                    entry(4, view(next)),
+                    entry(5, current.as_entire_binding()),
+                    entry(6, barrier.as_entire_binding()),
+                    entry(7, controls.as_entire_binding()),
+                    entry(8, view(&views[segment.from])),
+                    entry(9, view(&views[segment.to])),
+                    entry(
+                        10,
+                        view(&views[grade.mask_index(segment.from).unwrap_or(segment.from)]),
+                    ),
+                    entry(
+                        11,
+                        view(&views[grade.mask_index(segment.to).unwrap_or(segment.to)]),
+                    ),
+                ];
                 let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(LABEL),
                     layout: &layout,
-                    entries: &[
-                        entry(0, view(center)),
-                        entry(1, view(&views[segment.from])),
-                        entry(2, view(&views[segment.to])),
-                        entry(3, view(previous)),
-                        entry(4, view(next)),
-                        entry(5, current.as_entire_binding()),
-                        entry(6, barrier.as_entire_binding()),
-                        entry(7, controls.as_entire_binding()),
-                    ],
+                    entries: if matches!(grade, MotionFilter::Deblur(_)) {
+                        &bindings[..8]
+                    } else {
+                        &bindings
+                    },
                 });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(LABEL),

@@ -5,8 +5,7 @@ use mondrian_core::timeline_data::TimelineClipEndpointContext;
 use mondrian_core::{ImageSampling, SourceSampleTarget, VisualSourceReference, VisualSourceRetime};
 use mondrian_effects::{
     grain_calibration::GrainSamplePicture, AuxiliaryFloatFrame, AuxiliaryFloatInput,
-    AuxiliaryPolicy, AuxiliaryResolution, AuxiliaryRole, CompiledEffectGraph,
-    EffectProcessorControl,
+    AuxiliaryPolicy, AuxiliaryResolution, CompiledEffectGraph, EffectProcessorControl,
 };
 use mondrian_renderer::{
     register_timeline_auxiliary_raster, timeline_auxiliary_frame_view,
@@ -210,7 +209,7 @@ pub(super) fn prepare_gpu_rasters(
         };
         // Coverage-only mattes can reconstruct their alpha directly. Layers
         // keep the authored grid so the kernel reconstructs each channel once.
-        let policy = if spec.role() == AuxiliaryRole::Matte && extent == primary.0 {
+        let policy = if spec.role().registers_on_primary() && extent == primary.0 {
             AuxiliaryPolicy::MATCH_PRIMARY
         } else {
             AuxiliaryPolicy::new(AuxiliaryResolution::Authored)

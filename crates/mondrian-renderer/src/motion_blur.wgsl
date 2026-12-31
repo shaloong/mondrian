@@ -1,3 +1,15 @@
+// The motion estimator and consistency test always observe the guide.
+// The reconstruction may sample an independent, registered picture.
+@group(0) @binding(8) var guide_start:texture_2d<f32>;
+@group(0) @binding(9) var guide_end:texture_2d<f32>;
+@group(0) @binding(10) var mask_start:texture_2d<f32>;
+@group(0) @binding(11) var mask_end:texture_2d<f32>;
+
+fn motion_coverage(src:vec4f,channel:u32)->f32 {
+    if channel==5u {return clamp(dot(src.rgb,exposure.color.xyz),0.,1.);}
+    return clamp(src[channel-1u],0.,1.);
+}
+
 fn associate_pixel(p:vec4f)->vec4f{
     let alpha=max(p.w,0.);
     return vec4f(rounded4(p*alpha).xyz,alpha);
@@ -18,17 +30,18 @@ fn integrate_shutter(@builtin(global_invocation_id) id:vec3u){
     let interpolate=branch==4u;
     let unwarped=branch==8u;
     let cut=!unwarped && dense.header.w!=0u;
-    let view=exposure.warp.w;
+    let view=exposure.warp.w&255u;
+    let channel=exposure.warp.w>>8u;
     if view!=0u {
         var field=vec3f(0.);
         if !unwarped && !cut && all(p>=exposure.bounds.xy) && all(p<exposure.bounds.zw) {
             let limit=bitcast<f32>(exposure.warp.x);
             if view==2u {
-                let far=textureLoad(endpoint_frame,vec2i(p),0);
-                field=checked_warp(0u,1u,p,far,origin_frame,exposure.color.xyz,limit).motion.xyz;
+                let far=textureLoad(guide_end,vec2i(p),0);
+                field=checked_warp(0u,1u,p,far,guide_start,exposure.color.xyz,limit).motion.xyz;
             } else {
-                let near=textureLoad(origin_frame,vec2i(p),0);
-                field=checked_warp(0u,0u,p,near,endpoint_frame,exposure.color.xyz,limit).motion.xyz;
+                let near=textureLoad(guide_start,vec2i(p),0);
+                field=checked_warp(0u,0u,p,near,guide_end,exposure.color.xyz,limit).motion.xyz;
             }
         }
         let vector=clamp(vec2f(0.5)+field.xy/64.,vec2f(0.),vec2f(1.));
@@ -59,13 +72,18 @@ fn integrate_shutter(@builtin(global_invocation_id) id:vec3u){
     }else if (atomicLoad(&stopped)&branch)==0u && exposure.flags.x!=0u {
         let near=textureLoad(origin_frame,vec2i(p),0);
         let far=textureLoad(endpoint_frame,vec2i(p),0);
+        var masks=vec2f(1.);
+        if channel!=0u {
+            masks=vec2f(motion_coverage(textureLoad(mask_start,vec2i(p),0),channel),
+                        motion_coverage(textureLoad(mask_end,vec2i(p),0),channel));
+        }
         var forward=vec4f(0.,0.,0.,1.);
         var backward=forward;
         if all(p>=exposure.bounds.xy) && all(p<exposure.bounds.zw) {
             let tolerance_squared=bitcast<f32>(exposure.warp.x);
-            forward=checked_warp(0u,0u,p,near,endpoint_frame,exposure.color.xyz,tolerance_squared).motion;
+            forward=checked_warp(0u,0u,p,textureLoad(guide_start,vec2i(p),0),guide_end,exposure.color.xyz,tolerance_squared).motion;
             if exposure.warp.y==0u {
-                backward=checked_warp(0u,1u,p,far,origin_frame,exposure.color.xyz,tolerance_squared).motion;
+                backward=checked_warp(0u,1u,p,textureLoad(guide_end,vec2i(p),0),guide_start,exposure.color.xyz,tolerance_squared).motion;
             }
         }
         for(var i=0u;i<exposure.flags.x;i++){
@@ -96,7 +114,14 @@ fn integrate_shutter(@builtin(global_invocation_id) id:vec3u){
                 let high=rounded4((associate_pixel(far)-base)*rounded(missing*t));
                 weighted=rounded4(weighted+rounded4(low+high));
             }
-            delta=rounded4(delta+fraction_color(weighted,max(weight,0.25)));
+            var contribution=fraction_color(weighted,max(weight,0.25));
+            if channel!=0u {
+                let amount=rounded(rounded(masks.x*(1.-t))+rounded(masks.y*t));
+                let low=rounded4(rounded4(associate_pixel(near)-base)*(1.-t));
+                let high=rounded4(rounded4(associate_pixel(far)-base)*t);
+                contribution=rounded4(rounded4(rounded4(low+high)*(1.-amount))+rounded4(contribution*amount));
+            }
+            delta=rounded4(delta+contribution);
         }
     }
     if exposure.flags.w==0u {textureStore(output_frame,vec2i(p),delta);return;}

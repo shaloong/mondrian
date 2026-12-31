@@ -546,7 +546,7 @@ fn temporal_motion_budget(
     };
     let grade = grade.filter();
     crate::motion_gpu::Plan::new([extent.width(), extent.height()], grade, limits)
-        .filter(|_| inputs.len() == grade.window().shifts().len())
+        .filter(|_| inputs.len() == grade.input_count())
         .map(Some)
         .ok_or_else(|| {
             TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {

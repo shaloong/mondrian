@@ -137,26 +137,23 @@ pub(crate) fn plan_auxiliary_registration<'a>(
             })
         })
         .transpose()?;
-    let registration_domain = match role {
-        AuxiliaryRole::Matte => primary,
-        AuxiliaryRole::Map | AuxiliaryRole::Layer => {
-            if let Some(domain) = source_domain {
-                domain
-            } else {
-                let resolution = plan.validated_key.residency_resolution();
-                let sampling =
-                    plan.validated_key.picture_geometry.image_sampling(resolution).map_err(
-                        |error| PreviewCpuExecutionError::AuxiliaryRegistration {
-                            detail: error.to_string(),
-                        },
-                    )?;
-                (
-                    EffectFrameExtent::new(resolution.width, resolution.height),
-                    sampling,
-                )
-            }
-        }
-    };
+    let registration_domain =
+        if role.registers_on_primary() {
+            primary
+        } else if let Some(domain) = source_domain {
+            domain
+        } else {
+            let resolution = plan.validated_key.residency_resolution();
+            let sampling = plan.validated_key.picture_geometry.image_sampling(resolution).map_err(
+                |error| PreviewCpuExecutionError::AuxiliaryRegistration {
+                    detail: error.to_string(),
+                },
+            )?;
+            (
+                EffectFrameExtent::new(resolution.width, resolution.height),
+                sampling,
+            )
+        };
     let ((extent, sampling), policy) = registration_geometry(role, primary, registration_domain);
     Ok(AuxiliaryRegistration {
         key: AuxiliaryRegistrationKey {
