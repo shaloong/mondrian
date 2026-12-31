@@ -31,17 +31,8 @@ impl Draw<'_> {
         let half = Vec2::splat(0.5);
         let center = (p * Vec2::from_slice(&grid) - half) * fit + half;
         let step = Vec2::from_slice(&grid) * fit;
-        let light = |uv| {
-            let px = sample(src.frame, affine(src.transform, uv), true);
-            (px.x * l[0] + px.y * l[1]) + px.z * l[2]
-        };
-        let dx = Vec2::new(step.x, 0.);
-        let dy = Vec2::new(0., step.y);
-        let gradient = Vec2::new(
-            light(center + dx) - light(center - dx),
-            light(center + dy) - light(center - dy),
-        );
-        p - (gradient * l[3]).clamp(-Vec2::ONE, Vec2::ONE) * Vec2::new(grid[2], grid[3])
+        let gradient = history::gradient(src, center, step, [l[0], l[1], l[2]], l[3]);
+        p - gradient * Vec2::new(grid[2], grid[3])
     }
 
     // All values except the geometric material color remain associated until

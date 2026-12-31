@@ -5,6 +5,7 @@ use mondrian_core::TimelineTime;
 use std::hash::{Hash, Hasher};
 
 mod dynamics;
+pub(crate) mod history;
 mod projection;
 mod raster;
 pub(crate) use dynamics::{simulate, Checkpoint};
@@ -107,7 +108,7 @@ pub(crate) struct Appearance {
     pub quality: Quality,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Environment {
     pub origin: TimelineTime,
     pub geometry: Option<crate::EffectProjectGeometry>,
@@ -124,6 +125,15 @@ impl Environment {
         let scale = Vec2::new(par, 1.) * (256. / extent.y);
         (extent * scale, scale)
     }
+
+    fn display_size(self) -> Vec2 {
+        self.geometry.map_or(Vec2::splat(256.), |g| {
+            Vec2::new(
+                g.width() as f32 * g.pixel_aspect_ratio().to_f64() as f32,
+                g.height() as f32,
+            )
+        })
+    }
 }
 
 pub(crate) type Cache = CheckpointBank<Environment, Checkpoint>;
@@ -136,8 +146,8 @@ struct Disc {
     opacity: f32,
 }
 
-/// Fully evaluated shape and material. Checkpoints and authoring curves are
-/// never retained by a compiled graph or a device command.
+/// Fully evaluated shape and material. A pending external flow additionally
+/// retains its frozen recipe until the owner binds the historical pictures.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoamGrade {
     discs: Box<[Disc]>,
@@ -147,6 +157,7 @@ pub struct FoamGrade {
     reflection_mix: f32,
     flow_contrast: f32,
     luminance: [f32; 3],
+    pub(crate) history: history::FlowHistory,
 }
 
 impl FoamGrade {
@@ -154,12 +165,13 @@ impl FoamGrade {
         self.discs.len()
     }
     pub(crate) fn retained_bytes(&self) -> usize {
-        size_of::<Self>() + size_of_val(self.discs.as_ref())
+        size_of::<Self>() + size_of_val(self.discs.as_ref()) + self.history.retained_bytes()
     }
     pub(crate) fn estimated_cost(&self) -> u32 {
         4 + self.discs.len().isqrt() as u32
     }
     pub(crate) fn hash_state<H: Hasher>(&self, state: &mut H) {
+        self.history.hash(state);
         self.appearance.hash(state);
         self.discs.len().hash(state);
         let mut add = |x: f32| if x == 0. { 0u32 } else { x.to_bits() }.hash(state);

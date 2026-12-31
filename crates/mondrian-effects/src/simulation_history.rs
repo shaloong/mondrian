@@ -5,6 +5,52 @@
 use crate::{AuxiliaryFloatFrame, EffectFrameExtent, EffectStageOrigin};
 use mondrian_core::{EffectId, TimelineTime, VisualSourceReference};
 
+/// Dependency admission runs before any frame graph exists. Select only
+/// the authored ports that the corresponding simulation replays.
+pub(crate) fn observes_history(
+    kind: &crate::EffectType,
+    parameter: &mondrian_core::ParameterId,
+) -> bool {
+    let is = |key| kind.parameter_id(key).is_ok_and(|id| &id == parameter);
+    match kind {
+        crate::EffectType::WaveWorld => is("ground"),
+        crate::EffectType::Foam => is("flow_map"),
+        _ => false,
+    }
+}
+
+impl SimulationSample {
+    /// Verify a borrowed image in the consumer's working space before any
+    /// solver samples it. No reader-owned image survives the next request.
+    pub(crate) fn read<R: SimulationHistoryReader>(
+        self,
+        reader: &mut R,
+    ) -> Result<AuxiliaryFloatFrame<'_>, SimulationHistoryError<R::Error>> {
+        let picture = reader.read(self).map_err(|error| SimulationHistoryError::Source {
+            source_key: Box::new(self.source),
+            time: self.time,
+            error,
+        })?;
+        let format = picture.frame.format();
+        if picture.frame.extent().is_empty()
+            || picture.frame.validate().is_err()
+            || !format.alpha().is_straight_compatible()
+            || format.precision() != crate::EffectWorkingPrecision::Float32
+            || format.domain() != crate::EffectColorDomain::SceneLinearRgb
+            || !picture.transform.into_iter().all(f32::is_finite)
+        {
+            return Err(SimulationHistoryError::Picture {
+                source_key: Box::new(self.source),
+                time: self.time,
+            });
+        }
+        if size_of_val(picture.frame.pixels()) > self.available_bytes {
+            return Err(SimulationHistoryError::Budget);
+        }
+        Ok(picture)
+    }
+}
+
 /// Stable path to this graph invocation. It distinguishes root and repeated
 /// child placements and temporal occurrences, but excludes the display time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -96,6 +142,12 @@ pub enum SimulationHistoryError<E> {
     Budget,
     #[error("simulation replay failed: {0}")]
     Solver(String),
+}
+
+impl<E> From<mondrian_core::TimelineTimeError> for SimulationHistoryError<E> {
+    fn from(error: mondrian_core::TimelineTimeError) -> Self {
+        Self::Solver(error.to_string())
+    }
 }
 
 #[cfg(test)]

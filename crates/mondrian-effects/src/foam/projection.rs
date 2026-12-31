@@ -42,7 +42,7 @@ fn grid(extent: EffectFrameExtent) -> Result<[u32; 2], FoamError> {
     Ok(wh.map(|n| n.div_ceil(TILE)))
 }
 
-fn step(sampling: ImageSampling) -> Result<Vec2, FoamError> {
+pub(super) fn step(sampling: ImageSampling) -> Result<Vec2, FoamError> {
     let par = sampling.sample_aspect_ratio().to_f64();
     let [x, y] = sampling.render_scale();
     let v = Vec2::new((par / x.to_f64()) as f32, (1. / y.to_f64()) as f32);

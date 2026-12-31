@@ -10,7 +10,7 @@ use crate::{
         SimulationHistoryError, SimulationHistoryReader, SimulationRevision, SimulationSample,
         SimulationSource,
     },
-    AuxiliaryFloatFrame, AuxiliarySampling, EffectColorDomain, EffectFrameExtent,
+    AuxiliaryFloatFrame, AuxiliarySampling, EffectFrameExtent,
 };
 use mondrian_core::TimelineTime;
 use std::{
@@ -188,22 +188,8 @@ impl TerrainReplay {
                     (self.controls)(time)?
                 };
                 if last != Some(time) {
-                    let frame = reader
-                        .read(SimulationSample { source, time, field_extent, available_bytes })
-                        .map_err(|e| source_error(time, e))?;
-                    if frame.frame.extent().is_empty()
-                        || frame.frame.validate().is_err()
-                        || !frame.frame.format().alpha().is_straight_compatible()
-                        || frame.frame.format().precision()
-                            != crate::EffectWorkingPrecision::Float32
-                        || frame.frame.format().domain() != EffectColorDomain::SceneLinearRgb
-                        || !frame.transform.into_iter().all(f32::is_finite)
-                    {
-                        return Err(Error::Picture { source_key: Box::new(source), time });
-                    }
-                    if size_of_val(frame.frame.pixels()) > available_bytes {
-                        return Err(Error::Budget);
-                    }
+                    let frame = SimulationSample { source, time, field_extent, available_bytes }
+                        .read(reader)?;
                     obstacle = step
                         .openness(&mut field, n, luma, frame)
                         .ok_or_else(|| Error::Picture { source_key: Box::new(source), time })?;

@@ -1,9 +1,10 @@
-//! Animation is sampled on the owner's clock. The three picture ports are
-//! live only at the render instant and cannot affect saved simulation state.
+//! Texture and environment use the render instant. Only a bound flow map
+//! has a replay recipe, with the same frozen controls as procedural motion.
 use super::{
     builtin_parameter_id, define_builtin_enum_property, define_builtin_property,
     EffectGraphBuildError, PreparedEffectEvaluator,
 };
+use crate::foam::history::{FlowHistory, FlowProgram, FlowReplay};
 use crate::{foam::*, EffectNode, EffectType, MultiSourceEffect};
 use mondrian_core::{
     automation::{
@@ -12,6 +13,7 @@ use mondrian_core::{
     },
     TimeScale, TimelineTime, TimelineTimeError, VisualSourceReference,
 };
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const GROUP: &str = "泡沫";
@@ -382,10 +384,10 @@ impl ControlCurves {
 
 pub(super) fn prepare(node: &EffectNode) -> Result<PreparedEffectEvaluator, EffectGraphBuildError> {
     let appearance = appearance(node).map_err(|e| invalid(node, e))?;
-    let curves = ControlCurves::new(node).map_err(|e| invalid(node, e))?;
+    let curves = Arc::new(ControlCurves::new(node).map_err(|e| invalid(node, e))?);
     let bank = Cache::new(2 * 1024 * 1024);
-    let retained = bank.capacity_bytes()
-        + size_of::<ControlCurves>()
+    let curve_bytes = size_of::<ControlCurves>()
+        + size_of::<[usize; 2]>()
         + curves.animated.capacity() * size_of::<(&str, Input, PreparedPropertyQuery)>()
         + curves
             .animated
@@ -393,6 +395,40 @@ pub(super) fn prepare(node: &EffectNode) -> Result<PreparedEffectEvaluator, Effe
             .map(|(_, _, q)| q.retained_bytes_estimate())
             .sum::<usize>();
     let ports = PORTS.map(|key| builtin_parameter_id(&EffectType::Foam, key));
+    let flow = if node
+        .evaluate_visual_source_parameter(&ports[2])
+        .is_some_and(|reference| reference != VisualSourceReference::Unbound)
+    {
+        let mut digest = Sha256::new();
+        digest.update(b"mondrian.foam-flow.v1");
+        for (key, _, input) in INPUTS {
+            if matches!(input, Picture | Choice(_)) {
+                continue;
+            }
+            let id = builtin_parameter_id(&EffectType::Foam, key);
+            let property = node
+                .properties
+                .iter()
+                .map(|(_, p)| p)
+                .find(|p| p.descriptor.parameter_id() == &id)
+                .ok_or_else(|| invalid(node, EvalError::Invalid(key)))?;
+            let payload = serde_json::to_vec(&(property.static_value(), property.channels()))
+                .map_err(|_| invalid(node, EvalError::Invalid(key)))?;
+            digest.update((payload.len() as u64).to_le_bytes());
+            digest.update(payload);
+        }
+        let frozen = curves.clone();
+        Some(Arc::new(FlowProgram::new(
+            move |time| frozen.evaluate(time).map_err(|e| e.to_string()),
+            digest.finalize().into(),
+            curve_bytes,
+        )))
+    } else {
+        None
+    };
+    let retained = bank.capacity_bytes()
+        + curve_bytes
+        + flow.as_ref().map_or(0, |p| p.bank_bytes() + size_of::<[usize; 2]>());
     Ok(
         PreparedEffectEvaluator::new(Arc::new(move |effect, context, graph| {
             let env = Environment {
@@ -401,7 +437,7 @@ pub(super) fn prepare(node: &EffectNode) -> Result<PreparedEffectEvaluator, Effe
                     .map_or(TimelineTime::ZERO, |f| f.available_range().start),
                 geometry: context.frame_context.map(|f| f.project_geometry()),
             };
-            let grade = simulate(
+            let mut grade = simulate(
                 &bank,
                 env,
                 context.time,
@@ -410,6 +446,13 @@ pub(super) fn prepare(node: &EffectNode) -> Result<PreparedEffectEvaluator, Effe
                 |t| curves.evaluate(t),
             )
             .map_err(|e| invalid(effect, e))?;
+            if let Some(program) = &flow {
+                grade.history = FlowHistory::Pending(Arc::new(FlowReplay {
+                    env,
+                    now: context.time,
+                    program: program.clone(),
+                }));
+            }
             let op = MultiSourceEffect::Foam(Arc::new(grade));
             let sources = super::visual_source_ports(graph, effect, &op, ports.each_ref())?;
             graph.append_multi_source(op, sources);

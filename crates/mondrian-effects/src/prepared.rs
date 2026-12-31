@@ -806,6 +806,11 @@ fn specialize_builtin_definition(
     definition: Arc<EffectDefinition>,
     frame_context: Option<EffectFrameContext>,
 ) -> Arc<EffectDefinition> {
+    // A plugin's published envelope is a claim to validate. Inferring it
+    // from that same plugin's ports would mask an optimistic declaration.
+    if matches!(effect.effect_type, crate::EffectType::External(_)) {
+        return definition;
+    }
     let contract = definition.execution_contract();
     let specialized = match effect.effect_type {
         crate::EffectType::ContourLights
@@ -1942,11 +1947,14 @@ impl PreparedEffectProgram {
                         property.static_value()
                         && *reference != mondrian_core::VisualSourceReference::Unbound
                     {
-                        // Ground is a continuously sampled history of this
-                        // *external* source, never a history of the entering
-                        // image or another upstream effect's picture ports.
+                        // Only the driving port observes history. Materials,
+                        // the entering image and upstream ports keep their
+                        // original dependency windows.
                         let (source_window, interval) =
-                            if effect.effect_type == crate::EffectType::WaveWorld {
+                            if crate::simulation_history::observes_history(
+                                &effect.effect_type,
+                                property.descriptor.parameter_id(),
+                            ) {
                                 if let Some((a, b)) = selected
                                     && window == EffectVisualSourceWindow::Selected
                                     && downstream.is_zero()

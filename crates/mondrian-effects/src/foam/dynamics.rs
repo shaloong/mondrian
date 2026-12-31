@@ -118,6 +118,7 @@ impl Checkpoint {
         dt: f64,
         tick: i64,
         contacts: &mut Contacts,
+        field: Option<&history::Field<'_>>,
     ) -> Result<(), FoamError> {
         self.charge(self.live.len())?;
         self.spawn(c, env, dt)?;
@@ -132,7 +133,11 @@ impl Checkpoint {
                 b.key ^ (tick as u32).wrapping_mul(0xfa3bc651) ^ c.seed.to_bits().rotate_left(6);
             let noise = Vec2::new(random(key ^ 10), random(key ^ 11)) * c.turbulence;
             let lift = Vec2::new(0., -0.05 * (b.radius + 1.).sqrt());
-            b.v = (b.v + dt * (0.09 * wind + lift + noise * 0.2)) * drag;
+            let mut acceleration = 0.09 * wind + lift + noise * 0.2;
+            if let Some(field) = field {
+                acceleration += field.acceleration(b.p);
+            }
+            b.v = (b.v + dt * acceleration) * drag;
             b.pressure *= 1. / (1. + dt * 0.1);
         }
         self.live.retain(|b| b.age < b.life);
@@ -183,6 +188,7 @@ impl Checkpoint {
             reflection: c.reflection,
             reflection_mix: c.reflection_mix,
             flow_contrast: c.contrast,
+            history: history::FlowHistory::Procedural,
             luminance,
         })
     }
@@ -274,6 +280,125 @@ impl Contacts {
     }
 }
 
+/// One complete simulation tick is cacheable. A shutter between ticks
+/// projects from a private copy, never from a published fractional state.
+pub(super) struct Completed {
+    tick: i64,
+    state: Arc<Checkpoint>,
+}
+
+impl Completed {
+    pub(super) fn bytes(&self) -> usize {
+        size_of::<Checkpoint>() + self.state.live.capacity() * size_of::<Bubble>()
+    }
+
+    pub(super) fn publish<K: Eq>(self, bank: &CheckpointBank<K, Checkpoint>, key: K) {
+        let bytes = self.bytes();
+        bank.publish(key, self.tick, self.state, bytes);
+    }
+}
+
+pub(super) struct Simulation {
+    pub env: Environment,
+    pub now: TimelineTime,
+    pub appearance: Appearance,
+    pub luminance: [f32; 3],
+}
+
+pub(super) trait Driver<E> {
+    fn field(&mut self, time: TimelineTime, c: &Controls) -> Result<Option<history::Field<'_>>, E>;
+}
+struct Procedural;
+impl<E> Driver<E> for Procedural {
+    fn field(&mut self, _: TimelineTime, _: &Controls) -> Result<Option<history::Field<'_>>, E> {
+        Ok(None)
+    }
+}
+
+impl Simulation {
+    /// Include a mutable state, a fractional copy, contact work lists and
+    /// the projected discs. The author rate is bounded even when animated.
+    pub(super) fn workspace(&self) -> Result<usize, TimelineTimeError> {
+        let tick = SimulationClock::new(self.env.origin, self.now, HZ)?.tick();
+        // One initial emission plus at most one partial tick.
+        let count = ((tick.min(MAX_TICKS) as usize + 3) * 50).min(MAX_BUBBLES);
+        Ok(size_of::<[Checkpoint; 2]>()
+            + size_of::<Contacts>()
+            + size_of::<FoamGrade>()
+            + count
+                * (4 * size_of::<Bubble>()
+                    + 2 * (size_of::<([i32; 2], usize)>() + size_of::<Vec2>())
+                    + size_of::<Disc>()))
+    }
+
+    pub(super) fn integrate<E: From<FoamError> + From<TimelineTimeError>>(
+        &self,
+        restore: impl FnOnce(i64) -> Option<(i64, Arc<Checkpoint>)>,
+        sample: impl Fn(TimelineTime) -> Result<Controls, E>,
+        driver: &mut impl Driver<E>,
+    ) -> Result<(FoamGrade, Option<Completed>), E> {
+        let env = self.env;
+        let clock = SimulationClock::new(env.origin, self.now, HZ)?;
+        if clock.tick() > MAX_TICKS {
+            return Err(FoamError::Budget.into());
+        }
+        let steps = match self.appearance.quality {
+            Quality::Standard => 1,
+            Quality::Fine => 2,
+            Quality::Ultra => 4,
+        };
+        let (start, mut state) = if let Some(saved) = restore(clock.tick()) {
+            saved
+        } else {
+            let mut initial = Checkpoint::default();
+            initial.spawn(&sample(env.origin)?, env, 1.)?;
+            (0, Arc::new(initial))
+        };
+        let mut contacts = Contacts::default();
+        let mut advance = |state: &mut Checkpoint, tick: i64, fraction: f64| -> Result<(), E> {
+            let time = clock.at(tick)?;
+            let c = sample(time)?;
+            // Read one picture at the clock edge. Quality substeps resample
+            // that picture at each bubble's moving position.
+            let field = driver.field(time, &c)?;
+            let mut left = fraction * f64::from(steps);
+            for _ in 0..steps {
+                if left <= 0. {
+                    break;
+                }
+                state.step(
+                    env,
+                    &c,
+                    0.5 * left.min(1.) / f64::from(steps),
+                    tick,
+                    &mut contacts,
+                    field.as_ref(),
+                )?;
+                left -= 1.;
+            }
+            Ok(())
+        };
+        if start < clock.tick() {
+            let state = Arc::make_mut(&mut state);
+            for tick in start..clock.tick() {
+                advance(state, tick, 1.)?;
+            }
+        }
+        let current = sample(self.now.max(env.origin))?;
+        let grade = if clock.fraction() > 0. {
+            let mut copy = (*state).clone();
+            advance(&mut copy, clock.tick(), clock.fraction())?;
+            copy.project(env, &current, self.appearance, self.luminance)?
+        } else {
+            state.project(env, &current, self.appearance, self.luminance)?
+        };
+        Ok((
+            grade,
+            (start < clock.tick()).then_some(Completed { tick: clock.tick(), state }),
+        ))
+    }
+}
+
 pub(crate) fn simulate<E: From<FoamError> + From<TimelineTimeError>>(
     bank: &Cache,
     env: Environment,
@@ -282,58 +407,11 @@ pub(crate) fn simulate<E: From<FoamError> + From<TimelineTimeError>>(
     luminance: [f32; 3],
     sample: impl Fn(TimelineTime) -> Result<Controls, E>,
 ) -> Result<FoamGrade, E> {
-    let clock = SimulationClock::new(env.origin, now, HZ)?;
-    if clock.tick() > MAX_TICKS {
-        return Err(FoamError::Budget.into());
-    }
-    let steps = match appearance.quality {
-        Quality::Standard => 1,
-        Quality::Fine => 2,
-        Quality::Ultra => 4,
-    };
-    let mut contacts = Contacts::default();
-    let (start, mut state) = if let Some((tick, checkpoint)) = bank.restore(&env, clock.tick()) {
-        (tick, checkpoint)
-    } else {
-        let mut state = Checkpoint::default();
-        state.spawn(&sample(env.origin)?, env, 1.)?;
-        (0, Arc::new(state))
-    };
-    if start < clock.tick() {
-        let s = Arc::make_mut(&mut state);
-        for tick in start..clock.tick() {
-            let c = sample(clock.at(tick)?)?;
-            for _ in 0..steps {
-                s.step(env, &c, 0.5 / f64::from(steps), tick, &mut contacts)?;
-            }
-        }
-    }
-    let current = sample(now.max(env.origin))?;
-    let grade = if clock.fraction() > 0. {
-        // Replay the same substeps and shorten only the final one.
-        let mut copy = (*state).clone();
-        let c = sample(clock.at(clock.tick())?)?;
-        let mut left = clock.fraction() * f64::from(steps);
-        for _ in 0..steps {
-            if left <= 0. {
-                break;
-            }
-            copy.step(
-                env,
-                &c,
-                0.5 * left.min(1.) / f64::from(steps),
-                clock.tick(),
-                &mut contacts,
-            )?;
-            left -= 1.;
-        }
-        copy.project(env, &current, appearance, luminance)?
-    } else {
-        state.project(env, &current, appearance, luminance)?
-    };
-    if start < clock.tick() {
-        let bytes = size_of::<Checkpoint>() + state.live.capacity() * size_of::<Bubble>();
-        bank.publish(env, clock.tick(), state, bytes);
+    let simulation = Simulation { env, now, appearance, luminance };
+    let (grade, snapshot) =
+        simulation.integrate(|tick| bank.restore(&env, tick), sample, &mut Procedural)?;
+    if let Some(snapshot) = snapshot {
+        snapshot.publish(bank, env);
     }
     Ok(grade)
 }

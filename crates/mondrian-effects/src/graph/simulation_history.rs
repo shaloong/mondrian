@@ -1,7 +1,9 @@
-//! Resolve stage-scoped simulation histories without changing slot addresses
-//! or mutating the author graph shared by multiple frame occurrences.
+//! Bind all external simulation histories in execution order. A graph clone
+//! and its checkpoint publications are one transaction. Readers never see
+//! an incomplete state, even if a sibling consumer fails late.
 use super::*;
 use crate::{
+    foam::history::{FlowHistory, FlowReplay},
     simulation_history::{
         SimulationHistoryBudget, SimulationHistoryError, SimulationHistoryReader,
         SimulationOccurrence, SimulationSource,
@@ -13,45 +15,152 @@ use crate::{
     MultiSourceEffect,
 };
 
-type TerrainConsumer<'a> = (
-    EffectGraphNodeId,
-    &'a WaveWorldGrade,
-    &'a [Option<EffectGraphNodeId>],
-);
+/// Limits replay to driving ports. Material ports remain current pictures.
+struct Request {
+    origin: TimelineTime,
+    now: TimelineTime,
+    ports: std::ops::Range<usize>,
+}
+
+enum Publication {
+    Terrain(crate::wave_world::history::Publication),
+    Foam(Box<crate::foam::history::Publication>),
+}
+
+impl Publication {
+    fn publish(self) {
+        match self {
+            Self::Terrain(snapshot) => snapshot.publish(),
+            Self::Foam(snapshot) => snapshot.publish(),
+        }
+    }
+}
+
+struct Update {
+    effect: MultiSourceEffect,
+    publication: Option<Publication>,
+    held_bytes: usize,
+}
+
+enum Replay<'a> {
+    Bound,
+    Terrain(&'a WaveWorldGrade, &'a TerrainReplay),
+    Foam(&'a crate::FoamGrade, &'a FlowReplay),
+}
+
+impl<'a> Replay<'a> {
+    fn from_effect(effect: &'a MultiSourceEffect) -> Option<Self> {
+        match effect {
+            MultiSourceEffect::WaveWorld(grade) => match &grade.history {
+                TerrainHistory::Procedural => None,
+                TerrainHistory::Pending(replay) => Some(Self::Terrain(grade, replay)),
+                TerrainHistory::Bound(_) => Some(Self::Bound),
+            },
+            MultiSourceEffect::Foam(grade) => match &grade.history {
+                FlowHistory::Procedural => None,
+                FlowHistory::Pending(replay) => Some(Self::Foam(grade, replay)),
+                FlowHistory::Bound(_) => Some(Self::Bound),
+            },
+            _ => None,
+        }
+    }
+
+    fn request(&self) -> Option<Request> {
+        match self {
+            Self::Bound => None,
+            Self::Terrain(_, replay) => Some(Request {
+                origin: replay.basin.origin,
+                now: replay.now,
+                ports: 0..1,
+            }),
+            Self::Foam(_, replay) => Some(Request {
+                origin: replay.env.origin,
+                now: replay.now,
+                ports: 2..3,
+            }),
+        }
+    }
+
+    fn bind<R: SimulationHistoryReader>(
+        &self,
+        source: impl Fn(usize) -> Option<SimulationSource>,
+        reader: &mut R,
+        available_bytes: usize,
+    ) -> Result<Update, SimulationHistoryError<R::Error>> {
+        use SimulationHistoryError::{Binding, Budget};
+        match self {
+            Self::Bound => Err(Binding),
+            Self::Terrain(grade, replay) => {
+                let grant = available_bytes.checked_sub(replay.workspace()).ok_or(Budget)?;
+                let (resolved, publication) =
+                    replay.bind(grade, source(0).ok_or(Binding)?, reader, grant)?;
+                let held_bytes = resolved
+                    .retained_bytes()
+                    .saturating_add(publication.as_ref().map_or(0, |_| replay.snapshot_bytes()));
+                Ok(Update {
+                    effect: MultiSourceEffect::WaveWorld(Arc::new(resolved)),
+                    publication: publication.map(Publication::Terrain),
+                    held_bytes,
+                })
+            }
+            Self::Foam(grade, replay) => {
+                let (resolved, publication) =
+                    replay.bind(grade, source(2).ok_or(Binding)?, reader, available_bytes)?;
+                let held_bytes = resolved
+                    .retained_bytes()
+                    .saturating_add(publication.as_ref().map_or(0, |p| p.bytes()));
+                Ok(Update {
+                    effect: MultiSourceEffect::Foam(Arc::new(resolved)),
+                    publication: publication.map(|p| Publication::Foam(Box::new(p))),
+                    held_bytes,
+                })
+            }
+        }
+    }
+}
+
+struct Consumer<'a> {
+    id: EffectGraphNodeId,
+    effect: &'a MultiSourceEffect,
+    ports: &'a [Option<EffectGraphNodeId>],
+    replay: Replay<'a>,
+}
 
 impl CompiledEffectGraph {
-    fn terrain_consumers(&self) -> impl Iterator<Item = TerrainConsumer<'_>> {
-        self.schedule.ordered_nodes.iter().filter_map(|id| {
-            let EffectGraphNodeKind::MultiSource {
-                effect: MultiSourceEffect::WaveWorld(grade),
-                sources,
-                ..
-            } = &self.graph.node(*id)?.kind
+    fn simulation_consumers(&self) -> impl Iterator<Item = Consumer<'_>> {
+        self.schedule.ordered_nodes.iter().filter_map(|&id| {
+            let EffectGraphNodeKind::MultiSource { effect, sources, .. } =
+                &self.graph.node(id)?.kind
             else {
                 return None;
             };
-            (!matches!(grade.history, TerrainHistory::Procedural)).then_some((
-                *id,
-                grade.as_ref(),
-                sources.as_ref(),
-            ))
+            Some(Consumer {
+                id,
+                effect,
+                ports: sources,
+                replay: Replay::from_effect(effect)?,
+            })
         })
     }
 
     /// True only before host binding and only for reachable dynamic stages.
     pub fn needs_simulation_history(&self) -> bool {
-        self.terrain_consumers()
-            .any(|(_, grade, _)| matches!(grade.history, TerrainHistory::Pending(_)))
+        self.simulation_consumers().any(|c| c.replay.request().is_some())
     }
 
     fn simulation_source(
         &self,
-        id: EffectGraphNodeId,
-        source: EffectGraphNodeId,
+        consumer: &Consumer<'_>,
+        port: usize,
         occurrence: SimulationOccurrence,
-        replay: &TerrainReplay,
     ) -> Option<SimulationSource> {
-        let stage = self.stage_bindings.iter().find(|s| s.emitted_nodes().contains(&id))?;
+        let request = consumer.replay.request()?;
+        if !request.ports.contains(&port) {
+            return None;
+        }
+        let source = consumer.ports.get(port).copied().flatten()?;
+        let stage =
+            self.stage_bindings.iter().find(|s| s.emitted_nodes().contains(&consumer.id))?;
         let binding = stage.auxiliary_sources().iter().find(|p| p.producer() == source)?;
         Some(SimulationSource {
             occurrence,
@@ -60,20 +169,31 @@ impl CompiledEffectGraph {
             effect_id: binding.effect_id(),
             slot: binding.slot(),
             reference: binding.reference(),
-            origin: replay.basin.origin,
-            now: replay.now,
+            origin: request.origin,
+            now: request.now,
+        })
+    }
+
+    /// Enumerate pending historical sources with exact ownership. Current-only
+    /// pictures in the same stage do not require historical reader support.
+    pub fn simulation_sources(
+        &self,
+        occurrence: SimulationOccurrence,
+    ) -> impl Iterator<Item = SimulationSource> + '_ {
+        self.simulation_consumers().flat_map(move |consumer| {
+            consumer
+                .replay
+                .request()
+                .into_iter()
+                .flat_map(|r| r.ports)
+                .filter_map(move |port| self.simulation_source(&consumer, port, occurrence))
         })
     }
 
     /// Validate a request against frozen graph evidence, including origin and
     /// the invocation clock. Authoring source keys alone cannot prove a time.
     pub fn owns_simulation_source(&self, source: &SimulationSource) -> bool {
-        self.terrain_consumers().any(|(id, grade, ports)| {
-            let (TerrainHistory::Pending(replay), [Some(port)]) = (&grade.history, ports) else {
-                return false;
-            };
-            self.simulation_source(id, *port, source.occurrence, replay).as_ref() == Some(source)
-        })
+        self.simulation_sources(source.occurrence).any(|candidate| candidate == *source)
     }
 
     /// Freeze the exact historical state *before* planning either backend.
@@ -87,55 +207,41 @@ impl CompiledEffectGraph {
         reader: &mut R,
     ) -> Result<Arc<Self>, SimulationHistoryError<R::Error>> {
         use SimulationHistoryError::{Binding, Budget};
-        let mut updates = Vec::new();
-        let available_bytes = budget.remaining();
-        if self.terrain_consumers().next().is_none() {
+        if self.simulation_consumers().next().is_none() {
             return Ok(self.clone());
         }
-        // The authoring model and its checkpoint bank stay in the original
-        // graph. Charge the cloned graph metadata and other retained grades,
-        // plus each replacement surface and any unpublished snapshots.
-        let mut held = self
-            .terrain_consumers()
-            .fold(self.retained_bytes_estimate(), |total, (_, grade, _)| {
-                total.saturating_sub(grade.retained_bytes())
+        let mut updates = Vec::new();
+        let available_bytes = budget.remaining();
+        let mut held =
+            self.simulation_consumers().fold(self.retained_bytes_estimate(), |total, c| {
+                total.saturating_sub(render_op_retained_bytes_estimate(&c.effect.render_op()))
             });
-        for (id, grade, sources) in self.terrain_consumers() {
-            let TerrainHistory::Pending(replay) = &grade.history else {
-                return Err(Binding);
-            };
-            let [Some(map)] = sources else {
-                return Err(Binding);
-            };
-            let source = self.simulation_source(id, *map, occurrence, replay).ok_or(Binding)?;
-            let grant = available_bytes
-                .checked_sub(held)
-                .and_then(|v| v.checked_sub(replay.workspace()))
+        for consumer in self.simulation_consumers() {
+            let grant = available_bytes.checked_sub(held).ok_or(Budget)?;
+            let update = consumer.replay.bind(
+                |port| self.simulation_source(&consumer, port, occurrence),
+                reader,
+                grant,
+            )?;
+            held = held
+                .checked_add(update.held_bytes)
+                .filter(|v| *v <= available_bytes)
                 .ok_or(Budget)?;
-            let (resolved, publication) = replay.bind(grade, source, reader, grant)?;
-            let retained = resolved.retained_bytes()
-                + publication.as_ref().map_or(0, |_| replay.snapshot_bytes());
-            held = held.checked_add(retained).filter(|v| *v <= available_bytes).ok_or(Budget)?;
             updates.try_reserve(1).map_err(|_| Budget)?;
-            updates.push((id, Arc::new(resolved), publication));
+            updates.push((consumer.id, update));
         }
         let mut graph = self.graph.clone();
-        for (id, resolved, _) in &updates {
+        for (id, update) in &updates {
             let node = graph.nodes.iter_mut().find(|node| node.id == *id).ok_or(Binding)?;
-            let EffectGraphNodeKind::MultiSource {
-                effect: MultiSourceEffect::WaveWorld(grade),
-                ..
-            } = &mut node.kind
-            else {
+            let EffectGraphNodeKind::MultiSource { effect, .. } = &mut node.kind else {
                 return Err(Binding);
             };
-            *grade = Arc::clone(resolved);
+            *effect = update.effect.clone();
         }
         let graph = self.with_bound_graph(graph);
         budget.retain(graph.retained_bytes_estimate())?;
-        // Earlier stages do not become warm when a later stage fails.
-        for (_, _, snapshot) in updates {
-            if let Some(snapshot) = snapshot {
+        for (_, update) in updates {
+            if let Some(snapshot) = update.publication {
                 snapshot.publish();
             }
         }
