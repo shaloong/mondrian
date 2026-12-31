@@ -5925,6 +5925,7 @@ parameter-mondrian-effect-builtin-plasma-phase-label = 全局相位
 parameter-mondrian-effect-builtin-plasma-red-phase-label = 红相位
 parameter-mondrian-effect-builtin-plasma-green-phase-label = 绿相位
 parameter-mondrian-effect-builtin-plasma-blue-phase-label = 蓝相位
+parameter-mondrian-effect-builtin-plasma-phase-speed-label = 相位速度（周期/秒）
 parameter-mondrian-effect-builtin-plasma-circle-1-center-label = 圆形 1 中心
 parameter-mondrian-effect-builtin-plasma-circle-1-label = 圆形 1 权重
 parameter-mondrian-effect-builtin-plasma-circle-1-scale-label = 圆形 1 缩放

@@ -1308,7 +1308,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6935;
+    const EXPECTED_MESSAGE_COUNT: usize = 6936;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -5613,6 +5613,27 @@ fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both
         catalog_key_sets[0], catalog_key_sets[1],
         "catalog key sets must match"
     );
+}
+
+#[test]
+fn gen05_plasma_clock_localizes_the_authored_rate_and_its_unit() {
+    let kind = mondrian_effects::EffectType::Plasma;
+    let node = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+    let row = node.properties.property(&kind.property_path("phase_speed")).unwrap();
+    let id = &row.descriptor.schema.message_id;
+    assert_eq!(id, "mondrian.effect.builtin.plasma.phase_speed.label");
+    for (locale, expected) in [
+        (AppUiLocale::ZhCn, "相位速度（周期/秒）"),
+        (AppUiLocale::EnUs, "Phase Speed (cycles/s)"),
+    ] {
+        let localizer = Localizer::new(locale).unwrap();
+        assert_eq!(localizer.parameter_text(id, "missing"), expected);
+    }
+    let pseudo = Localizer::new(AppUiLocale::Pseudo).unwrap();
+    assert!(pseudo
+        .requested
+        .get_message("parameter-mondrian-effect-builtin-plasma-phase-speed-label")
+        .is_some());
 }
 
 #[test]

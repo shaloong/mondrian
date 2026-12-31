@@ -5,6 +5,54 @@ use mondrian_effects::{
 };
 
 #[test]
+fn spatial_chain_plasma_clock_keeps_signed_and_distant_subframes_on_gpu() {
+    use mondrian_core::{PropertyValue, TimelineTime};
+    let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+        .expect("GPU required for plasma clock");
+    let mut node = instantiate_effect_node(EffectType::Plasma).unwrap();
+    let speed_id = EffectType::Plasma.parameter_id("phase_speed").unwrap();
+    let far = 1_i64 << 60;
+    for (numerator, speed, expected) in [
+        (far + 3, 0.125, 3. / 32.),
+        (-far - 3, 0.125, 29. / 32.),
+        (far + 3, -0.125, 29. / 32.),
+        (far + 3, 0., 0.),
+    ] {
+        node.set_static_value_by_parameter(&speed_id, PropertyValue::Double(speed))
+            .unwrap();
+        let graph = compile_clip_effect_graph(
+            std::slice::from_ref(&node),
+            &[],
+            TimelineTime::new(numerator, 4).unwrap(),
+            WorkingColorSpace::LinearRec709,
+        )
+        .unwrap();
+        let expected =
+            PlasmaGrade::new(PlasmaParameters { phase: expected, ..Default::default() }).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let [mondrian_effects::EffectGpuStage::Spatial {
+            pass: mondrian_effects::EffectGpuSpatialPass::Plasma { controls, .. },
+            ..
+        }] = pipeline.stages()
+        else {
+            panic!("expected one clocked plasma pass")
+        };
+        assert_eq!(controls.as_ref(), &expected.gpu_controls());
+        super::spatial_parity::compare_compiled(
+            &context,
+            EffectFrameExtent::new(67, 35),
+            &graph,
+            1,
+            true,
+            |plan| {
+                assert_eq!(plan.point_stages, 0);
+                assert_eq!(plan.scratch_bytes, 300_352);
+            },
+        );
+    }
+}
+
+#[test]
 fn spatial_chain_plasma_authors_coverage_on_a_transparent_layer_and_matches_cpu() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for plasma parity");

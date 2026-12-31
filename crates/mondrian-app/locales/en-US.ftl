@@ -5997,6 +5997,7 @@ parameter-mondrian-effect-builtin-plasma-phase-label = Global Phase
 parameter-mondrian-effect-builtin-plasma-red-phase-label = Red Phase
 parameter-mondrian-effect-builtin-plasma-green-phase-label = Green Phase
 parameter-mondrian-effect-builtin-plasma-blue-phase-label = Blue Phase
+parameter-mondrian-effect-builtin-plasma-phase-speed-label = Phase Speed (cycles/s)
 parameter-mondrian-effect-builtin-plasma-circle-1-center-label = Circle 1 Center
 parameter-mondrian-effect-builtin-plasma-circle-1-label = Circle 1 Weight
 parameter-mondrian-effect-builtin-plasma-circle-1-scale-label = Circle 1 Scale
