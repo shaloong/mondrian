@@ -6854,8 +6854,8 @@ mod tests {
                 },
                 wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
             );
-            context.queue.submit(std::iter::once(encoder.finish()));
-            let mapped = map_test_readback(&context.device, &readback);
+            let submitted = context.queue.submit(std::iter::once(encoder.finish()));
+            let mapped = map_test_readback(&context.device, &readback, submitted);
             for row in mapped.chunks_exact(256).take(4) {
                 for pixel in bytemuck::cast_slice::<u8, f32>(&row[..64]).chunks_exact(4) {
                     for (actual, wanted) in pixel.iter().zip(expected) {
@@ -6867,6 +6867,7 @@ mod tests {
                     }
                 }
             }
+            drop(mapped);
             readback.unmap();
         }
     }
@@ -7106,8 +7107,8 @@ mod tests {
             },
             wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         );
-        context.queue.submit(std::iter::once(encoder.finish()));
-        let mapped = map_test_readback(&context.device, &readback);
+        let submitted = context.queue.submit(std::iter::once(encoder.finish()));
+        let mapped = map_test_readback(&context.device, &readback, submitted);
         // Exact Fraction arithmetic on the input Float32 values:
         // associated = -2^-76; A = 2^-74 - 2^-150.
         // One correct Float32 delivery is [-.25, -.25, -.25, 2^-74].
@@ -7126,6 +7127,7 @@ mod tests {
                 }
             }
         }
+        drop(mapped);
         readback.unmap();
     }
 
@@ -7234,8 +7236,8 @@ mod tests {
             },
             wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         );
-        context.queue.submit(std::iter::once(encoder.finish()));
-        let mapped = map_test_readback(&context.device, &readback);
+        let submitted = context.queue.submit(std::iter::once(encoder.finish()));
+        let mapped = map_test_readback(&context.device, &readback, submitted);
         // +0 and -0 are numerically equal. Identical samples preserve
         // the exact original input, including nonzero hidden RGB and -0.
         // This expected left texel is independent from all mixing code.
@@ -7253,6 +7255,7 @@ mod tests {
                 }
             }
         }
+        drop(mapped);
         readback.unmap();
     }
 
@@ -7801,8 +7804,8 @@ mod tests {
                 },
                 wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
             );
-            context.queue.submit(std::iter::once(encoder.finish()));
-            let mapped = map_test_readback(&context.device, &readback);
+            let submitted = context.queue.submit(std::iter::once(encoder.finish()));
+            let mapped = map_test_readback(&context.device, &readback, submitted);
             for (row_index, row) in mapped.chunks_exact(256).take(4).enumerate() {
                 for (column, pixel) in
                     bytemuck::cast_slice::<u8, f32>(&row[..64]).chunks_exact(4).enumerate()
@@ -7813,6 +7816,7 @@ mod tests {
                     }
                 }
             }
+            drop(mapped);
             readback.unmap();
         }
     }
@@ -17035,13 +17039,14 @@ mod tests {
             },
             wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         );
-        context.queue.submit(std::iter::once(encoder.finish()));
-        let mapped = map_test_readback(&context.device, &readback);
+        let submitted = context.queue.submit(std::iter::once(encoder.finish()));
+        let mapped = map_test_readback(&context.device, &readback, submitted);
         for row in mapped.chunks_exact(256).take(4) {
             for pixel in bytemuck::cast_slice::<u8, f32>(&row[..64]).chunks_exact(4) {
                 assert_eq!(pixel, &[color.r, color.g, color.b, color.a]);
             }
         }
+        drop(mapped);
         readback.unmap();
     }
 
@@ -17136,8 +17141,8 @@ mod tests {
             },
             wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         );
-        context.queue.submit(std::iter::once(encoder.finish()));
-        let mapped = map_test_readback(&context.device, &readback);
+        let submitted = context.queue.submit(std::iter::once(encoder.finish()));
+        let mapped = map_test_readback(&context.device, &readback, submitted);
         let mut expected = [[0.0; 4]];
         crate::timeline_composite::cross_dissolve_straight_rgba_f32(
             &mut expected,
@@ -17157,6 +17162,7 @@ mod tests {
                 }
             }
         }
+        drop(mapped);
         readback.unmap();
     }
 
@@ -17465,8 +17471,8 @@ mod tests {
             },
             wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         );
-        context.queue.submit(std::iter::once(encoder.finish()));
-        let mapped = map_test_readback(&context.device, &readback);
+        let submitted = context.queue.submit(std::iter::once(encoder.finish()));
+        let mapped = map_test_readback(&context.device, &readback, submitted);
         let actual = mapped
             .chunks_exact(256)
             .take(4)
@@ -17476,6 +17482,7 @@ mod tests {
                     .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
             })
             .collect::<Vec<_>>();
+        drop(mapped);
         readback.unmap();
 
         for (expected, actual) in expected.iter().zip(actual.iter()) {
@@ -17902,8 +17909,8 @@ mod tests {
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        context.queue.submit(std::iter::once(encoder.finish()));
-        let mapped = map_test_readback(&context.device, &readback);
+        let submitted = context.queue.submit(std::iter::once(encoder.finish()));
+        let mapped = map_test_readback(&context.device, &readback, submitted);
         let mut actual = Vec::with_capacity((width * height) as usize);
         for row in mapped.chunks_exact(stride as usize).take(height as usize) {
             actual.extend(
@@ -17912,19 +17919,43 @@ mod tests {
                     .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]]),
             );
         }
+        drop(mapped);
         readback.unmap();
         actual
     }
 
-    fn map_test_readback(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
-        let (tx, rx) = std::sync::mpsc::channel();
+    /// A queue submission and a successful mapping are distinct completion
+    /// events. Never interpret bytes until both have succeeded. The caller
+    /// must drop the view before unmapping the staging buffer.
+    fn map_test_readback(
+        device: &wgpu::Device,
+        buffer: &wgpu::Buffer,
+        submitted: wgpu::SubmissionIndex,
+    ) -> wgpu::BufferView {
+        use std::time::Duration;
+
         let slice = buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
+            let _ = sender.send(result);
         });
-        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-        rx.recv().expect("readback callback").expect("readback mapping");
-        slice.get_mapped_range().expect("mapped readback range").to_vec()
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submitted),
+                timeout: Some(Duration::from_secs(10)),
+            })
+            .expect("bounded readback submission completion");
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(10)),
+            })
+            .expect("bounded mapping progress");
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("readback callback")
+            .expect("readback mapping");
+        slice.get_mapped_range().expect("mapped readback range")
     }
 
     #[test]
@@ -18365,32 +18396,7 @@ mod tests {
                 },
             );
             let submitted = context.queue.submit(std::iter::once(encoder.finish()));
-            let slice = buffer.slice(..);
-            let (sender, receiver) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |mapped| {
-                let _ = sender.send(mapped);
-            });
-            context
-                .device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: Some(submitted),
-                    timeout: Some(Duration::from_secs(10)),
-                })
-                .expect("bounded readback submission completion");
-            // Mapping is a separate asynchronous operation from submission.
-            // Drive all pending mapping callbacks, with its own finite bound.
-            context
-                .device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(Duration::from_secs(10)),
-                })
-                .expect("bounded mapping progress");
-            receiver
-                .recv_timeout(Duration::from_secs(2))
-                .expect("readback callback")
-                .expect("actual mapped output");
-            let mapped = slice.get_mapped_range().expect("mapped output bytes");
+            let mapped = map_test_readback(&context.device, &buffer, submitted);
             let pixels = mapped
                 .chunks_exact(stride as usize)
                 .take(size as usize)
@@ -21506,13 +21512,8 @@ colorspaces:
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        context.queue.submit(Some(encoder.finish()));
-        let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = context
-            .device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-        let data = slice.get_mapped_range().expect("mapped readback range");
+        let submitted = context.queue.submit(Some(encoder.finish()));
+        let data = map_test_readback(&context.device, &buffer, submitted);
         let mut pixels = Vec::with_capacity((width * height) as usize);
         for row in 0..height as usize {
             let start = row * padded as usize;
@@ -23746,6 +23747,34 @@ colorspaces:
             );
             let error = max_spatial_float_error(&cpu, &gpu);
             eprintln!("BLR-11 raw radius={radius} threshold={threshold} colorize={colorize} error={error:.9e}");
+            if error > 1.0e-4 {
+                // Keep the original tolerance and compare every channel. A
+                // shifted readback, one stale slab and a whole missing plane
+                // have very different spatial and channel distributions.
+                for channel in 0..4 {
+                    let mut count = 0;
+                    let mut worst = 0;
+                    let mut peak = 0.0_f32;
+                    for (i, (expected, actual)) in cpu.iter().zip(&gpu).enumerate() {
+                        let delta = (expected[channel] - actual[channel]).abs();
+                        if delta > 1.0e-4 {
+                            count += 1;
+                            if delta > peak {
+                                worst = i;
+                                peak = delta;
+                            }
+                        }
+                    }
+                    if count > 0 {
+                        let x = worst as u32 % width;
+                        let y = worst as u32 / width;
+                        eprintln!(
+                            "BLR-11 channel={channel} mismatches={count} worst=({x},{y}) error={peak:.9e} input={:?} cpu={:?} gpu={:?}",
+                            pixels[worst], cpu[worst], gpu[worst],
+                        );
+                    }
+                }
+            }
             assert!(error <= 1.0e-4);
             for (actual, before) in gpu.iter().zip(&pixels) {
                 assert_eq!(actual[3].to_bits(), before[3].to_bits());
