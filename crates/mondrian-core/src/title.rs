@@ -75,8 +75,10 @@ pub struct BasicTitleAppearance {
     pub stroke_width: f32,
     /// Straight-alpha outline color.
     pub stroke_color: Color,
-    /// Shadow offset along the down-right diagonal.
+    /// Length of the shadow displacement in local author pixels.
     pub shadow_distance: f32,
+    /// Clockwise degrees from the local positive X axis, before vector motion.
+    pub shadow_angle: f32,
     /// Radius of the finite-support shadow blur.
     pub shadow_softness: f32,
     /// Straight-alpha shadow color.
@@ -95,6 +97,7 @@ impl Default for BasicTitleAppearance {
             stroke_width: 0.0,
             stroke_color: Color::BLACK,
             shadow_distance: 0.0,
+            shadow_angle: 45.0,
             shadow_softness: 10.0,
             shadow_color: Color::BLACK,
             background_color: Color::BLACK,
@@ -151,13 +154,15 @@ pub struct PositionedTitleLine {
 /// schema-divergent properties are rejected before a Project snapshot can
 /// enter an Authoring Session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "StoredBasicTitle")]
+#[serde(try_from = "StoredBasicTitle")]
 pub struct BasicTitle {
     properties: PropertyBag,
-    #[serde(default, skip_serializing_if = "BasicTitleContentKind::is_text")]
+    #[serde(skip_serializing_if = "BasicTitleContentKind::is_text")]
     content_kind: BasicTitleContentKind,
 }
 
+// Project migrations run on the document before any native title is
+// decoded. Standalone snapshots and queued exports use this same contract.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredBasicTitle {
@@ -166,15 +171,16 @@ struct StoredBasicTitle {
     content_kind: BasicTitleContentKind,
 }
 
-impl From<StoredBasicTitle> for BasicTitle {
-    fn from(mut stored: StoredBasicTitle) -> Self {
-        if stored.content_kind == BasicTitleContentKind::MetadataBurnIn {
-            metadata_burn_in::upgrade_field_options(&mut stored.properties);
-        }
-        Self {
+impl TryFrom<StoredBasicTitle> for BasicTitle {
+    type Error = MondrianError;
+
+    fn try_from(stored: StoredBasicTitle) -> Result<Self> {
+        let title = Self {
             properties: stored.properties,
             content_kind: stored.content_kind,
-        }
+        };
+        title.validate_author_state()?;
+        Ok(title)
     }
 }
 
@@ -223,6 +229,8 @@ impl BasicTitle {
     pub const STROKE_COLOR_PATH: &'static str = "title.stroke_color";
     /// Current property address for shadow offset.
     pub const SHADOW_DISTANCE_PATH: &'static str = "title.shadow_distance";
+    /// Current property address for shadow direction in local author space.
+    pub const SHADOW_ANGLE_PATH: &'static str = "title.shadow_angle";
     /// Current property address for shadow blur radius.
     pub const SHADOW_SOFTNESS_PATH: &'static str = "title.shadow_softness";
     /// Current property address for working-linear shadow color.
@@ -234,7 +242,7 @@ impl BasicTitle {
     /// Current property address for generated title opacity.
     pub const OPACITY_PATH: &'static str = "title.opacity";
     /// Canonical Basic Title property order used by authoring Adapters.
-    pub const PROPERTY_PATHS: [&'static str; 18] = [
+    pub const PROPERTY_PATHS: [&'static str; 19] = [
         Self::TEXT_PATH,
         Self::FONT_FAMILY_PATH,
         Self::FONT_WEIGHT_PATH,
@@ -248,6 +256,7 @@ impl BasicTitle {
         Self::STROKE_WIDTH_PATH,
         Self::STROKE_COLOR_PATH,
         Self::SHADOW_DISTANCE_PATH,
+        Self::SHADOW_ANGLE_PATH,
         Self::SHADOW_SOFTNESS_PATH,
         Self::SHADOW_COLOR_PATH,
         Self::BACKGROUND_COLOR_PATH,
@@ -503,7 +512,7 @@ impl BasicTitle {
         Ok(evaluated)
     }
 
-    /// Create fresh canonical decoration properties for versioned legacy project migration.
+    /// Create a complete decoration set for a project document predating decorations.
     /// A caller must refuse to overwrite any decoration already present in an older payload.
     pub fn decoration_defaults() -> PropertyBag {
         let mut properties = PropertyBag::default();
@@ -668,6 +677,7 @@ impl BasicTitle {
                     Self::SHADOW_DISTANCE_PATH,
                     time,
                 )?,
+                shadow_angle: required_float(&self.properties, Self::SHADOW_ANGLE_PATH, time)?,
                 shadow_softness: required_float(
                     &self.properties,
                     Self::SHADOW_SOFTNESS_PATH,
@@ -831,34 +841,23 @@ fn canonical_descriptors(content_kind: BasicTitleContentKind) -> Vec<PropertyDes
     descriptors
 }
 
-fn decoration_descriptors(content_kind: BasicTitleContentKind) -> [PropertyDescriptor; 8] {
+fn decoration_descriptors(content_kind: BasicTitleContentKind) -> [PropertyDescriptor; 9] {
     let defaults = BasicTitleAppearance::default();
-    let pixels = |value, max| {
+    let bounded = |value, unit, max, step| {
         (
             PropertyValue::Float(value),
-            ParameterUnit::Pixels,
+            unit,
             ParameterNumericContract::closed(
                 0.0,
                 max,
-                Some(1.0),
+                Some(step),
                 ParameterInvalidValuePolicy::Reject,
             )
-            .expect("Basic Title pixels constants form a valid numeric contract"),
+            .expect("Basic Title decoration bounds are valid"),
         )
     };
-    let opacity = |value| {
-        (
-            PropertyValue::Float(value),
-            ParameterUnit::Normalized,
-            ParameterNumericContract::closed(
-                0.0,
-                1.0,
-                Some(0.01),
-                ParameterInvalidValuePolicy::Reject,
-            )
-            .expect("Basic Title opacity constants form a valid numeric contract"),
-        )
-    };
+    let pixels = |value, max| bounded(value, ParameterUnit::Pixels, max, 1.0);
+    let opacity = |value| bounded(value, ParameterUnit::Normalized, 1.0, 0.01);
     let numeric = |path, id, label, (value, unit, contract)| {
         PropertyDescriptor::new(path, label, value)
             .with_parameter_id(ParameterId::new_static(id))
@@ -888,6 +887,12 @@ fn decoration_descriptors(content_kind: BasicTitleContentKind) -> [PropertyDescr
             "mondrian.title.shadow_distance",
             "阴影距离",
             pixels(defaults.shadow_distance, 100.0),
+        ),
+        numeric(
+            BasicTitle::SHADOW_ANGLE_PATH,
+            "mondrian.title.shadow_angle",
+            "阴影角度",
+            bounded(defaults.shadow_angle, ParameterUnit::Degrees, 360.0, 1.0),
         ),
         numeric(
             BasicTitle::SHADOW_SOFTNESS_PATH,
@@ -1110,13 +1115,67 @@ mod tests {
     }
 
     #[test]
-    fn title_requires_decorations_in_current_schema() {
-        let title = BasicTitle::new("Decorated", default_basic_title_font_family()).unwrap();
-        for (path, _) in BasicTitle::decoration_defaults().iter() {
-            let mut raw = serde_json::to_value(&title).unwrap();
-            raw["properties"]["properties"].as_object_mut().unwrap().remove(path).unwrap();
-            let truncated: BasicTitle = serde_json::from_value(raw).unwrap();
-            assert!(truncated.validate_author_state().is_err(), "missing {path}");
+    fn title_shadow_angle_round_trips_with_the_same_property_track() {
+        let mut restored = BasicTitle::new("Shadow", default_basic_title_font_family()).unwrap();
+        let path = BasicTitle::SHADOW_ANGLE_PATH;
+        assert_eq!(
+            restored.evaluate(tt(0)).unwrap().appearance.shadow_angle,
+            45.0
+        );
+        let track = restored.property_bag().property(path).unwrap().track_id;
+
+        for value in [0.0, 177.5, 360.0] {
+            restored
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: path.into(),
+                    value: PropertyValue::Float(value),
+                })
+                .unwrap();
+            let persisted: BasicTitle =
+                serde_json::from_value(serde_json::to_value(&restored).unwrap()).unwrap();
+            assert_eq!(persisted, restored);
+            assert_eq!(
+                persisted.property_bag().property(path).unwrap().track_id,
+                track
+            );
+            assert_eq!(
+                persisted.evaluate(tt(0)).unwrap().appearance.shadow_angle,
+                value
+            );
+        }
+        for value in [-1.0, 360.01, f32::NAN] {
+            assert!(restored
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: path.into(),
+                    value: PropertyValue::Float(value),
+                })
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn every_native_title_requires_complete_decoration_properties_on_decode() {
+        let family = default_basic_title_font_family();
+        for title in [
+            BasicTitle::new("Text", family).unwrap(),
+            BasicTitle::new_timecode(TitleTimecode::default(), family).unwrap(),
+            BasicTitle::new_numbers(family).unwrap(),
+            BasicTitle::new_clip_info(family).unwrap(),
+            BasicTitle::new_metadata_burn_in(family).unwrap(),
+        ] {
+            let value = serde_json::to_value(&title).unwrap();
+            assert_eq!(
+                serde_json::from_value::<BasicTitle>(value.clone()).unwrap(),
+                title
+            );
+            for (path, _) in BasicTitle::decoration_defaults().iter() {
+                let mut raw = value.clone();
+                raw["properties"]["properties"].as_object_mut().unwrap().remove(path).unwrap();
+                assert!(
+                    serde_json::from_value::<BasicTitle>(raw).is_err(),
+                    "missing {path}"
+                );
+            }
         }
     }
 
@@ -1143,12 +1202,17 @@ mod tests {
     #[test]
     fn title_rejects_removed_or_schema_divergent_properties() {
         let title = BasicTitle::new("Title", default_basic_title_font_family()).expect("title");
-        let mut value = serde_json::to_value(title).expect("serialize");
-        let properties = value["properties"]["properties"].as_object_mut().expect("property map");
-        properties.remove(BasicTitle::FONT_SIZE_PATH);
-        let title: BasicTitle = serde_json::from_value(value).expect("deserialize candidate");
-
-        assert!(title.validate_author_state().is_err());
+        let mut value = serde_json::to_value(title).unwrap();
+        let path = BasicTitle::FONT_SIZE_PATH;
+        let mut invalid = value.clone();
+        invalid["properties"]["properties"][path]["descriptor"]["schema"]["message_id"] =
+            serde_json::json!("other.label");
+        assert!(serde_json::from_value::<BasicTitle>(invalid).is_err());
+        let mut unexpected = value.clone();
+        unexpected["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<BasicTitle>(unexpected).is_err());
+        value["properties"]["properties"].as_object_mut().unwrap().remove(path).unwrap();
+        assert!(serde_json::from_value::<BasicTitle>(value).is_err());
     }
 
     #[test]

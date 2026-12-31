@@ -31,8 +31,6 @@ use std::sync::Arc;
 mod document_migration;
 mod migration;
 
-#[cfg(test)]
-use document_migration::visit_document_titles;
 use document_migration::DOCUMENT_MIGRATIONS;
 
 use migration::{JsonMigrationRegistry, JsonMigrationStep};
@@ -3246,12 +3244,13 @@ mod tests {
     const TTL01_CHILD_TITLE_FIELDS: &str =
         "/sequences/sequences/1/video_tracks/0/clips/0/content/title/properties/properties";
 
-    fn ttl01_expected_defaults() -> [(&'static str, PropertyValue); 8] {
+    fn ttl01_expected_defaults() -> [(&'static str, PropertyValue); 9] {
         let black = mondrian_core::Color::BLACK;
         [
             ("title.stroke_width", PropertyValue::Float(0.0)),
             ("title.stroke_color", PropertyValue::Color(black)),
             ("title.shadow_distance", PropertyValue::Float(0.0)),
+            ("title.shadow_angle", PropertyValue::Float(45.0)),
             ("title.shadow_softness", PropertyValue::Float(10.0)),
             ("title.shadow_color", PropertyValue::Color(black)),
             ("title.background_color", PropertyValue::Color(black)),
@@ -3393,6 +3392,23 @@ mod tests {
     }
 
     #[test]
+    fn ttl01_schema36_rejects_partial_decoration_sets_instead_of_filling_gaps() {
+        let mut current = DOCUMENT_MIGRATIONS.migrate(ttl01_schema35_title_fixture()).unwrap();
+        current["schema_version"] = serde_json::json!(36);
+        for pointer in [TTL01_MAIN_TITLE_FIELDS, TTL01_CHILD_TITLE_FIELDS] {
+            for (path, _) in ttl01_expected_defaults() {
+                let mut partial = current.clone();
+                ttl01_title_fields_mut(&mut partial, pointer).remove(path).unwrap();
+                let error = DOCUMENT_MIGRATIONS.migrate(partial).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("partial decoration properties"),
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ttl01_schema35_title_migration_ignores_lookalikes_outside_clip_content() {
         let mut legacy = ttl01_schema35_title_fixture();
         let current = DOCUMENT_MIGRATIONS.migrate(legacy.clone()).unwrap();
@@ -3434,8 +3450,19 @@ mod tests {
     fn ttl01_current_archive_does_not_repair_missing_or_malformed_basic_title_fields() {
         let root = unique_temp_dir("ttl01-title-malformed-current");
         let current = DOCUMENT_MIGRATIONS.migrate(ttl01_schema35_title_fixture()).unwrap();
+        for (path, _) in ttl01_expected_defaults() {
+            let mut invalid = current.clone();
+            ttl01_title_fields_mut(&mut invalid, TTL01_CHILD_TITLE_FIELDS)
+                .remove(path)
+                .unwrap();
+            let archive = root.join(format!("missing-{path}.mdp"));
+            ttl01_write_title_archive(&archive, &invalid);
+            assert!(
+                read_project_document_from_archive(&archive).is_err(),
+                "missing {path}"
+            );
+        }
         for (case, static_value) in [
-            ("missing", None),
             ("animated", None),
             (
                 "wrong-type",
@@ -3448,11 +3475,9 @@ mod tests {
             if let Some(value) = static_value {
                 fields.get_mut("title.opacity").unwrap()["static_value"] =
                     serde_json::to_value(value).unwrap();
-            } else if case == "animated" {
+            } else {
                 fields.get_mut("title.opacity").unwrap()["animation_enabled"] =
                     serde_json::json!(true);
-            } else {
-                fields.remove("title.opacity").unwrap();
             }
             let archive = root.join(format!("{case}.mdp"));
             ttl01_write_title_archive(&archive, &invalid);

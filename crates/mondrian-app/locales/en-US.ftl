@@ -1389,6 +1389,7 @@ parameter-mondrian-title-vertical-align-label = Vertical alignment
 parameter-mondrian-title-stroke-width-label = Outline width (px)
 parameter-mondrian-title-stroke-color-label = Outline color
 parameter-mondrian-title-shadow-distance-label = Shadow distance (px)
+parameter-mondrian-title-shadow-angle-label = Shadow angle (°)
 parameter-mondrian-title-shadow-softness-label = Shadow softness (px)
 parameter-mondrian-title-shadow-color-label = Shadow color
 parameter-mondrian-title-background-color-label = Background color

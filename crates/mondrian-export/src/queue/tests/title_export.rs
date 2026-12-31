@@ -326,6 +326,7 @@ fn assert_title_matches_cpu_through_production_export(
             PropertyValue::Color(Color::from_rgba8(240, 15, 50, 160)),
         ),
         (BasicTitle::SHADOW_DISTANCE_PATH, PropertyValue::Float(10.0)),
+        (BasicTitle::SHADOW_ANGLE_PATH, PropertyValue::Float(211.0)),
         (BasicTitle::SHADOW_SOFTNESS_PATH, PropertyValue::Float(5.0)),
         (
             BasicTitle::SHADOW_COLOR_PATH,

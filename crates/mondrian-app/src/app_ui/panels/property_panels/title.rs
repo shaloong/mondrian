@@ -23,6 +23,7 @@ fn section_heading(path: &str) -> &'static str {
     match path {
         BasicTitle::STROKE_WIDTH_PATH | BasicTitle::STROKE_COLOR_PATH => "inspector-title-outline",
         BasicTitle::SHADOW_DISTANCE_PATH
+        | BasicTitle::SHADOW_ANGLE_PATH
         | BasicTitle::SHADOW_SOFTNESS_PATH
         | BasicTitle::SHADOW_COLOR_PATH => "inspector-title-shadow",
         BasicTitle::BACKGROUND_COLOR_PATH | BasicTitle::BACKGROUND_OPACITY_PATH => {

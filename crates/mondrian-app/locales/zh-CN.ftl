@@ -1320,6 +1320,7 @@ parameter-mondrian-title-vertical-align-label = 垂直对齐
 parameter-mondrian-title-stroke-width-label = 描边宽度（px）
 parameter-mondrian-title-stroke-color-label = 描边颜色
 parameter-mondrian-title-shadow-distance-label = 阴影距离（px）
+parameter-mondrian-title-shadow-angle-label = 阴影角度（°）
 parameter-mondrian-title-shadow-softness-label = 阴影柔化（px）
 parameter-mondrian-title-shadow-color-label = 阴影颜色
 parameter-mondrian-title-background-color-label = 背景颜色

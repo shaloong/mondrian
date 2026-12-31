@@ -1489,6 +1489,7 @@ fn inspector_parameter_locale_preserves_title_author_keys_and_history() {
             "Outline width (px)",
             "Outline color",
             "Shadow distance (px)",
+            "Shadow angle (°)",
             "Shadow softness (px)",
             "Shadow color",
             "Background color",
@@ -1862,7 +1863,7 @@ fn inspector_title_sections_group_visible_native_fields_and_keep_compact_typogra
             expected.extend([
                 (localizer.text("inspector-basic-title"), typography_rows),
                 (localizer.text("inspector-title-outline"), 2),
-                (localizer.text("inspector-title-shadow"), 3),
+                (localizer.text("inspector-title-shadow"), 4),
                 (localizer.text("inspector-title-background"), 2),
                 (localizer.text("inspector-title-compositing"), 1),
             ]);
@@ -1926,6 +1927,11 @@ fn inspector_model_exposes_basic_title_properties_in_canonical_order() {
             mondrian_core::BasicTitle::SHADOW_DISTANCE_PATH,
             "阴影距离（px）",
             "Shadow distance (px)",
+        ),
+        (
+            mondrian_core::BasicTitle::SHADOW_ANGLE_PATH,
+            "阴影角度（°）",
+            "Shadow angle (°)",
         ),
         (
             mondrian_core::BasicTitle::BACKGROUND_OPACITY_PATH,

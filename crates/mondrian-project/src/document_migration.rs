@@ -190,6 +190,8 @@ fn migrate_picture_schema(mut document: Value) -> anyhow::Result<Value> {
                     present += 1;
                 }
             }
+            // Only a document with no decoration fields can receive
+            // defaults. Never fill holes in an authored decoration set.
             let decorated = present == paths.len();
             anyhow::ensure!(
                 present == 0 || decorated,
@@ -248,8 +250,6 @@ fn migrate_title_kind(title: &mut Value, schema: u32) -> anyhow::Result<()> {
         Some("metadata_burn_in") if schema < 40 => {
             anyhow::bail!("schema-{schema} Basic Title cannot contain Metadata Burn-in settings")
         }
-        // The shared BasicTitle reader owns the legacy v40/v41 option lists,
-        // including those decoded outside Project archives.
         _ => Ok(()),
     }
 }
@@ -265,20 +265,6 @@ fn basic_title(clip: &mut Value, schema: u32) -> anyhow::Result<Option<&mut Valu
         .get_mut("title")
         .map(Some)
         .with_context(|| format!("schema-{schema} Basic Title is missing its author state"))
-}
-
-#[cfg(test)]
-pub(super) fn visit_document_titles(
-    value: &mut Value,
-    schema: u32,
-    mut visit: impl FnMut(&mut Value) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    visit_clips(value, schema, |clip| {
-        if let Some(title) = basic_title(clip, schema)? {
-            visit(title)?;
-        }
-        Ok(())
-    })
 }
 
 fn visit_clips(
