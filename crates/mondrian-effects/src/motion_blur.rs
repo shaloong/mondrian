@@ -221,18 +221,34 @@ pub(super) fn associated([r, g, b, a]: Pixel) -> Pixel {
     [r * alpha, g * alpha, b * alpha, alpha]
 }
 
+pub(super) struct ShutterPixel {
+    pub base: Pixel,
+    pub end: Pixel,
+    pub origin: Option<Pixel>,
+}
+
 pub(super) fn integrate(
     pair: &FlowPair<'_>,
     p: [u32; 2],
     phases: &[f32],
-    base: Pixel,
-    end: Pixel,
-    origin: Option<Pixel>,
+    ShutterPixel { base, end, origin }: ShutterPixel,
+    warp: crate::motion_window::WarpWindow,
     accum: &mut Pixel,
 ) {
-    let projected = |direction| pair.motion(direction, p).ok();
-    let start = projected(Direction::Forward);
-    let finish = projected(Direction::Backward);
+    let [l, t, r, b] = warp.bounds;
+    let inside = p[0] >= l && p[0] < r && p[1] >= t && p[1] < b;
+    let projected =
+        |direction| pair.warp_with_tolerance(direction, p, warp.limit_squared).ok().map(|(m, _)| m);
+    let start = if inside {
+        projected(Direction::Forward)
+    } else {
+        None
+    };
+    let finish = if inside && !warp.one_sided {
+        projected(Direction::Backward)
+    } else {
+        None
+    };
     let [x, y] = p.map(|v| v as f32);
     for &phase in phases {
         if phase == 1. {
@@ -250,7 +266,20 @@ pub(super) fn integrate(
         ] {
             if let Some(motion) = flow {
                 let [dx, dy] = motion.displacement;
-                if let Ok(sample) = pair.sample(source, [x - offset * dx, y - offset * dy]) {
+                let mut location = [x - offset * dx, y - offset * dy];
+                if warp.nearest {
+                    // Keep the original sampling domain. Rounding must never
+                    // bring an off-raster sample back onto the image.
+                    if location[0] < 0.
+                        || location[1] < 0.
+                        || location[0] > (pair.extent()[0] - 1) as f32
+                        || location[1] > (pair.extent()[1] - 1) as f32
+                    {
+                        continue;
+                    }
+                    location = location.map(|v| (v + 0.5).floor());
+                }
+                if let Ok(sample) = pair.sample(source, location) {
                     let factor = (1. - offset) * motion.confidence;
                     let color = associated(sample);
                     for k in 0..4 {

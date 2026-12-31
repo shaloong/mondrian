@@ -5789,6 +5789,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::MotionBlur, "shutter_angle") => ParameterUnit::Degrees,
         (EffectType::Timewarp, "shutter_angle" | "shutter_phase") => ParameterUnit::Degrees,
         (EffectType::Timewarp, "source_frame") => ParameterUnit::Frames,
+        (EffectType::Timewarp, "warp_left" | "warp_right" | "warp_bottom" | "warp_top") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::Timewarp, "error_threshold") => ParameterUnit::Pixels,
         (EffectType::MotionBlur, _) => ParameterUnit::Unitless,
         (EffectType::MotionDeblur, "duration") => ParameterUnit::Frames,
         (EffectType::MotionDeblur, "strength" | "sensitivity") => ParameterUnit::Percent,

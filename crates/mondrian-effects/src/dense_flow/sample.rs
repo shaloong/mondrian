@@ -14,6 +14,15 @@ impl FlowPair<'_> {
         direction: Direction,
         origin: [u32; 2],
     ) -> Result<(Motion, Pixel), Unavailable> {
+        self.warp_with_tolerance(direction, origin, 1.)
+    }
+
+    pub(crate) fn warp_with_tolerance(
+        &self,
+        direction: Direction,
+        origin: [u32; 2],
+        tolerance_squared: f32,
+    ) -> Result<(Motion, Pixel), Unavailable> {
         if self.cut {
             return Err(Unavailable::Cut);
         }
@@ -41,7 +50,7 @@ impl FlowPair<'_> {
         let ex = d[0] + reverse[0];
         let ey = d[1] + reverse[1];
         let error2 = ex * ex + ey * ey;
-        let limit = 1. + 0.0009 * (d[0] * d[0] + d[1] * d[1]);
+        let limit = tolerance_squared + 0.0009 * (d[0] * d[0] + d[1] * d[1]);
         if error2 >= limit {
             return Err(Unavailable::Occluded);
         }

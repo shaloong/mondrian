@@ -87,6 +87,7 @@ pub struct InterpolationGrade {
     algorithm: Option<crate::dense_flow::FlowAlgorithm>,
     smoothing: crate::dense_flow::FlowSmoothing,
     detail: u8,
+    warp: WarpPolicy,
     space: mondrian_core::WorkingColorSpace,
     weights: [f32; 3],
 }
@@ -98,7 +99,54 @@ struct ExposureSegment {
     phases: Box<[f32]>,
 }
 
+/// Authored projection controls, independent of the reusable pair solve.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WarpPolicy {
+    pub bounds: [f32; 4], // left, bottom, right, top (percent)
+    pub error_pixels: f32,
+    pub one_sided: bool,
+    pub nearest: bool,
+}
+
+impl Default for WarpPolicy {
+    fn default() -> Self {
+        Self {
+            bounds: [0., 0., 100., 100.],
+            error_pixels: 1.,
+            one_sided: false,
+            nearest: false,
+        }
+    }
+}
+
+/// Half-open pixel center bounds resolved once. Percentages are authored
+/// bottom-up, while the working raster is addressed from the top.
+#[derive(Clone, Copy)]
+pub(crate) struct WarpWindow {
+    pub bounds: [u32; 4],
+    pub limit_squared: f32,
+    pub one_sided: bool,
+    pub nearest: bool,
+}
+
+impl WarpPolicy {
+    fn resolve(self, [w, h]: [u32; 2]) -> WarpWindow {
+        let edge = |v: f32, n: u32| (f64::from(v) * f64::from(n) / 100. - 0.5).ceil() as u32;
+        let [l, b, r, t] = self.bounds;
+        WarpWindow {
+            bounds: [edge(l, w), edge(100. - t, h), edge(r, w), edge(100. - b, h)],
+            limit_squared: self.error_pixels * self.error_pixels,
+            one_sided: self.one_sided,
+            nearest: self.nearest,
+        }
+    }
+}
+
 impl InterpolationGrade {
+    pub(crate) fn with_warp(mut self, warp: WarpPolicy) -> Self {
+        self.warp = warp;
+        self
+    }
     #[cfg(test)]
     pub(crate) fn new(
         shifts: [TimelineTime; 2],
@@ -150,6 +198,7 @@ impl InterpolationGrade {
             samples: samples.len() as u32,
             algorithm,
             smoothing,
+            warp: WarpPolicy::default(),
             detail,
             space,
             weights,
@@ -172,6 +221,10 @@ impl InterpolationGrade {
         self.window.hash(state);
         self.samples.hash(state);
         self.smoothing.hash(state);
+        self.warp.bounds.map(f32::to_bits).hash(state);
+        self.warp.error_pixels.to_bits().hash(state);
+        self.warp.one_sided.hash(state);
+        self.warp.nearest.hash(state);
         for segment in &self.segments {
             segment.from.hash(state);
             segment.to.hash(state);
@@ -245,6 +298,27 @@ impl Pair<'_> {
 }
 
 impl<'a> MotionFilter<'a> {
+    fn projection(self, extent: [u32; 2]) -> WarpWindow {
+        match self {
+            Self::Interpolate(grade) => grade.warp,
+            Self::Blur(_) | Self::Deblur(_) => WarpPolicy::default(),
+        }
+        .resolve(extent)
+    }
+    /// Pack half-open bounds, round-trip tolerance and reconstruction flags.
+    pub fn projection_controls(self, extent: [u32; 2]) -> [[u32; 4]; 2] {
+        let warp = self.projection(extent);
+        [
+            warp.bounds,
+            [
+                warp.limit_squared.to_bits(),
+                u32::from(warp.one_sided),
+                u32::from(warp.nearest),
+                0,
+            ],
+        ]
+    }
+
     pub fn window(self) -> &'a MotionWindow {
         match self {
             Self::Blur(g) => g.window(),
@@ -371,6 +445,7 @@ impl<'a> MotionFilter<'a> {
             return Err(InvalidWindow);
         }
         checkpoint().map_err(Checkpoint)?;
+        let warp = self.projection(extent);
         let current = frames[self.window().current()];
         let mut delta = Vec::new();
         delta.try_reserve_exact(len).map_err(|_| Analysis(FlowError::Allocation))?;
@@ -448,10 +523,13 @@ impl<'a> MotionFilter<'a> {
                         &pair,
                         p,
                         segment.phases,
-                        crate::motion_blur::associated(current[i]),
-                        endpoint[i],
-                        matches!(self, Self::Interpolate(_))
-                            .then(|| crate::motion_blur::associated(origin[i])),
+                        crate::motion_blur::ShutterPixel {
+                            base: crate::motion_blur::associated(current[i]),
+                            end: endpoint[i],
+                            origin: matches!(self, Self::Interpolate(_))
+                                .then(|| crate::motion_blur::associated(origin[i])),
+                        },
+                        warp,
                         pixel,
                     ),
                     Self::Deblur(grade) => {

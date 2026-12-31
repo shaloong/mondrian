@@ -78,6 +78,54 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
         );
     }
     super::flow::define(properties, &EffectType::Timewarp, GROUP);
+    for (key, label, v) in [
+        ("warp_left", "左侧", 0.),
+        ("warp_right", "右侧", 100.),
+        ("warp_bottom", "底部", 0.),
+        ("warp_top", "顶部", 100.),
+        ("error_threshold", "往返误差阈值", 1.),
+    ] {
+        define_builtin_property(
+            properties,
+            &EffectType::Timewarp,
+            key,
+            GROUP,
+            label,
+            PropertyValue::Float(v),
+            Some(0.),
+            Some(100.),
+            Some(0.01),
+        );
+    }
+    define_builtin_property(
+        properties,
+        &EffectType::Timewarp,
+        "one_sided",
+        GROUP,
+        "仅从起始帧变形",
+        PropertyValue::Bool(false),
+        None,
+        None,
+        None,
+    );
+    define_builtin_enum_property(
+        properties,
+        &EffectType::Timewarp,
+        "warp_filter",
+        GROUP,
+        "变形过滤",
+        "linear",
+        [("linear", "双线性"), ("nearest", "最近邻")]
+            .into_iter()
+            .map(|(key, label)| {
+                ParameterEnumOption::new(
+                    key,
+                    label,
+                    format!("mondrian.effect.timewarp.warp_filter.{key}"),
+                )
+            })
+            .collect(),
+    );
     for (key, label, value, lo, hi, step) in [
         (
             "global_smoothing",
@@ -209,6 +257,38 @@ pub(crate) fn requires_full_frame(effect: &EffectNode) -> bool {
             effect.evaluate_parameter(&blur, TimelineTime::ZERO),
             Some(PropertyValue::Bool(true))
         )
+}
+
+fn warp_policy(
+    effect: &EffectNode,
+    time: TimelineTime,
+) -> Result<crate::motion_window::WarpPolicy, EffectGraphBuildError> {
+    let id = |key| builtin_parameter_id(&EffectType::Timewarp, key);
+    let scalar = |key| match effect.evaluate_parameter(&id(key), time) {
+        Some(PropertyValue::Float(v)) if (0.0..=100.).contains(&v) => Ok(v),
+        _ => Err(invalid(effect, format!("invalid retime control {key}"))),
+    };
+    let bounds = [
+        scalar("warp_left")?,
+        scalar("warp_bottom")?,
+        scalar("warp_right")?,
+        scalar("warp_top")?,
+    ];
+    let Some(PropertyValue::Bool(one_sided)) = effect.evaluate_parameter(&id("one_sided"), time)
+    else {
+        return Err(invalid(effect, "invalid projection direction"));
+    };
+    let nearest = match effect.evaluate_enum_parameter(&id("warp_filter"), time).as_deref() {
+        Some("linear") => false,
+        Some("nearest") => true,
+        _ => return Err(invalid(effect, "unknown warp filter")),
+    };
+    Ok(crate::motion_window::WarpPolicy {
+        bounds,
+        error_pixels: scalar("error_threshold")?,
+        one_sided,
+        nearest,
+    })
 }
 
 fn integer(
@@ -589,6 +669,11 @@ fn append_samples(
         guide_weights(effect, context),
         smoothing,
     );
+    let grade = if algorithm.is_some() {
+        grade.with_warp(warp_policy(effect, context.time)?)
+    } else {
+        grade
+    };
     graph.append_unary(EffectRenderOp::MotionInterpolate { grade: Arc::new(grade) });
     Ok(())
 }
@@ -846,6 +931,38 @@ mod tests {
             TemporalGpuStepOperation::TemporalBlend { input, sample, mix }
                 if input != sample && *mix == 0.25
         ));
+    }
+
+    #[test]
+    fn timewarp_projection_rounds_percent_edges_at_actual_pixel_centers() {
+        let node = authored(&[
+            ("adjust_by", PropertyValue::Enum("source_frame".into())),
+            ("method", PropertyValue::Enum("pixel_motion".into())),
+            ("source_frame", PropertyValue::Float(3.5)),
+            ("error_threshold", PropertyValue::Float(1.5)),
+            ("one_sided", PropertyValue::Bool(true)),
+            ("warp_filter", PropertyValue::Enum("nearest".into())),
+            ("warp_left", PropertyValue::Float(25.)),
+            ("warp_right", PropertyValue::Float(75.)),
+            ("warp_bottom", PropertyValue::Float(20.)),
+            ("warp_top", PropertyValue::Float(60.)),
+        ]);
+        let execution = frozen(
+            &program(&[node], Rational::FPS_25, TimelineTime::ZERO),
+            TimelineTime::new(8, 25).unwrap(),
+        );
+        let gpu = execution.plan_gpu_execution().unwrap();
+        let TemporalGpuStepOperation::Motion { grade, .. } =
+            gpu.steps().last().unwrap().operation()
+        else {
+            panic!("missing projection")
+        };
+        let filter = grade.filter();
+        assert_eq!(
+            filter.projection_controls([6, 4]),
+            [[1, 2, 4, 3], [2.25_f32.to_bits(), 1, 1, 0]]
+        );
+        assert_eq!(filter.projection_controls([20, 10])[0], [5, 4, 15, 8]);
     }
 
     #[test]
