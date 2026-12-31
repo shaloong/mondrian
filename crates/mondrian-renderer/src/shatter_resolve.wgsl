@@ -3,13 +3,14 @@ struct Hit{
     uv:vec2f,
     side:u32,
     normal:vec3f,
+    wall:vec2f,
 }
 fn local_point(b:Pose,v:vec3f)->vec3f{
     return vec3f(dot3(b.x.xyz,v),dot3(b.y.xyz,v),dot3(b.z.xyz,v));
 }
 
 fn piece_hit(id:u32,origin:vec3f,direction:vec3f)->Hit{
-    let empty=Hit(vec2u(0u),vec2f(0.),0u,vec3f(0.));
+    let empty=Hit(vec2u(0u),vec2f(0.),0u,vec3f(0.),vec2f(0.));
     let aspect=row(2u).z;
     let depth=row(2u).w;
     let size=vec2f(aspect,1.);
@@ -62,12 +63,14 @@ fn piece_hit(id:u32,origin:vec3f,direction:vec3f)->Hit{
     if hidden || enter<1e-5 || enter>1e30 || data[5][side]==5u{return empty;}
     if dot3(row(16u).xyz,origin+rounded3(direction*enter))+row(16u).w<=1e-5{return empty;}
     let p=rounded3(o+rounded3(d*enter));
+    var wall=vec2f(0.);
     var uv=vec2f(product32(p.x,reciprocal32(aspect)),p.y);
     if side==1u{
         let along=product32(scalar2(p.xy-anchor,edge),reciprocal32(max(scalar2(edge,edge),1e-20)));
+        wall=round2(anchor+round2(edge*along));
         uv=vec2f(along,product32(p.z,reciprocal32(max(depth,1e-20)))+0.5);
     }
-    return Hit(vec2u((bitcast<u32>(enter)+8u)>>4u,id),uv,side,unit(world(b,normal)));
+    return Hit(vec2u((bitcast<u32>(enter)+8u)>>4u,id),uv,side,unit(world(b,normal)),wall);
 }
 
 fn shade_hit(h:Hit)->vec4f{
@@ -95,6 +98,46 @@ fn earlier(a:vec2u,b:vec2u)->bool{
     return a.x<b.x || (a.x==b.x && a.y<b.y);
 }
 
+struct Cursor {
+    side:u32,
+    start:u32,
+    link:u32,
+}
+const DONE = 0xffffffffu;
+fn next_piece(pixel:vec2u,cursor:ptr<function,Cursor>)->u32{
+    while (*cursor).link==0u {
+        let side=(*cursor).side;
+        if side==0u{return DONE;}
+        let count=(data[0].xy+vec2u(side-1u))/side;
+        (*cursor).link=atomicLoad(&bins[(*cursor).start+pixel.y/side*count.x+pixel.x/side]);
+        (*cursor).start+=count.x*count.y;
+        (*cursor).side=select(side*2u,0u,all(count==vec2u(1u)));
+    }
+    let packed=(*cursor).link-1u;
+    let id=packed>>2u;
+    (*cursor).link=poses[id].links[packed&3u];
+    return id;
+}
+
+// Directional half-space test at the wall. A stationary neighbor
+// covers only the part of the edge touching it, including T joints.
+fn backs_wall(id:u32,point:vec2f,dir:vec2f)->bool{
+    if poses[id].center.w==0.{return false;}
+    let count=u32(cells[id].info.z);
+    let scale=vec2f(row(2u).z,1.);
+    var a=round2(vertex(id,count-1u)*scale);
+    for(var i=0u;i<count;i++){
+        let b=round2(vertex(id,i)*scale);
+        let edge=b-a;
+        let inward=vec2f(-edge.y,edge.x);
+        let d=scalar2(inward,point-a);
+        let tolerance=4.76837158203125e-7*(abs(edge.x)+product32(abs(edge.y),scale.x));
+        if d < -tolerance || (d<=tolerance && scalar2(inward,dir)>0.){return false;}
+        a=b;
+    }
+    return true;
+}
+
 // Linked bins may be inserted in any order. Resolve one strict
 // (depth interval, piece id) at a time until coverage is complete.
 fn resolve_ray(pixel:vec2u,p:vec2f)->vec4f{
@@ -107,26 +150,32 @@ fn resolve_ray(pixel:vec2u,p:vec2f)->vec4f{
     loop{
         var best:Hit;
         var more=false;
-        var size=8u;
-        var start=0u;
+        var cursor=Cursor(8u,0u,0u);
         loop{
-            let count=(data[0].xy+vec2u(size-1u))/size;
-            var link=atomicLoad(&bins[start+pixel.y/size*count.x+pixel.x/size]);
-            while link!=0u{
-                let id=(link-1u)>>2u;
-                link=poses[id].links[(link-1u)&3u];
-                let h=piece_hit(id,origin,dir);
-                if earlier(after,h.key){
-                    more=more || best.key.x!=0u;
-                    if best.key.x==0u || earlier(h.key,best.key){best=h;}
-                }
+            let id=next_piece(pixel,&cursor);
+            if id==DONE{break;}
+            let h=piece_hit(id,origin,dir);
+            if earlier(after,h.key){
+                more=more || best.key.x!=0u;
+                if best.key.x==0u || earlier(h.key,best.key){best=h;}
             }
-            if all(count==vec2u(1u)){break;}
-            start+=count.x*count.y;
-            size*=2u;
         }
         if best.key.x==0u{break;}
-        result=rounded4(result+rounded4(shade_hit(best)*round32(1.-result.w)));
+        var internal=false;
+        if best.side==1u && poses[best.key.y].center.w!=0. {
+            cursor=Cursor(8u,0u,0u);
+            loop{
+                let other=next_piece(pixel,&cursor);
+                if other==DONE{break;}
+                if other!=best.key.y && backs_wall(other,best.wall,dir.xy){
+                    internal=true;
+                    break;
+                }
+            }
+        }
+        if !internal{
+            result=rounded4(result+rounded4(shade_hit(best)*round32(1.-result.w)));
+        }
         if !more || result.w>=1.{break;}
         after=best.key;
     }

@@ -176,3 +176,95 @@ fn spatial_chain_shatter_projects_connected_pieces_and_three_independent_materia
         );
     }
 }
+
+#[test]
+fn spatial_chain_shatter_culls_shared_walls_but_preserves_visible_cuts() {
+    let context = physical_device();
+    let space = WorkingColorSpace::LinearRec709;
+    let frame = |width, height, data| {
+        CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling: ImageSampling::UNIT_SQUARE,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            color_space: space,
+            data,
+        })
+    };
+    let primary = frame(64, 32, vec![[1., 0., 0., 0.5]; 64 * 32]);
+    for cut in [false, true] {
+        let mut map = vec![[1.; 4]; 8];
+        if cut {
+            map[6] = [0., 0., 0., 1.];
+        }
+        let field = frame(8, 1, map);
+        let kind = EffectType::Shatter;
+        let mut node = instantiate_effect_node(kind.clone()).unwrap();
+        let mut set = |key: &str, value| {
+            node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap()
+        };
+        set("pattern", PropertyValue::Enum("squares".into()));
+        set("repeats", PropertyValue::Int(8));
+        set(
+            "render",
+            PropertyValue::Enum(if cut { "fixed" } else { "all" }.into()),
+        );
+        set("extrusion", PropertyValue::Float(2.));
+        set("light_type", PropertyValue::Enum("unlit".into()));
+        set(
+            "color",
+            PropertyValue::Color(mondrian_core::Color { r: 0., g: 0., b: 1., a: 1. }),
+        );
+        set("force_1_radius", PropertyValue::Float(5.));
+        set("threshold", PropertyValue::Float(25.));
+        set(
+            "gradient_layer",
+            PropertyValue::VisualSource(VisualSourceReference::Asset {
+                asset_id: AssetId::new(),
+                retime: Default::default(),
+            }),
+        );
+        let graph =
+            compile_clip_effect_graph(&[node], &[], TimelineTime::new(1, 8).unwrap(), space)
+                .unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+            .unwrap()
+            .with_image_sampling(ImageSampling::UNIT_SQUARE);
+        let inputs = [AuxiliaryFloatInput {
+            slot: 0,
+            raster: AuxiliaryFloatFrame {
+                frame: crate::timeline_auxiliary_frame_view(&field),
+                policy: AuxiliaryPolicy::new(AuxiliaryResolution::Authored),
+                transform: IDENTITY_AFFINE,
+            },
+        }];
+        let cpu = EffectExecutionSession::default()
+            .apply_compiled_rgba_f32_with_auxiliary(
+                crate::timeline_auxiliary_frame_view(&primary),
+                &graph,
+                0,
+                &inputs,
+                &mut EffectProcessorControl::uncancelled(),
+            )
+            .unwrap();
+        let pixels = cpu.pixels();
+        assert_eq!(pixels[16 * 64 + 37], [1., 0., 0., 0.5]);
+        assert_eq!(
+            pixels[16 * 64 + 45],
+            if cut {
+                [0.5, 0., 0.5, 1.]
+            } else {
+                [1., 0., 0., 0.5]
+            }
+        );
+        compare_composition(
+            &context,
+            &primary,
+            &pipeline,
+            [(0, &field, IDENTITY_AFFINE)],
+            pixels,
+            2,
+        );
+    }
+}

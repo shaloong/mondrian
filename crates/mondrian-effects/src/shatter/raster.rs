@@ -26,6 +26,7 @@ struct Hit {
     uv: Vec2,
     side: usize,
     normal: Vec3,
+    wall: Vec2,
 }
 
 struct Scene<'a> {
@@ -109,9 +110,11 @@ impl Scene<'_> {
             return None;
         }
         let p = o + d * enter;
+        let mut wall = Vec2::ZERO;
         let uv = if side == 1 {
             let along =
                 (p.truncate() - anchor).dot(edge) * scene::reciprocal(edge.dot(edge).max(1e-20));
+            wall = anchor + edge * along;
             Vec2::new(along, p.z * scene::reciprocal(depth.max(1e-20)) + 0.5)
         } else {
             Vec2::new(p.x * scene::reciprocal(aspect), p.y)
@@ -120,6 +123,7 @@ impl Scene<'_> {
             key: ((enter.to_bits() + 8) >> 4, id),
             uv,
             side,
+            wall,
             normal: scene::unit(b.world(normal)),
         })
     }
@@ -152,6 +156,58 @@ impl Scene<'_> {
         rgb.extend(color.w) * c.row(6)[3]
     }
 
+    fn candidates(&self, x: u32, y: u32) -> impl Iterator<Item = u32> + '_ {
+        let [width, height, ..] = self.c.words[0];
+        let mut side = 1 << scene::BASE_SHIFT;
+        let mut start = 0;
+        let mut link = 0u32;
+        std::iter::from_fn(move || {
+            while link == 0 {
+                if side == 0 {
+                    return None;
+                }
+                let stride = width.div_ceil(side);
+                let rows = height.div_ceil(side);
+                link = self.heads[(start + y / side * stride + x / side) as usize];
+                start += stride * rows;
+                side = if rows == 1 && stride == 1 {
+                    0
+                } else {
+                    side * 2
+                };
+            }
+            let id = (link - 1) >> 2;
+            link = self.bodies[id as usize].links[((link - 1) & 3) as usize];
+            Some(id)
+        })
+    }
+
+    // At a wall of an unmoved prism, the ray arrives from another
+    // prism iff its point just before contact belongs to that prism.
+    // Evaluate the one-sided limit instead of taking a finite step:
+    // an actual gap may be thinner than a pixel, including at a T joint.
+    fn backs_wall(&self, id: u32, point: Vec2, dir: Vec2) -> bool {
+        if !self.bodies[id as usize].resting {
+            return false;
+        }
+        let tile = &self.grade.tiles()[id as usize];
+        let n = tile[0][2] as usize;
+        let scale = Vec2::new(self.c.row(2)[2], 1.);
+        let mut a = vertex(tile, n - 1) * scale;
+        for j in 0..n {
+            let b = vertex(tile, j) * scale;
+            let edge = b - a;
+            let inward = Vec2::new(-edge.y, edge.x);
+            let d = inward.dot(point - a);
+            let tolerance = 4. * f32::EPSILON * (edge.x.abs() + edge.y.abs() * scale.x);
+            if d < -tolerance || (d <= tolerance && inward.dot(dir) > 0.) {
+                return false;
+            }
+            a = b;
+        }
+        true
+    }
+
     fn resolve<E>(
         &self,
         x: u32,
@@ -159,44 +215,45 @@ impl Scene<'_> {
         p: Vec2,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Vec4, E> {
-        let [width, height, ..] = self.c.words[0];
         let ray = Ray::new(&self.c, p);
         let mut after = (0, 0);
         let mut result = Vec4::ZERO;
         let mut work = 0u32;
+        let mut charge = || {
+            work = work.wrapping_add(1);
+            if work.is_multiple_of(512) {
+                checkpoint()?;
+            }
+            Ok::<_, E>(())
+        };
         loop {
             let mut best = None::<Hit>;
             let mut more = false;
-            let mut side = 1 << scene::BASE_SHIFT;
-            let mut start = 0;
-            loop {
-                let stride = width.div_ceil(side);
-                let rows = height.div_ceil(side);
-                let mut link = self.heads[(start + y / side * stride + x / side) as usize];
-                while link != 0 {
-                    let id = (link - 1) >> 2;
-                    link = self.bodies[id as usize].links[((link - 1) & 3) as usize];
-                    work = work.wrapping_add(1);
-                    if work.is_multiple_of(512) {
-                        checkpoint()?;
-                    }
-                    if let Some(hit) = self.hit(id, &ray)
-                        && hit.key > after
-                    {
-                        more |= best.is_some();
-                        if best.as_ref().is_none_or(|b| hit.key < b.key) {
-                            best = Some(hit);
-                        }
+            for id in self.candidates(x, y) {
+                charge()?;
+                if let Some(hit) = self.hit(id, &ray)
+                    && hit.key > after
+                {
+                    more |= best.is_some();
+                    if best.as_ref().is_none_or(|b| hit.key < b.key) {
+                        best = Some(hit);
                     }
                 }
-                if rows == 1 && stride == 1 {
-                    break;
-                }
-                start += stride * rows;
-                side *= 2;
             }
             let Some(hit) = best else { break };
-            result += self.shade(&hit) * (1. - result.w);
+            let mut internal = false;
+            if hit.side == 1 && self.bodies[hit.key.1 as usize].resting {
+                for other in self.candidates(x, y) {
+                    charge()?;
+                    if other != hit.key.1 && self.backs_wall(other, hit.wall, ray.dir.truncate()) {
+                        internal = true;
+                        break;
+                    }
+                }
+            }
+            if !internal {
+                result += self.shade(&hit) * (1. - result.w);
+            }
             if !more || result.w >= 1. {
                 break;
             }

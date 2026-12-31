@@ -172,6 +172,7 @@ fn project_pieces(@builtin(global_invocation_id) g:vec3u){
     let depth=row(2u).w;
     let mode=data[1].x;
     var position=vec3f(product32(uv.x-0.5,aspect),uv.y-0.5,depth*0.5);
+    let original=position;
     var x=vec3f(1.,0.,0.);
     var y=vec3f(0.,1.,0.);
     var z=vec3f(0.,0.,1.);
@@ -217,7 +218,8 @@ fn project_pieces(@builtin(global_invocation_id) g:vec3u){
             if !any(outer){mask|=1u<<i;}
         }
     }
-    var b=Pose(vec4f(x,uv.x),vec4f(y,uv.y),vec4f(z,f32(mask)),vec4f(position,0.),vec4u(0u));
+    let resting=all(position==original)&&all(x==vec3f(1.,0.,0.))&&all(y==vec3f(0.,1.,0.))&&all(z==vec3f(0.,0.,1.));
+    var b=Pose(vec4f(x,uv.x),vec4f(y,uv.y),vec4f(z,f32(mask)),vec4f(position,f32(resting)),vec4u(0u));
     var lo=vec2f(3.4028234e38);
     var hi=-lo;
     var ahead=false;

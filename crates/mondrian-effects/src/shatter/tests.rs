@@ -184,3 +184,38 @@ fn shatter_long_impulse_search_can_cancel_before_rasterization() {
     ));
     assert_eq!(checks, 5);
 }
+
+#[test]
+fn shatter_resting_walls_are_hidden_only_when_backed_by_solid_neighbors() {
+    let mut settings = ShatterSettings {
+        extrusion: 2.,
+        tint: [0., 0., 1., 1.],
+        ..Default::default()
+    };
+    settings.lighting.kind = crate::card_dance::CardLight::Unlit;
+    let sheet = [[1., 0., 0., 0.5]; 64 * 32];
+    let mut impact = Impact { age: 0.125, threshold: 25., ..Default::default() };
+    impact.forces[0].radius = 5.;
+    let mut map = [[1.; 4]; 8];
+    let render = |settings, field: &[[f32; 4]]| {
+        let tiles = Partition::new(Pattern::Squares, 8, 0., [128.; 2]).unwrap();
+        let grade = ShatterGrade::new(tiles, settings, &[impact]).unwrap();
+        shatter_frame_f32(
+            view(&sheet, 64),
+            &[None, Some(auxiliary(field, 8)), None, None, None],
+            &grade,
+        )
+        .unwrap()
+    };
+    let untouched = render(settings, &map);
+    for (i, p) in untouched.iter().enumerate() {
+        assert_eq!(*p, sheet[i], "pixel {i}");
+    }
+    map[6] = [0., 0., 0., 1.];
+    settings.render = RenderMode::Fixed;
+    let hole = render(settings, &map);
+    // These rays cross x=.625 on a contiguous surface. Only the second
+    // traverses the opening [.75,.875] and sees the exposed blue wall.
+    assert_eq!(hole[16 * 64 + 37], sheet[0]);
+    assert_eq!(hole[16 * 64 + 45], [0.5, 0., 0.5, 1.]);
+}

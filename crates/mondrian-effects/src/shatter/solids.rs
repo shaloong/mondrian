@@ -86,6 +86,7 @@ pub(super) struct Body {
     pub center: Vec3,
     pub pivot: Vec2,
     pub internal: u32,
+    pub resting: bool,
     pub links: [u32; 4],
 }
 pub const BODY_BYTES: u64 = 80;
@@ -232,6 +233,7 @@ pub(super) fn body(
     }
     let mut axes = [Vec3::X, Vec3::Y, Vec3::Z];
     let mut center = Vec3::new((uv.x - 0.5) * aspect, uv.y - 0.5, depth * 0.5);
+    let original = center;
     if let Some((v, [travel, fall, ..])) = release {
         let [speed, jitter, mass, _] = c.row(6);
         let random = Vec3::new(seed(3 * id + 1), seed(3 * id + 2), seed(3 * id + 3));
@@ -270,5 +272,13 @@ pub(super) fn body(
             }
         }
     }
-    Some(Body { axes, center, pivot: uv, internal, links: [0; 4] })
+    let resting = center == original && axes == [Vec3::X, Vec3::Y, Vec3::Z];
+    Some(Body {
+        axes,
+        center,
+        pivot: uv,
+        internal,
+        resting,
+        links: [0; 4],
+    })
 }
