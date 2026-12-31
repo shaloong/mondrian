@@ -24,6 +24,7 @@ pub(super) enum MapKernel<'a> {
 
 pub(super) enum ScalarSpatial<'a> {
     Map(MapKernel<'a>),
+    Converter(&'a crate::VrConverterGrade),
     Grow(&'a crate::GrowBoundsGrade),
     Upscale(&'a crate::DetailPreservingUpscaleGrade),
     Liquify(&'a crate::liquify::LiquifyFrame),
@@ -54,6 +55,7 @@ impl EffectRenderOp {
     /// requires an exhaustive execution arm, even in CPU-only builds.
     pub(super) fn scalar_f32_spatial(&self) -> Option<ScalarSpatial<'_>> {
         Some(match self {
+            Self::VrConverter { grade } => ScalarSpatial::Converter(grade),
             Self::GrowBounds { grade } => ScalarSpatial::Grow(grade),
             Self::DetailPreservingUpscale { grade } => ScalarSpatial::Upscale(grade),
             Self::Liquify { grade } => ScalarSpatial::Liquify(grade),
@@ -105,6 +107,7 @@ impl ScalarSpatial<'_> {
     ) -> Result<EffectFloatFrame, Error> {
         Ok(match self {
             Self::Map(kernel) => kernel.execute(frame, original, None, node, control)?,
+            Self::Converter(grade) => crate::apply_vr_converter_controlled(frame, *grade, control)?,
             Self::Grow(grade) => crate::apply_grow_bounds_controlled(&frame, *grade, control)?,
             Self::Upscale(grade) => {
                 crate::apply_detail_preserving_upscale_controlled(frame, *grade, control)?

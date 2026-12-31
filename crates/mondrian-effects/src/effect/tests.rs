@@ -1400,6 +1400,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::Magnify,
         EffectType::DustScratches,
         EffectType::BezierWarp,
+        EffectType::VrConverter,
         EffectType::VrRotateSphere,
         EffectType::VrSphereToPlane,
         EffectType::VrProject2D,

@@ -200,6 +200,8 @@ pub enum EffectRasterChange {
     Outset([u32; 2]),
     /// Uniformly enlarge the grid about its center.
     Upscale(EffectRasterScale),
+    /// Replace both dimensions around the current center, preserving an empty input.
+    Regrid(EffectFrameExtent),
 }
 
 impl EffectRasterChange {
@@ -207,7 +209,7 @@ impl EffectRasterChange {
     pub const fn is_identity(self) -> bool {
         match self {
             Self::Preserve | Self::Outset([0, 0]) => true,
-            Self::Outset(_) => false,
+            Self::Outset(_) | Self::Regrid(_) => false,
             Self::Upscale(scale) => scale.is_identity(),
         }
     }
@@ -262,16 +264,26 @@ impl EffectRasterBounds {
             EffectRasterChange::Preserve => Some(self),
             EffectRasterChange::Outset(outset) => self.checked_outset(outset),
             EffectRasterChange::Upscale(scale) => {
-                let extent = scale.checked_extent(self.extent)?;
-                self.with_extent_and_shift(
-                    extent,
-                    [
-                        i64::from(self.extent.width()) - i64::from(extent.width()),
-                        i64::from(self.extent.height()) - i64::from(extent.height()),
-                    ],
-                )
+                self.checked_regrid(scale.checked_extent(self.extent)?)
             }
+            EffectRasterChange::Regrid(extent) => self.checked_regrid(extent),
         }
+    }
+
+    fn checked_regrid(self, extent: EffectFrameExtent) -> Option<Self> {
+        if self.extent.is_empty() {
+            return Some(self);
+        }
+        if extent.is_empty() {
+            return None;
+        }
+        self.with_extent_and_shift(
+            extent,
+            [
+                i64::from(self.extent.width()) - i64::from(extent.width()),
+                i64::from(self.extent.height()) - i64::from(extent.height()),
+            ],
+        )
     }
 
     /// Grow symmetrically along both axes, preserving the original pixel positions.
@@ -1365,6 +1377,28 @@ mod tests {
     use super::*;
     use crate::{EffectDeterminism, EffectGraphTopology};
 
+    #[test]
+    fn regrid_preserves_the_center_after_mixed_growth_and_shrink() {
+        let input = EffectRasterBounds::from_extent(EffectFrameExtent::new(800, 400));
+        let output = input
+            .checked_outset([3, 4])
+            .unwrap()
+            .checked_apply(EffectRasterChange::Regrid(EffectFrameExtent::new(257, 514)))
+            .unwrap();
+        assert_eq!(output.origin_half_pixels(), [543, -114]);
+        assert_eq!(output.origin(), [271, -57]);
+        assert_eq!(
+            output.checked_apply(EffectRasterChange::Regrid(input.extent())),
+            Some(input)
+        );
+        let empty = EffectFrameExtent::new(0, 0);
+        assert!(input.checked_apply(EffectRasterChange::Regrid(empty)).is_none());
+        let absent = EffectRasterBounds::from_extent(empty);
+        assert_eq!(
+            absent.checked_apply(EffectRasterChange::Regrid(input.extent())),
+            Some(absent)
+        );
+    }
     #[test]
     fn fractional_upscale_keeps_the_layer_center_on_odd_input_grids() {
         let input = EffectRasterBounds::from_extent(EffectFrameExtent::new(3, 5));

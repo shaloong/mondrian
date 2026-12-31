@@ -338,7 +338,7 @@ impl VrRotateSphereGrade {
     /// (`v_src = v_dst + pitch / v_fov`), and a negative yaw moves the marker
     /// right by a quarter turn in T3. `invert` walks the same mapping backwards,
     /// so it samples with `R^T`.
-    fn sampling_matrix(&self) -> [[f64; 3]; 3] {
+    pub(crate) fn sampling_matrix(&self) -> [[f64; 3]; 3] {
         let rotation = self.rotation();
         if self.invert {
             [

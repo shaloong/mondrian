@@ -32,6 +32,7 @@ mod textures;
 mod time;
 mod time_displacement;
 mod transforms;
+mod vr_converter;
 
 use super::*;
 static SURFACE_MAP: Builtin = Builtin {
@@ -212,6 +213,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::GridWarp => &remaps::GRID_WARP,
         EffectType::Magnify => &remaps::MAGNIFY,
         EffectType::BezierWarp => &remaps::BEZIER_WARP,
+        EffectType::VrConverter => &vr_converter::VR_CONVERTER,
         EffectType::VrRotateSphere => &remaps::VR_ROTATE_SPHERE,
         EffectType::VrSphereToPlane => &remaps::VR_SPHERE_TO_PLANE,
         EffectType::VrProject2D => &remaps::VR_PROJECT_2D,

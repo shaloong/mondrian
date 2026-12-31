@@ -84,7 +84,7 @@ mod scene_lighting;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 212;
+const EXPECTED_BUILTIN_COUNT: usize = 213;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,
@@ -280,8 +280,14 @@ pub mod tritone;
 pub mod twirl;
 pub mod vegas;
 pub mod vibrance;
+pub mod vr_converter;
 pub mod vr_project_2d;
+pub use vr_converter::{
+    apply_vr_converter_controlled, vr_converter_frame_f32, VrConverterError, VrConverterGrade,
+    VrProjection,
+};
 pub mod vr_rotate_sphere;
+pub mod vr_sampling;
 pub mod vr_sphere_to_plane;
 pub mod warp;
 pub mod watercolor;

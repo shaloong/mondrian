@@ -951,6 +951,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "HSL Keyer" => Some("parameter-group-hsl-keyer"),
         "HSL Keyer · Finesse" => Some("parameter-group-hsl-keyer-finesse"),
         "HSL Keyer · Garbage Matte" => Some("parameter-group-hsl-keyer-garbage-matte"),
+        "VR 转换器" => Some("parameter-group-vr-converter"),
         "VR 旋转球面" => Some("parameter-group-vr-rotate-sphere"),
         "VR 球面到平面" => Some("parameter-group-vr-sphere-to-plane"),
         "VR 平面到球面" => Some("parameter-group-vr-project-2d"),
@@ -1335,7 +1336,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6507;
+    const EXPECTED_MESSAGE_COUNT: usize = 6527;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2520,7 +2521,8 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 212);
+        assert_eq!(registered.len(), 213);
+        assert!(registered.contains("builtin.vr_converter"));
         assert!(registered.contains("builtin.vector_motion"));
         assert!(registered.contains("builtin.time_displacement"));
         assert_eq!(universe, registered);
@@ -2905,6 +2907,28 @@ mod tests {
             ("channel.blue", "蓝", "Blue"),
         ] {
             let address = format!("mondrian.effect.multi_id_matte.{key}");
+            assert_eq!(zh.parameter_text(&address, "missing"), chinese);
+            assert_eq!(en.parameter_text(&address, "missing"), english);
+        }
+        for (key, chinese, english) in [
+            (
+                "input_projection.equirectangular",
+                "等距柱状",
+                "Equirectangular",
+            ),
+            (
+                "output_projection.cube_3x2",
+                "立方体（3 × 2）",
+                "Cubemap (3 × 2)",
+            ),
+            (
+                "output_projection.equidistant_fisheye",
+                "等距鱼眼",
+                "Equidistant Fisheye",
+            ),
+            ("layout.side_by_side", "左右", "Side-by-Side"),
+        ] {
+            let address = format!("mondrian.effect.vr_converter.{key}");
             assert_eq!(zh.parameter_text(&address, "missing"), chinese);
             assert_eq!(en.parameter_text(&address, "missing"), english);
         }

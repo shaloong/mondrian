@@ -6401,6 +6401,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Beam { .. }
             | crate::EffectRenderOp::Strobe { .. }
             | crate::EffectRenderOp::Highlight { .. }
+            | crate::EffectRenderOp::VrConverter { .. }
             | crate::EffectRenderOp::GrowBounds { .. }
             | crate::EffectRenderOp::Smear { .. }
             | crate::EffectRenderOp::Reshape { .. }

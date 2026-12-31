@@ -163,6 +163,7 @@ builtin_catalog! {
     Magnify => ("magnify", "放大", ["变形"]),
     DustScratches => ("dust_scratches", "蒙尘与划痕", ["修复"]),
     BezierWarp => ("bezier_warp", "贝塞尔曲线变形", ["变形"]),
+    VrConverter => ("vr_converter", "VR 转换器", ["变形"]),
     VrRotateSphere => ("vr_rotate_sphere", "VR 旋转球面", ["变形"]),
     VrSphereToPlane => ("vr_sphere_to_plane", "VR 球面到平面", ["变形"]),
     VrProject2D => ("vr_project_2d", "VR 平面到球面", ["变形"]),

@@ -3599,6 +3599,28 @@ parameter-mondrian-effect-bezier-warp-quality-8 = 8
 parameter-mondrian-effect-bezier-warp-quality-9 = 9
 parameter-mondrian-effect-bezier-warp-quality-10 = 10
 
+## VR Converter
+effect-vr-converter = VR Converter
+parameter-group-vr-converter = VR Converter
+parameter-mondrian-effect-builtin-vr-converter-input-projection-label = Input Projection
+parameter-mondrian-effect-builtin-vr-converter-output-projection-label = Output Projection
+parameter-mondrian-effect-builtin-vr-converter-layout-label = Eye Layout
+parameter-mondrian-effect-builtin-vr-converter-output-width-label = Output Frame Width
+parameter-mondrian-effect-builtin-vr-converter-fov-label = Fisheye Field of View
+parameter-mondrian-effect-builtin-vr-converter-tilt-x-label = Tilt (X Axis)
+parameter-mondrian-effect-builtin-vr-converter-pan-y-label = Pan (Y Axis)
+parameter-mondrian-effect-builtin-vr-converter-roll-z-label = Roll (Z Axis)
+parameter-mondrian-effect-builtin-vr-converter-invert-label = Invert Rotation
+parameter-mondrian-effect-vr-converter-input-projection-equirectangular = Equirectangular
+parameter-mondrian-effect-vr-converter-input-projection-cube-3x2 = Cubemap (3 × 2)
+parameter-mondrian-effect-vr-converter-input-projection-equidistant-fisheye = Equidistant Fisheye
+parameter-mondrian-effect-vr-converter-output-projection-equirectangular = Equirectangular
+parameter-mondrian-effect-vr-converter-output-projection-cube-3x2 = Cubemap (3 × 2)
+parameter-mondrian-effect-vr-converter-output-projection-equidistant-fisheye = Equidistant Fisheye
+parameter-mondrian-effect-vr-converter-layout-monoscopic = Monoscopic
+parameter-mondrian-effect-vr-converter-layout-over-under = Over-Under
+parameter-mondrian-effect-vr-converter-layout-side-by-side = Side-by-Side
+
 ## VR Rotate Sphere VR 旋转球面
 effect-vr-rotate-sphere = VR Rotate Sphere
 parameter-group-vr-rotate-sphere = VR Rotate Sphere

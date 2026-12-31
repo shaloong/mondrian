@@ -487,6 +487,31 @@ pub struct EffectGraphNode {
 }
 
 impl EffectGraphNode {
+    /// Validate the entering grid before calculating output reservations.
+    /// Packing is a property of the stage, not of the clip's original size.
+    pub(crate) fn checked_output_bounds(
+        &self,
+        input: crate::EffectRasterBounds,
+    ) -> Result<crate::EffectRasterBounds, crate::EffectFloatFrameError> {
+        if let EffectGraphNodeKind::UnaryEffect {
+            op: EffectRenderOp::VrConverter { grade }, ..
+        }
+        | EffectGraphNodeKind::DomainEffect {
+            op: EffectRenderOp::VrConverter { grade }, ..
+        } = &self.kind
+            && !input.extent().is_empty()
+            && !grade.accepts_input(input.extent())
+        {
+            return Err(crate::EffectFloatFrameError::GridExtentMismatch {
+                expected: grade.minimum_input_extent(),
+                actual: input.extent(),
+            });
+        }
+        input
+            .checked_apply(self.raster_change())
+            .ok_or(crate::EffectFloatFrameError::ExtentOverflow)
+    }
+
     pub(crate) fn raster_change(&self) -> crate::EffectRasterChange {
         use crate::EffectRasterChange::{Outset, Preserve};
         match &self.kind {
@@ -508,6 +533,12 @@ impl EffectGraphNode {
                 op: EffectRenderOp::DetailPreservingUpscale { grade },
                 ..
             } => crate::EffectRasterChange::Upscale(grade.scale()),
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::VrConverter { grade }, ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::VrConverter { grade }, ..
+            } => crate::EffectRasterChange::Regrid(grade.output_extent()),
             _ => Preserve,
         }
     }
@@ -1746,9 +1777,7 @@ impl CompiledEffectGraph {
                     })
                 }
             }
-            bounds = bounds
-                .checked_apply(node.raster_change())
-                .ok_or(crate::EffectFloatFrameError::ExtentOverflow)?;
+            bounds = node.checked_output_bounds(bounds)?;
             previous = Some(*id);
         }
         Ok(bounds)
@@ -1944,6 +1973,14 @@ impl CompiledEffectGraph {
                     node.kind,
                     EffectGraphNodeKind::PreviewWindow { .. }
                         | EffectGraphNodeKind::GrainSampleBoxes { .. }
+                        | EffectGraphNodeKind::UnaryEffect {
+                            op: EffectRenderOp::VrConverter { .. },
+                            ..
+                        }
+                        | EffectGraphNodeKind::DomainEffect {
+                            op: EffectRenderOp::VrConverter { .. },
+                            ..
+                        }
                         | EffectGraphNodeKind::MultiSource {
                             effect: crate::MultiSourceEffect::Fog3D(_),
                             ..
@@ -4429,6 +4466,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::GrowBounds { .. }
         | EffectRenderOp::Smear { .. }
         | EffectRenderOp::Reshape { .. }
+        | EffectRenderOp::VrConverter { .. }
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
@@ -5397,7 +5435,14 @@ fn compile_node_alpha_contracts(
                     }
                     binding.alpha_contract()
                 }
-                EffectGraphNodeKind::MultiSource {
+                EffectGraphNodeKind::UnaryEffect {
+                    op: EffectRenderOp::VrConverter { .. }, ..
+                }
+                | EffectGraphNodeKind::DomainEffect {
+                    op: EffectRenderOp::VrConverter { .. },
+                    ..
+                }
+                | EffectGraphNodeKind::MultiSource {
                     effect: crate::MultiSourceEffect::Fog3D(_),
                     ..
                 }

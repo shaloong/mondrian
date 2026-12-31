@@ -1341,6 +1341,10 @@ pub enum EffectRenderOp {
     BezierWarp {
         grade: crate::BezierWarpGrade,
     },
+    /// Reproject a complete stereo frame onto a centered output grid.
+    VrConverter {
+        grade: crate::VrConverterGrade,
+    },
     /// VR rotate sphere: re-projects the layer through a virtual-reality
     /// equirectangular sphere rotated by the authored tilt, pan and roll.
     VrRotateSphere {
@@ -2346,6 +2350,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::BezierWarp { grade } => {
                 formatter.debug_struct("BezierWarp").field("grade", grade).finish()
+            }
+            Self::VrConverter { grade } => {
+                formatter.debug_tuple("VrConverter").field(grade).finish()
             }
             Self::VrRotateSphere { grade } => {
                 formatter.debug_struct("VrRotateSphere").field("grade", grade).finish()
@@ -3372,6 +3379,7 @@ impl EffectRenderOp {
             EffectRenderOp::Warp { .. } => 3,
             EffectRenderOp::GridWarp { .. } => 3,
             EffectRenderOp::BezierWarp { .. } => 6,
+            EffectRenderOp::VrConverter { .. } => 8,
             EffectRenderOp::VrRotateSphere { .. } => 5,
             EffectRenderOp::VrSphereToPlane { .. } => 5,
             EffectRenderOp::VrProject2D { .. } => 6,
@@ -6666,6 +6674,9 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             EffectType::VrRotateSphere,
             "horizontal_fov" | "vertical_fov" | "tilt_x" | "pan_y" | "roll_z",
         ) => ParameterUnit::Degrees,
+        (EffectType::VrConverter, "output_width") => ParameterUnit::Pixels,
+        (EffectType::VrConverter, "fov" | "tilt_x" | "pan_y" | "roll_z") => ParameterUnit::Degrees,
+        (EffectType::VrConverter, _) => ParameterUnit::Unitless,
         (EffectType::VrRotateSphere, _) => ParameterUnit::Unitless,
         (
             EffectType::VrSphereToPlane,
@@ -7997,6 +8008,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::GrowBounds
         | EffectType::Smear
         | EffectType::Reshape
+        | EffectType::VrConverter
         | EffectType::DetailPreservingUpscale => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,

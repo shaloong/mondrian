@@ -4696,6 +4696,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::PageTurn { .. } => "page_turn",
         EffectRenderOp::SetMatte { .. } => "set_matte",
         EffectRenderOp::DisplacementMap { .. } => "displacement_map",
+        EffectRenderOp::VrConverter { .. } => "vr_converter",
         EffectRenderOp::GrowBounds { .. } => "grow_bounds",
         EffectRenderOp::Smear { .. } => "smear",
         EffectRenderOp::Reshape { .. } => "reshape",

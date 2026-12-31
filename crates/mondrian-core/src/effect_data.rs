@@ -408,6 +408,8 @@ pub enum EffectType {
     TimeDisplacement,
     /// Transform a title group in author space before the first raster exists.
     VectorMotion,
+    /// Spherical projection and packed frame regridding.
+    VrConverter,
 }
 
 mod catalog;

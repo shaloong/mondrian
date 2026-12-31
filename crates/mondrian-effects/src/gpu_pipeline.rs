@@ -155,6 +155,11 @@ pub enum EffectGpuSpatialPass {
         /// Authored bezier warp control points and quality.
         grade: crate::BezierWarpGrade,
     },
+    /// Eye-preserving projection onto an independently sized grid.
+    VrConverter {
+        /// Projection, packing, camera and output controls.
+        grade: crate::VrConverterGrade,
+    },
     /// Virtual-reality equirectangular sphere rotation.
     VrRotateSphere {
         /// Authored tilt, pan, roll and projection controls.
@@ -781,6 +786,7 @@ impl EffectGpuSpatialPass {
         use crate::EffectRasterChange::{Outset, Preserve};
         match *self {
             Self::DisplacementMap { grade, .. } => Outset(grade.output_outset()),
+            Self::VrConverter { grade } => crate::EffectRasterChange::Regrid(grade.output_extent()),
             Self::GrowBounds { grade } => Outset(grade.output_outset()),
             Self::DetailPreservingUpscale { grade } => {
                 crate::EffectRasterChange::Upscale(grade.scale())
@@ -793,7 +799,9 @@ impl EffectGpuSpatialPass {
     pub fn output_outset(&self) -> [u32; 2] {
         match self.raster_change() {
             crate::EffectRasterChange::Outset(outset) => outset,
-            crate::EffectRasterChange::Preserve | crate::EffectRasterChange::Upscale(_) => [0, 0],
+            crate::EffectRasterChange::Preserve
+            | crate::EffectRasterChange::Upscale(_)
+            | crate::EffectRasterChange::Regrid(_) => [0, 0],
         }
     }
 
@@ -875,6 +883,7 @@ impl EffectGpuSpatialPass {
             Self::Warp { .. } => "warp",
             Self::GridWarp { .. } => "grid_warp",
             Self::BezierWarp { .. } => "bezier_warp",
+            Self::VrConverter { .. } => "vr_converter",
             Self::VrRotateSphere { .. } => "vr_rotate_sphere",
             Self::VrSphereToPlane { .. } => "vr_sphere_to_plane",
             Self::VrProject2D { .. } => "vr_project_2d",
@@ -1040,6 +1049,7 @@ impl EffectGpuSpatialPass {
             | Self::Warp { .. }
             | Self::GridWarp { .. }
             | Self::BezierWarp { .. }
+            | Self::VrConverter { .. }
             | Self::VrRotateSphere { .. }
             | Self::VrSphereToPlane { .. }
             | Self::VrProject2D { .. }
@@ -1225,6 +1235,7 @@ impl EffectGpuSpatialPass {
             | Self::Warp { .. }
             | Self::GridWarp { .. }
             | Self::BezierWarp { .. }
+            | Self::VrConverter { .. }
             | Self::VrRotateSphere { .. }
             | Self::VrSphereToPlane { .. }
             | Self::VrProject2D { .. }
@@ -2132,6 +2143,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }
         EffectRenderOp::BezierWarp { grade } => {
             Some(EffectGpuSpatialPass::BezierWarp { grade: *grade })
+        }
+        EffectRenderOp::VrConverter { grade } => {
+            Some(EffectGpuSpatialPass::VrConverter { grade: *grade })
         }
         EffectRenderOp::VrRotateSphere { grade } => {
             Some(EffectGpuSpatialPass::VrRotateSphere { grade: *grade })

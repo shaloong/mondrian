@@ -175,11 +175,10 @@ pub(crate) fn reservations(
                 if changes_grid =>
             {
                 let input = taken.first().ok_or_else(|| missing(*id))?;
-                let extent = crate::EffectRasterBounds::from_extent(input.extent)
-                    .checked_apply(change)
-                    .ok_or(EffectFloatFrameError::ExtentOverflow)?
+                let extent = node
+                    .checked_output_bounds(crate::EffectRasterBounds::from_extent(input.extent))?
                     .extent();
-                // Growth writes a disjoint output while the primary is still live.
+                // Resizing writes a disjoint output while the primary is still live.
                 (
                     Raster {
                         extent,

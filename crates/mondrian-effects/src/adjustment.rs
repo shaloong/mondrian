@@ -639,6 +639,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::ParticleSystem { .. }
         | EffectRenderOp::PointTrails { .. }
         | EffectRenderOp::MotionWarp { .. }
+        | EffectRenderOp::VrConverter { .. }
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
@@ -2070,7 +2071,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // The chain pings two intermediate planes for the matte, choke and
         // feather stages, so the frozen budget charges two scratch frames.
         EffectRenderOp::InnerOuterKey { .. } => 2,
-        EffectRenderOp::GrowBounds { .. } => 0,
+        EffectRenderOp::VrConverter { .. } | EffectRenderOp::GrowBounds { .. } => 0,
         EffectRenderOp::Smear { .. } | EffectRenderOp::Reshape { .. } => 1,
         EffectRenderOp::DetailPreservingUpscale { .. } => 1,
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => 1,
@@ -3445,6 +3446,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::Caustics { .. }
         | EffectRenderOp::CardDance { .. }
         | EffectRenderOp::TimeDisplacement { .. }
+        | EffectRenderOp::VrConverter { .. }
         | EffectRenderOp::Fog3D { .. } => Ok(false),
         EffectRenderOp::GrowBounds { grade } => Ok(grade.output_outset() == [0, 0]),
         EffectRenderOp::DetailPreservingUpscale { grade } => {

@@ -3527,6 +3527,28 @@ parameter-mondrian-effect-bezier-warp-quality-8 = 8
 parameter-mondrian-effect-bezier-warp-quality-9 = 9
 parameter-mondrian-effect-bezier-warp-quality-10 = 10
 
+## VR Converter
+effect-vr-converter = VR 转换器
+parameter-group-vr-converter = VR 转换器
+parameter-mondrian-effect-builtin-vr-converter-input-projection-label = 输入投影
+parameter-mondrian-effect-builtin-vr-converter-output-projection-label = 输出投影
+parameter-mondrian-effect-builtin-vr-converter-layout-label = 双眼布局
+parameter-mondrian-effect-builtin-vr-converter-output-width-label = 输出帧宽度
+parameter-mondrian-effect-builtin-vr-converter-fov-label = 鱼眼视角
+parameter-mondrian-effect-builtin-vr-converter-tilt-x-label = 倾斜 (X 轴)
+parameter-mondrian-effect-builtin-vr-converter-pan-y-label = 平移 (Y 轴)
+parameter-mondrian-effect-builtin-vr-converter-roll-z-label = 滚动 (Z 轴)
+parameter-mondrian-effect-builtin-vr-converter-invert-label = 反旋转
+parameter-mondrian-effect-vr-converter-input-projection-equirectangular = 等距柱状
+parameter-mondrian-effect-vr-converter-input-projection-cube-3x2 = 立方体（3 × 2）
+parameter-mondrian-effect-vr-converter-input-projection-equidistant-fisheye = 等距鱼眼
+parameter-mondrian-effect-vr-converter-output-projection-equirectangular = 等距柱状
+parameter-mondrian-effect-vr-converter-output-projection-cube-3x2 = 立方体（3 × 2）
+parameter-mondrian-effect-vr-converter-output-projection-equidistant-fisheye = 等距鱼眼
+parameter-mondrian-effect-vr-converter-layout-monoscopic = 单眼
+parameter-mondrian-effect-vr-converter-layout-over-under = 上下
+parameter-mondrian-effect-vr-converter-layout-side-by-side = 左右
+
 ## VR Rotate Sphere VR 旋转球面
 effect-vr-rotate-sphere = VR 旋转球面
 parameter-group-vr-rotate-sphere = VR 旋转球面
