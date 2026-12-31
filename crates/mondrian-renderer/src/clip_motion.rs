@@ -171,9 +171,10 @@ impl<T: CapturePayload> Capture<T> {
         let times: Vec<_> = self.frames.iter().map(|frame| frame.time).collect();
         let mut session = RenderCpuColorExecutionSession::default();
         let intent = input.intent();
-        let tracks = T::measure::<ClipAnalysisError>(
+        let tracks = T::measure_on_picture::<ClipAnalysisError>(
             self.request.clone(),
             &times,
+            T::picture(&self.input),
             |index| {
                 let FrameRequest { time, source } = self.frames[index];
                 let request = analysis_request(

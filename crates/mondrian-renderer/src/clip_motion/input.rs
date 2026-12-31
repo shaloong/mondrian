@@ -72,6 +72,7 @@ impl CapturePayload for MotionAnalysis {
     fn evidence(record: &AnalysisRecord<Self>) -> AnalysisEvidence {
         let space = match record.tracks() {
             MotionAnalysis::Reframe(path) => Some(path.working_space()),
+            MotionAnalysis::Camera(path) => Some(path.working_space()),
             _ => None,
         };
         AnalysisEvidence::new(record, Some(record.picture()), space)

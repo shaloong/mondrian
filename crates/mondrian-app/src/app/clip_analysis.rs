@@ -28,6 +28,7 @@ use mondrian_timeline::{sequence::MediaInputColorContext, Clip, Sequence};
 
 use super::{endurance_shutdown::join_workers_until, visual_tracking::TrackingMedia, AppState};
 
+mod camera;
 mod motion;
 mod planar;
 mod points;
@@ -51,6 +52,7 @@ pub(super) enum Kind {
     Planar,
     Rolling,
     Spherical,
+    Camera,
     Reframe,
 }
 
@@ -62,6 +64,7 @@ impl Kind {
             Self::Planar => EffectType::PlanarTracker,
             Self::Rolling => EffectType::RollingShutterRepair,
             Self::Spherical => EffectType::SphericalStabilizer,
+            Self::Camera => EffectType::CameraTracker,
             Self::Reframe => EffectType::AutoReframe,
         }
     }
@@ -73,6 +76,7 @@ impl Kind {
             Self::Planar => "mondrian-planar-tracking",
             Self::Rolling => "mondrian-rolling-shutter",
             Self::Spherical => "mondrian-spherical-stabilization",
+            Self::Camera => "mondrian-camera-tracker",
             Self::Reframe => "mondrian-reframe",
         }
     }
@@ -84,6 +88,7 @@ impl Kind {
             Self::Planar => "保存平面跟踪分析",
             Self::Rolling => "保存果冻效应修复分析",
             Self::Spherical => "保存球面稳定分析",
+            Self::Camera => "保存三维相机分析",
             Self::Reframe => "保存自动改幅分析",
         }
     }
@@ -284,7 +289,7 @@ impl AppState {
         let capture = match target.kind {
             Kind::Stabilization => Capture::Stabilization(input.stabilization_capture()?),
             Kind::Points => Capture::Points(Box::new(input.point_capture()?)),
-            Kind::Planar | Kind::Rolling | Kind::Spherical | Kind::Reframe => {
+            Kind::Camera | Kind::Planar | Kind::Rolling | Kind::Spherical | Kind::Reframe => {
                 Capture::Motion(Box::new(input.motion_capture()?))
             }
         };

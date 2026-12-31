@@ -220,8 +220,15 @@ fn validate_clip_analysis_records(
     // A source PlanarTracker never draws. Only transfer needs its current
     // source schedule. Baked meshes have no source dependency.
     for effect in clip.effects.iter().filter(|effect| effect.is_enabled) {
+        if effect.effect_type == EffectType::CameraTracker
+            && !mondrian_effects::tracking::camera::CameraRequest::render_points(effect)
+                .map_err(|e| e.to_string())?
+        {
+            continue;
+        }
         let evidence = match effect.effect_type {
-            EffectType::RollingShutterRepair
+            EffectType::CameraTracker
+            | EffectType::RollingShutterRepair
             | EffectType::SphericalStabilizer
             | EffectType::AutoReframe => {
                 let Some(record) =

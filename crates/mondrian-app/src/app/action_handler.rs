@@ -1677,6 +1677,9 @@ impl AppState {
             VisualEffectProductAction::CancelMotion(payload) => {
                 self.cancel_motion_analysis(payload.clip_id, payload.effect_id)
             }
+            VisualEffectProductAction::BakeCamera(payload) => {
+                self.bake_camera(payload.clip_id, payload.effect_id)
+            }
             VisualEffectProductAction::BakePlanarTrack(payload) => require_action_executed(
                 self.bake_planar_track(payload.clip_id, payload.effect_id, payload.target_clip_id)?,
                 "visual_effect_bake_planar_track",

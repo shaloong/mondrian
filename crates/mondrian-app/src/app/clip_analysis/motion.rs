@@ -13,6 +13,7 @@ impl Kind {
             EffectType::PlanarTracker => Some(Self::Planar),
             EffectType::RollingShutterRepair => Some(Self::Rolling),
             EffectType::SphericalStabilizer => Some(Self::Spherical),
+            EffectType::CameraTracker => Some(Self::Camera),
             EffectType::AutoReframe => Some(Self::Reframe),
             _ => None,
         }

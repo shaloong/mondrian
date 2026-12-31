@@ -10,6 +10,11 @@ mod tests;
 #[derive(Debug, Clone)]
 enum Analysis {
     Stabilization,
+    Camera {
+        warning: bool,
+        replace: bool,
+        ready: bool,
+    },
     Points {
         destinations: Option<Vec<Destination>>,
     },
@@ -71,6 +76,19 @@ impl InspectorAnalysis {
                     analysis: Analysis::Points { destinations },
                 })
             }
+            EffectType::CameraTracker => Some(Self {
+                target,
+                status: state.motion_analysis_status(clip.id, effect)?,
+                can_start: state.can_analyze_motion(clip.id, effect.id),
+                analysis: Analysis::Camera {
+                    warning: mondrian_effects::tracking::camera::CameraRequest::show_warning(
+                        effect,
+                    )
+                    .unwrap_or(true),
+                    replace: !sequence.scene_camera.is_default(),
+                    ready: state.can_bake_camera(clip.id, effect.id),
+                },
+            }),
             EffectType::PlanarTracker
             | EffectType::RollingShutterRepair
             | EffectType::SphericalStabilizer
@@ -147,10 +165,10 @@ impl InspectorAnalysis {
                 "stabilization-cancel",
                 Effect::CancelPointTracking(self.target),
             ),
-            (Analysis::Motion { .. }, false) => {
+            (Analysis::Camera { .. } | Analysis::Motion { .. }, false) => {
                 ("stabilization-analyze", Effect::AnalyzeMotion(self.target))
             }
-            (Analysis::Motion { .. }, true) => {
+            (Analysis::Camera { .. } | Analysis::Motion { .. }, true) => {
                 ("stabilization-cancel", Effect::CancelMotion(self.target))
             }
         };
@@ -234,6 +252,28 @@ impl InspectorAnalysis {
             )
             .with_tooltip(text),
         );
+        if let Analysis::Camera { warning, replace, ready } = self.analysis {
+            if warning {
+                section.push_row(
+                    PropertyRow::full_width(Box::new(
+                        Label::new(localizer.text("camera-tracker-guide")).muted().wrapped(),
+                    ))
+                    .with_content_height(),
+                );
+            }
+            let label = if replace {
+                "camera-tracker-replace"
+            } else {
+                "camera-tracker-bake"
+            };
+            let action = ready.then(|| {
+                ProductAction::VisualEffect(VisualEffectProductAction::BakeCamera(self.target))
+                    .into_external_action()
+            });
+            section.push_row(PropertyRow::full_width(Box::new(
+                Button::new(localizer.text(label)).enabled(ready).on_click(action),
+            )));
+        }
         // Baking edits only the chosen target. A locked source can still
         // supply measured trajectories, subject to the app's admission check.
         if let Some(menu) = self.destination_menu(localizer) {

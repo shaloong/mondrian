@@ -216,6 +216,8 @@ pub const VISUAL_EFFECT_BAKE_POINT_TRACK: &str = "bake_point_track";
 pub const VISUAL_EFFECT_ANALYZE_MOTION: &str = "analyze_motion";
 /// Cancel a planar, rolling shutter or framing analysis.
 pub const VISUAL_EFFECT_CANCEL_MOTION: &str = "cancel_motion";
+/// Bake the verified, complete shot sequence into the active scene camera.
+pub const VISUAL_EFFECT_BAKE_CAMERA: &str = "bake_camera";
 /// Transfer one verified surface onto another clip.
 pub const VISUAL_EFFECT_BAKE_PLANAR_TRACK: &str = "bake_planar_track";
 /// Trigger one declared effect button.
@@ -482,6 +484,8 @@ pub enum VisualEffectProductAction {
     AnalyzeMotion(VisualEffectTargetPayload),
     /// Stop only the matching analysis.
     CancelMotion(VisualEffectTargetPayload),
+    /// Replace the sequence camera with the verified clip observations.
+    BakeCamera(VisualEffectTargetPayload),
     /// Bake surface measurements to a target in the same sequence.
     BakePlanarTrack(VisualEffectBakeTrackPayload),
     /// Run a button on the currently presented instance.
@@ -1293,6 +1297,11 @@ impl ProductAction {
                         namespace, name, payload,
                     )?),
                 ))),
+                VISUAL_EFFECT_BAKE_CAMERA => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::BakeCamera(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
                 VISUAL_EFFECT_BAKE_PLANAR_TRACK => Ok(Some(Self::VisualEffect(
                     VisualEffectProductAction::BakePlanarTrack(decode_payload(
                         namespace, name, payload,
@@ -1984,6 +1993,11 @@ impl ProductAction {
             Self::VisualEffect(VisualEffectProductAction::CancelMotion(payload)) => (
                 VISUAL_EFFECT_NAMESPACE,
                 VISUAL_EFFECT_CANCEL_MOTION,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::BakeCamera(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_BAKE_CAMERA,
                 serde_json::json!(payload),
             ),
             Self::VisualEffect(VisualEffectProductAction::BakePlanarTrack(payload)) => (
@@ -4153,6 +4167,9 @@ impl<'a> ProductActionAvailability<'a> {
             VisualEffectProductAction::CancelMotion(payload) => {
                 self.state.can_cancel_motion(payload.clip_id, payload.effect_id)
             }
+            VisualEffectProductAction::BakeCamera(payload) => {
+                self.state.can_bake_camera(payload.clip_id, payload.effect_id)
+            }
             VisualEffectProductAction::BakePlanarTrack(payload) => self
                 .state
                 .can_bake_planar_track(payload.clip_id, payload.effect_id, payload.target_clip_id),
@@ -5319,6 +5336,9 @@ mod tests {
                 VisualEffectTargetPayload { clip_id, effect_id },
             )),
             ProductAction::VisualEffect(VisualEffectProductAction::CancelMotion(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::BakeCamera(
                 VisualEffectTargetPayload { clip_id, effect_id },
             )),
             ProductAction::VisualEffect(VisualEffectProductAction::BakePlanarTrack(

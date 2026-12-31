@@ -7,15 +7,33 @@ use mondrian_core::PropertyValue;
 fn motion_fixture(kind: EffectType) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     for index in 0..4u32 {
-        let mut ppm = b"P6\n160 96\n255\n".to_vec();
-        for y in 0..96u32 {
-            for x in 0..160u32 {
-                let x = x.wrapping_sub(index * 3);
-                let hash = x.wrapping_mul(0x9e37_79b9) ^ y.wrapping_mul(0x85eb_ca6b);
-                let hash = (hash ^ (hash >> 16)).wrapping_mul(0x7feb_352d);
-                ppm.extend([hash as u8; 3]);
+        let ppm = if kind == EffectType::CameraTracker {
+            let mut ppm = b"P6\n256 160\n255\n".to_vec();
+            let mut plane = vec![[0u8; 3]; 256 * 160];
+            for i in 0..24usize {
+                let x = 38 + 38 * (i % 6) - (2 + (i * 5) % 9) * index as usize;
+                let y = 20 + 38 * (i / 6);
+                for v in 0..15 {
+                    for u in 0..15 {
+                        let t = (u * 39 + v * 57 + u * v * 17 + i * 79 + i * u * 51) as u8;
+                        plane[(y + v - 7) * 256 + x + u - 7] = [t; 3];
+                    }
+                }
             }
-        }
+            ppm.extend_from_slice(plane.as_flattened());
+            ppm
+        } else {
+            let mut ppm = b"P6\n160 96\n255\n".to_vec();
+            for y in 0..96u32 {
+                for x in 0..160u32 {
+                    let x = x.wrapping_sub(index * 3);
+                    let hash = x.wrapping_mul(0x9e37_79b9) ^ y.wrapping_mul(0x85eb_ca6b);
+                    let hash = (hash ^ (hash >> 16)).wrapping_mul(0x7feb_352d);
+                    ppm.extend([hash as u8; 3]);
+                }
+            }
+            ppm
+        };
         std::fs::write(root.path().join(format!("frame{index:02}.ppm")), ppm).unwrap();
     }
     let path = root.path().join("motion.mkv");
@@ -253,4 +271,50 @@ fn clip_analysis_checks_original_media_before_ordered_and_proxy_playback() {
             assert!(error.detail().contains("motion analysis"), "{error:?}");
         }
     }
+}
+
+#[test]
+fn camera_tracker_real_media_bakes_verified_scene_poses_and_undo_preserves_evidence() {
+    let mut f = motion_fixture(EffectType::CameraTracker);
+    let (clip, effect) = (f.source, f.tracker);
+    let id = f.state.active_sequence().unwrap().id;
+    assert!(!f.state.can_bake_camera(clip, effect));
+    assert!(f.state.start_motion_analysis(clip, effect).is_err());
+    f.state
+        .commit_sequence_edit(id, "Set calibrated camera", |sequence| {
+            let node = &mut sequence.find_clip_mut(clip).unwrap().effects[0];
+            for (key, value) in [
+                ("horizontal_fov", PropertyValue::Float(65.23849)),
+                ("shot_type", PropertyValue::Enum("slow".into())),
+                ("render_points", PropertyValue::Bool(true)),
+            ] {
+                node.set_static_value_by_parameter(
+                    &EffectType::CameraTracker.parameter_id(key).expect("known camera control"),
+                    value,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.state.start_motion_analysis(clip, effect).unwrap();
+    assert_eq!(f.settle(), ClipAnalysisStatus::Saved);
+    assert!(f.state.can_bake_camera(clip, effect));
+    assert!(f.state.active_sequence().unwrap().scene_camera.is_default());
+    f.state.bake_camera(clip, effect).unwrap();
+    let scene = &f.state.active_sequence().unwrap().scene_camera;
+    assert!(scene.is_solved());
+    assert_eq!(scene.sample_count(), 4);
+    let last = scene.sample_at(TimelineTime::new(3, 10).unwrap());
+    assert!(last.position.unwrap()[0] > 0.9);
+    assert!(last.ground.is_none());
+    let reopened: Sequence =
+        serde_json::from_slice(&serde_json::to_vec(f.state.active_sequence().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(reopened.scene_camera, *scene);
+    assert!(f.state.undo_timeline().unwrap());
+    assert!(f.state.active_sequence().unwrap().scene_camera.is_default());
+    assert!(ClipAnalysisRecord::has_record(f.effect()));
+    std::fs::write(&f.video, b"changed").unwrap();
+    assert!(f.state.bake_camera(clip, effect).is_err());
+    assert!(f.state.active_sequence().unwrap().scene_camera.is_default());
 }

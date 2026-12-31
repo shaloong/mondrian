@@ -51,6 +51,87 @@ fn measurements() -> PointTracks {
 
 #[tokio::test]
 async fn spatial_chain_point_trails_match_raw_and_composited_tracks() {
+    let tracks = measurements();
+    let proxy = ImageSampling::new(
+        SampleAspectRatio::new(4, 3).unwrap(),
+        [Rational::new(1, 2), Rational::new(2, 3)],
+    )
+    .unwrap();
+    // Include non-integral sampling, a half-frame immediately before a
+    // loss, a clamped edge marker and a long antialiased diagonal.
+    let cases = [
+        (128, 96, ImageSampling::UNIT_SQUARE, 48, 0),
+        (97, 63, proxy, 49, 4),
+        (4097, 37, proxy, 50, 0),
+    ]
+    .map(|(w, h, s, t, r)| {
+        let grade = PointTrailsGrade::new(&tracks, TimelineTime::new(t, 50).unwrap(), r)
+            .unwrap()
+            .unwrap();
+        (w, h, s, t == 48, grade)
+    });
+    compare_tracks(cases).await;
+}
+
+#[tokio::test]
+async fn spatial_chain_camera_tracker_matches_calibrated_markers_and_targets() {
+    use mondrian_core::{Resolution, ResolvedPictureGeometry};
+    use mondrian_effects::tracking::{
+        camera::{CameraAnalysis, CameraMethod, CameraRequest, ShotType},
+        PointTrackingFrame, TrackingError,
+    };
+    let picture = ResolvedPictureGeometry::resolve(
+        Resolution { width: 160, height: 96 },
+        Default::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let request = CameraRequest {
+        shot_type: ShotType::Slow,
+        horizontal_fov: 70.,
+        method: CameraMethod::Rotation,
+        detailed: true,
+        auto_delete: false,
+    };
+    let mut rgba = Vec::new();
+    for i in 0..160 * 96u32 {
+        let n = i.wrapping_mul(0x9e3779b9);
+        let n = (n ^ (n >> 16)).wrapping_mul(0x7feb_352d);
+        let n = (n ^ (n >> 15)).wrapping_mul(0x846c_a68b);
+        let p = (n ^ (n >> 16)) as u8;
+        rgba.extend([p, p, p, 255]);
+    }
+    let camera = CameraAnalysis::analyze::<TrackingError>(
+        request,
+        picture,
+        &[TimelineTime::ZERO, TimelineTime::new(1, 24).unwrap()],
+        |_| PointTrackingFrame::from_rgba8(160, 96, &rgba),
+        || false,
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(camera.markers(1).unwrap().len() > 32);
+    let proxy = ImageSampling::new(
+        SampleAspectRatio::new(4, 3).unwrap(),
+        [Rational::new(1, 2), Rational::new(2, 3)],
+    )
+    .unwrap();
+    let cases = [
+        (160, 96, ImageSampling::UNIT_SQUARE, true, [100., 100.]),
+        (127, 93, proxy, false, [67.5, 182.5]),
+        (4097, 37, proxy, false, [0., 135.]),
+    ]
+    .map(|(w, h, s, transparent, sizes)| {
+        let grade = PointTrailsGrade::camera(&camera, 1, !transparent, sizes).unwrap().unwrap();
+        (w, h, s, transparent, grade)
+    });
+    compare_tracks(cases).await;
+}
+
+async fn compare_tracks(
+    cases: impl IntoIterator<Item = (u32, u32, ImageSampling, bool, PointTrailsGrade)>,
+) {
     let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
         .await
         .expect("hardware adapter for point trails");
@@ -65,23 +146,8 @@ async fn spatial_chain_point_trails_match_raw_and_composited_tracks() {
         EffectColorDomain::SceneLinearRgb,
         ColorFrameAlpha::StraightCoverage,
     );
-    let tracks = measurements();
-    let proxy = ImageSampling::new(
-        SampleAspectRatio::new(4, 3).unwrap(),
-        [Rational::new(1, 2), Rational::new(2, 3)],
-    )
-    .unwrap();
-    // Include non-integral sampling, a half-frame immediately before a
-    // loss, a clamped edge marker and a long antialiased diagonal.
-    for (width, height, sampling, tick, radius) in [
-        (128, 96, ImageSampling::UNIT_SQUARE, 48, 0),
-        (97, 63, proxy, 49, 4),
-        (4097, 37, proxy, 50, 0),
-    ] {
+    for (width, height, sampling, transparent, grade) in cases {
         let extent = EffectFrameExtent::new(width, height);
-        let grade = PointTrailsGrade::new(&tracks, TimelineTime::new(tick, 50).unwrap(), radius)
-            .unwrap()
-            .unwrap();
         let mut builder = EffectGraphBuilderState::new();
         builder.append_unary(EffectRenderOp::PointTrails { grade: std::sync::Arc::new(grade) });
         let graph = compile_reference_render_graph(builder.finish()).unwrap();
@@ -112,7 +178,7 @@ async fn spatial_chain_point_trails_match_raw_and_composited_tracks() {
         }
         let pixels = (0..width * height)
             .map(|i| {
-                if tick == 48 {
+                if transparent {
                     [0.; 4]
                 } else {
                     [
