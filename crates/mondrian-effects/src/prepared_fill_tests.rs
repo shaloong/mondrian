@@ -300,7 +300,11 @@ fn authored_fill_matte_admits_gpu_nodes_within_a_cpu_raster_stage() {
         .unwrap()
         .evaluate(TimelineTime::ZERO)
         .unwrap();
-    let stage = graph.stage_bindings().iter().find(|stage| stage.native_fill_matte()).unwrap();
+    let stage = graph
+        .stage_bindings()
+        .iter()
+        .find(|stage| stage.native_mask_pipeline() == Some(crate::graph::NativeMaskPipeline::Fill))
+        .unwrap();
     assert_eq!(
         stage.contract().execution_modes,
         EffectExecutionModes::CPU_F32

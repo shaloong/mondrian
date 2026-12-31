@@ -1213,9 +1213,15 @@ fn evaluate_instance_into_builder(
             )
             .with_auxiliary_sources(auxiliary_sources)
             .with_input_history(staged.input_history_since(checkpoint))
-            .with_native_fill_matte(
-                instance.definition.is_registered_builtin() && fill_may_use_masks(&instance.effect),
-            )
+            .with_native_mask_pipeline(if !instance.definition.is_registered_builtin() {
+                None
+            } else if fill_may_use_masks(&instance.effect) {
+                Some(crate::graph::NativeMaskPipeline::Fill)
+            } else if object_removal_may_use_masks(&instance.effect) {
+                Some(crate::graph::NativeMaskPipeline::ObjectRemoval)
+            } else {
+                None
+            })
             // These definitions declare the full animation envelope. Each sampled
             // graph carries its active time edges or bypasses the stage entirely.
             .with_explicit_primary_history(
@@ -3205,7 +3211,7 @@ fn append_evaluated_graph(
                 .into(),
         )
         .with_auxiliary_preview_fallback(binding.auxiliary_preview_fallback().cloned())
-        .with_native_fill_matte(binding.native_fill_matte())
+        .with_native_mask_pipeline(binding.native_mask_pipeline())
         .with_explicit_primary_history(binding.primary_history_is_explicit())
         .with_origin(match (grade, binding.origin()) {
             (

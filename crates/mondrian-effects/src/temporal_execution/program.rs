@@ -316,7 +316,8 @@ impl TemporalProgramBuilder<'_> {
                 if auxiliary_address.is_none()
                     || !matches!(
                         op,
-                        crate::EffectRenderOp::SetMatte { .. }
+                        crate::EffectRenderOp::CleanPlate { .. }
+                            | crate::EffectRenderOp::SetMatte { .. }
                             | crate::EffectRenderOp::ChannelCombiner { .. }
                             | crate::EffectRenderOp::Fill { .. }
                             | crate::EffectRenderOp::VectorBlur { .. }
@@ -769,7 +770,7 @@ impl TemporalProgramBuilder<'_> {
         let (graph, frame_seed) = evaluator(time).map_err(|reason| {
             EffectTemporalExecutionError::SampleGraphEvaluation { time, reason }
         })?;
-        admit_temporal_scalar(&graph)?;
+        admit_temporal_scalar(&graph, time)?;
         if graph.domain_plan().requires_conversion() || !graph.domain_plan().blockers.is_empty() {
             return Err(EffectTemporalExecutionError::ColorDomainUnsupported);
         }

@@ -232,6 +232,33 @@ mod tests {
     }
 
     #[test]
+    fn only_the_kernels_after_mask_upload_have_device_execution_modes() {
+        use crate::{EffectExecutionModes as Modes, EffectGraphNodeKind as Kind};
+        let graph = compile_with_masks(&[], &[mask("left"), mask("right")]).unwrap();
+        let stage = graph
+            .stage_bindings()
+            .iter()
+            .find(|stage| {
+                stage.native_mask_pipeline()
+                    == Some(crate::graph::NativeMaskPipeline::ObjectRemoval)
+            })
+            .unwrap();
+        assert_eq!(stage.contract().execution_modes, Modes::CPU_F32);
+        assert_eq!(stage.emitted_nodes().len(), 7);
+        for id in stage.emitted_nodes() {
+            let expected = match &graph.graph().node(*id).unwrap().kind {
+                Kind::MaskSource { .. } | Kind::ExternalInput { .. } => Modes::CPU_F32,
+                Kind::MaskCombine { .. }
+                | Kind::MatteMix { .. }
+                | Kind::AuxiliaryEffect { .. }
+                | Kind::DomainEffect { .. } => Modes::CPU_F32.union(Modes::GPU_F32),
+                other => panic!("unexpected removal node {other:?}"),
+            };
+            assert_eq!(graph.node_execution_modes(*id), Some(expected), "{id:?}");
+        }
+    }
+
+    #[test]
     fn enabled_mask_builds_a_stable_clean_plate() {
         let masks = [mask("removal region")];
         let graph = compile_with_masks(&[], &masks).unwrap();

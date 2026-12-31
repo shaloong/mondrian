@@ -30,8 +30,7 @@ use crate::{
     CompiledEffectGraph, EffectExecutionDemand, EffectExecutionDemandError, EffectExecutionSession,
     EffectFrameExtent, EffectGraphNodeId, EffectGraphNodeKind, EffectInputRoi, EffectPixelRoi,
     EffectProcessingBackend, EffectResourceLifetime, EffectRoiHalo, EffectStateModel,
-    EffectTemporalBoundary, EffectTemporalSpan, EffectWorkingPrecision, PreparedEffectInput,
-    PreparedEffectProgram,
+    EffectTemporalBoundary, EffectWorkingPrecision, PreparedEffectInput, PreparedEffectProgram,
 };
 use mondrian_core::{ExecutionCancellationToken, TimelineTime};
 use sha2::{Digest, Sha256};
@@ -1905,16 +1904,10 @@ fn prepare_temporal_program_inner(
     if request.cancellation.is_canceled() {
         return Err(EffectTemporalExecutionError::Canceled);
     }
-    admit_temporal_scalar(&compiled)?;
+    let (earliest, latest) = admit_temporal_scalar(&compiled, request.output_time)?;
     if compiled.domain_plan().requires_conversion() || !compiled.domain_plan().blockers.is_empty() {
         return Err(EffectTemporalExecutionError::ColorDomainUnsupported);
     }
-    let window = crate::execution_planning::plan_temporal_window(
-        request.output_time,
-        temporal_primary_extent(&compiled)?,
-    )?;
-    ensure_bounded_temporal_window(window)?;
-    let (earliest, latest) = finite_temporal_bounds(window)?;
     let program = prepare_temporal_value_program(
         Arc::clone(&compiled),
         request.output_time,
@@ -1927,13 +1920,6 @@ fn prepare_temporal_program_inner(
                 reason: "time-expanded source sample exceeds the declared temporal extent",
             });
         }
-    }
-    for context in program.contexts() {
-        let window = crate::execution_planning::plan_temporal_window(
-            context.time,
-            temporal_primary_extent(&context.graph)?,
-        )?;
-        ensure_bounded_temporal_window(window)?;
     }
     let auxiliary_demands = collect_auxiliary_demands(&program, request.generation)?;
     Ok(PreparedEffectTemporalProgram {
@@ -1999,11 +1985,7 @@ fn bind_temporal_image_domain(
         request.frame_extent,
         request.output_roi,
     )?;
-    let window = crate::execution_planning::plan_temporal_window(
-        request.output_time,
-        temporal_primary_extent(compiled)?,
-    )?;
-    let (earliest, latest) = finite_temporal_bounds(window)?;
+    let (earliest, latest) = primary_sample_bounds(compiled, request.output_time)?;
     for context in program.contexts() {
         let sampled = context.graph.plan_execution_demand(
             context.time,
@@ -2076,19 +2058,19 @@ fn ensure_temporal_program(
     }
 }
 
-fn temporal_primary_extent(
+/// Bound the primary provider at each exact context time. The aggregate
+/// contract can include an unbounded host search for an external plate.
+/// Such a plate enters the frozen program as one separately validated slot.
+fn primary_sample_bounds(
     graph: &CompiledEffectGraph,
-) -> Result<crate::EffectTemporalInputExtent, EffectTemporalExecutionError> {
-    graph.primary_temporal_input_extent().map_err(|_| {
+    time: TimelineTime,
+) -> Result<(TimelineTime, TimelineTime), EffectTemporalExecutionError> {
+    let extent = graph.primary_temporal_input_extent().map_err(|_| {
         EffectTemporalExecutionError::InvalidTemporalOperation {
             reason: "primary temporal extent overflowed",
         }
-    })
-}
-
-fn finite_temporal_bounds(
-    window: crate::EffectTemporalWindow,
-) -> Result<(TimelineTime, TimelineTime), EffectTemporalExecutionError> {
+    })?;
+    let window = crate::execution_planning::plan_temporal_window(time, extent)?;
     match (window.earliest(), window.latest()) {
         (EffectTemporalBoundary::Finite(earliest), EffectTemporalBoundary::Finite(latest)) => {
             Ok((earliest, latest))
@@ -2622,7 +2604,7 @@ fn prepare_temporal_scalar_request(
     if request.cancellation.is_canceled() {
         return Err(EffectTemporalExecutionError::Canceled);
     }
-    admit_temporal_scalar(compiled)?;
+    admit_temporal_scalar(compiled, request.output_time)?;
     if compiled.domain_plan().requires_conversion() || !compiled.domain_plan().blockers.is_empty() {
         return Err(EffectTemporalExecutionError::ColorDomainUnsupported);
     }
@@ -2649,7 +2631,6 @@ fn prepare_temporal_scalar_request(
         request.frame_extent,
         request.output_roi,
     )?;
-    ensure_bounded_temporal_window(demand.temporal_window())?;
     let retained_coverage_bytes = provider
         .retained_coverage_bytes()
         .checked_add(auxiliary.retained_coverage_bytes())
@@ -3040,7 +3021,8 @@ fn execute_tiled_temporal_f32(
 
 fn admit_temporal_scalar(
     compiled: &CompiledEffectGraph,
-) -> Result<(), EffectTemporalExecutionError> {
+    time: TimelineTime,
+) -> Result<(TimelineTime, TimelineTime), EffectTemporalExecutionError> {
     for (stage_index, contract) in compiled.execution_envelope().stages().iter().enumerate() {
         if !contract.execution_modes.contains(
             EffectProcessingBackend::Cpu,
@@ -3056,13 +3038,7 @@ fn admit_temporal_scalar(
     if aggregate.resource_lifetime == EffectResourceLifetime::ContinuitySession {
         return Err(EffectTemporalExecutionError::ContinuityResourceUnsupported);
     }
-    let primary_extent = temporal_primary_extent(compiled)?;
-    if matches!(primary_extent.past, EffectTemporalSpan::Unbounded)
-        || matches!(primary_extent.future, EffectTemporalSpan::Unbounded)
-    {
-        return Err(EffectTemporalExecutionError::UnboundedTemporalInput);
-    }
-    Ok(())
+    primary_sample_bounds(compiled, time)
 }
 
 fn validate_temporal_blend(
@@ -3086,17 +3062,6 @@ fn temporal_sample_time(
             reason: "temporal sample arithmetic overflowed",
         }
     })
-}
-
-fn ensure_bounded_temporal_window(
-    window: crate::EffectTemporalWindow,
-) -> Result<(), EffectTemporalExecutionError> {
-    if matches!(window.earliest(), EffectTemporalBoundary::Unbounded)
-        || matches!(window.latest(), EffectTemporalBoundary::Unbounded)
-    {
-        return Err(EffectTemporalExecutionError::UnboundedTemporalInput);
-    }
-    Ok(())
 }
 
 fn stitch_temporal_output_tile(
@@ -5346,9 +5311,37 @@ mod tests {
         EffectExecutionContract, EffectExecutionEnvelope, EffectExecutionModes,
         EffectExecutionSessionConfig, EffectGraphBuilderState, EffectGraphNode,
         EffectGraphTopology, EffectRenderGraph, EffectResourceLifetime, EffectRoiPropagation,
-        EffectTemporalInputExtent,
+        EffectTemporalInputExtent, EffectTemporalSpan,
     };
     use mondrian_core::BlendMode;
+
+    #[test]
+    fn a_frozen_external_plate_bounds_only_the_primary_picture_window() {
+        let time = TimelineTime::new(7, 25).unwrap();
+        let build = |masks: &[crate::MaskComponent]| {
+            let effect = crate::instantiate_effect_node(crate::EffectType::ObjectRemoval).unwrap();
+            crate::compile_clip_effect_graph(
+                &[effect],
+                masks,
+                time,
+                mondrian_core::WorkingColorSpace::LinearRec709,
+            )
+            .unwrap()
+        };
+        let plate = build(&[crate::MaskComponent::new(
+            "region".into(),
+            Default::default(),
+        )]);
+        assert_eq!(
+            plate.execution_envelope().aggregate().temporal_input,
+            EffectTemporalInputExtent::UNBOUNDED
+        );
+        assert_eq!(admit_temporal_scalar(&plate, time).unwrap(), (time, time));
+        assert!(matches!(
+            admit_temporal_scalar(&build(&[]), time),
+            Err(EffectTemporalExecutionError::UnboundedTemporalInput)
+        ));
+    }
 
     #[test]
     fn fog_3d_temporal_peak_keeps_native_and_gradient_resident_across_the_dispatch() {

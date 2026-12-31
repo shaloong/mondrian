@@ -1007,6 +1007,44 @@ impl ProcessorInputStage {
     }
 }
 
+/// A sealed built-in may continue on the device after its CPU mask leaves
+/// have been rasterized. This does not change the whole-stage contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NativeMaskPipeline {
+    Fill,
+    ObjectRemoval,
+}
+
+impl NativeMaskPipeline {
+    fn admits(self, kind: &EffectGraphNodeKind) -> bool {
+        match (self, kind) {
+            (_, EffectGraphNodeKind::MaskCombine { .. })
+            | (
+                Self::Fill,
+                EffectGraphNodeKind::AuxiliaryEffect {
+                    op: EffectRenderOp::Fill { .. },
+                    role: AuxiliaryRole::Matte,
+                    ..
+                },
+            )
+            | (
+                Self::ObjectRemoval,
+                EffectGraphNodeKind::AuxiliaryEffect {
+                    op: EffectRenderOp::CleanPlate { .. },
+                    role: AuxiliaryRole::Layer,
+                    ..
+                },
+            )
+            | (Self::ObjectRemoval, EffectGraphNodeKind::MatteMix { .. }) => true,
+            (
+                Self::ObjectRemoval,
+                EffectGraphNodeKind::DomainEffect { op, domain_contract, .. },
+            ) => crate::box_blur::MatteFeatherKernel::for_graph_op(op, *domain_contract).is_some(),
+            _ => false,
+        }
+    }
+}
+
 /// Frozen Definition ownership and host-reference evidence for one graph stage.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompiledEffectStageBinding {
@@ -1020,7 +1058,7 @@ pub struct CompiledEffectStageBinding {
     auxiliary_sources: Arc<[AuxiliarySourceBinding]>,
     input_history: Arc<[EffectInputHistoryBinding]>,
     auxiliary_preview_fallback: Option<crate::AuxiliaryPreviewFallback>,
-    native_fill_matte: bool,
+    native_mask_pipeline: Option<NativeMaskPipeline>,
     primary_history_is_explicit: bool,
     pub(crate) sequential_sample:
         Option<Arc<(crate::EffectFrameContext, mondrian_core::TimelineTime)>>,
@@ -1075,7 +1113,7 @@ impl CompiledEffectStageBinding {
             auxiliary_sources: Arc::from([]),
             input_history: Arc::from([]),
             auxiliary_preview_fallback: None,
-            native_fill_matte: false,
+            native_mask_pipeline: None,
             primary_history_is_explicit: false,
             sequential_sample: None,
         }
@@ -1097,13 +1135,16 @@ impl CompiledEffectStageBinding {
         self
     }
 
-    pub(crate) fn with_native_fill_matte(mut self, native: bool) -> Self {
-        self.native_fill_matte = native;
+    pub(crate) fn with_native_mask_pipeline(
+        mut self,
+        pipeline: Option<NativeMaskPipeline>,
+    ) -> Self {
+        self.native_mask_pipeline = pipeline;
         self
     }
 
-    pub(crate) fn native_fill_matte(&self) -> bool {
-        self.native_fill_matte
+    pub(crate) fn native_mask_pipeline(&self) -> Option<NativeMaskPipeline> {
+        self.native_mask_pipeline
     }
 
     pub(crate) fn with_explicit_primary_history(mut self, explicit: bool) -> Self {
@@ -2970,18 +3011,7 @@ fn compile_node_execution_modes(
         let stage_index = owner_by_node.get(&node_id).copied()?;
         let implemented = raw_node_implementation_requirements(node)?.execution_modes;
         let binding = &bindings[stage_index];
-        // The complete masked Fill stage needs CPU rasterization. Its frozen
-        // MaskCombine and Fill matte kernels can run after those rasters upload.
-        let declared = if binding.native_fill_matte
-            && matches!(
-                &node.kind,
-                EffectGraphNodeKind::MaskCombine { .. }
-                    | EffectGraphNodeKind::AuxiliaryEffect {
-                        op: EffectRenderOp::Fill { .. },
-                        role: AuxiliaryRole::Matte,
-                        ..
-                    }
-            ) {
+        let declared = if binding.native_mask_pipeline.is_some_and(|p| p.admits(&node.kind)) {
             binding.contract.execution_modes.union(EffectExecutionModes::GPU_F32)
         } else {
             binding.contract.execution_modes

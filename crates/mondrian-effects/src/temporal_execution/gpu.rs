@@ -28,6 +28,13 @@ pub enum TemporalGpuValue {
         /// Graph-declared external slot.
         slot: u32,
     },
+    /// CPU rasterized alpha, distinct from host picture slots.
+    Mask {
+        /// Index of the frozen graph context.
+        context: usize,
+        /// Node providing this exact mask.
+        node_id: EffectGraphNodeId,
+    },
     /// One graph value inside one time-expanded context.
     Graph {
         /// Index into the frozen context list.
@@ -74,6 +81,13 @@ pub enum TemporalGpuLeafRequest {
     Source(EffectTemporalFrameRequest),
     /// A host auxiliary raster for one evaluation context.
     Auxiliary(EffectTemporalAuxiliaryDemand),
+    /// A native vector mask, rasterized one leaf at a time at upload.
+    Mask {
+        /// Index in this schedule's frozen mask list.
+        index: usize,
+        /// Single RGBA staging plane plus path geometry and row scratch.
+        working_bytes: u64,
+    },
 }
 
 /// One leaf the host must materialize before the device schedule runs.
@@ -401,6 +415,7 @@ impl std::error::Error for EffectTemporalGpuPlanBlocker {}
 pub struct PreparedEffectTemporalGpuExecution {
     contexts: Arc<[TemporalGpuContext]>,
     leaves: Arc<[TemporalGpuLeaf]>,
+    masks: Arc<[(Arc<CompiledEffectGraph>, EffectGraphNodeId)]>,
     steps: Arc<[TemporalGpuStep]>,
     root: TemporalGpuValue,
     request: EffectTemporalExecutionRequest,
@@ -409,6 +424,35 @@ pub struct PreparedEffectTemporalGpuExecution {
 }
 
 impl PreparedEffectTemporalGpuExecution {
+    /// Materialize a single host mask with the scalar rasterizer. Do not retain
+    /// the RGBA buffer across uploads or manufacture an auxiliary slot.
+    pub fn rasterize_mask(
+        &self,
+        index: usize,
+        cancel: &ExecutionCancellationToken,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        let invalid = || EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "unknown mask in temporal device schedule",
+        };
+        let (graph, id) = self.masks.get(index).ok_or_else(invalid)?;
+        let EffectGraphNodeKind::MaskSource { ref shape, feather, expansion, opacity, invert } =
+            graph.graph().node(*id).ok_or_else(invalid)?.kind
+        else {
+            return Err(invalid());
+        };
+        let extent = self.frame_extent();
+        let mask_error = |source| EffectTemporalExecutionError::MaskRasterFailed { source };
+        let raster =
+            crate::PreparedMaskRaster::prepare(shape, extent, feather, expansion, opacity, cancel)
+                .map_err(mask_error)?;
+        let mut pixels =
+            raster.rasterize_rgba_f32(extent.full_frame_roi(), cancel).map_err(mask_error)?;
+        if invert {
+            invert_alpha_mask_f32_in_place(&mut pixels);
+        }
+        Ok(pixels)
+    }
+
     /// Frozen graph instants, indexed by [`TemporalGpuValue::Graph`] contexts.
     pub fn contexts(&self) -> &[TemporalGpuContext] {
         &self.contexts
@@ -422,7 +466,9 @@ impl PreparedEffectTemporalGpuExecution {
             TemporalGpuValue::Graph { context, .. } => {
                 self.contexts.get(context).map(|context| context.frame_seed())
             }
-            TemporalGpuValue::Source(_) | TemporalGpuValue::Auxiliary { .. } => None,
+            TemporalGpuValue::Source(_)
+            | TemporalGpuValue::Auxiliary { .. }
+            | TemporalGpuValue::Mask { .. } => None,
         }
     }
 
@@ -524,6 +570,7 @@ impl PreparedEffectTemporalExecution {
             })
             .collect();
         let mut leaves = Vec::new();
+        let mut masks = Vec::new();
         let mut steps = Vec::new();
         for address in program.ordered_values() {
             let value = gpu_value(program, *address)?;
@@ -567,6 +614,28 @@ impl PreparedEffectTemporalExecution {
                     let frozen = program
                         .context(context)
                         .map_err(|_| EffectTemporalGpuPlanBlocker::MissingContext)?;
+                    if let Some(EffectGraphNodeKind::MaskSource { shape, .. }) =
+                        frozen.graph.graph().node(node_id).map(|n| &n.kind)
+                    {
+                        let geometry = crate::PreparedMaskRaster::working_bytes_for_shape(shape)
+                            .map_err(|e| EffectTemporalGpuPlanBlocker::NodeNotAdmitted {
+                                node_id,
+                                reason: e.to_string(),
+                            })?;
+                        let working_bytes = (u64::from(extent.width())
+                            * u64::from(extent.height()))
+                        .saturating_mul(16)
+                        .saturating_add(geometry as u64);
+                        leaves.push(TemporalGpuLeaf {
+                            value,
+                            request: TemporalGpuLeafRequest::Mask {
+                                index: masks.len(),
+                                working_bytes,
+                            },
+                        });
+                        masks.push((frozen.graph.clone(), node_id));
+                        continue;
+                    }
                     let modes = frozen
                         .graph
                         .node_execution_modes(node_id)
@@ -1010,6 +1079,7 @@ impl PreparedEffectTemporalExecution {
         Ok(PreparedEffectTemporalGpuExecution {
             contexts,
             leaves: leaves.into(),
+            masks: masks.into(),
             steps: steps.into(),
             root,
             request: request.clone(),
@@ -1048,10 +1118,18 @@ fn gpu_value(
             slot,
         },
         TemporalValueAddress::Graph { context, node_id } => {
-            program
+            let graph = &program
                 .context(context)
-                .map_err(|_| EffectTemporalGpuPlanBlocker::MissingContext)?;
-            TemporalGpuValue::Graph { context, node_id }
+                .map_err(|_| EffectTemporalGpuPlanBlocker::MissingContext)?
+                .graph;
+            if matches!(
+                graph.graph().node(node_id).map(|n| &n.kind),
+                Some(EffectGraphNodeKind::MaskSource { .. })
+            ) {
+                TemporalGpuValue::Mask { context, node_id }
+            } else {
+                TemporalGpuValue::Graph { context, node_id }
+            }
         }
     })
 }
@@ -1303,13 +1381,13 @@ mod tests {
             .iter()
             .filter_map(|leaf| match leaf.request() {
                 TemporalGpuLeafRequest::Source(request) => Some(request.time()),
-                TemporalGpuLeafRequest::Auxiliary(_) => None,
+                TemporalGpuLeafRequest::Auxiliary(_) | TemporalGpuLeafRequest::Mask { .. } => None,
             })
             .collect::<Vec<_>>();
         let auxiliary = leaves
             .iter()
             .filter_map(|leaf| match leaf.request() {
-                TemporalGpuLeafRequest::Source(_) => None,
+                TemporalGpuLeafRequest::Source(_) | TemporalGpuLeafRequest::Mask { .. } => None,
                 TemporalGpuLeafRequest::Auxiliary(demand) => {
                     Some((demand.context_time(), demand.slot()))
                 }
@@ -1500,7 +1578,7 @@ mod tests {
             .iter()
             .filter_map(|leaf| match leaf.request() {
                 TemporalGpuLeafRequest::Source(request) => Some(request.time()),
-                TemporalGpuLeafRequest::Auxiliary(_) => None,
+                TemporalGpuLeafRequest::Auxiliary(_) | TemporalGpuLeafRequest::Mask { .. } => None,
             })
             .collect::<Vec<_>>();
         times.sort();
