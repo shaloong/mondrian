@@ -657,63 +657,21 @@ pub(crate) fn validate_effect_schema_in_project(
             effect_id: effect.id,
             reason,
         })?;
-    let resolved = if crate::effect::uses_legacy_sharpen_gain(effect) {
-        std::borrow::Cow::Owned(crate::effect::legacy_sharpen_properties())
-    } else if let Some(properties) = crate::effect::legacy_lens_flare_properties(effect) {
-        std::borrow::Cow::Owned(properties)
-    } else if let Some(properties) = crate::effect::legacy_caustics_properties(effect) {
-        std::borrow::Cow::Owned(properties)
-    } else if let Some(properties) = crate::effect::legacy_radio_waves_properties(effect) {
-        std::borrow::Cow::Owned(properties)
-    } else {
-        definition.resolved_properties(geometry).map_err(|error| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            }
-        })?
-    };
-    let mut expected = resolved
-        .iter()
-        .map(|(_, property)| {
-            (
-                property.descriptor.parameter_id().clone(),
-                &property.descriptor.schema,
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    let actual = effect
-        .properties
-        .iter()
-        .map(|(_, property)| {
-            (
-                property.descriptor.parameter_id().clone(),
-                &property.descriptor.schema,
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    if effect.effect_type == crate::EffectType::DepthBlur {
-        // Stored visual-only profiles predate the full source-Z control set.
-        // A partial extension must still fail the exact descriptor check.
-        let additions = crate::effect::DEPTH_SOURCE_KEYS
-            .map(|key| effect.effect_type.parameter_id(key).expect("depth source parameter"));
-        if additions.iter().all(|id| !actual.contains_key(id)) {
-            for id in additions {
-                expected.remove(&id);
-            }
+    let resolved = definition.resolved_properties(geometry).map_err(|error| {
+        EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason: error.to_string(),
         }
-    }
-    if effect.effect_type == crate::EffectType::Scribble {
-        // The original 13-key definition predates both mask controls.
-        // Accept only a complete pair or neither, without rewriting the bag.
-        let additions = ["all_masks", "sequential_fill"]
-            .map(|key| effect.effect_type.parameter_id(key).expect("builtin Scribble parameter"));
-        if additions.iter().all(|id| !actual.contains_key(id)) {
-            for id in additions {
-                expected.remove(&id);
-            }
-        }
+    })?;
+    let expected = bound_schemas(&resolved);
+    let actual = bound_schemas(&effect.properties);
+    if actual.len() != effect.properties.iter().count() {
+        return Err(EffectGraphBuildError::InvalidAuthorState {
+            effect_id: effect.id,
+            effect_key: effect.effect_type.key(),
+            reason: "author bag contains duplicate parameter identities".into(),
+        });
     }
     if effect.effect_type == crate::EffectType::Lut3D {
         // CMT-01's three apply controls are additive: old projects omit them
@@ -2027,123 +1985,70 @@ pub(crate) fn validate_effect_schema_in_project(
         })?;
         return Ok(());
     }
+    require_matching_schemas(&expected, &actual).map_err(|reason| {
+        EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason,
+        }
+    })
+}
+
+type BoundSchemas<'a> =
+    HashMap<mondrian_core::ParameterId, &'a mondrian_core::automation::ParameterSchema>;
+
+fn bound_schemas(properties: &mondrian_core::automation::PropertyBag) -> BoundSchemas<'_> {
+    properties
+        .iter()
+        .map(|(_, p)| (p.descriptor.parameter_id().clone(), &p.descriptor.schema))
+        .collect()
+}
+
+/// Validate the entire bound descriptor, including menu keys, domains,
+/// defaults, value units and animation support. Report drift by stable ID.
+fn require_matching_schemas(
+    expected: &BoundSchemas<'_>,
+    actual: &BoundSchemas<'_>,
+) -> Result<(), String> {
     if expected.len() != actual.len() {
-        // Name what is missing or unexpected so a partial or extended bag is
-        // actionable and reports the failing parameter, not just a count.
         let mut missing = expected
             .keys()
-            .filter(|parameter_id| !actual.contains_key(*parameter_id))
-            .map(|parameter_id| parameter_id.as_str())
+            .filter(|id| !actual.contains_key(*id))
+            .map(|id| id.as_str())
             .collect::<Vec<_>>();
         let mut unexpected = actual
             .keys()
-            .filter(|parameter_id| !expected.contains_key(*parameter_id))
-            .map(|parameter_id| parameter_id.as_str())
+            .filter(|id| !expected.contains_key(*id))
+            .map(|id| id.as_str())
             .collect::<Vec<_>>();
         missing.sort_unstable();
         unexpected.sort_unstable();
-        return Err(EffectGraphBuildError::InvalidAuthorState {
-            effect_key: effect.effect_type.key(),
-            effect_id: effect.id,
-            reason: format!(
-                "definition declares {} parameters but the instance carries {}; missing: {missing:?}; unexpected: {unexpected:?}",
-                expected.len(),
-                actual.len()
-            ),
-        });
+        return Err(format!("definition declares {} parameters but the instance carries {}; missing: {missing:?}; unexpected: {unexpected:?}",expected.len(),actual.len()));
     }
-    for (parameter_id, expected_schema) in &expected {
-        let Some(actual_schema) = actual.get(parameter_id) else {
-            return Err(EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: format!("missing parameter schema `{parameter_id}`"),
-            });
-        };
-        if *actual_schema != *expected_schema
-            && !crate::effect::accept_legacy_twirl_angle(effect, expected_schema, actual_schema)?
-            && !accepts_legacy_equalize_mode(effect, expected_schema, actual_schema)
-        {
-            return Err(EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: format!(
-                    "parameter schema `{parameter_id}` differs from the bound definition"
-                ),
-            });
+    for (id, schema) in expected {
+        match actual.get(id) {
+            None => return Err(format!("missing parameter schema `{id}`")),
+            Some(other) if *other != *schema => {
+                return Err(format!(
+                    "parameter schema `{id}` differs from the bound definition"
+                ))
+            }
+            Some(_) => {}
         }
     }
     Ok(())
 }
 
-// Only the pooled histogram's presentation changed. Keep the original
-// persisted enum key and require all remaining metadata to match exactly.
-fn accepts_legacy_equalize_mode(
-    effect: &EffectNode,
-    current: &mondrian_core::automation::ParameterSchema,
-    stored: &mondrian_core::automation::ParameterSchema,
-) -> bool {
-    if effect.effect_type != crate::EffectType::Equalize
-        || effect.effect_type.parameter_id("mode").ok().as_ref() != Some(&current.parameter_id)
-    {
-        return false;
-    }
-    let mut expected = current.clone();
-    let pooled = crate::EqualizeMode::POOLED_RGB;
-    let Some(option) = expected.enum_options.iter_mut().find(|o| o.key == pooled.as_key()) else {
-        return false;
-    };
-    option.display_name = pooled.legacy_label().to_owned();
-    option.message_id = format!("mondrian.effect.equalize.mode.{}", pooled.as_key());
-    *stored == expected
-}
-
-/// One schema admission for Clip and Transition author bags. Parameter and
-/// animation identities, values and interpolation still belong to Core.
 pub(crate) fn validate_parameter_schemas(
     properties: &mondrian_core::automation::PropertyBag,
     resolved: &mondrian_core::automation::PropertyBag,
 ) -> Result<(), String> {
     properties.validate().map_err(|error| error.to_string())?;
-    let expected = resolved
-        .iter()
-        .map(|(_, property)| {
-            (
-                property.descriptor.parameter_id().clone(),
-                &property.descriptor.schema,
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    let actual = properties
-        .iter()
-        .map(|(_, property)| {
-            (
-                property.descriptor.parameter_id().clone(),
-                &property.descriptor.schema,
-            )
-        })
-        .collect::<HashMap<_, _>>();
+    let actual = bound_schemas(properties);
     if actual.len() != properties.iter().count() {
         return Err("author bag contains duplicate parameter identities".into());
     }
-    if expected.len() != actual.len() {
-        return Err(format!(
-            "definition declares {} parameters but the instance carries {}",
-            expected.len(),
-            actual.len()
-        ));
-    }
-    for (parameter_id, expected_schema) in expected {
-        let Some(actual_schema) = actual.get(&parameter_id) else {
-            return Err(format!("missing parameter schema `{parameter_id}`"));
-        };
-        if *actual_schema != expected_schema {
-            return Err(format!(
-                "parameter schema `{parameter_id}` differs from the bound definition"
-            ));
-        }
-    }
-    Ok(())
+    require_matching_schemas(&bound_schemas(resolved), &actual)
 }
 
 fn mask_path_stroke_may_use_all_masks(effect: &EffectNode) -> bool {

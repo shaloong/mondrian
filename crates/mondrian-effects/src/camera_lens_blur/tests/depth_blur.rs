@@ -262,7 +262,7 @@ fn depth_blur_zero_axis_and_zero_coverage_never_leak_between_rows() {
 }
 
 #[test]
-fn depth_blur_uniform_keeps_legacy_layout_and_scales_non_square_pixels() {
+fn depth_blur_uniform_matches_lens_layout_and_scales_non_square_pixels() {
     let extent = EffectFrameExtent::new(37, 19);
     let stage = EffectRasterBounds::from_extent(extent);
     let sampling = ImageSampling::new(
@@ -292,13 +292,13 @@ fn depth_blur_uniform_keeps_legacy_layout_and_scales_non_square_pixels() {
     assert_eq!(controls.taps.len(), 16);
     let lens = CameraLensBlurGrade::new(CameraLensBlurParameters { invert: true, ..parameters() })
         .unwrap();
-    let legacy = lens.gpu_controls(extent, stage, sampling, Some(grid));
-    assert_eq!(legacy.cells[1][3], 0);
-    assert_eq!(legacy.cells[2][2], 1f32.to_bits());
+    let visual = lens.gpu_controls(extent, stage, sampling, Some(grid));
+    assert_eq!(visual.cells[1][3], 0);
+    assert_eq!(visual.cells[2][2], 1f32.to_bits());
 }
 
 #[test]
-fn depth_blur_strictly_reopens_the_visual_only_schema() {
+fn depth_blur_requires_complete_source_descriptors_even_in_visual_mode() {
     use mondrian_core::automation::{Keyframe, PropertyHost, PropertyMutation};
     let reference = VisualSourceReference::Asset {
         asset_id: AssetId::new(),
@@ -318,17 +318,8 @@ fn depth_blur_strictly_reopens_the_visual_only_schema() {
         })
         .unwrap();
     }
-    let mut old = node.clone();
-    old.properties = Default::default();
-    let keys = crate::effect::DEPTH_SOURCE_KEYS.map(|key| node.effect_type.property_path(key));
-    for (path, property) in node.properties.iter() {
-        if !keys.iter().any(|key| key == path) {
-            old.properties.upsert(property.clone());
-        }
-    }
-    assert_eq!(old.properties.iter().count(), 9);
-    let restored: EffectNode = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
-    assert_eq!(restored, old);
+    let restored: EffectNode = serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+    assert_eq!(restored, node);
     for frame in [0, 2, 4] {
         let compile = |n| {
             compile_clip_effect_graph(
@@ -339,14 +330,14 @@ fn depth_blur_strictly_reopens_the_visual_only_schema() {
             )
             .unwrap()
         };
-        let legacy = compile(&restored);
-        assert_eq!(legacy.signature_hash(), compile(&node).signature_hash());
-        assert!(!legacy.uses_source_grid_observation());
+        let visual = compile(&restored);
+        assert_eq!(visual.signature_hash(), compile(&node).signature_hash());
+        assert!(!visual.uses_source_grid_observation());
         assert_eq!(
-            legacy.auxiliary_source_binding(0).unwrap().reference(),
+            visual.auxiliary_source_binding(0).unwrap().reference(),
             reference
         );
-        assert!(legacy.data_plane_binding(0).is_none());
+        assert!(visual.data_plane_binding(0).is_none());
     }
     let rejected = |n: &EffectNode| {
         assert!(crate::PreparedEffectProgram::prepare(
@@ -356,9 +347,12 @@ fn depth_blur_strictly_reopens_the_visual_only_schema() {
         )
         .is_err())
     };
-    for key in keys {
-        let mut partial = restored.clone();
-        partial.properties.upsert(node.properties.property(&key).unwrap().clone());
+    let mut partial = restored.clone();
+    for key in crate::effect::DEPTH_SOURCE_KEYS {
+        partial
+            .properties
+            .remove_property(&node.effect_type.property_path(key))
+            .unwrap();
         rejected(&partial);
     }
     let mut changed = restored;

@@ -758,8 +758,7 @@ impl Localizer {
             .unwrap_or_else(|| message_id.to_owned())
     }
 
-    // Resolve only owned namespaces. Keep the persisted address distinct from
-    // the catalog id so old documents and extension-defined labels stay intact.
+    // Only translate presentation addresses in the owned namespaces.
     fn parameter_message_id(address: &str, suffix: &str) -> Option<String> {
         if ![
             "mondrian.title.",
@@ -772,13 +771,6 @@ impl Localizer {
         {
             return None;
         }
-        let address = if address.strip_prefix("mondrian.effect.equalize.mode.")
-            == Some(mondrian_effects::EqualizeMode::POOLED_RGB.as_key())
-        {
-            "mondrian.effect.equalize.mode.pooled_rgb"
-        } else {
-            address
-        };
         let mut id = String::with_capacity("parameter-".len() + address.len() + suffix.len());
         id.push_str("parameter-");
         id.extend(address.chars().map(|ch| match ch {
@@ -1364,19 +1356,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn equalize_inspector_localizes_current_and_stored_mode_addresses() {
-        let legacy = format!(
-            "mondrian.effect.equalize.mode.{}",
-            mondrian_effects::EqualizeMode::POOLED_RGB.as_key()
+    fn equalize_inspector_localizes_the_authored_pooled_rgb_choice() {
+        let node = mondrian_effects::instantiate_effect_node(EffectType::Equalize).unwrap();
+        let mode = node.properties.property(&EffectType::Equalize.property_path("mode")).unwrap();
+        let option = &mode.descriptor.schema.enum_options[2];
+        assert_eq!(option.key, "pooled_rgb");
+        assert_eq!(
+            option.message_id,
+            "mondrian.effect.equalize.mode.pooled_rgb"
         );
         for (locale, expected) in [
             (AppUiLocale::EnUs, "Pooled RGB"),
             (AppUiLocale::ZhCn, "合并 RGB"),
         ] {
             let localizer = Localizer::new(locale).unwrap();
-            for address in [&legacy[..], "mondrian.effect.equalize.mode.pooled_rgb"] {
-                assert_eq!(localizer.parameter_text(address, "missing"), expected);
-            }
+            assert_eq!(
+                localizer.parameter_text(&option.message_id, "missing"),
+                expected
+            );
         }
     }
 

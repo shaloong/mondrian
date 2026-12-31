@@ -327,64 +327,8 @@ const MIRROR_GRID: &str = "mirror_reference_grid_v1";
 const COLOR_OFFSET_SAMPLING: &str = "color_offset_sampling_v1";
 const COLOR_OFFSET_ACTUAL: &str = "actual";
 
-/// The first Twirl descriptor represented degrees as an unbounded unitless
-/// float. This is a read-only admission rule, not a schema rewrite. Validate
-/// the complete stored curve (including inactive keys) under today's limits.
-pub(crate) fn accept_legacy_twirl_angle(
-    effect: &EffectNode,
-    current: &mondrian_core::automation::ParameterSchema,
-    stored: &mondrian_core::automation::ParameterSchema,
-) -> Result<bool, EffectGraphBuildError> {
-    if effect.effect_type != EffectType::Twirl || effect.params.get(TWIRL_GRID).is_some() {
-        return Ok(false);
-    }
-    let id = builtin_parameter_id(&EffectType::Twirl, "angle");
-    if current.parameter_id != id
-        || *stored != mondrian_core::automation::ParameterSchema::v1(id, PropertyValue::Float(0.))
-    {
-        return Ok(false);
-    }
-    let Some((_, angle)) = effect
-        .properties
-        .iter()
-        .find(|(_, property)| property.descriptor.parameter_id() == &current.parameter_id)
-    else {
-        return Ok(false);
-    };
-    let mut bounded = angle.clone();
-    bounded.descriptor.schema = current.clone();
-    bounded.validate().map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-        effect_key: effect.effect_type.key(),
-        effect_id: effect.id,
-        reason: error.to_string(),
-    })?;
-    Ok(true)
-}
-
-/// The original flare used the same pixel and percentage values, but
-/// declared all five fields unitless. Select one whole schema, so a mix
-/// of old and new descriptors cannot bypass the regular binding check.
-pub(crate) fn legacy_lens_flare_properties(effect: &EffectNode) -> Option<PropertyBag> {
-    if effect.effect_type != EffectType::LensFlare
-        || effect.params.get(FLARE_GRID).is_some()
-        || !effect
-            .properties
-            .iter()
-            .all(|(_, p)| p.descriptor.schema.unit == ParameterUnit::Unitless)
-    {
-        return None;
-    }
-    let mut legacy = PropertyBag::default();
-    for (_, p) in properties(&EffectType::LensFlare).iter() {
-        let mut descriptor = p.descriptor.clone();
-        descriptor.schema.unit = ParameterUnit::Unitless;
-        legacy.define(descriptor);
-    }
-    Some(legacy)
-}
-
-/// Bind the sampling convention at authoring time. Unversioned projects
-/// keep their literal coordinates and interpolation rules.
+/// Bind project-based sampling when geometry is known. Nodes authored without
+/// project geometry use literal pixel coordinates on the actual raster.
 pub(super) fn initialize_instance(
     effect: &mut EffectNode,
     geometry: Option<EffectProjectGeometry>,

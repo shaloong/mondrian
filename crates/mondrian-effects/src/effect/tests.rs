@@ -2958,81 +2958,107 @@ fn directional_blur_authored_state_survives_project_serialization_round_trip() {
 }
 
 #[test]
-fn sharpen_preserves_legacy_gain_curves_and_authors_percent_on_new_nodes() {
+fn sharpen_authors_percent_curves_without_saturating_high_gain() {
     let path = EffectType::Sharpen.property_path("amount");
-    for (legacy, maximum, mid, end) in [(true, 4., 1., 2.), (false, 4000., 10., 40.)] {
-        let mut effect = instantiate_effect_node(EffectType::Sharpen).unwrap();
-        if legacy {
-            effect.properties = legacy_sharpen_properties();
-        }
-        let schema = &effect.properties.property(&path).unwrap().descriptor.schema;
-        assert_eq!(
-            schema.unit,
-            if legacy {
-                ParameterUnit::Unitless
-            } else {
-                ParameterUnit::Percent
-            }
-        );
-        assert_eq!(
-            schema.numeric.as_ref().unwrap()[0].hard_range.max,
-            f64::from(maximum)
-        );
-        assert!(effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
+    let maximum = 4000.;
+    let mut effect = instantiate_effect_node(EffectType::Sharpen).unwrap();
+    let schema = &effect.properties.property(&path).unwrap().descriptor.schema;
+    assert_eq!(schema.unit, ParameterUnit::Percent);
+    assert_eq!(
+        schema.numeric.as_ref().unwrap()[0].hard_range.max,
+        f64::from(maximum)
+    );
+    assert!(effect
+        .apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: path.clone(),
+            value: PropertyValue::Float(maximum + 1.)
+        })
+        .is_err());
+    for (t, amount) in [(0, 0.), (12, maximum)] {
+        effect
+            .apply_property_mutation(PropertyMutation::SetKeyframe {
                 path: path.clone(),
-                value: PropertyValue::Float(maximum + 1.)
+                keyframe: Keyframe::linear(tt(t), PropertyValue::Float(amount)),
             })
-            .is_err());
-        for (t, amount) in [(0, 0.), (12, maximum)] {
-            effect
-                .apply_property_mutation(PropertyMutation::SetKeyframe {
-                    path: path.clone(),
-                    keyframe: Keyframe::linear(tt(t), PropertyValue::Float(amount)),
-                })
-                .unwrap();
-        }
-        let restored: EffectNode =
-            serde_json::from_str(&serde_json::to_string(&effect).unwrap()).unwrap();
-        let compile = |time| {
+            .unwrap();
+    }
+    let restored: EffectNode =
+        serde_json::from_str(&serde_json::to_string(&effect).unwrap()).unwrap();
+    let compile = |time| {
+        compile_clip_effect_graph(
+            std::slice::from_ref(&restored),
+            &[],
+            tt(time),
+            TEST_WORKING_SPACE,
+        )
+        .unwrap()
+    };
+    assert_eq!(compile(0).graph().nodes.len(), 1);
+    for (t, gain) in [(3, 10.), (12, 40.)] {
+        let graph = compile(t);
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+            panic!("expected sharpen pass")
+        };
+        let crate::EffectGpuSpatialPass::Sharpen { grade } = pass else {
+            panic!("wrong sharpening kernel")
+        };
+        assert_eq!(grade.gain(), gain);
+        assert_eq!(
+            graph.node_execution_modes(*node_id),
+            Some(crate::EffectExecutionModes::CPU_F32.union(crate::EffectExecutionModes::GPU_F32))
+        );
+        assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (3, 3));
+        assert_eq!(
+            graph.execution_envelope().aggregate().roi_propagation,
+            crate::EffectRoiPropagation::Expand { horizontal_pixels: 3, vertical_pixels: 3 }
+        );
+        assert_eq!(
+            crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Sharpen {
+                amount: gain
+            }),
+            1
+        );
+    }
+}
+
+#[test]
+fn sharpen_rejects_linear_gain_curves_even_with_valid_percentage_values() {
+    let mut effect = instantiate_effect_node(EffectType::Sharpen).unwrap();
+    let path = EffectType::Sharpen.property_path("amount");
+    let mut property = effect.properties.property(&path).unwrap().clone();
+    let range = ParameterNumericRange::new(0., 4.).unwrap();
+    let numeric = ParameterNumericContract::new(
+        range,
+        range,
+        Some(0.01),
+        ParameterInvalidValuePolicy::Reject,
+    )
+    .unwrap();
+    property.descriptor =
+        property.descriptor.with_numeric_contract(ParameterUnit::Unitless, numeric);
+    effect.properties.upsert(property);
+    for (frame, value) in [(0, 0.), (12, 4.)] {
+        effect
+            .properties
+            .set_keyframe(
+                &path,
+                Keyframe::linear(tt(frame), PropertyValue::Float(value)),
+            )
+            .unwrap();
+    }
+    let restored: EffectNode =
+        serde_json::from_slice(&serde_json::to_vec(&effect).unwrap()).unwrap();
+    for time in [0, 3, 12] {
+        assert!(matches!(
             compile_clip_effect_graph(
                 std::slice::from_ref(&restored),
                 &[],
                 tt(time),
-                TEST_WORKING_SPACE,
-            )
-            .unwrap()
-        };
-        assert_eq!(compile(0).graph().nodes.len(), 1);
-        for (t, gain) in [(3, mid), (12, end)] {
-            let graph = compile(t);
-            let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
-            let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
-                panic!("expected sharpen pass")
-            };
-            let crate::EffectGpuSpatialPass::Sharpen { grade } = pass else {
-                panic!("wrong sharpening kernel")
-            };
-            assert_eq!(grade.gain(), gain);
-            assert_eq!(
-                graph.node_execution_modes(*node_id),
-                Some(
-                    crate::EffectExecutionModes::CPU_F32
-                        .union(crate::EffectExecutionModes::GPU_F32)
-                )
-            );
-            assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (3, 3));
-            assert_eq!(
-                graph.execution_envelope().aggregate().roi_propagation,
-                crate::EffectRoiPropagation::Expand { horizontal_pixels: 3, vertical_pixels: 3 }
-            );
-            assert_eq!(
-                crate::adjustment::render_op_f32_scratch_frames(&EffectRenderOp::Sharpen {
-                    amount: gain
-                }),
-                1
-            );
-        }
+                TEST_WORKING_SPACE
+            ),
+            Err(EffectGraphBuildError::InvalidAuthorState { .. })
+        ));
     }
 }
 
@@ -7186,9 +7212,7 @@ fn twirl_projects_the_authored_circle_and_budgets_the_source_snapshot() {
     ));
 }
 
-// Build the angle exactly as the original factory did: neither numeric
-// bounds nor a degree unit were serialized, even with keyframes present.
-fn legacy_twirl() -> EffectNode {
+fn unbounded_twirl() -> EffectNode {
     let ty = EffectType::Twirl;
     let mut effect = instantiate_effect_node(ty.clone()).unwrap();
     let mut descriptor =
@@ -7202,7 +7226,7 @@ fn legacy_twirl() -> EffectNode {
 }
 
 #[test]
-fn twirl_legacy_curve_round_trips_without_changing_the_stored_schema() {
+fn twirl_degree_curve_round_trips_on_the_actual_raster() {
     let path = EffectType::Twirl.property_path("angle");
     let fresh = instantiate_effect_node(EffectType::Twirl).unwrap();
     let current = &fresh.properties.property(&path).unwrap().descriptor.schema;
@@ -7210,7 +7234,7 @@ fn twirl_legacy_curve_round_trips_without_changing_the_stored_schema() {
     let range = &current.numeric.as_ref().unwrap()[0].hard_range;
     assert_eq!((range.min, range.max), (-360000., 360000.));
 
-    let mut effect = legacy_twirl();
+    let mut effect = fresh.clone();
     for (time, value) in [(0, -120.), (10, 300.)] {
         effect
             .properties
@@ -7222,9 +7246,10 @@ fn twirl_legacy_curve_round_trips_without_changing_the_stored_schema() {
     }
     let wire = serde_json::to_string(&effect).unwrap();
     let restored: EffectNode = serde_json::from_str(&wire).unwrap();
-    let old = &restored.properties.property(&path).unwrap().descriptor.schema;
-    assert_eq!(old.unit, ParameterUnit::Unitless);
-    assert!(old.numeric.is_none());
+    assert_eq!(
+        &restored.properties.property(&path).unwrap().descriptor.schema,
+        current
+    );
     for (time, value) in [(0, -120.), (5, 90.), (10, 300.)] {
         let graph = compile_clip_effect_graph(
             std::slice::from_ref(&restored),
@@ -7243,7 +7268,7 @@ fn twirl_legacy_curve_round_trips_without_changing_the_stored_schema() {
 }
 
 #[test]
-fn twirl_legacy_admission_rejects_partial_contracts_and_invalid_future_keys() {
+fn twirl_rejects_unbounded_angles_partial_contracts_and_invalid_future_keys() {
     let path = EffectType::Twirl.property_path("angle");
     let reject = |node: EffectNode| {
         let restored =
@@ -7253,7 +7278,13 @@ fn twirl_legacy_admission_rejects_partial_contracts_and_invalid_future_keys() {
             Err(EffectGraphBuildError::InvalidAuthorState { .. })
         ));
     };
-    let mut future = legacy_twirl();
+    reject(unbounded_twirl());
+    reject(author_twirl_more(
+        unbounded_twirl(),
+        "angle",
+        PropertyValue::Float(30.),
+    ));
+    let mut future = unbounded_twirl();
     for (time, value) in [(0, 30.), (100, 360001.)] {
         future
             .properties
@@ -7263,18 +7294,23 @@ fn twirl_legacy_admission_rejects_partial_contracts_and_invalid_future_keys() {
             )
             .unwrap();
     }
+    reject(future.clone());
+    let fresh = instantiate_effect_node(EffectType::Twirl).unwrap();
+    // Even with current units and bounds, validation must inspect the later key.
+    let mut angle = future.properties.property(&path).unwrap().clone();
+    angle.descriptor.schema = fresh.properties.property(&path).unwrap().descriptor.schema.clone();
+    future.properties.upsert(angle);
     reject(future);
     reject(author_twirl_more(
-        legacy_twirl(),
+        unbounded_twirl(),
         "angle",
         PropertyValue::Float(-360001.),
     ));
-    let mut mixed = legacy_twirl();
+    let mut mixed = unbounded_twirl();
     mixed.params["twirl_reference_grid_v1"] = serde_json::json!([1920, 1080]);
     reject(mixed);
-    let fresh = instantiate_effect_node(EffectType::Twirl).unwrap();
     for variant in 0..4 {
-        let mut effect = legacy_twirl();
+        let mut effect = unbounded_twirl();
         let mut angle = effect.properties.property(&path).unwrap().clone();
         let schema = &mut angle.descriptor.schema;
         match variant {
@@ -7289,7 +7325,7 @@ fn twirl_legacy_admission_rejects_partial_contracts_and_invalid_future_keys() {
         effect.properties.upsert(angle);
         reject(effect);
     }
-    let mut effect = legacy_twirl();
+    let mut effect = fresh;
     let mut radius = effect
         .properties
         .property(&EffectType::Twirl.property_path("radius"))
@@ -15489,30 +15525,23 @@ fn author_lens_flare(parameter: &str, value: PropertyValue) -> EffectNode {
 }
 
 #[test]
-fn lens_flare_project_reference_and_legacy_curves_compile_to_one_spatial_pass() {
+fn lens_flare_project_and_actual_raster_curves_compile_to_one_spatial_pass() {
     let kind = EffectType::LensFlare;
     let geometry = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
     let mut node = instantiate_effect_node_with_project_geometry(kind.clone(), geometry).unwrap();
-    let mut legacy = instantiate_effect_node(kind.clone()).unwrap();
-    // Restore the original complete unitless descriptor set, preserving the
-    // numeric ranges, enum options and the animation track identities.
-    let mut old = PropertyBag::default();
-    for (_, property) in legacy.properties.iter() {
-        let mut property = property.clone();
-        property.descriptor.schema.unit = ParameterUnit::Unitless;
-        old.upsert(property);
-    }
-    legacy.properties = old;
+    let mut actual = instantiate_effect_node(kind.clone()).unwrap();
     for (parameter, unit) in [
         ("centre_x", ParameterUnit::Pixels),
         ("centre_y", ParameterUnit::Pixels),
         ("brightness", ParameterUnit::Percent),
         ("blend_with_original", ParameterUnit::Percent),
     ] {
-        let prop = node.properties.property(&kind.property_path(parameter)).unwrap();
-        assert_eq!(prop.descriptor.schema.unit, unit);
+        for effect in [&node, &actual] {
+            let prop = effect.properties.property(&kind.property_path(parameter)).unwrap();
+            assert_eq!(prop.descriptor.schema.unit, unit);
+        }
     }
-    for effect in [&mut node, &mut legacy] {
+    for effect in [&mut node, &mut actual] {
         for (frame, value) in [(0, 100.), (10, 300.)] {
             effect
                 .properties
@@ -15531,7 +15560,7 @@ fn lens_flare_project_reference_and_legacy_curves_compile_to_one_spatial_pass() 
     };
     for (effect, centre, grid) in [
         (&node, [768., 432.], Some([1920, 1080])),
-        (&legacy, [102.4, 102.4], None),
+        (&actual, [102.4, 102.4], None),
     ] {
         let graph = compile(effect).unwrap();
         let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
@@ -15571,7 +15600,17 @@ fn lens_flare_project_reference_and_legacy_curves_compile_to_one_spatial_pass() 
         compile(&node),
         Err(EffectGraphBuildError::InvalidAuthorState { .. })
     ));
-    let mut mixed = legacy.clone();
+    let mut unitless = actual.clone();
+    for (_, property) in actual.properties.iter() {
+        let mut changed = property.clone();
+        changed.descriptor.schema.unit = ParameterUnit::Unitless;
+        unitless.properties.upsert(changed);
+    }
+    assert!(matches!(
+        compile(&unitless),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+    let mut mixed = unitless;
     let mut property =
         mixed.properties.property(&kind.property_path("brightness")).unwrap().clone();
     property.descriptor.schema.unit = ParameterUnit::Percent;
@@ -15580,11 +15619,11 @@ fn lens_flare_project_reference_and_legacy_curves_compile_to_one_spatial_pass() 
         compile(&mixed),
         Err(EffectGraphBuildError::InvalidAuthorState { .. })
     ));
-    let mut bad = legacy.properties.property(&kind.property_path("centre_x")).unwrap().clone();
+    let mut bad = actual.properties.property(&kind.property_path("centre_x")).unwrap().clone();
     bad.descriptor.schema.default_value = PropertyValue::Float(25.);
-    legacy.properties.upsert(bad);
+    actual.properties.upsert(bad);
     assert!(matches!(
-        compile(&legacy),
+        compile(&actual),
         Err(EffectGraphBuildError::InvalidAuthorState { .. })
     ));
 }

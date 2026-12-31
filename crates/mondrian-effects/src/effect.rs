@@ -22,9 +22,9 @@ mod paint;
 mod radio_waves;
 mod shatter;
 mod surface_scene;
-pub(crate) use camera_lens_blur::depth::{uses_source_z, DEPTH_SOURCE_KEYS};
-pub(crate) use caustics::legacy_caustics_properties;
-pub(crate) use radio_waves::legacy_radio_waves_properties;
+pub(crate) use camera_lens_blur::depth::uses_source_z;
+#[cfg(test)]
+pub(crate) use camera_lens_blur::depth::DEPTH_SOURCE_KEYS;
 mod clip_motion;
 mod point_tracker;
 mod scribble;
@@ -47,7 +47,6 @@ use crate::{
     EffectExecutionContract, EffectExecutionContractViolation, EffectGraphTopology,
     EffectResourceLifetime, EffectRoiPropagation,
 };
-pub(crate) use authoring::{accept_legacy_twirl_angle, legacy_lens_flare_properties};
 #[cfg(test)]
 use mondrian_core::NormalizedCurvePoint;
 use mondrian_core::{
@@ -5691,41 +5690,6 @@ fn lut_processing_domain(key: &str) -> Option<EffectColorDomain> {
         "davinci_intermediate_wide_gamut" => Some(log(ColorSpace::DavinciIntermediateWideGamut)),
         _ => None,
     }
-}
-
-// Resolve by stored units, never by value. Preparation compares the whole
-// schema to the corresponding frozen contract before the evaluator runs.
-pub(crate) fn uses_legacy_sharpen_gain(effect: &EffectNode) -> bool {
-    effect.effect_type == EffectType::Sharpen
-        && effect
-            .properties
-            .iter()
-            .next()
-            .is_some_and(|(_, property)| property.descriptor.schema.unit == ParameterUnit::Unitless)
-}
-
-pub(crate) fn legacy_sharpen_properties() -> PropertyBag {
-    let mut properties = PropertyBag::default();
-    let ty = EffectType::Sharpen;
-    let range = ParameterNumericRange::new(0., 4.).expect("legacy sharpen range");
-    let numeric = ParameterNumericContract::new(
-        range,
-        range,
-        Some(0.01),
-        ParameterInvalidValuePolicy::Reject,
-    )
-    .expect("legacy sharpen contract");
-    let mut descriptor = PropertyDescriptor::new(
-        ty.property_path("amount"),
-        "锐化强度",
-        PropertyValue::Float(0.),
-    )
-    .with_parameter_id(builtin_parameter_id(&ty, "amount"))
-    .with_numeric_contract(ParameterUnit::Unitless, numeric);
-    descriptor.ui_metadata.group_name = Some("锐化".to_owned());
-    descriptor.ui_metadata.display_order = Some(0);
-    properties.define(descriptor);
-    properties
 }
 
 /// Persisted legacy Luma Key contract, kept for schema validation after fresh

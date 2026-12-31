@@ -24,15 +24,12 @@ pub enum EqualizeMode {
     /// One perceptual-luminance histogram applied as a multiplicative gain.
     Brightness,
     /// One pooled histogram shared by the three colour channels.
-    PhotoshopStyle,
+    PooledRgb,
 }
 
 impl EqualizeMode {
     /// Every mode, in menu order.
-    pub const ALL: [Self; 3] = [Self::Rgb, Self::Brightness, Self::PhotoshopStyle];
-
-    /// A single distribution for all three colour channels (stored choice 2).
-    pub const POOLED_RGB: Self = Self::ALL[2];
+    pub const ALL: [Self; 3] = [Self::Rgb, Self::Brightness, Self::PooledRgb];
 
     /// Stable authored key.
     #[must_use]
@@ -40,7 +37,7 @@ impl EqualizeMode {
         match self {
             Self::Rgb => "rgb",
             Self::Brightness => "brightness",
-            Self::PhotoshopStyle => "photoshop_style",
+            Self::PooledRgb => "pooled_rgb",
         }
     }
 
@@ -50,29 +47,20 @@ impl EqualizeMode {
         Self::ALL.into_iter().find(|mode| mode.as_key() == key)
     }
 
-    /// Generic inspector caption, independent of the persisted enum key.
+    /// Inspector caption used when no localization is available.
     #[must_use]
     pub const fn label(self) -> &'static str {
-        ["RGB", "亮度", "合并 RGB"][self as usize]
-    }
-
-    /// Localization key for the current presentation of a stored choice.
-    pub const fn message_key(self) -> &'static str {
-        ["rgb", "brightness", "pooled_rgb"][self as usize]
-    }
-
-    pub(crate) const fn legacy_label(self) -> &'static str {
         match self {
             Self::Rgb => "RGB",
             Self::Brightness => "亮度",
-            Self::PhotoshopStyle => "Photoshop 样式",
+            Self::PooledRgb => "合并 RGB",
         }
     }
 
     /// The default pools the three colour channels into one histogram.
     #[must_use]
     pub const fn default_mode() -> Self {
-        Self::PhotoshopStyle
+        Self::PooledRgb
     }
 }
 
@@ -340,7 +328,7 @@ pub(crate) fn apply_equalize_f32_controlled<E>(
                 }
             },
         ),
-        EqualizeMode::POOLED_RGB => {
+        EqualizeMode::PooledRgb => {
             let vote = |[bins]: &mut [[u32; 256]; 1], pixel: &[f32; 4]| {
                 for &value in &pixel[..3] {
                     bins[quantize(value) as usize] += 1;
@@ -399,7 +387,7 @@ mod tests {
         assert_eq!(EqualizeMode::ALL.len(), 3);
         assert_eq!(
             EqualizeMode::ALL.map(EqualizeMode::as_key),
-            ["rgb", "brightness", "photoshop_style"]
+            ["rgb", "brightness", "pooled_rgb"]
         );
         assert_eq!(
             EqualizeMode::ALL.map(EqualizeMode::label),
@@ -408,12 +396,12 @@ mod tests {
         for mode in EqualizeMode::ALL {
             assert_eq!(EqualizeMode::from_key(mode.as_key()), Some(mode));
         }
-        assert_eq!(EqualizeMode::from_key("photoshop"), None);
+        assert_eq!(EqualizeMode::from_key("pooled"), None);
         assert_eq!(EqualizeMode::from_key("RGB"), None);
         assert_eq!(EqualizeMode::from_key(""), None);
-        assert_eq!(EqualizeMode::default(), EqualizeMode::PhotoshopStyle);
+        assert_eq!(EqualizeMode::default(), EqualizeMode::PooledRgb);
         let default_grade = EqualizeGrade::default();
-        assert_eq!(default_grade.mode(), EqualizeMode::PhotoshopStyle);
+        assert_eq!(default_grade.mode(), EqualizeMode::PooledRgb);
         assert_eq!(default_grade.amount(), 100.0);
     }
 
@@ -461,7 +449,7 @@ mod tests {
         };
         let rgb = grade(EqualizeMode::Rgb, 50.0);
         assert_eq!(hash(rgb), hash(grade(EqualizeMode::Rgb, 50.0)));
-        assert_ne!(hash(rgb), hash(grade(EqualizeMode::PhotoshopStyle, 50.0)));
+        assert_ne!(hash(rgb), hash(grade(EqualizeMode::PooledRgb, 50.0)));
         assert_ne!(hash(rgb), hash(grade(EqualizeMode::Rgb, 51.0)));
         assert_eq!(
             hash(grade(EqualizeMode::Rgb, 0.0)),
@@ -511,7 +499,7 @@ mod tests {
 
         // Pooled counts are 2, 4, 5, 6 of 6 for bins
         // 51, 102, 153, 204, so the continuous LUT is 0, 0.5, 0.75, 1.
-        let pooled = apply(frame.clone(), &grade(EqualizeMode::PhotoshopStyle, 100.0));
+        let pooled = apply(frame.clone(), &grade(EqualizeMode::PooledRgb, 100.0));
         assert_eq!(bits(pooled[0]), bits([0.0, 0.5, 1.0, 1.0]));
         assert_eq!(bits(pooled[1]), bits([0.75, 0.0, 0.5, 0.5]));
         assert_ne!(bits(pooled[0]), bits(rgb[0]));
@@ -633,7 +621,7 @@ mod tests {
         close(brightness[1][2], 0.2 / bright_luma);
         // Pooled mode equalizes the constant green channel because its pooled
         // histogram also contains the varying red and blue samples.
-        let pooled = apply(frame, &grade(EqualizeMode::PhotoshopStyle, 100.0));
+        let pooled = apply(frame, &grade(EqualizeMode::PooledRgb, 100.0));
         assert_eq!(bits(pooled[0]), bits([0.0, 0.5, 1.0, 1.0]));
         assert_eq!(bits(pooled[1]), bits([1.0, 0.5, 0.0, 1.0]));
     }
@@ -648,7 +636,7 @@ mod tests {
         }
         // The pooled histogram of one coloured pixel contains three distinct
         // samples, so it maps its lowest/middle/highest channel to 0/0.5/1.
-        let pooled = apply(pair.clone(), &grade(EqualizeMode::PhotoshopStyle, 100.0));
+        let pooled = apply(pair.clone(), &grade(EqualizeMode::PooledRgb, 100.0));
         assert_eq!(bits(pooled[0]), bits([0.0, 0.5, 1.0, 1.0]));
         assert_eq!(bits(pooled[1]), bits(pair[1]));
 
@@ -712,7 +700,7 @@ mod tests {
     #[test]
     fn mapping_is_deterministic_and_keeps_float_precision() {
         let frame = vec![[0.2, 0.4, 0.8, 1.0], [0.6, 0.2, 0.4, 0.5]];
-        let grade = grade(EqualizeMode::PhotoshopStyle, 100.0);
+        let grade = grade(EqualizeMode::PooledRgb, 100.0);
         let first = apply(frame.clone(), &grade);
         let second = apply(frame.clone(), &grade);
         assert_eq!(bits(first[0]), bits(second[0]));
@@ -804,7 +792,7 @@ mod tests {
         assert_eq!(mode.descriptor.schema.unit, ParameterUnit::Unitless);
         assert_eq!(
             mode.descriptor.schema.default_value,
-            PropertyValue::Enum("photoshop_style".into())
+            PropertyValue::Enum("pooled_rgb".into())
         );
         assert_eq!(
             mode.descriptor
@@ -813,18 +801,12 @@ mod tests {
                 .iter()
                 .map(|option| option.key.as_str())
                 .collect::<Vec<_>>(),
-            ["rgb", "brightness", "photoshop_style"]
+            ["rgb", "brightness", "pooled_rgb"]
         );
-        for (option, suffix) in
-            mode.descriptor
-                .schema
-                .enum_options
-                .iter()
-                .zip(["rgb", "brightness", "pooled_rgb"])
-        {
+        for option in &mode.descriptor.schema.enum_options {
             assert_eq!(
                 option.message_id,
-                format!("mondrian.effect.equalize.mode.{suffix}")
+                format!("mondrian.effect.equalize.mode.{}", option.key)
             );
         }
 
@@ -850,17 +832,11 @@ mod tests {
     }
 
     #[test]
-    fn equalize_legacy_mode_metadata_round_trips_and_rejects_unrelated_changes() {
+    fn equalize_requires_exact_mode_keys_labels_and_presentation_addresses() {
         use crate::{compile_clip_effect_graph, instantiate_effect_node, EffectNode};
         use mondrian_core::{TimelineTime, WorkingColorSpace};
         let mut effect = instantiate_effect_node(EffectType::Equalize).unwrap();
         let path = EffectType::Equalize.property_path("mode");
-        let mut property = effect.properties.property(&path).unwrap().clone();
-        let pooled = EqualizeMode::POOLED_RGB;
-        let option = property.descriptor.schema.enum_options.last_mut().unwrap();
-        option.display_name = pooled.legacy_label().to_owned();
-        option.message_id = format!("mondrian.effect.equalize.mode.{}", pooled.as_key());
-        effect.properties.upsert(property.clone());
         let encoded = serde_json::to_string(&effect).unwrap();
         let restored: EffectNode = serde_json::from_str(&encoded).unwrap();
         let compile = |node: &EffectNode| {
@@ -873,9 +849,21 @@ mod tests {
         };
         assert!(!compile(&restored).unwrap().graph().is_identity());
         assert_eq!(restored, effect);
-        property.descriptor.schema.enum_options[0].message_id.push_str(".invalid");
-        effect.properties.upsert(property);
-        assert!(compile(&effect).is_err());
+        for variant in 0..4 {
+            let mut property = restored.properties.property(&path).unwrap().clone();
+            let options = &mut property.descriptor.schema.enum_options;
+            match variant {
+                0 => options[2].display_name = "Other".into(),
+                1 => options[2].message_id.push_str(".invalid"),
+                2 => options[0].message_id.push_str(".invalid"),
+                _ => options[0].key.push_str("_invalid"),
+            }
+            effect.properties.upsert(property);
+            assert!(matches!(
+                compile(&effect),
+                Err(crate::EffectGraphBuildError::InvalidAuthorState { .. })
+            ));
+        }
     }
 
     #[test]
@@ -1132,7 +1120,7 @@ mod tests {
             op.hash_signature(&mut state);
             state.finish()
         }
-        let base = op(EqualizeMode::PhotoshopStyle, 100.0);
+        let base = op(EqualizeMode::PooledRgb, 100.0);
         assert_eq!(
             crate::heterogeneous_execution::effect_operation_shape_tag(&base),
             177
@@ -1145,10 +1133,10 @@ mod tests {
 
         let mut hashes = std::collections::HashSet::new();
         for (mode, amount) in [
-            (EqualizeMode::PhotoshopStyle, 100.0),
+            (EqualizeMode::PooledRgb, 100.0),
             (EqualizeMode::Rgb, 100.0),
             (EqualizeMode::Brightness, 100.0),
-            (EqualizeMode::PhotoshopStyle, 99.5),
+            (EqualizeMode::PooledRgb, 99.5),
         ] {
             assert!(hashes.insert(hash(&op(mode, amount))));
         }

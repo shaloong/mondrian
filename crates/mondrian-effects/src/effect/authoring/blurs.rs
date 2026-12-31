@@ -139,14 +139,7 @@ pub(super) static SHARPEN: Builtin = Builtin {
         let amount_id = builtin_parameter_id(effect_type, "amount");
         Arc::new(move |effect, context, graph| {
             let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
-            // Older stacks and their curves were saved as linear gain,
-            // including the original saturation above 2. Apply it after sampling.
-            let legacy = uses_legacy_sharpen_gain(effect);
-            let maximum = if legacy {
-                4.
-            } else {
-                crate::SHARPEN_MAX_PERCENT
-            };
+            let maximum = crate::SHARPEN_MAX_PERCENT;
             if !(0.0..=maximum).contains(&amount) {
                 return Err(EffectGraphBuildError::InvalidAuthorState {
                     effect_key: effect.effect_type.key(),
@@ -154,14 +147,7 @@ pub(super) static SHARPEN: Builtin = Builtin {
                     reason: format!("sharpen amount {amount} is outside 0..={maximum}"),
                 });
             }
-            let gain = if legacy {
-                if amount <= 1e-4 {
-                    return Ok(());
-                }
-                amount.min(2.)
-            } else {
-                amount / 100.
-            };
+            let gain = amount / 100.;
             if gain > 0. {
                 graph.append_unary(EffectRenderOp::Sharpen { amount: gain });
             }

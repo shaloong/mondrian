@@ -63,31 +63,7 @@ pub(super) fn parameter_unit(key: &str) -> ParameterUnit {
     }
 }
 
-const LEGACY_LIGHT_COUNT: usize = 3;
-
-/// Only the complete old descriptor set may select the original menu.
-/// The normal schema checker compares every option and every other field.
-pub(crate) fn legacy_caustics_properties(effect: &crate::EffectNode) -> Option<PropertyBag> {
-    if effect.effect_type != EffectType::Caustics {
-        return None;
-    }
-    let id = builtin_parameter_id(&effect.effect_type, "light_type");
-    let old = effect.properties.iter().any(|(_, p)| {
-        p.descriptor.parameter_id() == &id
-            && p.descriptor.schema.enum_options.len() == LEGACY_LIGHT_COUNT
-    });
-    old.then(|| {
-        let mut bag = PropertyBag::default();
-        define_with_lights(&mut bag, &effect.effect_type, &LIGHT[..LEGACY_LIGHT_COUNT]);
-        bag
-    })
-}
-
 pub(super) fn define_properties(bag: &mut PropertyBag, kind: &EffectType) {
-    define_with_lights(bag, kind, LIGHT);
-}
-
-fn define_with_lights(bag: &mut PropertyBag, kind: &EffectType, lights: &[(&str, &str, Light)]) {
     let p = CausticsParameters::default();
     let scalar = |bag: &mut PropertyBag, key: &str, label: &str| {
         let (_, v, min, max) =
@@ -179,7 +155,7 @@ fn define_with_lights(bag: &mut PropertyBag, kind: &EffectType, lights: &[(&str,
     menu(bag, kind, "sky_fit", "天空尺寸适配", FIT, p.sky_fit);
     scalar(bag, "sky_intensity", "天空强度");
     scalar(bag, "sky_convergence", "天空融合");
-    menu(bag, kind, "light_type", "灯光类型", lights, p.light_type);
+    menu(bag, kind, "light_type", "灯光类型", LIGHT, p.light_type);
     scalar(bag, "light_intensity", "灯光强度");
     define_builtin_property(
         bag,
@@ -325,7 +301,6 @@ mod tests {
         .unwrap();
         let restored: crate::EffectNode =
             serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
-        assert!(legacy_caustics_properties(&restored).is_none());
         let graph = compile_clip_effect_graph(
             &[restored],
             &[],
@@ -351,10 +326,9 @@ mod tests {
     }
 
     #[test]
-    fn caustics_original_light_menus_round_trip_without_accepting_changed_schemas() {
+    fn caustics_direct_lights_round_trip_and_require_the_complete_menu() {
         let kind = EffectType::Caustics;
         let mut node = instantiate_effect_node(kind.clone()).unwrap();
-        assert!(legacy_caustics_properties(&node).is_none());
         let compile = |effect| {
             compile_clip_effect_graph(
                 &[effect],
@@ -363,9 +337,7 @@ mod tests {
                 WorkingColorSpace::LinearRec709,
             )
         };
-        for &(key, _, light) in &LIGHT[..LEGACY_LIGHT_COUNT] {
-            node.properties = PropertyBag::default();
-            define_with_lights(&mut node.properties, &kind, &LIGHT[..LEGACY_LIGHT_COUNT]);
+        for &(key, _, light) in &LIGHT[..3] {
             node.set_static_value_by_parameter(
                 &kind.parameter_id("light_type").unwrap(),
                 PropertyValue::Enum(key.into()),
@@ -373,7 +345,6 @@ mod tests {
             .unwrap();
             let reopened: crate::EffectNode =
                 serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
-            assert!(legacy_caustics_properties(&reopened).is_some());
             let graph = compile(reopened).unwrap();
             let lowered = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
             let [EffectGpuStage::Spatial {
@@ -385,11 +356,25 @@ mod tests {
             assert_eq!(grade.parameters().light_type, light);
             assert!(!grade.uses_composition_lights());
         }
-        let mut wrong = LIGHT[..LEGACY_LIGHT_COUNT].to_vec();
-        wrong[2].0 = "unknown_light";
-        node.properties = PropertyBag::default();
-        define_with_lights(&mut node.properties, &kind, &wrong);
-        assert!(compile(node).is_err());
+        let path = kind.property_path("light_type");
+        for truncate in [true, false] {
+            let mut changed = node.clone();
+            let mut property = node.properties.property(&path).unwrap().clone();
+            let choices = &mut property.descriptor.schema.enum_options;
+            assert_eq!(choices.len(), 4);
+            if truncate {
+                choices.truncate(3);
+            } else {
+                choices[0].key = "unknown_light".into();
+            }
+            changed.properties.upsert(property);
+            let reopened: crate::EffectNode =
+                serde_json::from_slice(&serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(matches!(
+                compile(reopened),
+                Err(crate::EffectGraphBuildError::InvalidAuthorState { .. })
+            ));
+        }
     }
 
     #[test]
