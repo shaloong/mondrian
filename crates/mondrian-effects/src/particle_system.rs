@@ -563,12 +563,9 @@ impl Particle {
             wave.half_angle.to_bits().hash(state);
             wave.edge_ratio.to_bits().hash(state);
             wave.half_width.to_bits().hash(state);
-            if wave.profile != WaveProfile::Square || wave.quality != 1 || wave.reflection != 0. {
-                "wave_stroke".hash(state);
-                wave.profile.hash(state);
-                wave.quality.hash(state);
-                wave.reflection.to_bits().hash(state);
-            }
+            wave.profile.hash(state);
+            wave.quality.hash(state);
+            wave.reflection.to_bits().hash(state);
         }
     }
 }
@@ -1390,7 +1387,16 @@ mod tests {
             [Rational::new(1, 1), Rational::new(1, 2)],
         )
         .unwrap();
-        let outlines = [(0.0, 1.0), (std::f32::consts::PI / 5.0, 0.4)];
+        let polygon = |n: f32| {
+            let angle = std::f32::consts::PI / n;
+            (angle, angle.cos())
+        };
+        let outlines = [
+            (0.0, 1.0),
+            (std::f32::consts::PI / 5.0, 0.4),
+            polygon(65.),
+            polygon(128.),
+        ];
         for (half_angle, edge_ratio) in outlines {
             let wave = Particle {
                 birth: TimelineTime::ZERO,

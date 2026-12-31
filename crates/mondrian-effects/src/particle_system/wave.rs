@@ -193,6 +193,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn radio_waves_fold_regular_polygons_without_a_side_count_cutoff() {
+        // Compare against the analytic apothem at the middle of a far
+        // edge. The neighboring vertices still lie on the circumcircle.
+        let radius = 4096.;
+        for n in 3..=128 {
+            let theta = std::f64::consts::PI / f64::from(n);
+            let half_angle = std::f32::consts::PI / (n as f32);
+            let wave = WaveOutline {
+                position: [0.; 2],
+                half_angle,
+                edge_ratio: half_angle.cos(),
+                half_width: 0.5,
+                profile: WaveProfile::Square,
+                quality: 1,
+                reflection: 0.,
+            };
+            let edge = wave.edge(radius);
+            let apothem = f64::from(radius) * theta.cos();
+            let point = |angle: f64, r: f64| [(angle.cos() * r) as f32, (angle.sin() * r) as f32];
+            let axis = 2. * theta * f64::from(n / 3);
+            let vertex = point(axis, f64::from(radius));
+            assert!(wave.distance(radius, vertex, edge).abs() < 0.003, "n={n}");
+            for d in [-0.5, 0., 0.5] {
+                let mid = point(axis + theta, apothem + d);
+                let signed = wave.distance(radius, mid, edge);
+                assert!(
+                    (f64::from(signed) - d).abs() < 0.003,
+                    "n={n}, d={d}, actual={signed}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn radio_waves_profiles_have_signed_physical_cross_sections() {
         let wave = WaveOutline {
             position: [0.; 2],

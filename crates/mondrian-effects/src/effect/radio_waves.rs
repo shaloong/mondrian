@@ -154,77 +154,7 @@ const PROFILE_OPTIONS: [(&str, &str, WaveProfile); 7] = [
     ("bell", "钟形", WaveProfile::Bell),
 ];
 
-fn legacy_wave_schema(effect: &EffectNode) -> bool {
-    effect.effect_type == EffectType::RadioWaves
-        && ["profile", "render_quality", "reflection"].iter().all(|key| {
-            let id = builtin_parameter_id(&EffectType::RadioWaves, key);
-            !effect
-                .properties
-                .iter()
-                .any(|(_, property)| property.descriptor.parameter_id() == &id)
-        })
-}
-
-pub(crate) fn legacy_radio_waves_properties(effect: &EffectNode) -> Option<PropertyBag> {
-    legacy_wave_schema(effect).then(|| {
-        let mut bag = PropertyBag::default();
-        define_original_properties(&mut bag);
-        bag
-    })
-}
-
 pub(super) fn define_properties(properties: &mut PropertyBag) {
-    define_original_properties(properties);
-    let kind = EffectType::RadioWaves;
-    define_builtin_enum_property(
-        properties,
-        &kind,
-        "profile",
-        GROUP,
-        "笔触轮廓",
-        "square",
-        PROFILE_OPTIONS
-            .iter()
-            .map(|(key, label, _)| {
-                ParameterEnumOption::new(
-                    *key,
-                    *label,
-                    format!("mondrian.effect.radio_waves.profile.{key}"),
-                )
-            })
-            .collect(),
-    );
-    define_builtin_enum_property(
-        properties,
-        &kind,
-        "render_quality",
-        GROUP,
-        "渲染品质",
-        "4",
-        (1..=16)
-            .map(|n| {
-                ParameterEnumOption::new(
-                    n.to_string(),
-                    format!("{n} 次采样"),
-                    format!("mondrian.effect.radio_waves.render_quality.{n}"),
-                )
-            })
-            .collect(),
-    );
-    define_builtin_property(
-        properties,
-        &kind,
-        "reflection",
-        GROUP,
-        "一次反射强度",
-        PropertyValue::Float(0.),
-        Some(0.),
-        Some(1.),
-        Some(0.01),
-    );
-}
-
-fn define_original_properties(properties: &mut PropertyBag) {
     let kind = EffectType::RadioWaves;
     for control in CONTROLS {
         define_builtin_property(
@@ -286,6 +216,52 @@ fn define_original_properties(properties: &mut PropertyBag) {
                 .collect(),
         );
     }
+    define_builtin_enum_property(
+        properties,
+        &kind,
+        "profile",
+        GROUP,
+        "笔触轮廓",
+        "square",
+        PROFILE_OPTIONS
+            .iter()
+            .map(|(key, label, _)| {
+                ParameterEnumOption::new(
+                    *key,
+                    *label,
+                    format!("mondrian.effect.radio_waves.profile.{key}"),
+                )
+            })
+            .collect(),
+    );
+    define_builtin_enum_property(
+        properties,
+        &kind,
+        "render_quality",
+        GROUP,
+        "渲染品质",
+        "4",
+        (1..=16)
+            .map(|n| {
+                ParameterEnumOption::new(
+                    n.to_string(),
+                    format!("{n} 次采样"),
+                    format!("mondrian.effect.radio_waves.render_quality.{n}"),
+                )
+            })
+            .collect(),
+    );
+    define_builtin_property(
+        properties,
+        &kind,
+        "reflection",
+        GROUP,
+        "一次反射强度",
+        PropertyValue::Float(0.),
+        Some(0.),
+        Some(1.),
+        Some(0.01),
+    );
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -392,19 +368,15 @@ struct Appearance {
     color: [f32; 4],
 }
 
-struct StrokeQueries {
-    profile: PreparedPropertyQuery,
-    quality: PreparedPropertyQuery,
-    reflection: PreparedPropertyQuery,
-}
-
 struct RadioWaves {
     controls: Vec<PreparedPropertyQuery>,
     position: PreparedPropertyQuery,
     color: PreparedPropertyQuery,
     shape: PreparedPropertyQuery,
     capture: PreparedPropertyQuery,
-    stroke: Option<StrokeQueries>,
+    profile: PreparedPropertyQuery,
+    quality: PreparedPropertyQuery,
+    reflection: PreparedPropertyQuery,
 }
 
 impl RadioWaves {
@@ -420,7 +392,8 @@ impl RadioWaves {
         let angle = std::f32::consts::PI / sides;
         let (half_angle, edge_ratio) = match shape.as_str() {
             "circle" => (0.0, 1.0),
-            "polygon" if sides > 64.0 => (0.0, 1.0),
+            // A folded half-sector costs the same for every side count.
+            // R*(1-cos(angle)) remains visible on large, thin wavefronts.
             "polygon" => (angle, angle.cos()),
             "star" => (angle, 1.0 + self.control(DEPTH, at)?),
             _ => return Err(RadioWavesError::Parameter("shape")),
@@ -433,24 +406,19 @@ impl RadioWaves {
         {
             return Err(RadioWavesError::Parameter("color"));
         }
-        let (profile, reflection) = if let Some(stroke) = &self.stroke {
-            let PropertyValue::Enum(key) = stroke.profile.evaluate(at)? else {
-                return Err(RadioWavesError::Parameter("profile"));
-            };
-            let profile = PROFILE_OPTIONS
-                .iter()
-                .find_map(|&(id, _, profile)| (id == key).then_some(profile))
-                .ok_or(RadioWavesError::Parameter("profile"))?;
-            let reflection = stroke
-                .reflection
-                .evaluate(at)?
-                .as_f32()
-                .filter(|v| (0.0..=1.0).contains(v))
-                .ok_or(RadioWavesError::Parameter("reflection"))?;
-            (profile, reflection)
-        } else {
-            (WaveProfile::Square, 0.)
+        let PropertyValue::Enum(key) = self.profile.evaluate(at)? else {
+            return Err(RadioWavesError::Parameter("profile"));
         };
+        let profile = PROFILE_OPTIONS
+            .iter()
+            .find_map(|&(id, _, profile)| (id == key).then_some(profile))
+            .ok_or(RadioWavesError::Parameter("profile"))?;
+        let reflection = self
+            .reflection
+            .evaluate(at)?
+            .as_f32()
+            .filter(|v| (0.0..=1.0).contains(v))
+            .ok_or(RadioWavesError::Parameter("reflection"))?;
         Ok(Appearance {
             profile,
             reflection,
@@ -487,19 +455,15 @@ impl RadioWaves {
         let PropertyValue::Enum(capture) = self.capture.evaluate(now_query)? else {
             return Err(RadioWavesError::Parameter("capture"));
         };
-        // Quality is a pixel reconstruction choice at render time, not
-        // a birth parameter. Old projects used one analytic sample.
-        let quality = if let Some(stroke) = &self.stroke {
-            let PropertyValue::Enum(key) = stroke.quality.evaluate(now_query)? else {
-                return Err(RadioWavesError::Parameter("render_quality"));
-            };
-            key.parse::<u8>()
-                .ok()
-                .filter(|n| (1..=16).contains(n) && n.to_string() == key)
-                .ok_or(RadioWavesError::Parameter("render_quality"))?
-        } else {
-            1
+        // Reconstruction quality applies to the entire frame, independent of birth.
+        let PropertyValue::Enum(key) = self.quality.evaluate(now_query)? else {
+            return Err(RadioWavesError::Parameter("render_quality"));
         };
+        let quality = key
+            .parse::<u8>()
+            .ok()
+            .filter(|n| (1..=16).contains(n) && n.to_string() == key)
+            .ok_or(RadioWavesError::Parameter("render_quality"))?;
         let appearance_is_constant = self
             .controls
             .iter()
@@ -507,9 +471,8 @@ impl RadioWaves {
             .all(|(index, query)| index == FREQUENCY || query.key_times().is_empty())
             && self.shape.key_times().is_empty()
             && self.color.key_times().is_empty()
-            && self.stroke.as_ref().is_none_or(|stroke| {
-                stroke.profile.key_times().is_empty() && stroke.reflection.key_times().is_empty()
-            });
+            && self.profile.key_times().is_empty()
+            && self.reflection.key_times().is_empty();
         let current = match capture.as_str() {
             "birth" if !appearance_is_constant => None,
             "birth" | "current" => Some(self.appearance(now_query)?),
@@ -664,21 +627,22 @@ pub(super) fn prepare(
         color: query("color")?,
         shape: query("shape")?,
         capture: query("capture")?,
-        stroke: if legacy_wave_schema(effect) {
-            None
-        } else {
-            Some(StrokeQueries {
-                profile: query("profile")?,
-                quality: query("render_quality")?,
-                reflection: query("reflection")?,
-            })
-        },
+        profile: query("profile")?,
+        quality: query("render_quality")?,
+        reflection: query("reflection")?,
     };
     let retained_bytes = model
         .controls
         .iter()
-        .chain([&model.position, &model.color, &model.shape, &model.capture])
-        .chain(model.stroke.iter().flat_map(|v| [&v.profile, &v.quality, &v.reflection]))
+        .chain([
+            &model.position,
+            &model.color,
+            &model.shape,
+            &model.capture,
+            &model.profile,
+            &model.quality,
+            &model.reflection,
+        ])
         .map(PreparedPropertyQuery::retained_bytes_estimate)
         .sum();
     Ok(
@@ -769,55 +733,157 @@ mod tests {
     }
 
     #[test]
-    fn radio_waves_original_bag_reopens_without_new_sampling_or_pixel_changes() {
-        use std::hash::{DefaultHasher, Hasher};
-        let mut fresh = instantiate_effect_node(EffectType::RadioWaves).unwrap();
+    fn radio_waves_polygon_keys_survive_capture_and_reverse_seek_above_the_default() {
+        let mut node = instantiate_effect_node(EffectType::RadioWaves).unwrap();
+        let initial = program(&node, TimelineTime::ZERO).evaluate(TimelineTime::ONE).unwrap();
+        assert_eq!(
+            waves(&initial)[0].wave.unwrap().half_angle,
+            std::f32::consts::PI / 64.
+        );
+        for (t, n) in [(1, 64.), (2, 65.), (3, 128.)] {
+            key(
+                &mut node,
+                "sides",
+                time(t, 1),
+                PropertyValue::Float(n),
+                InterpolationType::Hold,
+            );
+        }
+        for (capture, sides) in [("birth", [64., 65., 128.]), ("current", [128.; 3])] {
+            set(&mut node, "capture", PropertyValue::Enum(capture.into()));
+            let prepared = program(&node, TimelineTime::ZERO);
+            let graph = prepared.evaluate(time(7, 2)).unwrap();
+            assert_eq!(waves(&graph).len(), 3);
+            for (p, n) in waves(&graph).iter().zip(sides) {
+                let w = p.wave.unwrap();
+                let angle = std::f32::consts::PI / n;
+                assert_eq!((w.half_angle, w.edge_ratio), (angle, angle.cos()));
+            }
+            let earlier = prepared.evaluate(time(5, 2)).unwrap();
+            assert_eq!(
+                waves(&earlier)[1].wave.unwrap().half_angle,
+                std::f32::consts::PI / 65.
+            );
+            assert_eq!(
+                graph.semantic_fingerprint(),
+                prepared.evaluate(time(7, 2)).unwrap().semantic_fingerprint()
+            );
+        }
+    }
+
+    #[test]
+    fn radio_waves_high_polygon_materializes_an_apothem_and_invalidates_circular_cache() {
+        use crate::{
+            apply_compiled_effect_graph_rgba_f32, EffectColorDomain, EffectFloatFrameView,
+            EffectFrameExtent, EffectValueFormat, EffectWorkingPrecision,
+        };
+        use mondrian_core::{ColorFrameAlpha, ImageSampling};
+        let frame = [[0.; 4]; 9 * 9];
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let alpha = |graph: &CompiledEffectGraph| {
+            apply_compiled_effect_graph_rgba_f32(
+                EffectFloatFrameView::new(
+                    EffectFrameExtent::new(9, 9),
+                    format,
+                    ImageSampling::UNIT_SQUARE,
+                    &frame,
+                ),
+                graph,
+                0,
+            )
+            .unwrap()
+            .pixels()[40][3]
+        };
+        for n in [65., 128.] {
+            let mut node = instantiate_effect_node(EffectType::RadioWaves).unwrap();
+            set(&mut node, "render_quality", PropertyValue::Enum("1".into()));
+            for (name, value) in [
+                ("sides", n),
+                ("orientation", 180. / n),
+                ("frequency", 0.125),
+                ("expansion", 819.2),
+                ("start_width", 1.),
+                ("end_width", 1.),
+            ] {
+                set(&mut node, name, PropertyValue::Float(value));
+            }
+            let angle = std::f32::consts::PI / n;
+            let x = 4.5 - 4096. * angle.cos();
+            set(
+                &mut node,
+                "position",
+                PropertyValue::Vec2(Vec2::new(x, 4.5)),
+            );
+            let at = time(13, 1);
+            let decoded = serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+            let polygon = program(&decoded, TimelineTime::ZERO).evaluate(at).unwrap();
+            assert_eq!(waves(&polygon).len(), 1);
+            assert_eq!(waves(&polygon)[0].radius, 4096.);
+            set(&mut node, "shape", PropertyValue::Enum("circle".into()));
+            let circle = program(&node, TimelineTime::ZERO).evaluate(at).unwrap();
+            assert_ne!(polygon.identity(), circle.identity());
+            assert_ne!(
+                polygon.semantic_fingerprint(),
+                circle.semantic_fingerprint()
+            );
+            assert!((0.84..0.87).contains(&alpha(&polygon)));
+            assert_eq!(alpha(&circle), 0.);
+        }
+    }
+
+    #[test]
+    fn radio_waves_requires_the_complete_stroke_controls_and_hashes_their_values() {
+        let fresh = instantiate_effect_node(EffectType::RadioWaves).unwrap();
         assert_eq!(fresh.properties.iter().count(), 21);
-        let mut legacy = fresh.clone();
-        legacy.properties = PropertyBag::default();
-        define_original_properties(&mut legacy.properties);
-        assert_eq!(legacy.properties.iter().count(), 18);
-        let reopened: EffectNode =
-            serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let keys = ["profile", "render_quality", "reflection"];
+        for missing in 1..8 {
+            let mut malformed = fresh.clone();
+            for (index, key) in keys.iter().enumerate() {
+                if missing & (1 << index) != 0 {
+                    malformed
+                        .properties
+                        .remove_property(&EffectType::RadioWaves.property_path(key))
+                        .unwrap();
+                }
+            }
+            let reopened: EffectNode =
+                serde_json::from_slice(&serde_json::to_vec(&malformed).unwrap()).unwrap();
+            assert!(
+                matches!(
+                    PreparedEffectProgram::prepare(
+                        &[reopened],
+                        &[],
+                        WorkingColorSpace::LinearRec709
+                    ),
+                    Err(EffectGraphBuildError::InvalidAuthorState { .. })
+                ),
+                "accepted missing controls {missing:03b}"
+            );
+        }
         let evaluate =
             |node: &EffectNode| program(node, TimelineTime::ZERO).evaluate(time(3, 2)).unwrap();
-        let old = evaluate(&reopened);
-        let first = waves(&old)[0].wave.unwrap();
+        let graph = evaluate(&fresh);
+        let first = waves(&graph)[0].wave.unwrap();
         assert_eq!(
             (first.profile, first.quality, first.reflection),
-            (WaveProfile::Square, 1, 0.)
+            (WaveProfile::Square, 4, 0.)
         );
-        let hash = |item: &Particle| {
-            let mut state = DefaultHasher::new();
-            item.hash_signature(&mut state);
-            state.finish()
-        };
-        let new = evaluate(&fresh);
-        assert_eq!(waves(&new)[0].wave.unwrap().quality, 4);
-        assert_ne!(hash(&waves(&old)[0]), hash(&waves(&new)[0]));
-        set(
-            &mut fresh,
-            "render_quality",
-            PropertyValue::Enum("1".into()),
-        );
-        let compatible = evaluate(&fresh);
-        assert_eq!(waves(&old), waves(&compatible));
-        assert_eq!(hash(&waves(&old)[0]), hash(&waves(&compatible)[0]));
-        define_builtin_property(
-            &mut legacy.properties,
-            &EffectType::RadioWaves,
-            "reflection",
-            GROUP,
-            "一次反射强度",
-            PropertyValue::Float(0.),
-            Some(0.),
-            Some(1.),
-            Some(0.01),
-        );
-        assert!(
-            PreparedEffectProgram::prepare(&[legacy], &[], WorkingColorSpace::LinearRec709)
-                .is_err()
-        );
+        for (name, value) in [
+            ("profile", PropertyValue::Enum("triangle".into())),
+            ("render_quality", PropertyValue::Enum("1".into())),
+            ("reflection", PropertyValue::Float(0.4)),
+        ] {
+            let mut edited = fresh.clone();
+            set(&mut edited, name, value);
+            let changed = evaluate(&edited);
+            assert_ne!(graph.semantic_fingerprint(), changed.semantic_fingerprint());
+            let reopened = serde_json::from_slice(&serde_json::to_vec(&edited).unwrap()).unwrap();
+            assert_eq!(changed.identity(), evaluate(&reopened).identity());
+        }
     }
 
     #[test]
