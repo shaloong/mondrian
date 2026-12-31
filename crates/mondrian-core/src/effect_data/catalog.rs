@@ -190,6 +190,7 @@ builtin_catalog! {
     BlankingFill => ("blanking_fill", "遮幅填充", ["变换"]),
     PosterizeTime => ("posterize_time", "抽帧", ["时间"]),
     Timewarp => ("timewarp", "时间扭曲", ["时间"]),
+    MotionDeblur => ("motion_deblur", "运动去模糊", ["颜色", "模糊与锐化"]),
     MotionBlur => ("motion_blur", "运动模糊", ["时间"]),
     ParticleSystem => ("particle_system", "粒子系统", ["生成器"]),
     Stabilizer => ("stabilizer", "画面稳定器", ["修复"]),

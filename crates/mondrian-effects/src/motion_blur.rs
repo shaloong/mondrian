@@ -1,13 +1,11 @@
 //! Finite shutter integration over actual adjacent frame pairs. The same
 //! resolved phases drive scalar and device evaluation, including owner edges.
-use crate::dense_flow::{Direction, FlowError, FlowPair, FlowPlan};
+use crate::dense_flow::{Direction, FlowError, FlowPair};
 use crate::motion_window::MotionWindow;
 use crate::EffectFrameContext;
 use mondrian_core::TimelineTime;
 use std::hash::{Hash, Hasher};
 
-#[cfg(test)]
-mod graph_tests;
 #[cfg(test)]
 mod tests;
 
@@ -154,8 +152,7 @@ impl MotionBlurGrade {
         (120 + 1000 / (spacing * spacing)) * self.segments.len() as u32 + 8 * self.samples()
     }
     pub fn scratch_bytes(&self, extent: [u32; 2]) -> Result<u64, FlowError> {
-        let p = FlowPlan::new(extent, self.detail())?;
-        Ok(p.peak_bytes() + u64::from(extent[0]) * u64::from(extent[1]) * 16)
+        crate::motion_window::MotionFilter::Blur(self).scratch_bytes(extent)
     }
 }
 
@@ -206,20 +203,15 @@ pub(crate) fn author_time_extent(
     }
 }
 
-#[derive(Debug)]
-pub enum IntegrationError<E> {
-    Checkpoint(E),
-    Analysis(FlowError),
-    InvalidWindow,
-}
+pub use crate::motion_window::IntegrationError;
 
 #[inline]
-fn associated([r, g, b, a]: Pixel) -> Pixel {
+pub(super) fn associated([r, g, b, a]: Pixel) -> Pixel {
     let alpha = a.max(0.);
     [r * alpha, g * alpha, b * alpha, alpha]
 }
 
-fn integrate(
+pub(super) fn integrate(
     pair: &FlowPair<'_>,
     p: [u32; 2],
     phases: &[f32],
@@ -273,90 +265,21 @@ pub fn motion_blur_frame_f32<E>(
     extent: [u32; 2],
     frames: &[&[Pixel]],
     budget: u64,
-    mut checkpoint: impl FnMut() -> Result<(), E>,
+    checkpoint: impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<Pixel>, IntegrationError<E>> {
-    use IntegrationError::{Analysis, Checkpoint, InvalidWindow};
-    let plan = FlowPlan::new(extent, grade.detail()).map_err(Analysis)?;
-    let required = grade.scratch_bytes(extent).map_err(Analysis)?;
-    if budget < required {
-        return Err(Analysis(FlowError::Budget { required, available: budget }));
+    crate::motion_window::MotionFilter::Blur(grade).frame(extent, frames, budget, checkpoint)
+}
+
+pub(super) fn resolve(current: Pixel, pixel: Pixel, samples: u32) -> Result<Pixel, FlowError> {
+    let base = associated(current);
+    let value: Pixel = std::array::from_fn(|k| base[k] + pixel[k] / samples as f32);
+    if value.iter().any(|v| !v.is_finite()) {
+        return Err(FlowError::InvalidFrame);
     }
-    let len = extent[0] as usize * extent[1] as usize;
-    if frames.len() != grade.window.shifts().len() || frames.iter().any(|f| f.len() != len) {
-        return Err(InvalidWindow);
-    }
-    checkpoint().map_err(Checkpoint)?;
-    let current = frames[grade.window.current()];
-    let mut delta = Vec::new();
-    delta.try_reserve_exact(len).map_err(|_| Analysis(FlowError::Allocation))?;
-    for row in current.chunks(4096) {
-        checkpoint().map_err(Checkpoint)?;
-        delta.resize(delta.len() + row.len(), [0.; 4]);
-    }
-    let mut stopped = [false; 2];
-    for segment in grade.segments() {
-        let side = usize::from(segment.from < segment.to);
-        if stopped[side] {
-            continue;
-        }
-        let mut cancel = None;
-        let endpoint = frames[segment.to];
-        let flow = plan.estimate(
-            frames[segment.from],
-            endpoint,
-            grade.luma,
-            plan.peak_bytes(),
-            || {
-                cancel = checkpoint().err();
-                cancel.is_some()
-            },
-        );
-        if let Some(e) = cancel {
-            return Err(Checkpoint(e));
-        }
-        let pair = flow.map_err(Analysis)?;
-        if pair.is_cut() {
-            stopped[side] = true;
-            continue;
-        }
-        if segment.phases.is_empty() {
-            continue;
-        }
-        for (i, pixel) in delta.iter_mut().enumerate() {
-            if i % 256 == 0 {
-                checkpoint().map_err(Checkpoint)?;
-            }
-            let p = [i as u32 % extent[0], i as u32 / extent[0]];
-            integrate(
-                &pair,
-                p,
-                &segment.phases,
-                associated(current[i]),
-                endpoint[i],
-                pixel,
-            );
-        }
-    }
-    for (i, pixel) in delta.iter_mut().enumerate() {
-        if i % 4096 == 0 {
-            checkpoint().map_err(Checkpoint)?;
-        }
-        if *pixel == [0.; 4] {
-            *pixel = current[i];
-            continue;
-        }
-        let base = associated(current[i]);
-        let value: Pixel = std::array::from_fn(|k| base[k] + pixel[k] / grade.samples() as f32);
-        if value.iter().any(|v| !v.is_finite()) {
-            return Err(Analysis(FlowError::InvalidFrame));
-        }
-        let [r, g, b, a] = value;
-        *pixel = if a > 0. {
-            [r / a, g / a, b / a, a]
-        } else {
-            [0.; 4]
-        };
-    }
-    checkpoint().map_err(Checkpoint)?;
-    Ok(delta)
+    let [r, g, b, a] = value;
+    Ok(if a > 0. {
+        [r / a, g / a, b / a, a]
+    } else {
+        [0.; 4]
+    })
 }

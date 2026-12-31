@@ -3500,10 +3500,10 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                 };
                                 self.temporal_grain(input, neighbors, grade, control)?
                             }
-                            crate::EffectRenderOp::MotionBlur { grade } => {
+                            _ if let Some(grade) = op.motion_filter() => {
                                 let input =
                                     self.temporal_program.address_for_input(context, input)?;
-                                self.temporal_motion_blur(address, input, &grade, control)?
+                                self.temporal_motion(address, input, grade, control)?
                             }
                             crate::EffectRenderOp::Deflicker { grade } => {
                                 let input =
@@ -4425,17 +4425,17 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
         Ok(current)
     }
 
-    fn temporal_motion_blur(
+    fn temporal_motion(
         &mut self,
         address: TemporalValueAddress,
         input: TemporalValueAddress,
-        grade: &crate::motion_blur::MotionBlurGrade,
+        grade: crate::motion_window::MotionFilter<'_>,
         control: &mut crate::EffectProcessorControl<'_>,
     ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
-        use crate::motion_blur::IntegrationError;
+        use crate::motion_window::IntegrationError;
         if !self.raster_region.is_full_frame() {
             return Err(EffectTemporalExecutionError::InvalidRoiProjection {
-                reason: "motion blur requires a full raster",
+                reason: "motion filter requires a full raster",
             });
         }
         let extent = [
@@ -4447,28 +4447,28 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
             .temporal_reads(address)
             .and_then(|reads| reads.motion_frames(input, grade.window()))
             .ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
-                reason: "motion blur lost its temporal neighbors",
+                reason: "motion filter lost its temporal neighbors",
             })?;
         let frames = addresses
             .into_iter()
             .map(|a| self.take_value(a))
             .collect::<Result<Vec<_>, _>>()?;
-        let budget = self.working.reserve_motion_blur(grade, extent)?;
+        let budget = self.working.reserve_motion(grade, extent)?;
         let views = frames.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let output =
-            crate::motion_blur::motion_blur_frame_f32(grade, extent, &views, budget, || {
+        let output = grade
+            .frame(extent, &views, budget, || {
                 processor_input_checkpoint(self.request, control)
             })
             .map_err(|e| match e {
                 IntegrationError::Checkpoint(e) => e,
                 IntegrationError::InvalidWindow => {
                     EffectTemporalExecutionError::InvalidGraphLiveness {
-                        reason: "motion blur inputs differ in size",
+                        reason: "motion filter inputs differ in size",
                     }
                 }
                 IntegrationError::Analysis(_) => {
                     EffectTemporalExecutionError::InvalidTemporalOperation {
-                        reason: "motion blur analysis failed on the working raster",
+                        reason: "motion filter analysis failed on the working raster",
                     }
                 }
             })?;
@@ -4856,9 +4856,9 @@ impl ScalarWorkingSet {
 
     // The private difference plane becomes the result. Reserve its lifetime
     // with one pair of analysis pyramids while all incoming values are live.
-    fn reserve_motion_blur(
+    fn reserve_motion(
         &mut self,
-        grade: &crate::motion_blur::MotionBlurGrade,
+        grade: crate::motion_window::MotionFilter<'_>,
         extent: [u32; 2],
     ) -> Result<u64, EffectTemporalExecutionError> {
         let bytes = grade.scratch_bytes(extent).map_err(|_| {

@@ -400,6 +400,8 @@ pub enum EffectType {
     MultiIdMatte,
     /// Reconstruct the camera surface and integrate hemispherical visibility.
     AmbientOcclusion,
+    /// Restore local detail from motion-registered neighboring frames.
+    MotionDeblur,
 }
 
 mod catalog;

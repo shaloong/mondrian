@@ -265,6 +265,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::PosterizeTime => &time::POSTERIZE_TIME,
         EffectType::Timewarp => &time::TIMEWARP,
         EffectType::MotionBlur => &time::MOTION_BLUR,
+        EffectType::MotionDeblur => &time::MOTION_DEBLUR,
         EffectType::Deflicker => &time::DEFLICKER,
 
         EffectType::Crop => &transforms::CROP,

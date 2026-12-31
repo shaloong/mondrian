@@ -1158,6 +1158,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "抽帧" => Some("parameter-group-posterize-time"),
         "时间扭曲" => Some("parameter-group-timewarp"),
         "运动模糊" => Some("parameter-group-motion-blur"),
+        "运动去模糊" => Some("parameter-group-motion-deblur"),
         "平面跟踪" => Some("parameter-group-planar-tracker"),
         "果冻效应修复" => Some("parameter-group-rolling-shutter-repair"),
         "球面稳定" => Some("parameter-group-spherical-stabilizer"),
@@ -1331,7 +1332,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6456;
+    const EXPECTED_MESSAGE_COUNT: usize = 6464;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2516,7 +2517,7 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 208);
+        assert_eq!(registered.len(), 209);
         assert_eq!(universe, registered);
         assert!(universe.contains("builtin.spherical_stabilizer"));
         assert!(universe.contains("builtin.depth_matte"));
@@ -2535,6 +2536,8 @@ mod tests {
         assert!(universe.contains("builtin.gamut_mapping"));
         assert!(universe.contains("builtin.auto_correct"));
         assert!(universe.contains("builtin.deflicker"));
+        assert!(universe.contains("builtin.motion_blur"));
+        assert!(universe.contains("builtin.motion_deblur"));
         assert!(universe.contains("builtin.simple_wire_removal"));
         assert!(universe.contains("builtin.paint_bucket"));
         assert!(universe.contains("builtin.pixel_polly"));
@@ -2643,6 +2646,47 @@ mod tests {
                 en.parameter_group_text(&schema.message_id, "卡片动画"),
                 "Card Dance"
             );
+        }
+    }
+
+    #[test]
+    fn motion_deblur_controls_and_reconstruction_modes_are_localized() {
+        let kind = EffectType::MotionDeblur;
+        let node = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
+        let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+        let title = builtin_effect_message_id(&kind).unwrap();
+        assert_eq!(zh.text(&title), "运动去模糊");
+        assert_eq!(en.text(&title), "Motion Deblur");
+        for (name, chinese, english) in [
+            (
+                "duration",
+                "模糊持续时间（单侧帧数）",
+                "Blur Duration (Frames per Side)",
+            ),
+            ("method", "去模糊方法", "Deblur Method"),
+            ("strength", "强度", "Strength"),
+            ("sensitivity", "抖动敏感度", "Shake Sensitivity"),
+        ] {
+            let row = node.properties.property(&kind.property_path(name)).unwrap();
+            let label = &row.descriptor.schema.message_id;
+            assert_eq!(zh.parameter_text(label, "missing"), chinese);
+            assert_eq!(en.parameter_text(label, "missing"), english);
+            assert_eq!(
+                en.parameter_group_text(label, "运动去模糊"),
+                "Motion Deblur"
+            );
+        }
+        let row = node.properties.property(&kind.property_path("method")).unwrap();
+        let options = &row.descriptor.schema.enum_options;
+        assert_eq!(options.len(), 2);
+        for (option, (key, chinese, english)) in options.iter().zip([
+            ("standard", "标准", "Standard"),
+            ("high_quality", "高质量", "High Quality"),
+        ]) {
+            assert_eq!(option.key, key);
+            assert_eq!(zh.parameter_text(&option.message_id, "missing"), chinese);
+            assert_eq!(en.parameter_text(&option.message_id, "missing"), english);
         }
     }
 

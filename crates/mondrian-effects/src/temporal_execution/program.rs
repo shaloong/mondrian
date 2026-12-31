@@ -421,7 +421,7 @@ impl TemporalProgramBuilder<'_> {
                         }
                         Some(TemporalReads::Neighbors(neighbors))
                     }
-                    crate::EffectRenderOp::MotionBlur { grade } => {
+                    _ if let Some(grade) = op.motion_filter() => {
                         let stage = self.temporal_owner_stage(context, node_id, input)?;
                         let mut neighbors = Vec::with_capacity(grade.window().shifts().len() - 1);
                         for &shift in grade.window().shifts() {

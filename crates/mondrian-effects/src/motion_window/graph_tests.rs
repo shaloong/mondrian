@@ -119,7 +119,10 @@ fn motion_blur_graph_round_trip_resolves_unique_window_after_animation() {
         assert!(times.contains(&tt(n)));
         assert!(times.iter().all(|&time| time >= tt(0) && time <= tt(n)));
         let device = exec.plan_gpu_execution().unwrap();
-        let TemporalGpuStepOperation::MotionBlur { inputs, grade } = device.steps()[0].operation()
+        let TemporalGpuStepOperation::Motion {
+            inputs,
+            grade: crate::motion_window::MotionGrade::Blur(grade),
+        } = device.steps()[0].operation()
         else {
             panic!("missing motion blur command")
         };
@@ -175,6 +178,85 @@ fn motion_blur_graph_zero_exposure_and_single_sample_emit_no_motion_node() {
         assert!(!graph.graph().nodes.iter().any(|n| matches!(
             &n.kind,
             EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::MotionBlur { .. }, .. }
+        )));
+    }
+}
+
+#[test]
+fn motion_deblur_graph_round_trips_settings_and_clips_to_owner_frames() {
+    let kind = EffectType::MotionDeblur;
+    let mut node = EffectNode::with_defaults(kind.clone());
+    assert_eq!(node.properties.iter().count(), 4);
+    for (key, value) in [
+        ("duration", PropertyValue::Int(3)),
+        ("method", PropertyValue::Enum("high_quality".to_owned())),
+        ("sensitivity", PropertyValue::Float(74.)),
+    ] {
+        node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+            .unwrap();
+    }
+    for (n, v) in [(0, 30.), (20, 200.)] {
+        node.properties
+            .set_keyframe(
+                &kind.property_path("strength"),
+                Keyframe::linear(tt(n), PropertyValue::Float(v)),
+            )
+            .unwrap();
+    }
+    let saved = serde_json::to_vec(&node).unwrap();
+    let restored = program(serde_json::from_slice(&saved).unwrap());
+    assert_eq!(
+        restored.evaluate(tt(20)).unwrap().semantic_fingerprint(),
+        program(node).evaluate(tt(20)).unwrap().semantic_fingerprint()
+    );
+    assert_ne!(
+        restored.evaluate(tt(20)).unwrap().semantic_fingerprint(),
+        restored.evaluate(tt(5)).unwrap().semantic_fingerprint()
+    );
+    for (n, lo, hi) in [(0, 0, 3), (7, 4, 10), (39, 36, 39)] {
+        let exec = prepare_temporal_frame_execution(&restored, &request(n), |_| Ok(11)).unwrap();
+        let mut times = exec.demands().requests().iter().map(|r| r.time()).collect::<Vec<_>>();
+        times.sort_unstable();
+        assert_eq!(times, (lo..=hi).map(tt).collect::<Vec<_>>());
+        let device = exec.plan_gpu_execution().unwrap();
+        let TemporalGpuStepOperation::Motion {
+            inputs,
+            grade: crate::motion_window::MotionGrade::Deblur(grade),
+        } = device.steps()[0].operation()
+        else {
+            panic!("missing motion deblur command")
+        };
+        assert_eq!(grade.axes(), 6);
+        assert_eq!(grade.window().current(), (n - lo) as usize);
+        assert_eq!(inputs.len(), times.len());
+        let bytes = times.len() * 41 * 31 * 16 + grade.scratch_bytes([41, 31]).unwrap() as usize;
+        let run = |budget| {
+            EffectExecutionSession::new(EffectExecutionSessionConfig::uncached(budget))
+                .execute_prepared_temporal_f32(&exec, &mut Source)
+        };
+        let output = run(bytes).unwrap();
+        assert_eq!(output.peak_working_bytes(), bytes);
+        assert_eq!(output.provider_requests(), times.len());
+        assert!(
+            matches!(run(bytes-1),Err(EffectTemporalExecutionError::WorkingSetBudgetExceeded{required_bytes,budget_bytes}) if required_bytes==bytes && budget_bytes==bytes-1)
+        );
+    }
+}
+
+#[test]
+fn motion_deblur_graph_zero_controls_are_exact_identities_without_neighbors() {
+    for name in ["strength", "sensitivity"] {
+        let kind = EffectType::MotionDeblur;
+        let mut node = EffectNode::with_defaults(kind.clone());
+        node.set_static_value_by_parameter(
+            &kind.parameter_id(name).unwrap(),
+            PropertyValue::Float(0.),
+        )
+        .unwrap();
+        let graph = program(node).evaluate(tt(4)).unwrap();
+        assert!(!graph.graph().nodes.iter().any(|n| matches!(
+            &n.kind,
+            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::MotionDeblur { .. }, .. }
         )));
     }
 }

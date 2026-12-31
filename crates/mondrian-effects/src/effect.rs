@@ -1434,6 +1434,11 @@ pub enum EffectRenderOp {
         /// Exposure phases, exact owner-relative samples and luma weights.
         grade: Arc<crate::motion_blur::MotionBlurGrade>,
     },
+    /// Invert a local blur kernel using registered, sharper neighbors.
+    MotionDeblur {
+        /// The analyzed frame shifts, PSF method and reconstruction controls.
+        grade: Arc<crate::motion_deblur::MotionDeblurGrade>,
+    },
     /// First-frame colour stabilisation driven by current and reference samples.
     ///
     /// Both Float32 backends require the stage-entering value at the
@@ -2398,6 +2403,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 formatter.debug_tuple("TemporalGrain").field(grade).finish()
             }
             Self::MotionBlur { grade } => formatter.debug_tuple("MotionBlur").field(grade).finish(),
+            Self::MotionDeblur { grade } => {
+                formatter.debug_tuple("MotionDeblur").field(grade).finish()
+            }
             Self::Deflicker { grade } => {
                 formatter.debug_struct("Deflicker").field("grade", grade).finish()
             }
@@ -3433,6 +3441,7 @@ impl EffectRenderOp {
             EffectRenderOp::TemporalFrameResample { .. } => 2,
             EffectRenderOp::TemporalGrain { .. } => 3,
             EffectRenderOp::MotionBlur { grade } => grade.estimated_cost(),
+            EffectRenderOp::MotionDeblur { grade } => grade.estimated_cost(),
             EffectRenderOp::Deflicker { .. } => 2,
             EffectRenderOp::SimpleWireRemoval { .. } => 6,
             EffectRenderOp::SpatialGrain { .. } => 3,
@@ -6258,6 +6267,9 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
         (EffectType::MotionBlur, "shutter_angle") => ParameterUnit::Degrees,
         (EffectType::MotionBlur, _) => ParameterUnit::Unitless,
+        (EffectType::MotionDeblur, "duration") => ParameterUnit::Frames,
+        (EffectType::MotionDeblur, "strength" | "sensitivity") => ParameterUnit::Percent,
+        (EffectType::MotionDeblur, _) => ParameterUnit::Unitless,
         (EffectType::ParticleSystem, "emitter_position") => ParameterUnit::Normalized,
         (EffectType::PlanarTracker | EffectType::AutoReframe, "reference_frame") => {
             ParameterUnit::Frames
@@ -8234,7 +8246,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             topology: EffectGraphTopology::GeneralDag,
             ..cpu_linear
         },
-        EffectType::MotionBlur => EffectExecutionContract {
+        EffectType::MotionBlur | EffectType::MotionDeblur => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             temporal_input: EffectTemporalInputExtent::UNBOUNDED,
             roi_propagation: EffectRoiPropagation::FullFrame,

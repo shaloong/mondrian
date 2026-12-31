@@ -247,6 +247,7 @@ operation_tags! {
     MultiIdMatte => (217, 215),
     MotionBlur => (218, 216),
     AmbientOcclusion => (219, 217),
+    MotionDeblur => (220, 218),
 }
 
 impl SignatureTag {
@@ -1089,6 +1090,7 @@ impl EffectRenderOp {
                 grade.hash_controls(state);
             }
             EffectRenderOp::MotionBlur { grade } => grade.hash_controls(state),
+            EffectRenderOp::MotionDeblur { grade } => grade.hash_controls(state),
             EffectRenderOp::Deflicker { grade } => {
                 grade.semantic_fingerprint().hash(state);
             }

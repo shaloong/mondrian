@@ -156,6 +156,7 @@ pub(super) fn temporal_scalar_required_bytes(
                                 | crate::EffectRenderOp::TemporalFrameResample { .. }
                                 | crate::EffectRenderOp::TemporalGrain { .. }
                                 | crate::EffectRenderOp::MotionBlur { .. }
+                                | crate::EffectRenderOp::MotionDeblur { .. }
                                 | crate::EffectRenderOp::Deflicker { .. }
                                 | crate::EffectRenderOp::SimpleWireRemoval {
                                     frame_shift: Some(_),
@@ -177,9 +178,9 @@ pub(super) fn temporal_scalar_required_bytes(
                                     &mut working,
                                 )?;
                             }
-                            if let crate::EffectRenderOp::MotionBlur { grade } = op {
+                            if let Some(grade) = op.motion_filter() {
                                 let roi = demand.input_roi().region();
-                                working.reserve_motion_blur(grade, [roi.width(), roi.height()])?;
+                                working.reserve_motion(grade, [roi.width(), roi.height()])?;
                             }
                             // Deflicker assembles its output from a complete
                             // current/reference pair, so the caller's budget

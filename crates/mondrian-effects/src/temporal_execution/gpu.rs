@@ -135,12 +135,12 @@ pub enum TemporalGpuStepOperation {
         /// Value at the held instant.
         input: TemporalGpuValue,
     },
-    /// Bidirectional flow and shutter integration on resident frame textures.
-    MotionBlur {
+    /// Bidirectional flow and temporal reconstruction on resident frame textures.
+    Motion {
         /// Chronological stage-entering values including the unique center.
         inputs: Arc<[TemporalGpuValue]>,
-        /// Exact frame shifts and grouped exposure samples.
-        grade: Arc<crate::motion_blur::MotionBlurGrade>,
+        /// Frozen operation and exact shifts.
+        grade: crate::motion_window::MotionGrade,
     },
     /// Whole-frame histogram reduction over one exact frozen window.
     Histogram {
@@ -693,28 +693,27 @@ impl PreparedEffectTemporalExecution {
                                         },
                                     }
                                 }
-                            } else if let crate::EffectRenderOp::MotionBlur { grade } = op {
+                            } else if let Some(grade) = op.motion_grade() {
                                 if matches!(&node.kind,EffectGraphNodeKind::DomainEffect{domain_contract,..}
                                     if *domain_contract!=crate::EffectColorDomainContract::SCENE_LINEAR)
                                 {
                                     return Err(EffectTemporalGpuPlanBlocker::NodeNotAdmitted {
                                         node_id,
-                                        reason: "motion blur requires working RGB".into(),
+                                        reason: "motion filtering requires working RGB".into(),
                                     });
                                 }
                                 let missing =
                                     || EffectTemporalGpuPlanBlocker::MissingSampleEdge { node_id };
                                 let values = program
                                     .temporal_reads(*address)
-                                    .and_then(|reads| reads.motion_frames(entering, grade.window()))
+                                    .and_then(|reads| {
+                                        reads.motion_frames(entering, grade.filter().window())
+                                    })
                                     .ok_or_else(missing)?
                                     .into_iter()
                                     .map(|edge| gpu_value(program, edge))
                                     .collect::<Result<Vec<_>, _>>()?;
-                                TemporalGpuStepOperation::MotionBlur {
-                                    inputs: values.into(),
-                                    grade: Arc::clone(grade),
-                                }
+                                TemporalGpuStepOperation::Motion { inputs: values.into(), grade }
                             } else if let Some((pass, plan)) = histogram_grade(op) {
                                 if matches!(&node.kind,EffectGraphNodeKind::DomainEffect{domain_contract,..}
                                     if *domain_contract!=crate::EffectColorDomainContract::SCENE_LINEAR)
@@ -1146,7 +1145,7 @@ mod tests {
             | TemporalGpuStepOperation::GrainSampleBoxes { input, .. }
             | TemporalGpuStepOperation::MatteFeather { input, .. }
             | TemporalGpuStepOperation::MattePreview { input, .. } => vec![*input],
-            TemporalGpuStepOperation::MotionBlur { inputs, .. }
+            TemporalGpuStepOperation::Motion { inputs, .. }
             | TemporalGpuStepOperation::Histogram { inputs, .. } => inputs.to_vec(),
             TemporalGpuStepOperation::Deflicker { input, reference, .. } => {
                 vec![*input, *reference]

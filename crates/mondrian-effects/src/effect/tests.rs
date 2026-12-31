@@ -1428,6 +1428,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::PosterizeTime,
         EffectType::Timewarp,
         EffectType::MotionBlur,
+        EffectType::MotionDeblur,
         EffectType::ParticleSystem,
         EffectType::Stabilizer,
         EffectType::PointTracker,

@@ -2,6 +2,106 @@
 
 use super::*;
 
+pub(super) static MOTION_DEBLUR: Builtin = Builtin {
+    define: |properties, effect_type| {
+        define_builtin_property(
+            properties,
+            effect_type,
+            "duration",
+            "运动去模糊",
+            "模糊持续时间（单侧帧数）",
+            PropertyValue::Int(1),
+            Some(1.),
+            Some(3.),
+            Some(1.),
+        );
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "method",
+            "运动去模糊",
+            "去模糊方法",
+            "standard",
+            [("standard", "标准"), ("high_quality", "高质量")]
+                .into_iter()
+                .map(|(key, label)| {
+                    ParameterEnumOption::new(
+                        key,
+                        label,
+                        format!("mondrian.effect.motion_deblur.method.{key}"),
+                    )
+                })
+                .collect(),
+        );
+        for (key, label, default, max) in [
+            ("strength", "强度", 100., 200.),
+            ("sensitivity", "抖动敏感度", 50., 100.),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                key,
+                "运动去模糊",
+                label,
+                PropertyValue::Float(default),
+                Some(0.),
+                Some(max),
+                Some(0.1),
+            );
+        }
+    },
+    factory: Factory::Frame(|kind| {
+        let [duration, method, strength, sensitivity] =
+            ["duration", "method", "strength", "sensitivity"]
+                .map(|key| builtin_parameter_id(kind, key));
+        Arc::new(move |effect, context, graph| {
+            use crate::motion_deblur::{Deblur, Method, MotionDeblurGrade};
+            let invalid = |reason: &str| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: reason.into(),
+            };
+            let float = |key, default| match effect.evaluate_parameter(key, context.time) {
+                Some(PropertyValue::Float(v)) => Ok(v),
+                None => Ok(default),
+                _ => Err(invalid("expected a percentage for motion deblur")),
+            };
+            let controls = Deblur {
+                duration: match effect.evaluate_parameter(&duration, context.time) {
+                    Some(PropertyValue::Int(n)) => n,
+                    None => 1,
+                    _ => return Err(invalid("duration must be a whole number of frames")),
+                },
+                method: match effect.evaluate_parameter(&method, context.time) {
+                    Some(PropertyValue::Enum(key)) if key == "high_quality" => Method::HighQuality,
+                    Some(PropertyValue::Enum(key)) if key == "standard" => Method::Standard,
+                    None => Method::Standard,
+                    _ => return Err(invalid("unknown motion deblur method")),
+                },
+                strength: float(&strength, 100.)?,
+                sensitivity: float(&sensitivity, 50.)?,
+            };
+            if controls.strength == 0. || controls.sensitivity == 0. {
+                return Ok(());
+            }
+            let frame = context
+                .frame_context
+                .ok_or_else(|| invalid("motion deblur requires the owner frame grid"))?;
+            if let Some(grade) = MotionDeblurGrade::new(
+                controls,
+                frame,
+                context.time,
+                context.working_color_space.luminance_coefficients(),
+            )
+            .map_err(invalid)?
+            {
+                graph.append_unary(EffectRenderOp::MotionDeblur { grade: Arc::new(grade) });
+            }
+            Ok(())
+        })
+    }),
+};
+
 pub(super) static MOTION_BLUR: Builtin = Builtin {
     define: |properties, effect_type| {
         for (key, label, default, min, max, step) in [
