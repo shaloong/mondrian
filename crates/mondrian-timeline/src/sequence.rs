@@ -1392,6 +1392,12 @@ pub struct Sequence {
     /// Ordered lights in this Sequence's own time and coordinate system.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scene_lights: AuthoringList<SceneLight>,
+    /// Perspective camera owned by the sequence, sampled on its exact clock.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::scene_camera::SceneCamera::is_default"
+    )]
+    pub scene_camera: crate::scene_camera::SceneCamera,
     /// Final Program Output dynamic-metadata authoring and delivery intent.
     pub dynamic_hdr: crate::dynamic_hdr::DynamicHdrAuthorState,
     pub audio_tracks: AuthoringList<Track>,
@@ -1421,6 +1427,7 @@ impl AuthoringFootprint for Sequence {
             grade_groups,
             timeline_grade: _,
             scene_lights,
+            scene_camera,
             dynamic_hdr,
             audio_tracks,
             audio_roles,
@@ -1437,6 +1444,7 @@ impl AuthoringFootprint for Sequence {
         collector.collect(grade_definitions)?;
         collector.collect(grade_groups)?;
         collector.collect(scene_lights)?;
+        collector.collect(scene_camera)?;
         collector.collect(dynamic_hdr)?;
         collector.collect(audio_tracks)?;
         collector.collect(audio_roles)?;
@@ -1643,6 +1651,7 @@ impl Sequence {
             grade_groups,
             timeline_grade,
             scene_lights,
+            scene_camera,
             dynamic_hdr,
             audio_tracks,
             audio_roles,
@@ -1663,6 +1672,7 @@ impl Sequence {
             grade_groups: other_grade_groups,
             timeline_grade: other_timeline_grade,
             scene_lights: other_scene_lights,
+            scene_camera: other_scene_camera,
             dynamic_hdr: other_dynamic_hdr,
             audio_tracks: other_audio_tracks,
             audio_roles: other_audio_roles,
@@ -1682,6 +1692,7 @@ impl Sequence {
             && grade_groups == other_grade_groups
             && timeline_grade == other_timeline_grade
             && scene_lights == other_scene_lights
+            && scene_camera == other_scene_camera
             && dynamic_hdr == other_dynamic_hdr
             && audio_tracks == other_audio_tracks
             && audio_roles == other_audio_roles
@@ -1715,6 +1726,7 @@ impl Sequence {
             grade_groups: AuthoringList::new(),
             timeline_grade: None,
             scene_lights: AuthoringList::new(),
+            scene_camera: Default::default(),
             dynamic_hdr: crate::dynamic_hdr::DynamicHdrAuthorState::default(),
             audio_tracks,
             audio_roles: AuthoringList::new(),
