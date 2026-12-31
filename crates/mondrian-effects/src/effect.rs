@@ -5467,6 +5467,7 @@ fn define_builtin_property(
         descriptor = descriptor.with_animatable(false);
     }
     if clip_motion::static_control(effect_type, parameter)
+        || (*effect_type == EffectType::Plasma && parameter == "phase_speed")
         || (*effect_type == EffectType::Grain && parameter == "sample_frame")
         || (*effect_type == EffectType::ColorWheel && parameter == "split_view")
     {
@@ -5766,7 +5767,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         ) => ParameterUnit::Unitless,
         (
             EffectType::Plasma,
-            "alpha_phase" | "phase" | "red_phase" | "green_phase" | "blue_phase",
+            "alpha_phase" | "phase" | "phase_speed" | "red_phase" | "green_phase" | "blue_phase",
         ) => ParameterUnit::Unitless,
         (EffectType::Plasma, "circle_1" | "circle_2" | "circle_3" | "circle_4") => {
             ParameterUnit::Normalized

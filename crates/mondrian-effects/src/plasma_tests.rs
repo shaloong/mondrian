@@ -141,13 +141,14 @@ fn oracle_pixel(grade: &PlasmaGrade, x: usize, y: usize, width: usize, height: u
 }
 
 #[test]
-fn schema_has_24_controls_in_contract_order_with_typed_enums() {
-    const NAMES: [&str; 24] = [
+fn schema_has_25_controls_in_contract_order_with_typed_enums() {
+    const NAMES: [&str; 25] = [
         "alpha_phase",
         "phase",
         "red_phase",
         "green_phase",
         "blue_phase",
+        "phase_speed",
         "circle_1_center",
         "circle_1",
         "circle_1_scale",
@@ -171,7 +172,7 @@ fn schema_has_24_controls_in_contract_order_with_typed_enums() {
     let effect = crate::instantiate_effect_node(crate::EffectType::Plasma)
         .expect("Plasma instantiates from the builtin library");
     let mut properties = effect.properties.iter().collect::<Vec<_>>();
-    assert_eq!(properties.len(), 24, "exactly 24 authored visual controls");
+    assert_eq!(properties.len(), NAMES.len());
     properties.sort_by_key(|(_, property)| {
         property.descriptor.ui_metadata.display_order.unwrap_or(u32::MAX)
     });
@@ -185,13 +186,23 @@ fn schema_has_24_controls_in_contract_order_with_typed_enums() {
         assert!(descriptor.schema.message_id.ends_with(".label"));
         assert_eq!(
             descriptor.ui_metadata.group_name.as_deref(),
-            Some(if index < 5 {
+            Some(if index < 6 {
                 "颜色"
             } else {
                 "等离子圆形"
             })
         );
-        if name.ends_with("_type") {
+        if *name == "phase_speed" {
+            assert!(!descriptor.schema.is_animatable);
+            assert_eq!(
+                descriptor.schema.default_value,
+                PropertyValue::Double(0.125)
+            );
+            assert!(descriptor.schema.enum_options.is_empty());
+        } else if *name == "phase" {
+            assert!(descriptor.schema.is_animatable);
+            assert!(descriptor.schema.enum_options.is_empty());
+        } else if name.ends_with("_type") {
             let options = &descriptor.schema.enum_options;
             assert_eq!(
                 options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>(),
@@ -524,7 +535,7 @@ fn zero_weights_emit_the_phase_color_for_every_operation_and_depth() {
 }
 
 #[test]
-fn each_of_the_24_controls_changes_a_valid_rendered_frame() {
+fn each_of_the_24_resolved_grade_fields_changes_a_valid_rendered_frame() {
     let baseline = frame(&control_baseline(), 24, 16).unwrap().1;
     let mut changes: Vec<(&str, GradeChange)> = vec![
         ("alpha_phase", Box::new(|g| g.alpha_phase = 0.3)),
@@ -622,7 +633,7 @@ fn changing_only_one_phase_changes_only_that_color_channel() {
 }
 
 #[test]
-fn hash_covers_all_24_controls_and_is_stable_across_render_and_debug() {
+fn hash_covers_all_resolved_grade_fields_and_is_stable_across_render_and_debug() {
     let base = grade();
     let base_hash = hash_of(&base);
     assert_eq!(base_hash, hash_of(&grade()));
@@ -1069,6 +1080,119 @@ fn authoring_rejects_wrong_property_types_and_unknown_option_keys() {
         });
         assert!(result.is_err(), "{name} must reject {value:?}");
     }
+}
+
+#[test]
+fn plasma_clock_keeps_exact_periods_subframes_and_extreme_offsets() {
+    let far = 1_i64 << 60;
+    let at = |n, d| TimelineTime::new(n, d).unwrap();
+    let phase = |time, speed| {
+        PlasmaGrade::at_time(PlasmaParameters::default(), speed, time).unwrap().phase()
+    };
+    assert_eq!(phase(at(far + 3, 4), 0.125), 3. / 32.);
+    assert_eq!(phase(at(-far - 3, 4), 0.125), 29. / 32.);
+    assert_eq!(phase(at(far + 3, 4), -0.125), 29. / 32.);
+    assert_eq!(phase(at(-far - 3, 4), -0.125), 3. / 32.);
+    // The exact binary value of 0.1 times 2^60 is an integer. The
+    // subsequent second would vanish if time were cast to f64 first.
+    assert_eq!(phase(at(far + 1, 1), 0.1), 0.1);
+    assert_eq!(phase(at(far + 1, 1), 0.), 0.);
+    assert_eq!(phase(at(1, 1_i64 << 62), 2_f64.powi(-60)), 2_f64.powi(-122));
+    assert_eq!(
+        phase(TimelineTime::ONE, f64::from_bits(1)),
+        f64::from_bits(1)
+    );
+    let params = PlasmaParameters { phase: 1e300, ..Default::default() };
+    assert_eq!(
+        PlasmaGrade::at_time(params, 0.125, at(far + 1, 1)).unwrap().phase(),
+        0.125
+    );
+    for bad in [-8.001, 8.001, f64::NAN, f64::INFINITY] {
+        assert!(
+            PlasmaGrade::at_time(PlasmaParameters::default(), bad, TimelineTime::ZERO).is_err()
+        );
+    }
+}
+
+#[test]
+fn plasma_clock_replays_the_author_time_and_animated_offset_without_hidden_state() {
+    use mondrian_core::automation::{InterpolationType, Keyframe};
+    let kind = crate::EffectType::Plasma;
+    let mut node = crate::instantiate_effect_node(kind.clone()).unwrap();
+    let prepare = |node: &crate::EffectNode| {
+        crate::PreparedEffectProgram::prepare(
+            std::slice::from_ref(node),
+            &[],
+            WorkingColorSpace::LinearRec709,
+        )
+        .unwrap()
+    };
+    let time = |n, d| TimelineTime::new(n, d).unwrap();
+    let evaluate = |program: &crate::PreparedEffectProgram, at: TimelineTime| {
+        let graph = program.evaluate(at).unwrap();
+        let resolved = graph
+            .graph()
+            .nodes
+            .iter()
+            .find_map(|node| match &node.kind {
+                crate::EffectGraphNodeKind::UnaryEffect {
+                    op: crate::EffectRenderOp::Plasma { grade },
+                    ..
+                } => Some(*grade),
+                _ => None,
+            })
+            .unwrap();
+        (graph, resolved)
+    };
+    let program = prepare(&node);
+    let (zero, first) = evaluate(&program, TimelineTime::ZERO);
+    let (later, second) = evaluate(&program, time(2, 1));
+    assert_eq!(second.phase(), 0.25);
+    assert_ne!(zero.identity(), later.identity());
+    assert_ne!(
+        frame(&first, 17, 9).unwrap().1,
+        frame(&second, 17, 9).unwrap().1
+    );
+    for time in [
+        time(-6, 1),
+        time((1_i64 << 60) + 2, 1),
+        time(10, 1),
+        time(2, 1),
+    ] {
+        let (repeat, grade) = evaluate(&program, time);
+        assert_eq!(repeat.identity(), later.identity());
+        assert_eq!(grade, second);
+    }
+    for (at, value) in [(time(0, 1), 0.), (time(2, 1), 0.5)] {
+        node.apply_property_mutation(PropertyMutation::SetKeyframe {
+            path: kind.property_path("phase"),
+            keyframe: Keyframe::from_preset(
+                at,
+                PropertyValue::Double(value),
+                InterpolationType::Linear,
+            ),
+        })
+        .unwrap();
+    }
+    for (speed, expected) in [(0., 0.25), (-0.125, 0.125), (0.125, 0.375)] {
+        node.apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: kind.property_path("phase_speed"),
+            value: PropertyValue::Double(speed),
+        })
+        .unwrap();
+        let (_, grade) = evaluate(&prepare(&node), TimelineTime::ONE);
+        assert_eq!(grade.phase(), expected);
+    }
+    assert!(node
+        .apply_property_mutation(PropertyMutation::SetKeyframe {
+            path: kind.property_path("phase_speed"),
+            keyframe: Keyframe::from_preset(
+                TimelineTime::ZERO,
+                PropertyValue::Double(1.),
+                InterpolationType::Linear
+            ),
+        })
+        .is_err());
 }
 
 #[test]

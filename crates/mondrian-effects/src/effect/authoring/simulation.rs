@@ -684,7 +684,19 @@ pub(super) static PLASMA: Builtin = Builtin {
                 Some(0.01),
             );
         }
-        // The writer's order is the canonical schema and hash order.
+        // Animation belongs to phase itself. Animating speed would require
+        // integrating a rate curve rather than evaluating it at the shutter.
+        define_builtin_property(
+            properties,
+            effect_type,
+            "phase_speed",
+            colors,
+            "相位速度（周期/秒）",
+            PropertyValue::Double(crate::plasma::PLASMA_DEFAULT_PHASE_SPEED),
+            Some(-crate::plasma::PLASMA_PHASE_SPEED_LIMIT),
+            Some(crate::plasma::PLASMA_PHASE_SPEED_LIMIT),
+            Some(0.001),
+        );
         for (index, center, type_default) in [
             (1, crate::PLASMA_DEFAULT_CIRCLE_1_CENTER, "1"),
             (2, crate::PLASMA_DEFAULT_CIRCLE_2_CENTER, "2"),
@@ -769,6 +781,7 @@ pub(super) static PLASMA: Builtin = Builtin {
     factory: Factory::Frame(|effect_type| {
         let alpha_phase_id = builtin_parameter_id(effect_type, "alpha_phase");
         let phase_id = builtin_parameter_id(effect_type, "phase");
+        let speed_id = builtin_parameter_id(effect_type, "phase_speed");
         let red_phase_id = builtin_parameter_id(effect_type, "red_phase");
         let green_phase_id = builtin_parameter_id(effect_type, "green_phase");
         let blue_phase_id = builtin_parameter_id(effect_type, "blue_phase");
@@ -843,7 +856,14 @@ pub(super) static PLASMA: Builtin = Builtin {
                 }
                 None => crate::PLASMA_DEFAULT_DEPTH,
             };
-            let grade = crate::PlasmaGrade::new(crate::PlasmaParameters {
+            let Some(PropertyValue::Double(speed)) =
+                effect.evaluate_parameter(&speed_id, TimelineTime::ZERO)
+            else {
+                return Err(invalid(
+                    "plasma phase_speed must be a static number".to_owned(),
+                ));
+            };
+            let params = crate::PlasmaParameters {
                 alpha_phase: number(
                     &alpha_phase_id,
                     "alpha_phase",
@@ -954,8 +974,9 @@ pub(super) static PLASMA: Builtin = Builtin {
                 scale: number(&scale_id, "scale", crate::PLASMA_DEFAULT_SCALE)?,
                 depth,
                 operation: option(&operation_id, "operation", crate::PLASMA_DEFAULT_OPERATION)?,
-            })
-            .map_err(|error| invalid(format!("plasma: {error}")))?;
+            };
+            let grade = crate::PlasmaGrade::at_time(params, speed, context.time)
+                .map_err(|error| invalid(format!("plasma: {error}")))?;
             graph.append_unary(EffectRenderOp::Plasma { grade });
             Ok(())
         })

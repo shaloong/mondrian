@@ -2,6 +2,8 @@
 //! a common oscillator with independent colour and coverage phases.
 //! The CPU evaluates in f64. The GPU shares the projected geometry, with
 //! separate integer and fractional distance terms for long, narrow grids.
+//! The owner resolves phase automation and a signed timeline oscillator
+//! once per graph. Neither backend receives a frame counter or wall time.
 
 mod gpu;
 pub use gpu::PlasmaGpuControls;
@@ -15,6 +17,10 @@ use std::hash::{Hash, Hasher};
 pub const PLASMA_DEFAULT_ALPHA_PHASE: f64 = 0.4375;
 /// Default global phase in turns.
 pub const PLASMA_DEFAULT_PHASE: f64 = 0.0;
+/// One slow turn in eight seconds. Zero freezes the clock, leaving phase automation active.
+pub const PLASMA_DEFAULT_PHASE_SPEED: f64 = 0.125;
+/// Absolute authoring limit in turns per second, in either direction.
+pub const PLASMA_PHASE_SPEED_LIMIT: f64 = 8.0;
 /// Default red phase in turns.
 pub const PLASMA_DEFAULT_RED_PHASE: f64 = 0.0625;
 /// Default green phase in turns.
@@ -408,6 +414,49 @@ fn validate_phase(value: f64, field: &'static str) -> Result<f64, PlasmaError> {
     })
 }
 
+/// Fraction of one turn at the exact signed author time. A finite double is
+/// an integer significand divided by a power of two in our speed range.
+/// An i64 time numerator times that 53-bit integer fits in u128. Discard
+/// complete turns before converting to floating point, even past 2^53 s.
+fn clock_turns(time: mondrian_core::TimelineTime, speed: f64) -> Result<f64, PlasmaError> {
+    let speed = validate_field(
+        speed,
+        "phase_speed",
+        -PLASMA_PHASE_SPEED_LIMIT,
+        PLASMA_PHASE_SPEED_LIMIT,
+    )?;
+    if speed == 0. || time.is_zero() {
+        return Ok(0.);
+    }
+    let bits = speed.abs().to_bits();
+    let exponent = (bits >> 52) as u32;
+    let implicit = 1_u64 << 52;
+    let significand = (bits & (implicit - 1)) | if exponent == 0 { 0 } else { implicit };
+    let shift = 1023 + 52 - exponent.max(1);
+    let numerator = u128::from(time.numerator().unsigned_abs()) * u128::from(significand);
+    let denominator = time.denominator() as u128;
+    let reverse = time.is_negative() != speed.is_sign_negative();
+    if shift > denominator.leading_zeros() {
+        // The full denominator exceeds 128 bits and the numerator has at
+        // most 116. Even subnormal speeds cannot complete one turn here.
+        return Ok(time.to_f64() * speed);
+    }
+    let period = denominator << shift;
+    let remainder = numerator % period;
+    if remainder == period - remainder {
+        return Ok(0.5);
+    }
+    // Represent the nearest signed fraction, preserving small negative
+    // offsets instead of rounding them to a whole turn before composition.
+    let (distance, negative) = if remainder > period / 2 {
+        (period - remainder, !reverse)
+    } else {
+        (remainder, reverse)
+    };
+    let turns = distance as f64 / period as f64;
+    Ok(if negative { -turns } else { turns })
+}
+
 fn validate_center(value: [f64; 3], field: &'static str) -> Result<[f64; 3], PlasmaError> {
     if value.iter().any(|component| !component.is_finite()) {
         return Err(PlasmaError::NonFinite(field));
@@ -425,6 +474,19 @@ fn validate_center(value: [f64; 3], field: &'static str) -> Result<[f64; 3], Pla
 }
 
 impl PlasmaGrade {
+    /// Resolve a static rate in turns per second with the phase evaluated at
+    /// this exact author time. The immutable grade stores only visible state,
+    /// so repeated periods share an identity across seeks and both backends.
+    pub fn at_time(
+        parameters: PlasmaParameters,
+        speed: f64,
+        time: mondrian_core::TimelineTime,
+    ) -> Result<Self, PlasmaError> {
+        let mut grade = Self::new(parameters)?;
+        grade.phase = validate_phase(grade.phase + clock_turns(time, speed)?, "phase")?;
+        Ok(grade)
+    }
+
     /// Validate every circle and phase in schema order, including inactive controls.
     ///
     /// # Errors
