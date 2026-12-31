@@ -2215,17 +2215,58 @@ struct PreparedComposite<'a> {
     fallback_reasons: Vec<String>,
 }
 
+/// Only the unfinished work for a layer. A spatial chain includes all point
+/// stages of its graph, so it owns the layer's sole effect binding.
+#[derive(Clone, Copy)]
+enum PreparedLayerEffects<'a> {
+    None,
+    Point(&'a mondrian_effects::CompiledEffectGpuPlan),
+    Spatial(&'a CompiledEffectGpuPipeline),
+}
+
+impl<'a> PreparedLayerEffects<'a> {
+    fn for_source(
+        point: &'a mondrian_effects::CompiledEffectGpuPlan,
+        spatial: Option<&'a crate::GpuVisualSpatialPlan>,
+    ) -> Result<Self, ViewerGpuExecutionError> {
+        // Viewer requests use a required identity point plan as a placeholder.
+        // At the compositor boundary even Some(identity) is a second binding.
+        match (spatial, point.is_identity()) {
+            (Some(plan), true) => Ok(Self::Spatial(plan.pipeline.as_ref())),
+            (Some(_), false) => Err(ViewerGpuExecutionError::Spatial(
+                "source layer has both a spatial chain and a non-identity point plan".to_owned(),
+            )),
+            (None, true) => Ok(Self::None),
+            (None, false) => Ok(Self::Point(point)),
+        }
+    }
+
+    fn point(self) -> Option<&'a mondrian_effects::CompiledEffectGpuPlan> {
+        match self {
+            Self::Point(plan) => Some(plan),
+            Self::None | Self::Spatial(_) => None,
+        }
+    }
+
+    fn spatial(self) -> Option<&'a CompiledEffectGpuPipeline> {
+        match self {
+            Self::Spatial(plan) => Some(plan),
+            Self::None | Self::Point(_) => None,
+        }
+    }
+
+    fn requires_domain_pass(self) -> bool {
+        self.point()
+            .is_some_and(|plan| plan.processing_domain() != EffectColorDomain::SceneLinearRgb)
+    }
+}
+
 struct PreparedCompositeLayer<'a> {
     source: PreparedCompositeLayerSource<'a>,
     opacity: f32,
     blend_policy: mondrian_effects::EffectPassBlendPolicy,
     transform: [f32; 6],
-    effect_plan: Option<&'a mondrian_effects::CompiledEffectGpuPlan>,
-    /// Admitted whole-graph spatial chain this layer runs on its own raster.
-    ///
-    /// Exclusive with a non-identity `effect_plan`; see
-    /// [`crate::ViewerGpuSourceLayer::Media`].
-    spatial_plan: Option<&'a mondrian_effects::CompiledEffectGpuPipeline>,
+    effects: PreparedLayerEffects<'a>,
     auxiliary: Vec<PreparedAuxiliaryInput>,
     frame_seed: i64,
 }
@@ -2321,8 +2362,7 @@ fn prepare_composite<'a>(
                     opacity: *opacity,
                     blend_policy: *blend_policy,
                     transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-                    effect_plan: Some(effect_plan),
-                    spatial_plan: None,
+                    effects: PreparedLayerEffects::Point(effect_plan),
                     auxiliary: Vec::new(),
                     frame_seed: *frame_seed,
                 }));
@@ -2417,7 +2457,7 @@ fn prepare_source_layer<'a>(
                         reason: "heterogeneous media source is not exclusive",
                     });
                 }
-                if !effect_plan.node_ids().is_empty() {
+                if !effect_plan.node_ids().is_empty() || spatial_plan.is_some() {
                     return Err(ViewerGpuExecutionError::InvalidHeterogeneousInput {
                         reason: "heterogeneous media source retained a second Effect plan",
                     });
@@ -2468,12 +2508,12 @@ fn prepare_source_layer<'a>(
                     opacity: *opacity,
                     blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(*blend_mode),
                     transform: *transform,
-                    effect_plan: None,
-                    spatial_plan: None,
+                    effects: PreparedLayerEffects::None,
                     auxiliary: Vec::new(),
                     frame_seed: *frame_seed,
                 });
             }
+            let effects = PreparedLayerEffects::for_source(effect_plan, spatial_plan.as_ref())?;
             prepared.residency.record_source(
                 gpu_source.as_ref(),
                 native_source.as_ref(),
@@ -2604,7 +2644,7 @@ fn prepare_source_layer<'a>(
             let source = match source {
                 PreparedCompositeLayerSource::CpuFrame(frame)
                     if frame.descriptor().alpha.is_premultiplied()
-                        && effect_plan.processing_domain() == EffectColorDomain::SceneLinearRgb =>
+                        && !effects.requires_domain_pass() =>
                 {
                     let upload = runtime.upload_wgpu_working_frame(device, queue, frame).map_err(
                         |error| {
@@ -2620,10 +2660,8 @@ fn prepare_source_layer<'a>(
                 }
                 source => source,
             };
-            let (source, effect_plan) = if effect_plan.processing_domain()
-                == EffectColorDomain::SceneLinearRgb
-            {
-                (source, Some(effect_plan.as_ref()))
+            let (source, effects) = if !effects.requires_domain_pass() {
+                (source, effects)
             } else {
                 let input = match source {
                     PreparedCompositeLayerSource::GpuFrame(index) => {
@@ -2693,7 +2731,10 @@ fn prepare_source_layer<'a>(
                     queue,
                     encoder,
                 )?;
-                (PreparedCompositeLayerSource::GpuFrame(index), None)
+                (
+                    PreparedCompositeLayerSource::GpuFrame(index),
+                    PreparedLayerEffects::None,
+                )
             };
             let auxiliary = prepare_visual_auxiliary_inputs(
                 spatial_plan.as_ref(),
@@ -2711,8 +2752,7 @@ fn prepare_source_layer<'a>(
                 opacity: *opacity,
                 blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(*blend_mode),
                 transform: *transform,
-                effect_plan,
-                spatial_plan: spatial_plan.as_ref().map(|plan| plan.pipeline.as_ref()),
+                effects,
                 auxiliary,
                 frame_seed: *frame_seed,
             })
@@ -2746,8 +2786,7 @@ fn prepare_source_layer<'a>(
                 opacity: layer.opacity,
                 blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(layer.blend_mode),
                 transform: layer.transform,
-                effect_plan: None,
-                spatial_plan: None,
+                effects: PreparedLayerEffects::None,
                 auxiliary: Vec::new(),
                 frame_seed: layer.frame_seed,
             })
@@ -2755,49 +2794,53 @@ fn prepare_source_layer<'a>(
         crate::ViewerGpuSourceLayer::SolidColor { layer, effect_plan, spatial_plan } => {
             prepared.residency.procedural_layers =
                 prepared.residency.procedural_layers.saturating_add(1);
-            let scene_linear = effect_plan.processing_domain() == EffectColorDomain::SceneLinearRgb;
-            let (source, effect_plan) = if scene_linear && spatial_plan.is_none() {
-                (
-                    PreparedCompositeLayerSource::SolidColor(layer.color),
-                    Some(effect_plan.as_ref()),
-                )
-            } else {
-                let materialized = runtime
-                    .record_wgpu_solid_source(
-                        compositor,
-                        device,
-                        queue,
-                        encoder,
-                        request.width,
-                        request.height,
-                        request.working_color_space,
-                        layer.color,
+            let effects = PreparedLayerEffects::for_source(effect_plan, spatial_plan.as_ref())?;
+            let (source, effects) =
+                if !effects.requires_domain_pass() && effects.spatial().is_none() {
+                    (
+                        PreparedCompositeLayerSource::SolidColor(layer.color),
+                        effects,
                     )
-                    .map_err(|error| {
-                        ViewerGpuExecutionError::EffectDomain(format!(
-                            "solid source materialization failed: {error:?}"
-                        ))
-                    })?;
-                let index = if spatial_plan.is_some() {
-                    let index = prepared.gpu_input_handles.len();
-                    prepared.gpu_input_handles.push(materialized.output);
-                    index
                 } else {
-                    record_external_domain_effect(
-                        prepared,
-                        runtime,
-                        compositor,
-                        effect_plan,
-                        materialized.output,
-                        request.program_output_boundary.engine().clone(),
-                        layer.frame_seed,
-                        device,
-                        queue,
-                        encoder,
-                    )?
+                    let materialized = runtime
+                        .record_wgpu_solid_source(
+                            compositor,
+                            device,
+                            queue,
+                            encoder,
+                            request.width,
+                            request.height,
+                            request.working_color_space,
+                            layer.color,
+                        )
+                        .map_err(|error| {
+                            ViewerGpuExecutionError::EffectDomain(format!(
+                                "solid source materialization failed: {error:?}"
+                            ))
+                        })?;
+                    let (index, effects) = if effects.spatial().is_some() {
+                        let index = prepared.gpu_input_handles.len();
+                        prepared.gpu_input_handles.push(materialized.output);
+                        (index, effects)
+                    } else {
+                        (
+                            record_external_domain_effect(
+                                prepared,
+                                runtime,
+                                compositor,
+                                effect_plan,
+                                materialized.output,
+                                request.program_output_boundary.engine().clone(),
+                                layer.frame_seed,
+                                device,
+                                queue,
+                                encoder,
+                            )?,
+                            PreparedLayerEffects::None,
+                        )
+                    };
+                    (PreparedCompositeLayerSource::GpuFrame(index), effects)
                 };
-                (PreparedCompositeLayerSource::GpuFrame(index), None)
-            };
             let auxiliary = prepare_visual_auxiliary_inputs(
                 spatial_plan.as_ref(),
                 request.working_color_space,
@@ -2814,8 +2857,7 @@ fn prepare_source_layer<'a>(
                 opacity: layer.opacity,
                 blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(layer.blend_mode),
                 transform: layer.transform,
-                effect_plan,
-                spatial_plan: spatial_plan.as_ref().map(|plan| plan.pipeline.as_ref()),
+                effects,
                 auxiliary,
                 frame_seed: layer.frame_seed,
             })
@@ -3018,7 +3060,7 @@ fn materialize_transition_source<'a>(
     let gpu_layer = composite_layer(&layer, &prepared.gpu_input_handles);
     // The endpoint keeps its chain: materializing the endpoint is that layer's
     // own composite, so dropping the plan here would drop the effect.
-    let spatial_plans = [layer.spatial_plan];
+    let spatial_plans = [layer.effects.spatial()];
     let auxiliary = visual_auxiliary_bindings(&layer.auxiliary);
     let auxiliary_slices = [auxiliary.as_slice()];
     let record = runtime
@@ -3057,8 +3099,7 @@ fn push_prepared_gpu_layer<'a>(
         opacity,
         blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
         transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-        effect_plan: None,
-        spatial_plan: None,
+        effects: PreparedLayerEffects::None,
         auxiliary: Vec::new(),
         frame_seed: 0,
     }
@@ -3200,7 +3241,7 @@ fn composite_layers<'a>(
     let mut spatial_plans = Vec::with_capacity(layers.len());
     for layer in layers {
         gpu_layers.push(composite_layer(layer, gpu_input_handles));
-        spatial_plans.push(layer.spatial_plan);
+        spatial_plans.push(layer.effects.spatial());
     }
     (gpu_layers, spatial_plans)
 }
@@ -3228,7 +3269,7 @@ fn composite_layer<'a>(
         opacity: layer.opacity,
         blend_policy: layer.blend_policy,
         transform: layer.transform,
-        effect_plan: layer.effect_plan,
+        effect_plan: layer.effects.point(),
         frame_seed: layer.frame_seed,
     }
 }
@@ -5176,6 +5217,75 @@ mod tests {
         assert_eq!(record.residency.procedural_layers, 2);
         assert_eq!(record.residency.cpu_upload_layers, 0);
         assert_eq!(record.stage_diagnostics.readback_stages, 0);
+    }
+
+    #[test]
+    fn viewer_spatial_chain_consumes_only_an_identity_point_placeholder() {
+        let compile = |builder: EffectGraphBuilderState| {
+            compile_reference_render_graph(builder.finish()).unwrap()
+        };
+        let identity =
+            lower_effect_graph_to_gpu_plan(&compile(EffectGraphBuilderState::new())).unwrap();
+        let color = EffectRenderOp::ColorAdjust {
+            exposure: 0.25,
+            contrast: 1.0,
+            saturation: 1.0,
+            working_color_space: WorkingColorSpace::LinearRec709,
+        };
+        let mut points = EffectGraphBuilderState::new();
+        points.append_unary(color.clone());
+        let point = lower_effect_graph_to_gpu_plan(&compile(points)).unwrap();
+        assert!(!point.is_identity());
+
+        let mut mixed = EffectGraphBuilderState::new();
+        mixed.append_unary(color);
+        mixed.append_unary(EffectRenderOp::Twirl {
+            grade: mondrian_effects::TwirlGrade::new(180.0, 50.0, [8.0, 6.0]).unwrap(),
+        });
+        let spatial = crate::GpuVisualSpatialPlan {
+            pipeline: Arc::new(
+                mondrian_effects::lower_effect_graph_to_gpu_pipeline(&compile(mixed)).unwrap(),
+            ),
+            auxiliary: Vec::new(),
+        };
+        assert_eq!(spatial.pipeline.stages().len(), 2);
+        assert!(matches!(
+            PreparedLayerEffects::for_source(&point, Some(&spatial)),
+            Err(ViewerGpuExecutionError::Spatial(_))
+        ));
+
+        let media = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width: 16,
+            height: 12,
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            color_space: WorkingColorSpace::LinearRec709,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            data: vec![[0.5, 0.25, 0.0, 1.0]; 16 * 12],
+        });
+        let layer = |effects| PreparedCompositeLayer {
+            source: PreparedCompositeLayerSource::CpuFrame(&media),
+            opacity: 1.0,
+            blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            effects,
+            auxiliary: Vec::new(),
+            frame_seed: 0,
+        };
+        let layers = [
+            layer(PreparedLayerEffects::for_source(&point, None).unwrap()),
+            layer(PreparedLayerEffects::for_source(&identity, Some(&spatial)).unwrap()),
+            layer(PreparedLayerEffects::for_source(&identity, None).unwrap()),
+        ];
+        let (gpu, pipelines) = composite_layers(&layers, &[]);
+        assert_eq!((gpu.len(), pipelines.len()), (3, 3));
+        assert!(std::ptr::eq(gpu[0].effect_plan.unwrap(), &point));
+        assert!(pipelines[0].is_none());
+        assert!(gpu[1].effect_plan.is_none());
+        assert!(std::ptr::eq(
+            pipelines[1].unwrap(),
+            spatial.pipeline.as_ref()
+        ));
+        assert!(gpu[2].effect_plan.is_none() && pipelines[2].is_none());
     }
 
     #[tokio::test]
