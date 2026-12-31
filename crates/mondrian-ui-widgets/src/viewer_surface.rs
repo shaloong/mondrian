@@ -14,7 +14,7 @@ mod paint;
 mod power_window;
 
 use brush_input::BrushInput;
-pub use brush_input::ViewerRepairGuide;
+pub use brush_input::{ViewerRepairGuide, ViewerRepairOverlay};
 use clip_transform::ClipTransformEditor;
 pub use clip_transform::{ViewerClipTransform, ViewerClipTransformEdit};
 pub use mask_selection::ViewerMaskSelectionMode;
@@ -775,7 +775,7 @@ impl ViewerSurface {
     }
 
     /// Replace repair overlays for the active brush input, if the viewer has one.
-    pub fn set_repair_guides(&mut self, guides: Vec<ViewerRepairGuide>) {
+    pub fn set_repair_guides(&mut self, guides: ViewerRepairOverlay) {
         if let Some(input) = &mut self.brush_input {
             input.set_guides(guides);
         }

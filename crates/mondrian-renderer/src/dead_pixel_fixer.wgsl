@@ -11,7 +11,7 @@ struct Patch {
     feather: f32,
     shape: u32,
     mode: u32,
-    _padding: u32,
+    grid_falloff: f32,
     donors: vec4<i32>,
 }
 
@@ -133,7 +133,10 @@ fn patch_fill(item: Patch, coordinate: vec2<i32>, extent: vec2<i32>) -> vec4<f32
     for (var i = 0u; i < 4u; i += 1u) {
         let donor = load_visible(positions[i], extent);
         if covered(donor) {
-            let weight = 1.0 / max(distance[i], 1.0e-6);
+            var weight = 1.0 / max(distance[i], 1.0e-6);
+            if item.grid_falloff != 1.0 {
+                weight = pow(weight, item.grid_falloff);
+            }
             total += weight;
             let fraction = weight / total;
             result = result * (1.0 - fraction) + donor.rgb * fraction;

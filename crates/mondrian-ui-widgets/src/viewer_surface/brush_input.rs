@@ -23,12 +23,24 @@ pub struct ViewerRepairGuide {
     pub normalized_size: [f32; 2],
     pub ellipse: bool,
     pub enabled: bool,
+    pub selected: bool,
+    pub donor: Option<[f32; 2]>,
+}
+
+/// Display-space overlays for repair editing. The immutable source raster is
+/// never sampled here, even for the clone cursor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ViewerRepairOverlay {
+    pub patches: Vec<ViewerRepairGuide>,
+    pub line_width: u8,
+    pub hide_during_edit: bool,
+    pub clone_offset: Option<[f32; 2]>,
 }
 
 pub(crate) struct BrushInput {
     transform: ViewerClipTransform,
     draft: Option<Draft>,
-    guides: Vec<ViewerRepairGuide>,
+    guides: ViewerRepairOverlay,
     mesh: Vec<Vec<[f32; 2]>>,
     ink: Color,
     tip_size: Option<[f32; 2]>,
@@ -40,7 +52,7 @@ impl BrushInput {
         Self {
             transform,
             draft: None,
-            guides: Vec::new(),
+            guides: ViewerRepairOverlay::default(),
             mesh: Vec::new(),
             ink: Color::WHITE,
             tip_size: None,
@@ -48,7 +60,7 @@ impl BrushInput {
         }
     }
 
-    pub(crate) fn set_guides(&mut self, guides: Vec<ViewerRepairGuide>) {
+    pub(crate) fn set_guides(&mut self, guides: ViewerRepairOverlay) {
         self.guides = guides;
     }
 
@@ -59,7 +71,7 @@ impl BrushInput {
     }
 
     pub(crate) fn hover(&mut self, canvas: Rect, extent: [f32; 2], pointer: Point) -> bool {
-        if self.tip_size.is_none() {
+        if self.tip_size.is_none() && self.guides.clone_offset.is_none() {
             return false;
         }
         let hover = self
@@ -153,6 +165,21 @@ impl BrushInput {
         uv.into_iter().all(|axis| (-16.0..=16.0).contains(&axis)).then_some(uv)
     }
 
+    fn visible_guides(&self) -> &[ViewerRepairGuide] {
+        if self.guides.hide_during_edit && self.is_drawing() {
+            &[]
+        } else {
+            &self.guides.patches
+        }
+    }
+
+    fn clone_cursor(&self) -> Option<[f32; 2]> {
+        let [x, y] = self.hover?;
+        let [dx, dy] = self.guides.clone_offset?;
+        let point = [x + dx, y + dy];
+        point.into_iter().all(|v| (0.0..=1.0).contains(&v)).then_some(point)
+    }
+
     pub(crate) fn paint(&self, ctx: &mut PaintContext, canvas: Rect, sequence_extent: [f32; 2]) {
         let [width, height] = self.transform.frame_extent;
         let forward_local =
@@ -171,22 +198,45 @@ impl BrushInput {
                     normalized_size,
                     ellipse: true,
                     enabled: true,
+                    selected: false,
+                    donor: None,
                 });
-        for guide in self.guides.iter().chain(tip.as_ref()) {
+        let width_px = f32::from(self.guides.line_width.clamp(1, 8));
+        let accent = Color::from_rgba8(60, 205, 255, 255);
+        if let Some(position) = self.clone_cursor() {
+            let p = forward(position);
+            for [dx, dy] in [[6.0, 0.0], [0.0, 6.0]] {
+                let a = Point::new(p.x - dx, p.y - dy);
+                let b = Point::new(p.x + dx, p.y + dy);
+                ctx.encoder.draw_line(a, b, width_px + 2.0, Color::BLACK);
+                ctx.encoder.draw_line(a, b, width_px, accent);
+            }
+        }
+        for guide in self.visible_guides().iter().chain(tip.as_ref()) {
             let [x, y] = [width * guide.center[0], height * guide.center[1]];
             let [rx, ry] = [
                 guide.normalized_size[0] * width * 0.5,
                 guide.normalized_size[1] * height * 0.5,
             ];
+            if guide.selected
+                && let Some(donor) = guide.donor
+            {
+                let a = forward(guide.center);
+                let b = forward(donor);
+                ctx.encoder.draw_line(a, b, width_px + 2.0, Color::BLACK);
+                ctx.encoder.draw_line(a, b, width_px, accent);
+            }
             let mut outline = |from, to| {
                 let [a, b] = [forward_local(from), forward_local(to)];
-                ctx.encoder.draw_line(a, b, 3.0, Color::BLACK);
-                let ink = if guide.enabled {
+                ctx.encoder.draw_line(a, b, width_px + 2.0, Color::BLACK);
+                let ink = if guide.selected && guide.enabled {
+                    accent
+                } else if guide.enabled {
                     Color::WHITE
                 } else {
                     Color::from_rgba8(160, 160, 160, 255)
                 };
-                ctx.encoder.draw_line(a, b, 1.0, ink);
+                ctx.encoder.draw_line(a, b, width_px, ink);
             };
             if guide.ellipse {
                 const SEGMENTS: u32 = 24;
@@ -248,6 +298,45 @@ mod tests {
             assert!((actual[1] - expected[1] / 60.0).abs() < 1.0e-6);
         }
         assert!(!input.is_drawing());
+    }
+
+    #[test]
+    fn repair_overlay_tracks_the_donor_in_source_space_and_hides_only_during_capture() {
+        let transform = ViewerClipTransform {
+            frame_extent: [128.0, 64.0],
+            position: [160.0, 90.0],
+            scale: [-1.5, 0.75],
+            rotation_degrees: 22.0,
+            anchor: [64.0, 32.0],
+            editable: true,
+        };
+        let canvas = Rect::new(0.0, 0.0, 640.0, 360.0);
+        let extent = [320.0, 180.0];
+        let to_view = |local| transformed_point(transform, canvas, extent, local);
+        let point = to_view([64.0, 32.0]);
+        let mut input = BrushInput::new(transform);
+        input.set_guides(ViewerRepairOverlay {
+            patches: vec![ViewerRepairGuide {
+                center: [0.5; 2],
+                normalized_size: [0.25; 2],
+                ellipse: true,
+                enabled: true,
+                selected: true,
+                donor: Some([0.75, 0.25]),
+            }],
+            hide_during_edit: true,
+            line_width: 3,
+            clone_offset: Some([0.25, -0.25]),
+        });
+        assert!(input.hover(canvas, extent, point));
+        assert_eq!(input.clone_cursor(), Some([0.75, 0.25]));
+        assert_eq!(input.visible_guides().len(), 1);
+        assert!(input.begin(canvas, extent, point));
+        assert!(input.visible_guides().is_empty());
+        assert!(input.cancel());
+        assert!(input.visible_guides()[0].selected);
+        assert!(input.hover(canvas, extent, to_view([118.0, 32.0])));
+        assert_eq!(input.clone_cursor(), None);
     }
 
     #[test]

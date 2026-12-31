@@ -1,12 +1,17 @@
 //! Commit a Viewer brush gesture to a selected Clip effect as one author edit.
 
+pub(crate) mod repair;
+use repair::{RepairSession, RepairSettings, RepairTarget};
+
 use mondrian_core::automation::PropertyValue;
 use mondrian_core::effect_data::{EffectNode, EffectType};
 use mondrian_core::{
     ClipId, EffectId, MondrianError, Result, SequenceId, SequenceRevision, TimelineTime,
 };
 use mondrian_editor_state::{Action, AuthoringSessionId};
-use mondrian_effects::dead_pixel_fixer::{PatchFill, PatchShape, RepairPatch, RepairPatches};
+use mondrian_effects::dead_pixel_fixer::{
+    PatchFill, PatchShape, RepairAnchor, RepairPatch, RepairPatches,
+};
 use mondrian_effects::liquify::{
     LiquifyBrush, LiquifyStroke, LiquifyStrokes, LiquifyTool, Reconstruction,
 };
@@ -60,7 +65,10 @@ struct RepairTool {
     size: f32,
     feather: f32,
     clone_fill: bool,
-    show_patches: bool,
+    settings: RepairSettings,
+    selected: Option<u32>,
+    aligned_offset: Option<[f32; 2]>,
+    follow: Option<RepairAnchor>,
     revision: SequenceRevision,
 }
 
@@ -226,7 +234,13 @@ impl AppState {
                 revision: sequence.revision,
             }
         } else if effect.effect_type == EffectType::DeadPixelFixer {
-            ViewerPaintTool::Repair(repair_tool(effect, begin, sequence.revision)?)
+            let editor = self.repair_session(RepairTarget {
+                session: self.authoring_session_id()?,
+                sequence: sequence.id,
+                clip: clip.id,
+                effect: effect.id,
+            });
+            ViewerPaintTool::Repair(repair_tool(effect, clip, begin, sequence.revision, editor)?)
         } else {
             ViewerPaintTool::Stroke {
                 duration: paint_duration(effect, clip, sequence, begin)?,
@@ -244,10 +258,10 @@ impl AppState {
     }
 
     pub(crate) fn repair_patch_guides(&self, capture: PaintCapture) -> Vec<RepairPatch> {
-        if !matches!(
-            capture.tool,
-            ViewerPaintTool::Repair(RepairTool { show_patches: true, .. })
-        ) {
+        let ViewerPaintTool::Repair(tool) = capture.tool else {
+            return Vec::new();
+        };
+        if !tool.settings.show {
             return Vec::new();
         }
         self.active_sequence()
@@ -261,7 +275,9 @@ impl AppState {
             })
             .and_then(|clip| clip.effects.iter().find(|effect| effect.id == capture.effect))
             .and_then(|effect| RepairPatches::from_params(&effect.params).ok())
-            .map_or_else(Vec::new, |patches| patches.as_slice().to_vec())
+            .map_or_else(Vec::new, |patches| {
+                patches.as_slice().iter().map(|patch| patch.projected(tool.follow)).collect()
+            })
     }
 
     pub(super) fn commit_paint_stroke(&mut self, action: PaintStrokeAction) -> Result<()> {
@@ -278,6 +294,7 @@ impl AppState {
             ViewerPaintTool::Liquify { .. } if pick_source => "选择液化仿制源",
             ViewerPaintTool::Liquify { .. } => "编辑液化笔触",
         };
+        let mut edited = None;
         self.commit_sequence_edit(capture.sequence, description, |sequence| {
             let effect = sequence
                 .video_tracks
@@ -326,10 +343,15 @@ impl AppState {
                     strokes.store_in_params(&mut effect.params).map_err(error)
                 }
                 ViewerPaintTool::Repair(tool) => {
-                    edit_repair_patch(effect, tool, &path, frame_extent)
+                    edited = edit_repair_patch(effect, tool, &path, frame_extent)?;
+                    Ok(())
                 }
             }
-        })
+        })?;
+        if matches!(capture.tool, ViewerPaintTool::Repair(_)) {
+            self.finish_repair_edit(capture, edited);
+        }
+        Ok(())
     }
 }
 
@@ -402,8 +424,10 @@ fn liquify_brush(effect: &EffectNode, time: TimelineTime) -> Option<LiquifyBrush
 
 fn repair_tool(
     effect: &EffectNode,
+    clip: &mondrian_timeline::clip::Clip,
     time: TimelineTime,
     revision: SequenceRevision,
+    editor: RepairSession,
 ) -> Option<RepairTool> {
     let parameter = |key| EffectType::DeadPixelFixer.parameter_id(key).ok();
     let evaluate = |key| effect.evaluate_parameter(&parameter(key)?, time);
@@ -421,16 +445,32 @@ fn repair_tool(
         "rectangle" => PatchShape::Rectangle,
         _ => return None,
     };
-    let PropertyValue::Bool(show_patches) = evaluate("show_patches")? else {
-        return None;
-    };
+    let follow =
+        if let Some(id) = effect.evaluate_mask_reference_parameter(&parameter("patch_follow")?)? {
+            let mut matches = clip.masks.iter().filter(|mask| mask.id == id);
+            let mask = matches.next()?;
+            if !mask.enabled || matches.next().is_some() {
+                return None;
+            }
+            Some(RepairAnchor::from_mask(&mask.evaluate_at(time)).ok()?)
+        } else {
+            None
+        };
+    let recent = editor.recent(revision, effect);
+    let selected_id = recent.filter(|_| editor.settings.keep_selection).map(|patch| patch.id);
+    let aligned_offset = recent
+        .filter(|_| editor.settings.aligned_clone)
+        .and_then(RepairPatch::clone_offset);
     Some(RepairTool {
+        settings: editor.settings,
+        selected: selected_id,
+        aligned_offset,
+        follow,
         action,
         shape,
         size: evaluate("patch_size")?.as_f32()?,
         feather: evaluate("patch_feather")?.as_f32()? * 0.01,
         clone_fill: selected("patch_fill")?.as_str() == "clone",
-        show_patches,
         revision,
     })
 }
@@ -440,7 +480,7 @@ fn edit_repair_patch(
     tool: RepairTool,
     path: &[[f32; 2]],
     extent: [f32; 2],
-) -> Result<()> {
+) -> Result<Option<RepairPatch>> {
     let valid = |[x, y]: [f32; 2]| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
     let (&first, &last) = path
         .first()
@@ -452,38 +492,63 @@ fn edit_repair_patch(
     }
     let existing = RepairPatches::from_params(&effect.params).map_err(error)?;
     let mut patches = existing.as_slice().to_vec();
+    let aligned_clone = |center: [f32; 2], offset: [f32; 2]| {
+        let donor = std::array::from_fn(|i| center[i] + offset[i]);
+        if !valid(donor) {
+            return Err(error("克隆源超出图层范围，请重新拖选供体"));
+        }
+        Ok(PatchFill::Clone { center: donor })
+    };
     let fill = |center| {
         if !tool.clone_fill {
             Ok(PatchFill::Grid)
         } else if first != last && center != last {
             Ok(PatchFill::Clone { center: last })
+        } else if first == last
+            && let Some(offset) = tool.aligned_offset
+        {
+            aligned_clone(center, offset)
         } else {
             Err(error("请从补丁位置拖到克隆源位置"))
         }
     };
-    if tool.action == PatchAction::Add {
+    let edited = if tool.action == PatchAction::Add {
         patches.push(RepairPatch {
             id: existing.next_identity().map_err(error)?,
             center: first,
+            follow_anchor: tool.follow,
             size: [tool.size; 2],
             feather: tool.feather,
             shape: tool.shape,
             fill: fill(first)?,
             enabled: true,
         });
+        patches.last().copied()
     } else {
+        let hits =
+            |patch: &RepairPatch| patch_contains(&patch.projected(tool.follow), first, extent);
         let index = patches
             .iter()
-            .rposition(|patch| patch_contains(patch, first, extent))
+            .position(|patch| Some(patch.id) == tool.selected && hits(patch))
+            .or_else(|| patches.iter().rposition(hits))
             .ok_or_else(|| error("请在已有坏点补丁内开始手势"))?;
         let patch = &mut patches[index];
         match tool.action {
             PatchAction::Move => {
+                let offset = patch.clone_offset();
+                *patch = patch.projected(tool.follow);
                 patch.center = std::array::from_fn(|axis| {
                     (patch.center[axis] + last[axis] - first[axis]).clamp(0.0, 1.0)
                 });
+                if tool.settings.aligned_clone
+                    && let Some(offset) = offset
+                {
+                    patch.fill = aligned_clone(patch.center, offset)?;
+                }
             }
             PatchAction::Update => {
+                *patch = patch.projected(tool.follow);
+                patch.follow_anchor = tool.follow;
                 patch.size = [tool.size; 2];
                 patch.shape = tool.shape;
                 patch.feather = tool.feather;
@@ -500,11 +565,17 @@ fn edit_repair_patch(
             }
             PatchAction::Add => unreachable!("handled before patch lookup"),
         }
-    }
+        if tool.action == PatchAction::Delete {
+            None
+        } else {
+            Some(patches[index])
+        }
+    };
     RepairPatches::try_from(patches)
         .map_err(error)?
         .store_in_params(&mut effect.params)
-        .map_err(error)
+        .map_err(error)?;
+    Ok(edited)
 }
 
 fn patch_contains(patch: &RepairPatch, point: [f32; 2], extent: [f32; 2]) -> bool {
@@ -711,8 +782,7 @@ mod tests {
         assert_eq!(current(&state), saved);
     }
 
-    #[test]
-    fn dead_pixel_patch_gestures_commit_clone_move_disable_and_delete_with_undo() {
+    fn repair_fixture() -> AppState {
         let kind = EffectType::DeadPixelFixer;
         let (mut state, clip_id, _) = fixture("single_frame", None);
         let node = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
@@ -725,6 +795,160 @@ mod tests {
             })
             .unwrap();
         state.select_effect_by_id(clip_id, effect_id).unwrap();
+        state
+    }
+
+    #[test]
+    fn dead_pixel_repair_preferences_are_local_and_aligned_clones_reuse_donor_displacement() {
+        use super::repair::RepairSetting;
+        let mut state = repair_fixture();
+        let kind = EffectType::DeadPixelFixer;
+        let sequence = state.active_sequence().unwrap().id;
+        let set_tool = |state: &mut AppState, key: &str, value: &str| {
+            state
+                .commit_sequence_edit(sequence, "Set clone mode", |sequence| {
+                    let node = &mut sequence.video_tracks[0].clips[0].effects[0];
+                    node.set_static_value_by_parameter(
+                        &kind.parameter_id(key).unwrap(),
+                        PropertyValue::Enum(value.into()),
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        };
+        set_tool(&mut state, "patch_fill", "clone");
+        let (target, initial) = state.selected_repair_editor().unwrap();
+        assert_eq!(initial, RepairSettings::default());
+        let before = state.active_sequence().unwrap().revision;
+        let stale = state.selected_paint_capture().unwrap();
+        for setting in [
+            RepairSetting::KeepSelection(true),
+            RepairSetting::AlignedClone(true),
+            RepairSetting::HideDuringEdit(true),
+            RepairSetting::LineWidth(4),
+            RepairSetting::LineWidth(9),
+        ] {
+            assert!(state.try_set_repair_preference(&target.action(setting)));
+        }
+        assert_eq!(state.active_sequence().unwrap().revision, before);
+        assert_eq!(state.selected_repair_editor().unwrap().1.line_width, 4);
+        assert!(state
+            .dispatch_action(stale.action(vec![[0.25, 0.5], [0.5, 0.5]], [100.0; 2]))
+            .is_err());
+        let gesture = |state: &mut AppState, path| {
+            let capture = state.selected_paint_capture().unwrap();
+            state.dispatch_action(capture.action(path, [100.0; 2]))
+        };
+        let guides =
+            |state: &AppState| state.repair_patch_guides(state.selected_paint_capture().unwrap());
+        gesture(&mut state, vec![[0.25, 0.5], [0.5, 0.375]]).unwrap();
+        assert_eq!(
+            state.selected_paint_capture().unwrap().clone_cursor_offset(),
+            Some([0.25, -0.125])
+        );
+        gesture(&mut state, vec![[0.5, 0.75]]).unwrap();
+        assert_eq!(
+            guides(&state)[1].fill,
+            PatchFill::Clone { center: [0.75, 0.625] }
+        );
+        assert_eq!(
+            state.selected_paint_capture().unwrap().selected_repair_id(),
+            Some(2)
+        );
+        assert!(gesture(&mut state, vec![[0.875, 0.5]]).is_err());
+        assert_eq!(guides(&state).len(), 2);
+        set_tool(&mut state, "patch_action", "move");
+        gesture(&mut state, vec![[0.5, 0.75], [0.375, 0.625]]).unwrap();
+        assert_eq!(
+            guides(&state)[1].fill,
+            PatchFill::Clone { center: [0.625, 0.5] }
+        );
+        assert!(state.try_set_repair_preference(&target.action(RepairSetting::Show(false))));
+        assert!(guides(&state).is_empty());
+        state.dispatch_action(Action::Undo).unwrap();
+        assert!(state.try_set_repair_preference(&target.action(RepairSetting::Show(true))));
+        assert_eq!(guides(&state)[1].center, [0.5, 0.75]);
+        state.dispatch_action(Action::Redo).unwrap();
+        assert_eq!(guides(&state)[1].center, [0.375, 0.625]);
+        let mut other = repair_fixture();
+        assert!(other.try_set_repair_preference(&target.action(RepairSetting::LineWidth(6))));
+        assert_eq!(other.selected_repair_editor().unwrap().1, initial);
+    }
+
+    #[test]
+    fn dead_pixel_follow_captures_the_current_mask_and_hit_tests_the_projected_patch() {
+        use mondrian_core::mask_data::{
+            MaskComponent, MaskEvaluation, MaskParticipation, MaskShape, MaskShapeInterpolation,
+            MaskShapeKeyframe,
+        };
+        let mut state = repair_fixture();
+        let sequence = state.active_sequence().unwrap().id;
+        let shape = |x| MaskShape::Rectangle {
+            x,
+            y: 0.25,
+            width: 0.25,
+            height: 0.5,
+            corner_radius: 0.0,
+        };
+        let mut mask = MaskComponent::new(
+            "Track".into(),
+            MaskEvaluation { shape: shape(0.125), ..Default::default() },
+        );
+        mask.participation = MaskParticipation::EffectOnly;
+        mask.shape_animation_enabled = true;
+        mask.shape_keyframes[0].interpolation = MaskShapeInterpolation::Linear;
+        mask.shape_keyframes.push(MaskShapeKeyframe::new(
+            tt(10),
+            shape(0.625),
+            MaskShapeInterpolation::Linear,
+        ));
+        let kind = EffectType::DeadPixelFixer;
+        state
+            .commit_sequence_edit(sequence, "Track repair", |sequence| {
+                let clip = &mut sequence.video_tracks[0].clips[0];
+                clip.effects[0]
+                    .set_static_value_by_parameter(
+                        &kind.parameter_id("patch_follow").unwrap(),
+                        PropertyValue::MaskReference(Some(mask.id)),
+                    )
+                    .unwrap();
+                clip.add_mask_component(mask);
+                Ok(())
+            })
+            .unwrap();
+        let capture = state.selected_paint_capture().unwrap();
+        assert_eq!(capture.begin, tt(5));
+        state.dispatch_action(capture.action(vec![[0.375, 0.5]], [100.0; 2])).unwrap();
+        state.seek(20).unwrap();
+        let capture = state.selected_paint_capture().unwrap();
+        assert_eq!(capture.begin, tt(10));
+        assert_eq!(state.repair_patch_guides(capture)[0].center, [0.625, 0.5]);
+        state
+            .commit_sequence_edit(sequence, "Toggle tracked patch", |sequence| {
+                sequence.video_tracks[0].clips[0].effects[0]
+                    .set_static_value_by_parameter(
+                        &kind.parameter_id("patch_action").unwrap(),
+                        PropertyValue::Enum("toggle".into()),
+                    )
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let capture = state.selected_paint_capture().unwrap();
+        assert!(state.dispatch_action(capture.action(vec![[0.375, 0.5]], [100.0; 2])).is_err());
+        state.dispatch_action(capture.action(vec![[0.625, 0.5]], [100.0; 2])).unwrap();
+        state.seek(15).unwrap();
+        let patch = state.repair_patch_guides(state.selected_paint_capture().unwrap())[0];
+        assert!(!patch.enabled);
+        assert_eq!(patch.center, [0.375, 0.5]);
+    }
+
+    #[test]
+    fn dead_pixel_patch_gestures_commit_clone_move_disable_and_delete_with_undo() {
+        let kind = EffectType::DeadPixelFixer;
+        let mut state = repair_fixture();
+        let sequence = state.active_sequence().unwrap().id;
         let settings = |state: &mut AppState, values: &[(&str, &str)]| {
             state
                 .commit_sequence_edit(sequence, "Set repair fixture", |sequence| {

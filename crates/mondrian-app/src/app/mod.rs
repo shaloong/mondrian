@@ -516,6 +516,7 @@ pub struct AppState {
     /// navigation, author generations, and project-wide Undo/Redo.
     pub(crate) authoring: Option<AuthoringSession>,
     pub(crate) active_parameter_gesture: Option<parameter_gesture::ActiveParameterGesture>,
+    repair_editor: Option<paint_authoring::repair::RepairSession>,
     native_audio_editor: Option<native_audio_editor::NativeAudioEditorProductContext>,
     // App lifetime, not surface lifetime: replaced/closed contexts cannot reuse A.
     native_parameter_query_serial: u64,
@@ -807,6 +808,7 @@ impl AppState {
             event_bus: EventBus::new(),
             authoring: None,
             active_parameter_gesture: None,
+            repair_editor: None,
             native_audio_editor: None,
             native_parameter_query_serial: 0,
             native_audio_author_work: None,

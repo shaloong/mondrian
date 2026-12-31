@@ -100,6 +100,7 @@ use mondrian_ui_widgets::{
 
 use super::mask_editor::{MaskEditorAction, MaskEditorEdit, MaskEditorSettings, MaskEditorTarget};
 use crate::app::exporting::{builtin_export_presets, export_preset_extension};
+use crate::app::paint_authoring::repair::{RepairSettings, RepairTarget};
 use crate::app::preview_unavailability::{PreviewUnavailability, PreviewUnavailabilityDisposition};
 use crate::app::product_action::{
     AssetTargetPayload, GradeAddEffectPayload, GradeCreateDefinitionPayload, GradeProductAction,
@@ -1140,7 +1141,7 @@ pub struct ViewerPanelModel {
 pub(super) struct ViewerPaintModel {
     capture: crate::app::paint_authoring::PaintCapture,
     overlay: ViewerClipTransform,
-    guides: Vec<mondrian_ui_widgets::ViewerRepairGuide>,
+    guides: mondrian_ui_widgets::ViewerRepairOverlay,
     repair_geometry: Option<ViewerSourceGeometry>,
     liquify_guides: Option<crate::app::paint_authoring::LiquifyGuides>,
 }
@@ -1183,15 +1184,27 @@ impl ViewerSourceGeometry {
         [a * x + c * y, b * x + d * y]
     }
 
+    fn display_vector(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [a, b, _, c, d, _] = self.display_from_source;
+        [a * x + b * y, c * x + d * y]
+    }
+
     fn guide(
         self,
         patch: mondrian_effects::dead_pixel_fixer::RepairPatch,
+        selected: Option<u32>,
     ) -> mondrian_ui_widgets::ViewerRepairGuide {
         let [a, b, tx, c, d, ty] = self.display_from_source;
         let [x, y] = patch.center;
+        let center = [a * x + b * y + tx, c * x + d * y + ty];
         let [w, h] = std::array::from_fn(|axis| patch.size[axis] / self.source_extent[axis]);
         mondrian_ui_widgets::ViewerRepairGuide {
-            center: [a * x + b * y + tx, c * x + d * y + ty],
+            center,
+            selected: selected == Some(patch.id),
+            donor: patch.clone_offset().map(|offset| {
+                let [dx, dy] = self.display_vector(offset);
+                [center[0] + dx, center[1] + dy]
+            }),
             normalized_size: [a.abs() * w + b.abs() * h, c.abs() * w + d.abs() * h],
             ellipse: patch.shape == mondrian_effects::dead_pixel_fixer::PatchShape::Ellipse,
             enabled: patch.enabled,
@@ -1221,17 +1234,28 @@ fn dead_pixel_repair_guide_and_pointer_agree_on_rotated_anamorphic_media() {
     let patch = RepairPatch {
         id: 1,
         center: [0.25, 0.75],
+        follow_anchor: None,
         size: [10.0, 8.0],
         feather: 0.0,
         shape: PatchShape::Rectangle,
         fill: PatchFill::Grid,
         enabled: true,
     };
-    let guide = geometry.guide(patch);
+    let guide = geometry.guide(patch, None);
     assert_eq!(geometry.source_extent, [256.0, 64.0]);
     assert_eq!(guide.center, [0.25, 0.25]);
     assert_eq!(guide.normalized_size, [8.0 / 64.0, 10.0 / 256.0]);
     assert_eq!(geometry.source_point(guide.center), patch.center);
+    let clone = geometry.guide(
+        RepairPatch {
+            fill: PatchFill::Clone { center: [0.5, 0.625] },
+            ..patch
+        },
+        Some(1),
+    );
+    assert!(clone.selected);
+    assert_eq!(clone.donor, Some([0.375, 0.5]));
+    assert_eq!(geometry.display_vector([0.25, -0.125]), [0.125, 0.25]);
 }
 
 /// Source controls are a projection of its independent paused transport.
@@ -1926,13 +1950,22 @@ fn viewer_paint_model(state: &AppState, sequence: &Sequence) -> Option<ViewerPai
     } else {
         None
     };
-    let guides = repair_geometry.map_or_else(Vec::new, |geometry| {
-        state
-            .repair_patch_guides(capture)
-            .into_iter()
-            .map(|patch| geometry.guide(patch))
-            .collect()
-    });
+    let guides = repair_geometry.zip(capture.repair_settings()).map_or_else(
+        Default::default,
+        |(geometry, settings)| mondrian_ui_widgets::ViewerRepairOverlay {
+            patches: state
+                .repair_patch_guides(capture)
+                .into_iter()
+                .map(|patch| geometry.guide(patch, capture.selected_repair_id()))
+                .collect(),
+            line_width: settings.line_width,
+            hide_during_edit: settings.hide_during_edit,
+            clone_offset: capture
+                .clone_cursor_offset()
+                .filter(|_| settings.show)
+                .map(|offset| geometry.display_vector(offset)),
+        },
+    );
     Some(ViewerPaintModel {
         capture,
         overlay: transform.overlay,
@@ -3244,6 +3277,7 @@ pub struct InspectorPanelModel {
     /// Selected Mask nested inside the selected video Clip.
     pub selected_mask_id: Option<MaskId>,
     pub(super) mask_editor: Option<(MaskEditorTarget, MaskEditorSettings)>,
+    pub(super) repair_editor: Option<(RepairTarget, RepairSettings)>,
     /// Whether inspector controls may dispatch mutations for the selected clip.
     pub is_editable: bool,
     /// Human-readable reason shown when a selected clip cannot be edited.
@@ -4297,6 +4331,7 @@ impl InspectorPanelModel {
             }),
             mask_editor: MaskEditorTarget::selected(state)
                 .map(|target| (target, MaskEditorSettings::default())),
+            repair_editor: state.selected_repair_editor(),
             is_editable,
             edit_disabled_reason: (!is_editable).then(|| localizer.text("inspector-track-locked")),
             enabled: !clip.is_disabled,
@@ -4580,6 +4615,7 @@ impl InspectorPanelModel {
             selected_effect_id: None,
             selected_mask_id: None,
             mask_editor: None,
+            repair_editor: None,
             is_editable: false,
             edit_disabled_reason: None,
             enabled: false,
@@ -4617,6 +4653,7 @@ impl InspectorPanelModel {
             selected_effect_id: None,
             selected_mask_id: None,
             mask_editor: None,
+            repair_editor: None,
             is_editable: false,
             edit_disabled_reason: None,
             enabled: true,

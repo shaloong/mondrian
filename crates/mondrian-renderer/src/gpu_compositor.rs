@@ -20319,7 +20319,12 @@ colorspaces:
             ColorFrameAlpha::StraightCoverage,
         );
         let kind = EffectType::DeadPixelFixer;
-        for (automatic, mask) in [(true, false), (false, false), (false, true)] {
+        for (automatic, mask, falloff) in [
+            (true, false, 1.0),
+            (false, false, 1.0),
+            (false, true, 1.0),
+            (false, false, 1.75),
+        ] {
             let sampling = ImageSampling::new(
                 SampleAspectRatio::new(5, 4).unwrap(),
                 if automatic {
@@ -20332,6 +20337,7 @@ colorspaces:
             let mut node = instantiate_effect_node(kind.clone()).unwrap();
             for (key, value) in [
                 ("automatic", PropertyValue::Bool(automatic)),
+                ("grid_falloff", PropertyValue::Float(falloff)),
                 (
                     "output",
                     PropertyValue::Enum(if mask { "mask" } else { "final" }.into()),
@@ -20345,6 +20351,7 @@ colorspaces:
                     RepairPatch {
                         id: 1,
                         center: [0.50, 0.50],
+                        follow_anchor: None,
                         size: [10.0, 12.0],
                         feather: 0.3,
                         shape: PatchShape::Ellipse,
@@ -20354,6 +20361,7 @@ colorspaces:
                     RepairPatch {
                         id: 2,
                         center: [0.52, 0.55],
+                        follow_anchor: None,
                         size: [8.0, 6.0],
                         feather: 0.65,
                         shape: PatchShape::Rectangle,
@@ -28150,6 +28158,8 @@ colorspaces:
         };
         let record = StabilizationRecord::new(
             source,
+            [1; 32],
+            mondrian_core::Rational::FPS_30,
             settings,
             [TimelineTime::ZERO, one]
                 .into_iter()
@@ -28160,6 +28170,8 @@ colorspaces:
         .unwrap();
         let perspective = StabilizationRecord::new(
             source,
+            [1; 32],
+            mondrian_core::Rational::FPS_30,
             settings,
             [TimelineTime::ZERO, one]
                 .into_iter()

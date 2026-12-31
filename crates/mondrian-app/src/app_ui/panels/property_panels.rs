@@ -1197,6 +1197,11 @@ pub(in crate::app_ui) fn inspector_panel(
                     );
                 }
             }
+            if let Some((target, settings)) =
+                model.repair_editor.filter(|(target, _)| target.effect == effect_id)
+            {
+                push_repair_editor_controls(&mut section, target, settings, localizer);
+            }
             panel = panel.with_section(section);
         }
     }
@@ -2189,6 +2194,62 @@ pub(super) fn inspector_mask_enabled_action(
             enabled,
         })
     })
+}
+
+fn push_repair_editor_controls(
+    section: &mut PropertySection,
+    target: RepairTarget,
+    settings: RepairSettings,
+    localizer: &Localizer,
+) {
+    use crate::app::paint_authoring::repair::RepairSetting;
+    for (label, value, update) in [
+        (
+            "repair-editor-show",
+            settings.show,
+            RepairSetting::Show as fn(bool) -> RepairSetting,
+        ),
+        (
+            "repair-editor-hide-editing",
+            settings.hide_during_edit,
+            RepairSetting::HideDuringEdit,
+        ),
+        (
+            "repair-editor-keep-selection",
+            settings.keep_selection,
+            RepairSetting::KeepSelection,
+        ),
+        (
+            "repair-editor-aligned-clone",
+            settings.aligned_clone,
+            RepairSetting::AlignedClone,
+        ),
+    ] {
+        section.push_row(
+            PropertyRow::new(
+                "",
+                Box::new(
+                    Checkbox::new(localizer.text(label), value)
+                        .on_change(move |checked| target.action(update(checked))),
+                ),
+            )
+            .with_label_width(0.0),
+        );
+    }
+    section.push_row(PropertyRow::new(
+        localizer.text("repair-editor-width"),
+        Box::new(
+            NumberInput::new(i64::from(settings.line_width), 1, 8)
+                .with_step(1)
+                .on_change(move |n| target.action(RepairSetting::LineWidth(n as u8))),
+        ),
+    ));
+    for label in ["repair-editor-follow-hint", "repair-editor-clone-hint"] {
+        section.push_row(
+            PropertyRow::new("", Box::new(Label::new(localizer.text(label)).muted()))
+                .with_label_width(0.0),
+        );
+    }
 }
 
 fn with_mask_editor_controls(

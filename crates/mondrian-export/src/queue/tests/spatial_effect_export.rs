@@ -137,6 +137,7 @@ fn export_spatial_effect_matches_cpu(kind: mondrian_effects::EffectType) {
         RepairPatches::try_from(vec![RepairPatch {
             id: 1,
             center: [0.25, 0.5],
+            follow_anchor: None,
             size: [8.0, 8.0],
             feather: 0.0,
             shape: PatchShape::Rectangle,

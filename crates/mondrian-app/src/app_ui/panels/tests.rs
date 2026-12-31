@@ -14733,6 +14733,7 @@ fn inspector_panel_locked_target_controls_do_not_dispatch() {
         grade: InspectorGradeHierarchyModel::default(),
         masks: Vec::new(),
         mask_editor: None,
+        repair_editor: None,
     };
     let mut panel = inspector_panel(&model, &chinese_localizer());
     panel.layout(Rect::new(0.0, 0.0, 320.0, 220.0));
@@ -15236,6 +15237,7 @@ fn inspector_effect_section_header_selects_effect_for_graph_sync() {
         grade: InspectorGradeHierarchyModel::default(),
         masks: Vec::new(),
         mask_editor: None,
+        repair_editor: None,
     };
     let mut panel = inspector_panel(&model, &chinese_localizer());
     panel.layout(Rect::new(0.0, 0.0, 340.0, 720.0));
@@ -20814,7 +20816,7 @@ fn inspector_exposes_integrated_color_thirty_six_rows_enum_bools_four_pickers_an
     // Display only persisted rows when inspecting an invalid snapshot.
     // Evaluation must reject every incomplete or extra field set.
     let layout_error = |node: &mondrian_effects::EffectNode| {
-        let error = mondrian_effects::integrated_color_grade_from_node(
+        let error = mondrian_effects::integrated_color::integrated_stages(
             node,
             TimelineTime::ZERO,
             mondrian_core::WorkingColorSpace::LinearRec709,

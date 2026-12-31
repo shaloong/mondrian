@@ -2402,6 +2402,7 @@ mod heterogeneous_tests {
         RepairPatches::try_from(vec![RepairPatch {
             id: 1,
             center: [0.3, 0.47],
+            follow_anchor: None,
             size: [9.0; 2],
             feather: 0.25,
             shape: PatchShape::Ellipse,
