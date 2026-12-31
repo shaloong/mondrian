@@ -1330,7 +1330,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6334;
+    const EXPECTED_MESSAGE_COUNT: usize = 6345;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2515,10 +2515,11 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 201);
+        assert_eq!(registered.len(), 202);
         assert_eq!(universe, registered);
         assert!(universe.contains("builtin.spherical_stabilizer"));
         assert!(universe.contains("builtin.depth_matte"));
+        assert!(universe.contains("builtin.id_matte"));
         assert!(universe.contains("builtin.card_dance"));
         assert!(universe.contains("builtin.caustics"));
         assert!(universe.contains("builtin.depth_blur"));
@@ -2636,6 +2637,57 @@ mod tests {
                 en.parameter_group_text(&schema.message_id, "卡片动画"),
                 "Card Dance"
             );
+        }
+    }
+
+    #[test]
+    fn data_matte_inspector_resolves_native_plane_controls_in_both_locales() {
+        let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
+        let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+        for (kind, title, english_title, controls) in [
+            (
+                EffectType::DepthMatte,
+                "深度遮罩",
+                "Depth Matte",
+                &[
+                    ("depth", "深度阈值", "Depth Threshold"),
+                    ("feather", "深度羽化", "Depth Feather"),
+                    ("invert", "反转遮罩", "Invert Matte"),
+                ][..],
+            ),
+            (
+                EffectType::IdMatte,
+                "ID 遮罩",
+                "ID Matte",
+                &[
+                    ("channel", "ID 通道", "ID Channel"),
+                    ("id", "选取 ID", "Selected ID"),
+                    ("feather", "羽化半径", "Feather Radius"),
+                    ("invert", "反转遮罩", "Invert Matte"),
+                    ("use_coverage", "使用覆盖率", "Use Coverage"),
+                ][..],
+            ),
+        ] {
+            let effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+            let message = builtin_effect_message_id(&kind).unwrap();
+            assert_eq!(zh.text(&message), title);
+            assert_eq!(en.text(&message), english_title);
+            assert_eq!(effect.properties.iter().count(), controls.len());
+            for &(key, chinese, english) in controls {
+                let row = effect.properties.property(&kind.property_path(key)).unwrap();
+                let label = &row.descriptor.schema.message_id;
+                assert_eq!(zh.parameter_text(label, "missing"), chinese);
+                assert_eq!(en.parameter_text(label, "missing"), english);
+                assert_eq!(en.parameter_group_text(label, "通道"), "Channel");
+            }
+        }
+        for (key, chinese, english) in [
+            ("object", "对象 ID", "Object ID"),
+            ("material", "材质 ID", "Material ID"),
+        ] {
+            let address = format!("mondrian.effect.id_matte.channel.{key}");
+            assert_eq!(zh.parameter_text(&address, "missing"), chinese);
+            assert_eq!(en.parameter_text(&address, "missing"), english);
         }
     }
 

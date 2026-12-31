@@ -386,6 +386,8 @@ pub enum EffectType {
     SphericalStabilizer,
     /// Use the clip's original linear depth plane to modulate coverage.
     DepthMatte,
+    /// Select a material or object by its original integer identifier.
+    IdMatte,
 }
 
 mod catalog;

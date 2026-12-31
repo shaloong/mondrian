@@ -1300,6 +1300,56 @@ pub(super) static DEPTH_MATTE: Builtin = Builtin {
     factory: Factory::Frame(data_matte_builder),
 };
 
+pub(super) static ID_MATTE: Builtin = Builtin {
+    define: |properties, kind| {
+        define_builtin_enum_property(
+            properties,
+            kind,
+            "channel",
+            "通道",
+            "ID 通道",
+            "material",
+            vec![
+                ParameterEnumOption::new(
+                    "object",
+                    "对象 ID",
+                    "mondrian.effect.id_matte.channel.object",
+                ),
+                ParameterEnumOption::new(
+                    "material",
+                    "材质 ID",
+                    "mondrian.effect.id_matte.channel.material",
+                ),
+            ],
+        );
+        define_builtin_property(
+            properties,
+            kind,
+            "id",
+            "通道",
+            "选取 ID",
+            PropertyValue::Int(0),
+            Some(0.),
+            Some(32000.),
+            Some(1.),
+        );
+        define_builtin_property(
+            properties,
+            kind,
+            "feather",
+            "通道",
+            "羽化半径",
+            PropertyValue::Float(0.),
+            Some(0.),
+            Some(32000.),
+            Some(0.1),
+        );
+        define_matte_switch(properties, kind, "invert", "反转遮罩");
+        define_matte_switch(properties, kind, "use_coverage", "使用覆盖率");
+    },
+    factory: Factory::Frame(data_matte_builder),
+};
+
 fn define_matte_switch(properties: &mut PropertyBag, kind: &EffectType, key: &str, label: &str) {
     define_builtin_property(
         properties,
@@ -1315,9 +1365,25 @@ fn define_matte_switch(properties: &mut PropertyBag, kind: &EffectType, key: &st
 }
 
 fn data_matte_builder(kind: &EffectType) -> EffectGraphBuilder {
-    use crate::data_plane::DataMatteGrade;
+    use crate::data_plane::{DataMatteGrade, PlaneKind};
+    enum Selection {
+        Depth(ParameterId),
+        Id {
+            channel: ParameterId,
+            id: ParameterId,
+            coverage: ParameterId,
+        },
+    }
     let key = |name| builtin_parameter_id(kind, name);
-    let depth = key("depth");
+    let selection = match kind {
+        EffectType::DepthMatte => Selection::Depth(key("depth")),
+        EffectType::IdMatte => Selection::Id {
+            channel: key("channel"),
+            id: key("id"),
+            coverage: key("use_coverage"),
+        },
+        _ => unreachable!("data matte factory registered for a different type"),
+    };
     let invert = key("invert");
     let feather = key("feather");
     Arc::new(move |effect, context, graph| {
@@ -1336,8 +1402,30 @@ fn data_matte_builder(kind: &EffectType) -> EffectGraphBuilder {
         };
         let feather = number(&feather)?;
         let invert = toggle(&invert)?;
-        let grade = DataMatteGrade::depth(number(&depth)?, feather, invert)
-            .map_err(|error| invalid(error.to_string()))?;
+        let grade = match &selection {
+            Selection::Depth(depth) => DataMatteGrade::depth(number(depth)?, feather, invert),
+            Selection::Id { channel, id, coverage } => {
+                let coverage = toggle(coverage)?;
+                let plane = match effect.evaluate_enum_parameter(channel, context.time).as_deref() {
+                    Some("object") => PlaneKind::ObjectId { coverage },
+                    Some("material") => PlaneKind::MaterialId { coverage },
+                    _ => {
+                        return Err(invalid(format!(
+                            "expected an object or material channel for {channel}"
+                        )))
+                    }
+                };
+                let Some(PropertyValue::Int(selected)) =
+                    effect.evaluate_parameter(id, context.time)
+                else {
+                    return Err(invalid(format!("expected an integer for {id}")));
+                };
+                let selected =
+                    u32::try_from(selected).map_err(|_| invalid(format!("invalid ID for {id}")))?;
+                DataMatteGrade::id(plane, selected, feather, invert)
+            }
+        }
+        .map_err(|error| invalid(error.to_string()))?;
         graph.append_data_matte(grade)
     })
 }

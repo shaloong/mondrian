@@ -6800,6 +6800,18 @@ parameter-mondrian-effect-builtin-depth-matte-feather-description = Width of the
 parameter-mondrian-effect-builtin-depth-matte-invert-label = Invert Matte
 parameter-mondrian-effect-builtin-depth-matte-invert-description = Select the far side of the threshold. Missing depth samples remain transparent.
 
+effect-id-matte = ID Matte
+parameter-mondrian-effect-builtin-id-matte-channel-label = ID Channel
+parameter-mondrian-effect-id-matte-channel-object = Object ID
+parameter-mondrian-effect-id-matte-channel-material = Material ID
+parameter-mondrian-effect-builtin-id-matte-id-label = Selected ID
+parameter-mondrian-effect-builtin-id-matte-feather-label = Feather Radius
+parameter-mondrian-effect-builtin-id-matte-feather-description = Soften the selection in image pixels after matching the exact ID.
+parameter-mondrian-effect-builtin-id-matte-invert-label = Invert Matte
+parameter-mondrian-effect-builtin-id-matte-invert-description = Invert the selection before feathering. Missing ID samples remain transparent.
+parameter-mondrian-effect-builtin-id-matte-use-coverage-label = Use Coverage
+parameter-mondrian-effect-builtin-id-matte-use-coverage-description = Weight selected pixels by their coverage in the source file. Requires a coverage channel.
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (s)

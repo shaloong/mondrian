@@ -6728,6 +6728,18 @@ parameter-mondrian-effect-builtin-depth-matte-feather-description = 控制阈值
 parameter-mondrian-effect-builtin-depth-matte-invert-label = 反转遮罩
 parameter-mondrian-effect-builtin-depth-matte-invert-description = 选择阈值远侧。缺失深度的像素保持透明。
 
+effect-id-matte = ID 遮罩
+parameter-mondrian-effect-builtin-id-matte-channel-label = ID 通道
+parameter-mondrian-effect-id-matte-channel-object = 对象 ID
+parameter-mondrian-effect-id-matte-channel-material = 材质 ID
+parameter-mondrian-effect-builtin-id-matte-id-label = 选取 ID
+parameter-mondrian-effect-builtin-id-matte-feather-label = 羽化半径
+parameter-mondrian-effect-builtin-id-matte-feather-description = 先精确匹配 ID，再按画面像素柔化选区。
+parameter-mondrian-effect-builtin-id-matte-invert-label = 反转遮罩
+parameter-mondrian-effect-builtin-id-matte-invert-description = 在羽化前反转选区。缺失 ID 的像素保持透明。
+parameter-mondrian-effect-builtin-id-matte-use-coverage-label = 使用覆盖率
+parameter-mondrian-effect-builtin-id-matte-use-coverage-description = 按原片中的覆盖率调整选中像素的不透明度。原片须包含覆盖率通道。
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 时域平滑（秒）

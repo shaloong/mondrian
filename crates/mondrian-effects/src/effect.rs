@@ -5303,6 +5303,14 @@ fn define_builtin_property(
     ) {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
     }
+    if matches!(
+        (effect_type, parameter),
+        (EffectType::IdMatte, "use_coverage")
+    ) {
+        descriptor = descriptor
+            .with_animatable(false)
+            .with_cache_impact(ParameterCacheImpact::Topology);
+    }
     if matches!(effect_type, EffectType::LumetriColor)
         && matches!(
             parameter,
@@ -5369,7 +5377,7 @@ fn define_builtin_enum_property(
             .with_animatable(false);
     if matches!(
         (effect_type, parameter),
-        (EffectType::VideoCollage, "playback")
+        (EffectType::VideoCollage, "playback") | (EffectType::IdMatte, "channel")
     ) {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
     }
@@ -6598,6 +6606,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::CameraLensBlur, "rotation") => ParameterUnit::Degrees,
         (EffectType::CameraLensBlur, "roundness" | "saturation" | "gain") => ParameterUnit::Percent,
         (EffectType::CameraLensBlur, "focal_distance" | "threshold") => ParameterUnit::Normalized,
+        (EffectType::IdMatte, "feather") => ParameterUnit::Pixels,
         (EffectType::DepthBlur, "radius_x" | "radius_y") => ParameterUnit::Pixels,
         (EffectType::DepthBlur, "focal_point" | "depth_of_field") => ParameterUnit::Normalized,
         (EffectType::DepthBlur, "z_scale") => ParameterUnit::Percent,
@@ -7558,6 +7567,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::VectorBlur
         | EffectType::CameraLensBlur
         | EffectType::DepthMatte
+        | EffectType::IdMatte
         | EffectType::DepthBlur
         | EffectType::SurfaceMap
         | EffectType::LightingEffects
