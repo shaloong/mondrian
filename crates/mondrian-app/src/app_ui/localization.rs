@@ -944,6 +944,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "三向色轮 · 中间调" => Some("parameter-group-color-wheel-midtones"),
         "三向色轮 · 高光" => Some("parameter-group-color-wheel-highlights"),
         "三向色轮 · 辅助颜色校正" => Some("parameter-group-color-wheel-secondary"),
+        "三向色轮 · 仅预览" => Some("parameter-group-color-wheel-preview"),
         "Qualifier" => Some("parameter-group-qualifier"),
         "Qualifier · 3D" => Some("parameter-group-qualifier-3d"),
         "Qualifier · Matte" => Some("parameter-group-qualifier-matte"),
@@ -1329,7 +1330,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6321;
+    const EXPECTED_MESSAGE_COUNT: usize = 6327;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -6040,8 +6041,8 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
         .expect("Color Wheel definition");
     assert_eq!(
         effect.properties.iter().count(),
-        50,
-        "fresh Color Wheel carries exactly the 50 three-way controls"
+        53,
+        "fresh Color Wheel carries exactly the 53 three-way controls"
     );
 
     // The old effect title and legacy Primaries copy are untouched by COL-09.
@@ -6076,10 +6077,8 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
         );
     }
 
-    // 50 workbook-order labels with exact FTL copy, message id, group and
-    // animation flags. Color rows remain animatable Color properties; the
-    // invert enum is the single non-animatable row.
-    let labels: [(&str, &str, &str, &str); 50] = [
+    // Schema order, message IDs, groups and animation flags.
+    let labels: [(&str, &str, &str, &str); 53] = [
         (
             "black_balance",
             "黑平衡",
@@ -6370,11 +6369,32 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             "三向色轮 · 辅助颜色校正",
         ),
         ("invert", "反转", "Invert", "三向色轮 · 辅助颜色校正"),
+        (
+            "split_view",
+            "显示拆分视图",
+            "Show Split View",
+            "三向色轮 · 仅预览",
+        ),
+        (
+            "split_layout",
+            "拆分布局",
+            "Split Layout",
+            "三向色轮 · 仅预览",
+        ),
+        (
+            "split_percent",
+            "调色区域占比",
+            "Graded Area",
+            "三向色轮 · 仅预览",
+        ),
     ];
-    assert_eq!(labels.len(), 50);
+    assert_eq!(labels.len(), 53);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _)| *parameter).collect::<Vec<_>>(),
-        mondrian_effects::THREE_WAY_COLOR_PARAMETER_IDS.to_vec()
+        mondrian_effects::THREE_WAY_COLOR_PARAMETER_IDS
+            .into_iter()
+            .chain(mondrian_effects::three_way_color::THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS)
+            .collect::<Vec<_>>()
     );
     let mut label_keys = BTreeSet::new();
     for (parameter, zh_label, en_label, group) in labels {
@@ -6408,23 +6428,14 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             row.descriptor.schema.message_id, address,
             "{parameter} schema message id"
         );
-        if parameter == "invert" {
-            assert!(
-                !row.descriptor.schema.is_animatable,
-                "invert enum is not animatable"
-            );
-        } else {
-            assert!(
-                row.descriptor.schema.is_animatable,
-                "{parameter} is animatable"
-            );
-        }
+        assert_eq!(
+            row.descriptor.schema.is_animatable,
+            !matches!(parameter, "invert" | "split_view" | "split_layout"),
+            "animation support for {parameter}"
+        );
     }
-    assert_eq!(label_keys.len(), 50, "50 new label ids");
-
-    // Eight registered three-way groups (seven Stage A + the secondary group)
-    // with exact bilingual copy.
-    let groups: [(&str, &str, &str, &str, &str); 8] = [
+    assert_eq!(label_keys.len(), 53);
+    let groups: [(&str, &str, &str, &str, &str); 9] = [
         (
             "三向色轮 · 色彩平衡",
             "parameter-group-color-wheel-balance",
@@ -6481,6 +6492,13 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             "Three-Way Color · Secondary Color Correction",
             "hue_start_threshold",
         ),
+        (
+            "三向色轮 · 仅预览",
+            "parameter-group-color-wheel-preview",
+            "三向色轮 · 仅预览",
+            "Three-Way Color · Preview Only",
+            "split_view",
+        ),
     ];
     let mut group_keys = BTreeSet::new();
     for (literal, key, zh_group, en_group, representative) in groups {
@@ -6508,7 +6526,7 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             "{literal} en heading"
         );
     }
-    assert_eq!(group_keys.len(), 8, "eight new group ids");
+    assert_eq!(group_keys.len(), 9);
 
     // The single Stage B enum has three localized menu labels, distinct
     // messages, in schema order, and resolves through parameter_text.
@@ -6570,11 +6588,31 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
         option_keys.insert((*ftl_key).to_owned());
     }
     assert_eq!(option_keys.len(), 3, "three new invert option ids");
+    let layout = effect.properties.property(&effect_type.property_path("split_layout")).unwrap();
+    let options = &layout.descriptor.schema.enum_options;
+    assert_eq!(options.len(), 2);
+    for (option, (key, chinese, english)) in options.iter().zip([
+        ("vertical", "左右（左侧调色）", "Side by Side (Grade Left)"),
+        ("horizontal", "上下（上侧调色）", "Stacked (Grade Top)"),
+    ]) {
+        assert_eq!(option.key, key);
+        assert_eq!(option.display_name, chinese);
+        assert_eq!(
+            option.message_id,
+            format!("builtin.color_wheel.split_layout.{key}")
+        );
+        assert_eq!(zh.parameter_text(&option.message_id, "missing"), chinese);
+        assert_eq!(en.parameter_text(&option.message_id, "missing"), english);
+        let ftl_key = format!("parameter-builtin-color-wheel-split-layout-{key}");
+        assert!(pseudo.requested.get_message(&ftl_key).is_some());
+        option_keys.insert(ftl_key);
+    }
+    assert_eq!(option_keys.len(), 5);
 
     let mut new_keys = label_keys;
     new_keys.extend(group_keys);
     new_keys.extend(option_keys);
-    assert_eq!(new_keys.len(), 61, "50 labels + 3 options + 8 groups");
+    assert_eq!(new_keys.len(), 67, "53 labels + 5 options + 9 groups");
     let mut catalog_key_sets = Vec::new();
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
         assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");

@@ -179,6 +179,9 @@ impl ThreeWayColorGrade {
             data[8 + 2 * i] = [wheel.turns, wheel.magnitude, wheel.gain, wheel.saturation];
             data[9 + 2 * i] = pack(wheel.axis, 0.);
         }
+        // Axis colors use only xyz. Reuse two spare lanes so every draw
+        // keeps its existing 320-byte layout and memory budget.
+        [data[9][3], data[11][3]] = self.split.controls();
         data[16] = [
             p.hue_start_threshold,
             p.hue_start_softness,

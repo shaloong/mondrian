@@ -1,4 +1,4 @@
-//! COL-09 Three-Way Color Corrector Stage B — additive v2 on `builtin.color_wheel`.
+//! Three-way grading and viewer comparison on `builtin.color_wheel`.
 //!
 //! # Scope
 //!
@@ -9,32 +9,14 @@
 //! pixels and its GPU admission. Any saved subset of those four keys is a
 //! legacy bag; the fresh `with_defaults` node never contains them.
 //!
-//! A fresh node is the complete **Stage B** three-way dialect: exactly the 50
-//! v2-exclusive workbook controls (rows 4–53) in workbook order, grouped as
-//! Balance / Tonal Range / Master Wheel / Input-Output Levels / Shadows /
-//! Midtones / Highlights / Secondary Colour Correction. Rows 1–3 (split-view
-//! preview only) are deliberately **not** represented by schema, placeholder
-//! controls or inert keys: they have no pixel contract and no per-effect
-//! viewer route. The honest coverage is therefore **50/53 effective**, with
-//! that same **50/53 ceiling**; legacy Primaries keys count for none of the
-//! 53 workbook rows.
+//! The 50 grading controls retain their existing order. Fresh nodes append
+//! three viewer controls, preserving every historical placement and descriptor.
+//! Complete 35-key and 50-key projects continue to evaluate without a split.
+//! In the viewer the left or top portion shows the grade with the full
+//! secondary mask. The remainder shows the node's input. This comparison
+//! is absent from strict render ops. Partial and mixed dialects fail closed.
 //!
-//! Any v2 key selects the three-way dialect and requires exactly the complete
-//! 35-key Stage A bag or the complete 50-key Stage A+B bag. A saved Stage A
-//! 35-key bag remains valid and compiles with the 15 secondary controls at
-//! their neutral defaults, so it is bit-identical to an explicit 50-key bag
-//! whose secondary controls are all default. Partial bags (1..34 or 36..49),
-//! extra keys, mixed legacy+v2, stale descriptors, wrong types, non-finite
-//! numbers, out-of-range values and unknown menu options fail closed naming
-//! the offending parameter; nothing is backfilled, migrated or silently
-//! treated as legacy.
-//!
-//! # Clean-room CPU f32 contract
-//!
-//! Every numeric choice below is a Mondrian contract (`[I]`), not an
-//! Adobe/Premiere/Resolve algorithm or pixel-parity claim. The workbook labels
-//! and defaults come from the archived parameter tables; the formulas are
-//! defined only by `.work/col09-design.md` §4.
+//! # CPU f32 contract
 //!
 //! All arithmetic is f32 and follows this fixed order for each eligible pixel:
 //!
@@ -102,16 +84,15 @@
 //! upper bound of one RGBA-f32 scratch frame. The kernel is deterministic,
 //! stateless and reads only the current frame.
 //!
-//! The builder elides the op exactly for the documented primary defaults
-//! (`is_identity`); secondary ranges, soften, edge and invert alone are inert
-//! without a non-neutral primary and therefore do not defeat elision. The
-//! canonical 50-field hash always covers the actual authored secondary fields,
-//! and the working-space luminance coefficients.
+//! Grading is elided for neutral primary settings or an empty comparison.
+//! A full comparison and a strict program share the historical grading hash.
 //!
 //! CPU and GPU share frame-constant controls. The full-frame contract covers
 //! pointwise grading and neighbourhood refinement of the secondary mask.
 
 mod primary;
+mod split;
+use split::SplitView;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -187,8 +168,11 @@ pub const THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS: [&str; 15] = [
     "invert",
 ];
 
-/// The full canonical 50-field order: the 35 Stage A controls followed by the
-/// 15 Stage B secondary controls.
+/// Viewer controls appended after all historical grading rows.
+pub const THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS: [&str; 3] =
+    ["split_view", "split_layout", "split_percent"];
+
+/// The 50 grading controls in canonical order, excluding the viewer.
 pub const THREE_WAY_COLOR_PARAMETER_IDS: [&str; 50] = [
     "black_balance",
     "gray_balance",
@@ -270,6 +254,8 @@ pub const THREE_WAY_COLOR_GROUP_MIDTONES: &str = "三向色轮 · 中间调";
 pub const THREE_WAY_COLOR_GROUP_HIGHLIGHTS: &str = "三向色轮 · 高光";
 /// Actual group literal for the fifteen secondary colour-correction controls.
 pub const THREE_WAY_COLOR_GROUP_SECONDARY: &str = "三向色轮 · 辅助颜色校正";
+/// Group for viewer comparison controls.
+pub const THREE_WAY_COLOR_GROUP_PREVIEW: &str = "三向色轮 · 仅预览";
 
 /// `128/255`, the default gray balance/picker and the reference mid-gray.
 pub const THREE_WAY_COLOR_REFERENCE_GRAY: f32 = 128.0 / 255.0;
@@ -321,7 +307,7 @@ pub enum ColorWheelDialect {
     Legacy,
     /// Exactly the complete 35-key Stage A three-way bag.
     ThreeWay,
-    /// Exactly the complete 50-key Stage A+B three-way bag.
+    /// The complete 50-key grading bag, optionally with all three viewer controls.
     ThreeWayStageB,
 }
 
@@ -1060,14 +1046,14 @@ fn validate_parameters(parameters: &ThreeWayColorParameters) -> Result<(), Three
 
 /// Validated three-way grade compiled for one working colour space.
 ///
-/// Holds the canonical 50 controls (Stage A bags carry the 15 secondary
-/// defaults), the working-space luminance coefficients that participate in the
-/// hash, and no other derived state. Cloning is cheap and deterministic.
+/// The 50 canonical controls, working-space coefficients and viewer split.
+/// Strict graphs always use the full grade.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThreeWayColorGrade {
     parameters: ThreeWayColorParameters,
     working_color_space: WorkingColorSpace,
     luminance: [f32; 3],
+    split: SplitView,
 }
 
 impl ThreeWayColorGrade {
@@ -1085,6 +1071,7 @@ impl ThreeWayColorGrade {
             parameters,
             working_color_space,
             luminance: working_color_space.luminance_coefficients(),
+            split: SplitView::Full,
         })
     }
 
@@ -1112,7 +1099,7 @@ impl ThreeWayColorGrade {
         THREE_WAY_COLOR_ESTIMATED_COST
     }
 
-    /// Whether the grade is the documented primary identity.
+    /// Whether the grade is neutral or the viewer requests the entire original.
     ///
     /// Only the reference balance, all five input-level controls (levels and
     /// pickers), all four five-control wheel blocks and both output levels are
@@ -1123,7 +1110,7 @@ impl ThreeWayColorGrade {
     /// though its block may be visually inert at magnitude zero.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.parameters.primary_controls_are_default()
+        self.parameters.primary_controls_are_default() || self.split.is_empty()
     }
 
     /// Iterates over the 50 canonical controls in schema order, yielding each
@@ -1191,6 +1178,14 @@ impl ThreeWayColorGrade {
             visit(canonical_zero(value).to_bits());
         }
         visit(u32::from(p.invert.as_u8()));
+        // Preserve the historical strict byte stream. Only a real comparison
+        // needs a distinct identity, including its axis and animated cut.
+        if self.split != SplitView::Full {
+            visit(u32::from_le_bytes(*b"view"));
+            for fraction in self.split.controls() {
+                visit(fraction.to_bits());
+            }
+        }
     }
 
     /// Hashes the 50 canonical controls in schema order, then the three
@@ -1237,11 +1232,12 @@ impl ThreeWayColorGrade {
             return rgb;
         }
         let corrected = self.primary().apply(rgb);
-        if self.parameters.stage_b_is_neutral() {
+        let graded = if self.parameters.stage_b_is_neutral() {
             corrected
         } else {
             self.apply_pointwise_secondary(rgb, corrected)
-        }
+        };
+        blend_secondary(rgb, graded, self.split.coverage(1, 1)(0))
     }
 
     /// Applies the grade to one straight RGBA pixel as a 1×1 frame.
@@ -1481,6 +1477,7 @@ impl ThreeWayColorGrade {
     ) -> Result<(), ThreeWayColorExecutionError<E>> {
         let primary = self.primary();
         let mask = self.build_effective_secondary_mask(frame, width, height, checkpoint)?;
+        let coverage = self.split.coverage(width, height);
         for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
             checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
             let start = chunk_index * CHECKPOINT_PIXELS;
@@ -1489,10 +1486,14 @@ impl ThreeWayColorGrade {
                     continue;
                 }
                 let index = start + offset;
+                let weight = coverage(index);
+                if weight == 0. {
+                    continue;
+                }
                 let x0 = [pixel[0], pixel[1], pixel[2]];
                 let corrected = primary.apply(x0);
-                let rgb = blend_secondary(x0, corrected, mask[index]);
-                *pixel = [rgb[0], rgb[1], rgb[2], pixel[3]];
+                let graded = blend_secondary(x0, corrected, mask[index]);
+                pixel[..3].copy_from_slice(&blend_secondary(x0, graded, weight));
             }
         }
         Ok(())
@@ -1652,13 +1653,15 @@ static STAGE_A_IDS: LazyLock<[ParameterId; THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS
     LazyLock::new(|| THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS.map(color_wheel_parameter_id));
 static STAGE_B_IDS: LazyLock<[ParameterId; THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.len()]> =
     LazyLock::new(|| THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.map(color_wheel_parameter_id));
+static PREVIEW_IDS: LazyLock<[ParameterId; THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS.len()]> =
+    LazyLock::new(|| THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS.map(color_wheel_parameter_id));
 /// Structurally classifies a `builtin.color_wheel` bag and enforces the
 /// complete-bag rule.
 ///
 /// * Legacy: any saved subset (0–4 keys) of `offset`/`lift`/`gamma`/`gain` and
 ///   no other key. Missing legacy keys keep the frozen old defaults.
 /// * Three-way Stage A: exactly the 35 v2-exclusive Stage A identities.
-/// * Three-way Stage B: exactly the 50 Stage A+B identities.
+/// * Three-way Stage B: 50 grading identities, with zero or all three viewer controls.
 ///
 /// Any duplicate, partial, mixed, stale or unknown key fails with an error
 /// naming the missing/unexpected parameter identities (including the Stage B
@@ -1695,15 +1698,20 @@ pub fn color_wheel_dialect(effect: &EffectNode) -> Result<ColorWheelDialect, Str
         if stored.len() == STAGE_A_IDS.len() {
             return Ok(ColorWheelDialect::ThreeWay);
         }
-        if stored.len() == STAGE_A_IDS.len() + STAGE_B_IDS.len()
+        let grading = STAGE_A_IDS.len() + STAGE_B_IDS.len();
+        if (stored.len() == grading
+            || (stored.len() == grading + PREVIEW_IDS.len()
+                && PREVIEW_IDS.iter().all(|id| stored.contains(id))))
             && STAGE_B_IDS.iter().all(|id| stored.contains(id))
         {
             return Ok(ColorWheelDialect::ThreeWayStageB);
         }
     }
+    let has_preview = PREVIEW_IDS.iter().any(|id| stored.contains(id));
     let mut missing = STAGE_A_IDS
         .iter()
         .chain(STAGE_B_IDS.iter())
+        .chain(PREVIEW_IDS.iter().filter(|_| has_preview))
         .filter(|id| !stored.contains(*id))
         .map(ParameterId::as_str)
         .collect::<Vec<_>>();
@@ -1714,14 +1722,16 @@ pub fn color_wheel_dialect(effect: &EffectNode) -> Result<ColorWheelDialect, Str
         .collect::<Vec<_>>();
     let mut unexpected = stored
         .into_iter()
-        .filter(|id| !STAGE_A_IDS.contains(id) && !STAGE_B_IDS.contains(id))
+        .filter(|id| {
+            !STAGE_A_IDS.contains(id) && !STAGE_B_IDS.contains(id) && !PREVIEW_IDS.contains(id)
+        })
         .map(ParameterId::as_str)
         .collect::<Vec<_>>();
     missing.sort_unstable();
     unexpected.sort_unstable();
     present_b.sort_unstable();
     Err(format!(
-        "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag; missing: {missing:?}; unexpected: {unexpected:?}{}",
+        "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag with zero or all three viewer controls; missing: {missing:?}; unexpected: {unexpected:?}{}",
         if present_b.is_empty() {
             String::new()
         } else {
@@ -1774,6 +1784,16 @@ pub fn three_way_color_parameters(
     }
     let dialect = color_wheel_dialect(effect)
         .map_err(|reason| ThreeWayColorError::InvalidDialect { reason })?;
+    compile_grade(effect, time, working_color_space, dialect, false)
+}
+
+pub(crate) fn compile_grade(
+    effect: &EffectNode,
+    time: TimelineTime,
+    working_color_space: WorkingColorSpace,
+    dialect: ColorWheelDialect,
+    viewer: bool,
+) -> Result<ThreeWayColorGrade, ThreeWayColorError> {
     if dialect == ColorWheelDialect::Legacy {
         return Err(ThreeWayColorError::WrongDialect);
     }
@@ -1861,7 +1881,11 @@ pub fn three_way_color_parameters(
                 None => return Err(ThreeWayColorError::MissingParameter { parameter: "invert" }),
             };
     }
-    ThreeWayColorGrade::new(parameters, working_color_space)
+    let mut grade = ThreeWayColorGrade::new(parameters, working_color_space)?;
+    if dialect == ColorWheelDialect::ThreeWayStageB {
+        grade.split = SplitView::evaluate(effect, time, viewer)?;
+    }
+    Ok(grade)
 }
 
 /// Applies a validated grade in place to a dense straight RGBA-f32 frame with
@@ -1913,11 +1937,13 @@ pub fn apply_three_way_color_rgba_f32_controlled<E>(
     } else {
         let primary = (!grade.is_identity()).then(|| grade.primary());
         let secondary = !grade.parameters.stage_b_is_neutral();
-        for chunk in frame.chunks_mut(CHECKPOINT_PIXELS) {
+        let coverage = grade.split.coverage(width, height);
+        for (chunk_index, chunk) in frame.chunks_mut(CHECKPOINT_PIXELS).enumerate() {
             checkpoint().map_err(ThreeWayColorExecutionError::Checkpoint)?;
             if let Some(primary) = &primary {
-                for pixel in chunk {
-                    if pixel_is_eligible(pixel) {
+                for (offset, pixel) in chunk.iter_mut().enumerate() {
+                    let weight = coverage(chunk_index * CHECKPOINT_PIXELS + offset);
+                    if weight > 0. && pixel_is_eligible(pixel) {
                         let x0 = [pixel[0], pixel[1], pixel[2]];
                         let corrected = primary.apply(x0);
                         let rgb = if secondary {
@@ -1925,7 +1951,7 @@ pub fn apply_three_way_color_rgba_f32_controlled<E>(
                         } else {
                             corrected
                         };
-                        pixel[..3].copy_from_slice(&rgb);
+                        pixel[..3].copy_from_slice(&blend_secondary(x0, rgb, weight));
                     }
                 }
             }
@@ -1976,9 +2002,13 @@ mod tests {
 
     #[test]
     fn wheel_identity_sets_are_disjoint_and_reject_same_size_substitutions() {
-        let all: HashSet<_> =
-            LEGACY_IDS.iter().chain(STAGE_A_IDS.iter()).chain(STAGE_B_IDS.iter()).collect();
-        assert_eq!(all.len(), 4 + 35 + 15);
+        let all: HashSet<_> = LEGACY_IDS
+            .iter()
+            .chain(STAGE_A_IDS.iter())
+            .chain(STAGE_B_IDS.iter())
+            .chain(PREVIEW_IDS.iter())
+            .collect();
+        assert_eq!(all.len(), 4 + 35 + 15 + 3);
         let mut node = crate::instantiate_effect_node(EffectType::ColorWheel).unwrap();
         let mut mixed = mondrian_core::automation::PropertyBag::default();
         for (_, property) in node.properties.iter() {

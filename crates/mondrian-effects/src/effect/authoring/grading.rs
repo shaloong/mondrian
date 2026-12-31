@@ -445,16 +445,14 @@ pub(super) static LUT_3D: Builtin = Builtin {
 
 pub(super) static COLOR_WHEEL: Builtin = Builtin {
     define: |properties, effect_type| {
-        // COL-09 Stage B: fresh nodes are the 50-key additive v2 three-way
-        // bag (workbook rows 4–53). The frozen legacy Primaries descriptors
-        // live only in `legacy_color_wheel_properties`; no legacy key is
-        // retained in this fresh schema. Saved 35-key Stage A bags remain
-        // valid with the 15 secondary rows at their neutral defaults.
+        // The viewer rows follow the grading controls to preserve all saved
+        // descriptor positions in the 35- and 50-key dialects.
         use crate::three_way_color::{
             THREE_WAY_COLOR_GROUP_BALANCE as BALANCE,
             THREE_WAY_COLOR_GROUP_HIGHLIGHTS as HIGHLIGHTS, THREE_WAY_COLOR_GROUP_LEVELS as LEVELS,
             THREE_WAY_COLOR_GROUP_MASTER as MASTER, THREE_WAY_COLOR_GROUP_MIDTONES as MIDTONES,
-            THREE_WAY_COLOR_GROUP_SECONDARY as SECONDARY, THREE_WAY_COLOR_GROUP_SHADOWS as SHADOWS,
+            THREE_WAY_COLOR_GROUP_PREVIEW as PREVIEW, THREE_WAY_COLOR_GROUP_SECONDARY as SECONDARY,
+            THREE_WAY_COLOR_GROUP_SHADOWS as SHADOWS,
             THREE_WAY_COLOR_GROUP_TONE_RANGE as TONE_RANGE, THREE_WAY_COLOR_REFERENCE_GRAY as GRAY,
         };
         for (parameter, label, color) in [
@@ -763,6 +761,48 @@ pub(super) static COLOR_WHEEL: Builtin = Builtin {
                 ),
             ],
         );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "split_view",
+            PREVIEW,
+            "显示拆分视图",
+            PropertyValue::Bool(false),
+            None,
+            None,
+            None,
+        );
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "split_layout",
+            PREVIEW,
+            "拆分布局",
+            "vertical",
+            vec![
+                ParameterEnumOption::new(
+                    "vertical",
+                    "左右（左侧调色）",
+                    "builtin.color_wheel.split_layout.vertical",
+                ),
+                ParameterEnumOption::new(
+                    "horizontal",
+                    "上下（上侧调色）",
+                    "builtin.color_wheel.split_layout.horizontal",
+                ),
+            ],
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "split_percent",
+            PREVIEW,
+            "调色区域占比",
+            PropertyValue::Float(50.),
+            Some(0.),
+            Some(100.),
+            Some(0.1),
+        );
     },
     factory: Factory::Frame(|_| {
         Arc::new(move |effect, context, graph| {
@@ -830,10 +870,12 @@ pub(super) static COLOR_WHEEL: Builtin = Builtin {
                 }
                 crate::three_way_color::ColorWheelDialect::ThreeWay
                 | crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
-                    let grade = crate::three_way_color::three_way_color_parameters(
+                    let grade = crate::three_way_color::compile_grade(
                         effect,
                         context.time,
                         context.working_color_space,
+                        dialect,
+                        graph.auxiliary_preview_enabled(),
                     )
                     .map_err(|error| {
                         EffectGraphBuildError::InvalidAuthorState {

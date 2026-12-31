@@ -5312,7 +5312,9 @@ fn define_builtin_property(
     ) {
         descriptor = descriptor.with_animatable(false);
     }
-    if clip_motion::static_control(effect_type, parameter) {
+    if clip_motion::static_control(effect_type, parameter)
+        || (*effect_type == EffectType::ColorWheel && parameter == "split_view")
+    {
         descriptor = descriptor.with_animatable(false);
     }
     if *effect_type == EffectType::RadioWaves && parameter == "frequency" {
@@ -6122,7 +6124,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             "master_saturation"
             | "shadow_saturation"
             | "midtone_saturation"
-            | "highlight_saturation",
+            | "highlight_saturation"
+            | "split_percent",
         ) => ParameterUnit::Percent,
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
         (EffectType::Vignette, "pin_highlights") => ParameterUnit::Percent,

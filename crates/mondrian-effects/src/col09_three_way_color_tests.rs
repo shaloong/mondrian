@@ -1,11 +1,13 @@
 //! COL-09 Stage A+B Three-Way Color Corrector integration tests.
 //!
-//! Covers the fresh 50-key schema/dialect, the preserved 35-key Stage A
-//! secondary-neutral dialect, the frozen legacy Primaries
+//! Covers fresh 53-key, preserved 50-key and 35-key bags and the frozen legacy
 //! dialect (hash 11 / shape 12 / CPU+GPU pixels), op tag 203 / shape 203 CPU+GPU
 //! admission, hash sensitivity, effective controls, animation/placement, and
 //! graph-vs-kernel parity. Kernel unit oracles live in `three_way_color.rs`.
 
+use crate::three_way_color::{
+    THREE_WAY_COLOR_GROUP_PREVIEW, THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS,
+};
 use std::hash::Hasher;
 use std::sync::Arc;
 
@@ -31,6 +33,8 @@ use crate::{
     THREE_WAY_COLOR_REFERENCE_GRAY, THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS,
     THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS,
 };
+
+mod split;
 
 const WS: WorkingColorSpace = WorkingColorSpace::LinearRec709;
 
@@ -149,10 +153,17 @@ fn enum_value(key: &str) -> PropertyValue {
     PropertyValue::Enum(key.to_owned())
 }
 
-/// A preserved Stage A 35-key bag: the fresh 50-key descriptors with the 15
-/// secondary rows removed, exactly as an older saved project stores them.
+fn stage_b_50_bag(parameters: &[(&str, PropertyValue)]) -> EffectNode {
+    let mut effect = fresh(parameters);
+    for key in THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS {
+        effect = remove_parameter(&effect, key);
+    }
+    assert_eq!(effect.properties.iter().count(), 50);
+    effect
+}
+
 fn stage_a_35_bag() -> EffectNode {
-    let mut effect = fresh(&[]);
+    let mut effect = stage_b_50_bag(&[]);
     for parameter in THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS {
         effect = remove_parameter(&effect, parameter);
     }
@@ -212,7 +223,16 @@ fn run_frame_at(
 ) -> Vec<[f32; 4]> {
     let compiled = compile_clip_effect_graph(std::slice::from_ref(effect), &[], time, WS)
         .expect("compile Color Wheel graph");
-    assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
+    run_compiled(&compiled, pixels, width, height)
+}
+
+fn run_compiled(
+    compiled: &crate::CompiledEffectGraph,
+    pixels: &[[f32; 4]],
+    width: u32,
+    height: u32,
+) -> Vec<[f32; 4]> {
+    assert!(compiled_effect_graph_supports_rgba_f32(compiled));
     let format = EffectValueFormat::new(
         EffectWorkingPrecision::Float32,
         EffectColorDomain::SceneLinearRgb,
@@ -224,7 +244,7 @@ fn run_frame_at(
         ImageSampling::UNIT_SQUARE,
         pixels,
     );
-    apply_compiled_effect_graph_rgba_f32(view, &compiled, 0)
+    apply_compiled_effect_graph_rgba_f32(view, compiled, 0)
         .expect("execute Color Wheel Float32 graph")
         .pixels()
         .to_vec()
@@ -269,6 +289,7 @@ fn node_grade(node: &EffectNode, time: TimelineTime) -> ThreeWayColorGrade {
 
 #[derive(Clone, Copy)]
 enum ExpectedKind {
+    Toggle,
     Color {
         default: [f32; 3],
     },
@@ -638,16 +659,54 @@ fn expected_schema() -> Vec<ExpectedRow> {
             ],
         },
     ));
+    rows.push((
+        "split_view",
+        "显示拆分视图",
+        THREE_WAY_COLOR_GROUP_PREVIEW,
+        ExpectedKind::Toggle,
+    ));
+    rows.push((
+        "split_layout",
+        "拆分布局",
+        THREE_WAY_COLOR_GROUP_PREVIEW,
+        ExpectedKind::Enum {
+            default: "vertical",
+            options: &[
+                (
+                    "vertical",
+                    "左右（左侧调色）",
+                    "builtin.color_wheel.split_layout.vertical",
+                ),
+                (
+                    "horizontal",
+                    "上下（上侧调色）",
+                    "builtin.color_wheel.split_layout.horizontal",
+                ),
+            ],
+        },
+    ));
+    rows.push((
+        "split_percent",
+        "调色区域占比",
+        THREE_WAY_COLOR_GROUP_PREVIEW,
+        ExpectedKind::Float {
+            default: 50.,
+            minimum: 0.,
+            maximum: 100.,
+            step: 0.1,
+            unit: Percent,
+        },
+    ));
     rows
 }
 
 #[test]
-fn fresh_schema_has_exactly_the_50_ordered_rows_defaults_ranges_steps_units_options_and_groups() {
+fn fresh_schema_has_exactly_the_53_ordered_rows_defaults_ranges_steps_units_options_and_groups() {
     let effect = instantiate_effect_node(EffectType::ColorWheel).expect("Color Wheel definition");
-    assert_eq!(effect.properties.iter().count(), 50);
+    assert_eq!(effect.properties.iter().count(), 53);
     assert_eq!(
         EffectNode::with_defaults(EffectType::ColorWheel).properties.iter().count(),
-        50
+        53
     );
     assert_eq!(
         EffectNode::new(EffectType::ColorWheel).properties.iter().count(),
@@ -655,10 +714,13 @@ fn fresh_schema_has_exactly_the_50_ordered_rows_defaults_ranges_steps_units_opti
     );
 
     let expected = expected_schema();
-    assert_eq!(expected.len(), 50);
+    assert_eq!(expected.len(), 53);
     assert_eq!(
         expected.iter().map(|(key, _, _, _)| *key).collect::<Vec<_>>(),
-        THREE_WAY_COLOR_PARAMETER_IDS.to_vec()
+        THREE_WAY_COLOR_PARAMETER_IDS
+            .into_iter()
+            .chain(THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS)
+            .collect::<Vec<_>>()
     );
 
     let mut groups_in_order: Vec<&str> = Vec::new();
@@ -701,6 +763,13 @@ fn fresh_schema_has_exactly_the_50_ordered_rows_defaults_ranges_steps_units_opti
             "{key} is not spatial"
         );
         match kind {
+            ExpectedKind::Toggle => {
+                assert_eq!(descriptor.schema.value_type, PropertyValueType::Bool);
+                assert_eq!(descriptor.schema.default_value, PropertyValue::Bool(false));
+                assert!(!descriptor.schema.is_animatable);
+                assert!(descriptor.schema.numeric.is_none());
+                assert_eq!(descriptor.schema.unit, ParameterUnit::Unitless);
+            }
             ExpectedKind::Color { default } => {
                 assert!(
                     descriptor.schema.enum_options.is_empty(),
@@ -811,6 +880,7 @@ fn fresh_schema_has_exactly_the_50_ordered_rows_defaults_ranges_steps_units_opti
             THREE_WAY_COLOR_GROUP_MIDTONES,
             THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
             THREE_WAY_COLOR_GROUP_SECONDARY,
+            THREE_WAY_COLOR_GROUP_PREVIEW,
         ]
     );
     assert_eq!(
@@ -824,9 +894,10 @@ fn fresh_schema_has_exactly_the_50_ordered_rows_defaults_ranges_steps_units_opti
             (THREE_WAY_COLOR_GROUP_MIDTONES, 5),
             (THREE_WAY_COLOR_GROUP_HIGHLIGHTS, 5),
             (THREE_WAY_COLOR_GROUP_SECONDARY, 15),
+            (THREE_WAY_COLOR_GROUP_PREVIEW, 3),
         ]
     );
-    // Legacy old four keys never appear in the fresh schema and none of the 50
+    // Legacy old four keys never appear in the fresh schema and none of the 53
     // keys reuse them.
     for legacy in LEGACY_COLOR_WHEEL_PARAMETER_IDS {
         assert!(
@@ -1110,11 +1181,11 @@ fn frozen_legacy_four_key_bags_keep_primaries_tag_11_shape_12_gpu_and_pixels() {
 
 #[test]
 fn partial_mixed_stale_unknown_duplicate_and_partial_stage_b_bags_fail_closed() {
-    let base = fresh(&[]);
+    let base = stage_b_50_bag(&[]);
     let stage_a = stage_a_35_bag();
     assert_eq!(base.properties.iter().count(), 50);
     assert_eq!(
-        color_wheel_dialect(&base).expect("fresh 50-key dialect"),
+        color_wheel_dialect(&base).expect("saved 50-key dialect"),
         ColorWheelDialect::ThreeWayStageB
     );
     assert_eq!(
@@ -1123,7 +1194,7 @@ fn partial_mixed_stale_unknown_duplicate_and_partial_stage_b_bags_fail_closed() 
     );
     assert!(color_wheel_uses_three_way_dialect(&stage_a));
 
-    // Remove each of the 50 controls in turn from the fresh bag: every partial
+    // Remove each of the 50 controls in turn from the saved bag: every partial
     // bag (49 keys, or a 35-key Stage A bag missing one) fails naming the
     // missing parameter and never falls back to legacy.
     for parameter in THREE_WAY_COLOR_PARAMETER_IDS {
@@ -2026,7 +2097,7 @@ fn serialization_round_trip_animation_and_exact_time_hash_and_pixels() {
     ]);
     let wire = serde_json::to_vec(&static_node).expect("serialize three-way node");
     let reopened: EffectNode = serde_json::from_slice(&wire).expect("reopen three-way node");
-    assert_eq!(reopened.properties.iter().count(), 50);
+    assert_eq!(reopened.properties.iter().count(), 53);
     assert_eq!(reopened, static_node);
     assert_eq!(signature(&reopened), signature(&static_node));
     let pixels = [
@@ -2186,7 +2257,7 @@ fn placement_namespacing_keeps_parameter_ids_signature_pixels_and_validation() {
             .count(),
         1
     );
-    assert_eq!(placed.properties.iter().count(), 50);
+    assert_eq!(placed.properties.iter().count(), 53);
     assert_eq!(
         color_wheel_dialect(&placed).expect("placed dialect"),
         ColorWheelDialect::ThreeWayStageB
@@ -2839,7 +2910,7 @@ fn bits_of(pixels: &[[f32; 4]]) -> Vec<[u32; 4]> {
 #[test]
 fn stage_a_35_key_bags_stay_valid_and_match_explicit_50_defaults() {
     let stage_a = stage_a_35_bag();
-    let fifty = fresh(&[]);
+    let fifty = stage_b_50_bag(&[]);
     assert_eq!(stage_a.properties.iter().count(), 35);
     assert_eq!(fifty.properties.iter().count(), 50);
     assert_eq!(
@@ -2888,7 +2959,7 @@ fn stage_a_35_key_bags_stay_valid_and_match_explicit_50_defaults() {
 
     // Non-neutral primary: the 35-key bag compiles the identical 50-field
     // grade, op bytes, signature and pixels as the explicit 50-key default.
-    let non_neutral_50 = fresh(&[
+    let non_neutral_50 = stage_b_50_bag(&[
         ("master_hue_angle", PropertyValue::Float(37.0)),
         ("input_gray_level", PropertyValue::Float(1.4)),
         ("shadow_saturation", PropertyValue::Float(60.0)),
