@@ -33,6 +33,7 @@ mod h264_metadata;
 pub mod info;
 mod media_probe_process;
 pub mod multilevel_cache;
+pub mod named_plane;
 #[cfg(windows)]
 mod native_process_job;
 mod owner_lifetime;
