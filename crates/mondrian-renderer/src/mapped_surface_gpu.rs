@@ -20,6 +20,23 @@ pub(crate) struct SurfaceInputs<'a> {
 pub(crate) const ENVIRONMENT_MAP_CONTROL_BYTES: u64 = 5 * 16;
 pub(crate) const SURFACE_MAP_CONTROL_BYTES: u64 = 10 * 16;
 
+// All surface programs use the triangle emitted by TexturePass::draw_bound.
+// Assemble the full module once, including dependencies in declaration order.
+macro_rules! surface_shader {
+    ($($source:literal),+ $(,)?) => {
+        concat!(include_str!("fullscreen_triangle.wgsl"), $("\n", include_str!($source)),+)
+    };
+}
+
+const FRAGMENT_ENTRY: &str = "fs_main";
+const LIGHTING: &str = surface_shader!("lighting_effects.wgsl");
+const SURFACE: &str = surface_shader!("surface_map.wgsl");
+const ENVIRONMENT: &str = surface_shader!(
+    "spatial_pass_gpu/rounded_f32.wgsl",
+    "spatial_pass_gpu/vr_sampling.wgsl",
+    "environment_map.wgsl",
+);
+
 #[derive(Default)]
 pub(crate) struct SurfacePipelines {
     lighting: OnceLock<DualTexturePass>,
@@ -81,8 +98,8 @@ impl SurfacePipelines {
                         DualTexturePass::new(
                             device,
                             label,
-                            include_str!("lighting_effects.wgsl"),
-                            "fs_main",
+                            LIGHTING,
+                            FRAGMENT_ENTRY,
                             FORMAT,
                             LIGHTING_CONTROL_BYTES,
                         )
@@ -102,14 +119,8 @@ impl SurfacePipelines {
                         DualTexturePass::new(
                             device,
                             label,
-                            concat!(
-                                include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
-                                "\n",
-                                include_str!("spatial_pass_gpu/vr_sampling.wgsl"),
-                                "\n",
-                                include_str!("environment_map.wgsl")
-                            ),
-                            "fs_main",
+                            ENVIRONMENT,
+                            FRAGMENT_ENTRY,
                             FORMAT,
                             ENVIRONMENT_MAP_CONTROL_BYTES,
                         )
@@ -124,8 +135,8 @@ impl SurfacePipelines {
                         DualTexturePass::new(
                             device,
                             label,
-                            include_str!("surface_map.wgsl"),
-                            "fs_main",
+                            SURFACE,
+                            FRAGMENT_ENTRY,
                             FORMAT,
                             SURFACE_MAP_CONTROL_BYTES,
                         )
@@ -137,5 +148,81 @@ impl SurfacePipelines {
         };
         pipeline.draw(device, encoder, source, texture, destination, controls);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dual_texture_pass::VERTEX_ENTRY;
+    use naga::{AddressSpace, ImageClass, ImageDimension, ScalarKind, ShaderStage, TypeInner};
+
+    #[test]
+    fn mapped_surfaces_match_dual_texture_pipeline_entries_and_layout() {
+        for (name, source, bytes) in [
+            (
+                "environment_map",
+                ENVIRONMENT,
+                ENVIRONMENT_MAP_CONTROL_BYTES,
+            ),
+            ("surface_map", SURFACE, SURFACE_MAP_CONTROL_BYTES),
+            ("lighting_effects", LIGHTING, LIGHTING_CONTROL_BYTES),
+        ] {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+
+            // A standalone fragment validates even if the host's vertex
+            // entry is missing. Check the entries chosen by the renderer.
+            for (entry, stage) in [
+                (VERTEX_ENTRY, ShaderStage::Vertex),
+                (FRAGMENT_ENTRY, ShaderStage::Fragment),
+            ] {
+                assert!(
+                    module.entry_points.iter().any(|e| e.stage == stage && e.name == entry),
+                    "{name} missing {entry}"
+                );
+            }
+            let mut seen = [false; 3];
+            for (_, var) in module.global_variables.iter() {
+                let Some(binding) = &var.binding else {
+                    continue;
+                };
+                assert_eq!(binding.group, 0, "{name}");
+                let ty = &module.types[var.ty].inner;
+                match binding.binding {
+                    0 | 1 => assert!(
+                        matches!(
+                            ty,
+                            TypeInner::Image {
+                                dim: ImageDimension::D2,
+                                arrayed: false,
+                                class: ImageClass::Sampled {
+                                    kind: ScalarKind::Float,
+                                    multi: false
+                                },
+                            }
+                        ),
+                        "{name} texture {}",
+                        binding.binding
+                    ),
+                    2 => {
+                        assert_eq!(var.space, AddressSpace::Uniform, "{name}");
+                        let TypeInner::Struct { span, .. } = ty else {
+                            panic!("{name} missing uniform structure");
+                        };
+                        assert_eq!(u64::from(*span), bytes, "{name}");
+                    }
+                    other => panic!("{name} unexpected binding {other}"),
+                }
+                seen[binding.binding as usize] = true;
+            }
+            assert_eq!(seen, [true; 3], "{name}");
+        }
     }
 }

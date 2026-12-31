@@ -3,6 +3,7 @@ use crate::gpu_command::GpuCommandEncoder;
 use wgpu::util::DeviceExt as _;
 
 pub(crate) type DualTexturePass = TexturePass<2>;
+pub(crate) const VERTEX_ENTRY: &str = "vs_main";
 
 /// The shader binds N input textures followed by a single uniform buffer.
 pub(crate) struct TexturePass<const N: usize> {
@@ -92,7 +93,7 @@ impl<const N: usize> TexturePass<N> {
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some(VERTEX_ENTRY),
                 buffers: &[],
                 compilation_options: Default::default(),
             },

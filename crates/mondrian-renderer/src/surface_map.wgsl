@@ -17,12 +17,6 @@ struct Surface {
 @group(0) @binding(1) var environment: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> s: Surface;
 
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let xy = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-    return vec4(xy[i], 0.0, 1.0);
-}
-
 fn texel(image: texture_2d<f32>, at: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     let u = select(select(at.x, 0, at.x >= size.x), size.x - 1, at.x < 0);
     let q = textureLoad(image, vec2<i32>(u, clamp(at.y, 0, size.y - 1)), 0);
