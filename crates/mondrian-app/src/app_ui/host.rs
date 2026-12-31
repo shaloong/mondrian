@@ -2336,6 +2336,24 @@ impl AppUiHost {
                 continue;
             }
 
+            if let Action::Custom { namespace, name, payload } = &action
+                && namespace == APP_SHELL_NAMESPACE
+                && name == crate::app::clip_analysis::qualifier_pick::ACTION
+            {
+                let mut state = self.app_state.borrow_mut();
+                if let Ok(pick) = serde_json::from_value(payload.clone())
+                    && let Err(error) = state.start_qualifier_pick(pick)
+                {
+                    state.set_status_hint(
+                        AppMessage::new("viewer-qualifier-failed")
+                            .with_text("err", error.to_string()),
+                        true,
+                    );
+                }
+                self.mark_dirty();
+                needs_layout = true;
+                continue;
+            }
             let workspace_before = self.root.workspace_preset();
             let cache_page_before = self.root.cache_preferences_open();
             let current_project_path =

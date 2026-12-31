@@ -1133,6 +1133,7 @@ pub struct ViewerPanelModel {
     pub clip_transform: Option<ViewerClipTransformModel>,
     pub(super) paint: Option<ViewerPaintModel>,
     pub(super) reshape: Option<reshape::ViewerReshapeModel>,
+    pub(super) qualifier_picker: Option<ViewerQualifierPicker>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1577,6 +1578,25 @@ impl ViewerPanelModel {
         let reshape = clip_transform
             .as_ref()
             .and_then(|transform| reshape::project(state, sequence, transform));
+        let qualifier_picker =
+            clip_transform.as_ref().and_then(|_| viewer_qualifier_picker(state, sequence));
+        let status_detail = status_detail.or_else(|| {
+            qualifier_picker.map(|picker| {
+                if picker.target.three_d {
+                    viewer_text(
+                        localizer,
+                        "viewer-qualifier-3d-hint",
+                        "按住 Alt 单击取样，另按 Shift 添加或 Ctrl 排除。",
+                    )
+                } else {
+                    viewer_text(
+                        localizer,
+                        "viewer-qualifier-hsl-hint",
+                        "按住 Alt 单击，从效果输入取样并设置色相中心。",
+                    )
+                }
+            })
+        });
         let status_detail = status_detail.or_else(|| {
             reshape.as_ref().map(|_| {
                 viewer_text(
@@ -1687,6 +1707,7 @@ impl ViewerPanelModel {
             clip_transform,
             paint,
             reshape,
+            qualifier_picker,
         }
     }
 
@@ -1732,6 +1753,7 @@ impl ViewerPanelModel {
             clip_transform: None,
             paint: None,
             reshape: None,
+            qualifier_picker: None,
         }
     }
 }
@@ -2024,6 +2046,56 @@ fn mask_sequence_projection(
     }
     let unit = mondrian_core::Resolution { width: 1, height: 1 };
     mondrian_renderer::project_affine_to_sampled_extents(placement, source, unit, output, unit)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ViewerQualifierPicker {
+    target: crate::app::clip_analysis::qualifier_pick::Target,
+    sequence_from_source: [f32; 6],
+}
+
+fn viewer_qualifier_picker(state: &AppState, sequence: &Sequence) -> Option<ViewerQualifierPicker> {
+    let target = state.qualifier_pick_target()?;
+    let (_, clip) = clip_for_selection(sequence, &state.primary_selected_clip()?)?;
+    let time = state.current_timeline_time().ok()?.unwrap_or(sequence.playhead);
+    let placement = clip.transform.evaluate_affine(clip.timeline_to_clip_time(time).ok()?);
+    let picture = if clip.media_asset_id().is_some() {
+        Some(viewer_media_picture_geometry(state, clip)?)
+    } else {
+        None
+    };
+    let extent = sequence.settings.resolution;
+    Some(ViewerQualifierPicker {
+        target,
+        sequence_from_source: mask_sequence_projection(placement, picture, extent, extent)?,
+    })
+}
+
+pub(super) fn configure_qualifier_picker(
+    surface: &mut ViewerSurface,
+    picker: Option<ViewerQualifierPicker>,
+) {
+    use crate::app::clip_analysis::qualifier_pick::{Operation, Pick, ACTION};
+    use mondrian_ui_widgets::viewer_surface::ViewerSampleAction;
+    surface.replace_sample_picker(picker.map(|picker| {
+        let target = picker.target;
+        let action: Box<ViewerSampleAction> = Box::new(move |position, modifiers| {
+            let operation = if target.three_d && modifiers.ctrl {
+                Operation::Exclude
+            } else if target.three_d && modifiers.shift {
+                Operation::Include
+            } else {
+                Operation::Replace
+            };
+            Action::Custom {
+                namespace: crate::app::ui_actions::APP_SHELL_NAMESPACE.into(),
+                name: ACTION.into(),
+                payload: serde_json::to_value(Pick { target, position, operation })
+                    .expect("finite source coordinates"),
+            }
+        });
+        (picker.sequence_from_source, action)
+    }));
 }
 
 pub(super) fn viewer_power_window_model(
@@ -5688,6 +5760,7 @@ fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
     let mut surface = surface;
     configure_viewer_power_window(&mut surface, model.power_window.as_ref());
     reshape::configure(&mut surface, model.reshape.as_ref());
+    configure_qualifier_picker(&mut surface, model.qualifier_picker);
     configure_viewer_paint(&mut surface, model.paint.as_ref());
     if let Some(transform) = model.clip_transform.clone() {
         surface

@@ -32,6 +32,7 @@ mod camera;
 mod motion;
 mod planar;
 mod points;
+pub(crate) mod qualifier_pick;
 #[cfg(test)]
 mod tests;
 
@@ -120,13 +121,13 @@ struct AnalysisJob {
 }
 
 enum Capture {
-    Stabilization(ClipStabilizationCapture),
+    Stabilization(Box<ClipStabilizationCapture>),
     Points(Box<PointCapture>),
     Motion(Box<ClipAnalysisCapture>),
 }
 
 enum AnalysisRecord {
-    Stabilization(StabilizationRecord),
+    Stabilization(Box<StabilizationRecord>),
     Points(Box<PointTrackRecord>),
     Motion(Box<ClipAnalysisRecord>),
 }
@@ -134,11 +135,15 @@ enum AnalysisRecord {
 #[derive(Default)]
 pub(super) struct ClipAnalysisService {
     active: Option<AnalysisJob>,
+    sample: Option<qualifier_pick::SampleJob>,
     last: Option<(Owner, ClipAnalysisStatus)>,
 }
 
 impl ClipAnalysisService {
     pub(super) fn cancel_all(&mut self) {
+        if let Some(job) = &self.sample {
+            job.cancellation.cancel();
+        }
         if let Some(job) = &self.active {
             job.cancellation.cancel();
         }
@@ -147,6 +152,14 @@ impl ClipAnalysisService {
 
     pub(super) fn finish_shutdown(&mut self, deadline: Instant) -> std::result::Result<(), String> {
         self.cancel_all();
+        if let Some(job) = self.sample.take() {
+            let joined = join_workers_until(&mut vec![job.worker], deadline);
+            if !joined.all_workers_returned_normally() {
+                return Err(
+                    "Input sampling worker panicked or exceeded the shutdown deadline".into(),
+                );
+            }
+        }
         if let Some(job) = self.active.take() {
             let joined = join_workers_until(&mut vec![job.worker], deadline);
             if !joined.all_workers_returned_normally() {
@@ -181,7 +194,7 @@ pub(super) struct AnalysisInput<'a> {
 }
 
 impl AnalysisInput<'_> {
-    fn media_input(&self) -> AnalysisMediaInput {
+    pub(super) fn media_input(&self) -> AnalysisMediaInput {
         AnalysisMediaInput {
             source: self.media.source,
             color: self.media.color,
@@ -202,7 +215,9 @@ impl AnalysisInput<'_> {
 
 impl AppState {
     pub(crate) fn can_start_clip_analysis(&self) -> bool {
-        !self.is_playing() && self.clip_analysis.active.is_none()
+        !self.is_playing()
+            && self.clip_analysis.active.is_none()
+            && self.clip_analysis.sample.is_none()
     }
 
     fn analysis_owner(&self, target: Target) -> Option<Owner> {
@@ -287,7 +302,7 @@ impl AppState {
         let sequence = self.active_sequence().ok_or_else(|| failure("no active Sequence"))?;
         let input = self.analysis_input(sequence, target, true)?;
         let capture = match target.kind {
-            Kind::Stabilization => Capture::Stabilization(input.stabilization_capture()?),
+            Kind::Stabilization => Capture::Stabilization(Box::new(input.stabilization_capture()?)),
             Kind::Points => Capture::Points(Box::new(input.point_capture()?)),
             Kind::Camera | Kind::Planar | Kind::Rolling | Kind::Spherical | Kind::Reframe => {
                 Capture::Motion(Box::new(input.motion_capture()?))
@@ -311,8 +326,8 @@ impl AppState {
                 let report = |completed, _| counter.store(completed, Ordering::Relaxed);
                 match capture {
                     Capture::Stabilization(capture) => capture
-                        .analyze_media(&path, color, &mut decoder, &token, report)
-                        .map(AnalysisRecord::Stabilization)
+                        .analyze_media(&path, &mut decoder, &token, report)
+                        .map(|record| AnalysisRecord::Stabilization(Box::new(record)))
                         .map_err(|error| error.to_string()),
                     Capture::Points(capture) => capture
                         .analyze_media(&path, &mut decoder, &token, report)
@@ -353,6 +368,9 @@ impl AppState {
 
     /// Cancellation wins even if the worker has finished between two UI polls.
     pub(crate) fn poll_clip_analysis(&mut self) -> bool {
+        if self.clip_analysis.sample.is_some() {
+            return self.poll_qualifier_pick();
+        }
         let Some(job) = &mut self.clip_analysis.active else {
             return false;
         };

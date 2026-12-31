@@ -69,19 +69,25 @@ pub struct ViewerPowerWindow {
 /// Retaining the inverse in f64 avoids subtracting a large screen offset
 /// from another rounded normalized coordinate on every pointer move.
 #[derive(Clone, Copy)]
-struct CanvasProjection {
+pub(super) struct CanvasProjection {
     screen_from_source: [f32; 6],
     inverse_basis: [f64; 4],
 }
 
 impl ViewerPowerWindow {
     fn projection(&self, canvas: Rect) -> Option<CanvasProjection> {
+        CanvasProjection::new(canvas, self.sequence_from_source)
+    }
+}
+
+impl CanvasProjection {
+    pub(super) fn new(canvas: Rect, sequence_from_source: [f32; 6]) -> Option<Self> {
         if canvas.width <= 0. || canvas.height <= 0. {
             return None;
         }
         let screen_from_source = mondrian_core::compose_picture_affine(
             [canvas.width, 0., canvas.x, 0., canvas.height, canvas.y],
-            self.sequence_from_source,
+            sequence_from_source,
         )?;
         let [a, b, _, c, d, _] = screen_from_source.map(f64::from);
         let det = a * d - b * c;
@@ -104,7 +110,7 @@ impl CanvasProjection {
         Point::new(a * x + b * y + tx, c * x + d * y + ty)
     }
 
-    fn source(self, p: Point) -> Option<[f32; 2]> {
+    pub(super) fn source(self, p: Point) -> Option<[f32; 2]> {
         let [a, b, c, d] = self.inverse_basis;
         let x = f64::from(p.x) - f64::from(self.screen_from_source[2]);
         let y = f64::from(p.y) - f64::from(self.screen_from_source[5]);

@@ -2682,7 +2682,8 @@ impl AppUiAppRoot {
             self.models.scopes.signal_color_space,
         );
         let mask_projection_changed = self.models.viewer.power_window != viewer.power_window
-            || self.models.viewer.reshape != viewer.reshape;
+            || self.models.viewer.reshape != viewer.reshape
+            || self.models.viewer.qualifier_picker != viewer.qualifier_picker;
         let paint_projection_changed = self.models.viewer.paint != viewer.paint;
         self.models.viewer = viewer;
         self.models.timeline.playhead_frame = frame;
@@ -4236,6 +4237,7 @@ pub(super) fn update_viewer_widgets(
         if mask_projection_changed {
             configure_viewer_power_window(viewer, model.power_window.as_ref());
             super::panels::reshape::configure(viewer, model.reshape.as_ref());
+            super::panels::configure_qualifier_picker(viewer, model.qualifier_picker);
         }
         if paint_projection_changed {
             configure_viewer_paint(viewer, model.paint.as_ref());

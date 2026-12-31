@@ -77,11 +77,46 @@ pub struct AnalysisMediaInput {
 }
 
 impl AnalysisMediaInput {
+    pub(crate) fn decode_working(
+        &self,
+        request: mondrian_media::PreviewDecodeRequest<'_>,
+        time: TimelineTime,
+        sampling: ImageSampling,
+        decoder: &mut PreviewDecodeSessionContext,
+        session: &mut RenderCpuColorExecutionSession,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<crate::CpuColorFrame, ClipAnalysisError> {
+        let fail = |reason| ClipAnalysisError::Input { time, reason };
+        let canceled = cancellation.clone();
+        let decoded: DecodedCpuSourceFrame = match decoder
+            .decode_cancellable(request, move || canceled.is_canceled())
+            .map_err(|e| fail(e.to_string()))?
+        {
+            PreviewDecodeOutcome::Frame(frame) => frame.into(),
+            PreviewDecodeOutcome::FloatFrame(frame) => frame.into(),
+            PreviewDecodeOutcome::Unorm16Frame(frame) => frame.into(),
+            PreviewDecodeOutcome::Canceled(_) => return Err(TrackingError::Canceled.into()),
+            PreviewDecodeOutcome::CpuYuvFrame(_) | PreviewDecodeOutcome::NativeGpuFrame(_) => {
+                return Err(fail("expected CPU RGBA source samples".to_owned()))
+            }
+        };
+        if cancellation.is_canceled() {
+            return Err(TrackingError::Canceled.into());
+        }
+        let prepared =
+            prepare_decoded_cpu_source_frame(decoded, self.alpha, self.intent(), sampling)
+                .map_err(|e| fail(e.to_string()))?;
+        Ok(prepared
+            .execute_cpu_with_session(session)
+            .map_err(|e| fail(e.to_string()))?
+            .frame)
+    }
+
     // Persist the result of the decoder/color decision, without exposing its
     // implementation types or storing a second copy of project configuration.
     // The point-tracking v2 key and serialized fields are a persisted
     // contract. Algorithms are distinguished by their typed request.
-    fn identity(&self) -> Result<[u8; 32], ClipAnalysisError> {
+    pub(crate) fn identity(&self) -> Result<[u8; 32], ClipAnalysisError> {
         let bytes = serde_json::to_vec(self).map_err(|_| ClipAnalysisError::InvalidRecord)?;
         Ok(blake3::derive_key(
             "mondrian.point-tracking.input.v1",
@@ -170,7 +205,6 @@ impl<T: CapturePayload> Capture<T> {
         validate()?;
         let times: Vec<_> = self.frames.iter().map(|frame| frame.time).collect();
         let mut session = RenderCpuColorExecutionSession::default();
-        let intent = input.intent();
         let tracks = T::measure_on_picture::<ClipAnalysisError>(
             self.request.clone(),
             &times,
@@ -184,37 +218,15 @@ impl<T: CapturePayload> Capture<T> {
                     input.color,
                     Some(MAX_TRACK_RASTER_DIMENSION),
                 );
-                let fail = |reason| ClipAnalysisError::Input { time, reason };
-                let canceled = cancellation.clone();
-                let decoded: DecodedCpuSourceFrame = match decoder
-                    .decode_cancellable(request, move || canceled.is_canceled())
-                    .map_err(|e| fail(e.to_string()))?
-                {
-                    PreviewDecodeOutcome::Frame(frame) => frame.into(),
-                    PreviewDecodeOutcome::FloatFrame(frame) => frame.into(),
-                    PreviewDecodeOutcome::Unorm16Frame(frame) => frame.into(),
-                    PreviewDecodeOutcome::Canceled(_) => return Err(TrackingError::Canceled.into()),
-                    PreviewDecodeOutcome::CpuYuvFrame(_)
-                    | PreviewDecodeOutcome::NativeGpuFrame(_) => {
-                        return Err(fail("expected CPU RGBA source samples".to_owned()))
-                    }
-                };
-                if cancellation.is_canceled() {
-                    return Err(TrackingError::Canceled.into());
-                }
-                // Analysis coordinates are normalized on the decoded raster. The
-                // consumer supplies display aspect when fitting physical motion.
-                let prepared = prepare_decoded_cpu_source_frame(
-                    decoded,
-                    input.alpha,
-                    intent.clone(),
-                    ImageSampling::UNIT_SQUARE,
-                )
-                .map_err(|e| fail(e.to_string()))?;
-                let frame = prepared
-                    .execute_cpu_with_session(&mut session)
-                    .map_err(|e| fail(e.to_string()))?
-                    .frame
+                let frame = input
+                    .decode_working(
+                        request,
+                        time,
+                        ImageSampling::UNIT_SQUARE,
+                        decoder,
+                        &mut session,
+                        cancellation,
+                    )?
                     .into_rgba_f32();
                 Ok(PointTrackingFrame::from_working_frame(frame, || {
                     cancellation.is_canceled()

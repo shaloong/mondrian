@@ -332,6 +332,9 @@ pub type ViewerZoomAction = dyn Fn(Option<f32>) -> Action;
 /// Maps one completed Viewer Power Window gesture to an authoring action.
 pub type ViewerPowerWindowAction = dyn Fn(ViewerPowerWindowShape) -> Action;
 
+/// A request for a source location. The widget never samples the displayed pixels.
+pub type ViewerSampleAction = dyn Fn([f32; 2], Modifiers) -> Action;
+
 /// Maps one completed Clip transform gesture to an App authoring action.
 pub type ViewerClipTransformAction = dyn Fn(ViewerClipTransformEdit) -> Action;
 pub type ViewerPaintStrokeAction = dyn Fn(Vec<[f32; 2]>) -> Action;
@@ -411,6 +414,7 @@ pub struct ViewerSurface {
     brush_input: Option<BrushInput>,
     on_paint_stroke: Option<Box<ViewerPaintStrokeAction>>,
     on_pick_brush_source: Option<Box<ViewerPaintStrokeAction>>,
+    sample_picker: Option<([f32; 6], Box<ViewerSampleAction>)>,
     overlay_viewport: Cell<Option<Rect>>,
     control_icons: Vec<(ViewerControl, VectorIcon)>,
     play_pause_icon: Option<VectorIcon>,
@@ -475,6 +479,7 @@ impl ViewerSurface {
             brush_input: None,
             on_paint_stroke: None,
             on_pick_brush_source: None,
+            sample_picker: None,
             overlay_viewport: Cell::new(None),
             control_icons: Vec::new(),
             play_pause_icon: None,
@@ -656,6 +661,11 @@ impl ViewerSurface {
     pub fn on_zoom(mut self, action: impl Fn(Option<f32>) -> Action + 'static) -> Self {
         self.on_zoom = Some(Box::new(action));
         self
+    }
+
+    /// Install an Alt-click probe for the selected effect's input.
+    pub fn replace_sample_picker(&mut self, picker: Option<([f32; 6], Box<ViewerSampleAction>)>) {
+        self.sample_picker = picker;
     }
 
     /// Present one selected Power Window in source coordinates with its sequence projection.
@@ -1246,6 +1256,18 @@ impl Widget for ViewerSurface {
                 }
                 self.focus_from_pointer(ctx);
                 let canvas = self.canvas_rect();
+                if modifiers.alt
+                    && canvas.contains(*position)
+                    && let Some((transform, pick)) = &self.sample_picker
+                {
+                    if let Some(local) = power_window::CanvasProjection::new(canvas, *transform)
+                        .and_then(|projection| projection.source(*position))
+                        .filter(|p| p.iter().all(|v| (0.0..1.0).contains(v)))
+                    {
+                        (ctx.dispatch)(pick(local, *modifiers));
+                    }
+                    return EventResult::Handled;
+                }
                 if let Some(editor) = self.correspondence_editor.as_mut()
                     && editor.begin(
                         canvas,
@@ -2741,6 +2763,40 @@ mod tests {
                 Action::GoToEnd
             ]
         );
+    }
+
+    #[test]
+    fn qualifier_picker_maps_the_pointer_back_to_source_and_rejects_outside_clicks() {
+        let mut viewer = ViewerSurface::new("Sample", 1920, 1080);
+        viewer.replace_sample_picker(Some((
+            [0., -0.5, 0.75, 0.5, 0., 0.25],
+            Box::new(|position, modifiers| {
+                assert!(modifiers.alt && modifiers.shift);
+                assert!((position[0] - 0.25).abs() < 1e-6);
+                assert!((position[1] - 0.75).abs() < 1e-6);
+                Action::DeselectAll
+            }),
+        )));
+        viewer.layout(Rect::new(20., 40., 640., 480.));
+        let canvas = viewer.canvas_rect();
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+        for u in [0.125, 0.375] {
+            viewer.event(
+                &UiEvent::MouseDown {
+                    position: Point::new(canvas.x + u * canvas.width, canvas.y + u * canvas.height),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers { alt: true, shift: true, ..Modifiers::none() },
+                },
+                &mut ctx,
+            );
+        }
+        assert_eq!(actions.borrow().as_slice(), &[Action::DeselectAll]);
+        assert!(ctx.requests.pointer_capture.is_none());
     }
 
     #[test]
