@@ -145,8 +145,7 @@ pub(super) fn temporal_scalar_required_bytes(
                     }
                     EffectGraphNodeKind::UnaryEffect { input, op }
                     | EffectGraphNodeKind::DomainEffect { input, op, .. } => {
-                        let resample =
-                            matches!(op, crate::EffectRenderOp::TemporalFrameResample { .. });
+                        let resample = op.samples_entire_input();
                         if !resample {
                             let input = temporal_program.address_for_input(context, *input)?;
                             plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
@@ -158,6 +157,7 @@ pub(super) fn temporal_scalar_required_bytes(
                                 | crate::EffectRenderOp::TemporalGrain { .. }
                                 | crate::EffectRenderOp::MotionBlur { .. }
                                 | crate::EffectRenderOp::MotionDeblur { .. }
+                                | crate::EffectRenderOp::MotionInterpolate { .. }
                                 | crate::EffectRenderOp::Deflicker { .. }
                                 | crate::EffectRenderOp::SimpleWireRemoval {
                                     frame_shift: Some(_),

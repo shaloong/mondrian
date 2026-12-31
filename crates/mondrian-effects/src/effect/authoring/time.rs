@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) static MOTION_DEBLUR: Builtin = Builtin {
     define: |properties, effect_type| {
+        crate::effect::flow::define(properties, effect_type, "运动去模糊");
         define_builtin_property(
             properties,
             effect_type,
@@ -95,7 +96,9 @@ pub(super) static MOTION_DEBLUR: Builtin = Builtin {
             )
             .map_err(invalid)?
             {
-                graph.append_unary(EffectRenderOp::MotionDeblur { grade: Arc::new(grade) });
+                graph.append_unary(EffectRenderOp::MotionDeblur {
+                    grade: Arc::new(grade.with_algorithm(crate::effect::flow::algorithm(effect)?)),
+                });
             }
             Ok(())
         })
@@ -104,6 +107,7 @@ pub(super) static MOTION_DEBLUR: Builtin = Builtin {
 
 pub(super) static MOTION_BLUR: Builtin = Builtin {
     define: |properties, effect_type| {
+        crate::effect::flow::define(properties, effect_type, "运动模糊");
         for (key, label, default, min, max, step) in [
             (
                 "shutter_control",
@@ -194,7 +198,9 @@ pub(super) static MOTION_BLUR: Builtin = Builtin {
             )
             .map_err(invalid)?
             {
-                graph.append_unary(EffectRenderOp::MotionBlur { grade: Arc::new(grade) });
+                graph.append_unary(EffectRenderOp::MotionBlur {
+                    grade: Arc::new(grade.with_algorithm(crate::effect::flow::algorithm(effect)?)),
+                });
             }
             Ok(())
         })

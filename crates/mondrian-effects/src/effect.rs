@@ -26,6 +26,7 @@ pub(crate) use camera_lens_blur::depth::uses_source_z;
 #[cfg(test)]
 pub(crate) use camera_lens_blur::depth::DEPTH_SOURCE_KEYS;
 mod clip_motion;
+mod flow;
 mod point_tracker;
 mod scribble;
 mod set_channels;
@@ -1443,6 +1444,10 @@ pub enum EffectRenderOp {
         /// Exposure phases, exact owner-relative samples and luma weights.
         grade: Arc<crate::motion_blur::MotionBlurGrade>,
     },
+    /// Reconstruct a fractional instant from two registered source frames.
+    MotionInterpolate {
+        grade: Arc<crate::motion_window::InterpolationGrade>,
+    },
     /// Invert a local blur kernel using registered, sharper neighbors.
     MotionDeblur {
         /// The analyzed frame shifts, PSF method and reconstruction controls.
@@ -2435,6 +2440,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 formatter.debug_tuple("TemporalGrain").field(grade).finish()
             }
             Self::MotionBlur { grade } => formatter.debug_tuple("MotionBlur").field(grade).finish(),
+            Self::MotionInterpolate { grade } => {
+                formatter.debug_tuple("MotionInterpolate").field(grade).finish()
+            }
             Self::MotionDeblur { grade } => {
                 formatter.debug_tuple("MotionDeblur").field(grade).finish()
             }
@@ -3494,6 +3502,7 @@ impl EffectRenderOp {
             EffectRenderOp::TemporalFrameResample { .. } => 2,
             EffectRenderOp::TemporalGrain { .. } => 3,
             EffectRenderOp::MotionBlur { grade } => grade.estimated_cost(),
+            EffectRenderOp::MotionInterpolate { grade } => grade.estimated_cost(),
             EffectRenderOp::MotionDeblur { grade } => grade.estimated_cost(),
             EffectRenderOp::Deflicker { .. } => 2,
             EffectRenderOp::SimpleWireRemoval { .. } => 6,
@@ -6310,7 +6319,9 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::VectorMotion, "scale" | "scale_width") => ParameterUnit::Percent,
         (EffectType::VectorMotion, "rotation") => ParameterUnit::Degrees,
         (EffectType::VectorMotion, _) => ParameterUnit::Unitless,
-        (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
+        (EffectType::Timewarp, "speed" | "red_weight" | "green_weight" | "blue_weight") => {
+            ParameterUnit::Percent
+        }
         (EffectType::MotionBlur, "shutter_angle") => ParameterUnit::Degrees,
         (EffectType::MotionBlur, _) => ParameterUnit::Unitless,
         (EffectType::MotionDeblur, "duration") => ParameterUnit::Frames,

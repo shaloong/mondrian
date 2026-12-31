@@ -20,6 +20,36 @@ const MAX_EDGE: u32 = 16_384;
 const FRACTIONS: i32 = 16;
 type Pixel = [f32; 4];
 
+/// How to initialize local flow before the final subpixel fit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FlowAlgorithm {
+    /// Propagate multiple local block hypotheses through the pyramid.
+    #[default]
+    PyramidalBlock,
+    /// Recover camera translation through the pyramid, then fit local
+    /// Lucas–Kanade corrections. Cheaper for pans, less tolerant of
+    /// independently moving objects with large relative displacements.
+    TranslationLucasKanade,
+}
+
+/// Backend-independent work after updating the consensus translation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlowSearch {
+    #[default]
+    ConsensusOnly,
+    Block,
+    TranslationRefinement,
+}
+
+impl FlowSearch {
+    pub fn produces_grid(self) -> bool {
+        match self {
+            Self::ConsensusOnly => false,
+            Self::Block | Self::TranslationRefinement => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Forward,
@@ -77,6 +107,7 @@ impl std::error::Error for FlowError {}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Level {
+    search: FlowSearch,
     width: usize,
     height: usize,
     stride: usize,
@@ -89,6 +120,7 @@ struct Level {
 impl Level {
     fn new([width, height]: [usize; 2], step: usize, offset: usize) -> Self {
         Self {
+            search: FlowSearch::default(),
             width,
             height,
             stride: width + HALO * 2,
@@ -137,6 +169,7 @@ pub struct FlowPlan {
 /// Both execution backends derive bounds and sampling from this plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlowLevel {
+    pub search: FlowSearch,
     pub extent: [u32; 2],
     pub grid: [u32; 2],
     pub step: u32,
@@ -146,6 +179,7 @@ pub struct FlowLevel {
 impl FlowPlan {
     pub fn levels(&self) -> impl ExactSizeIterator<Item = FlowLevel> + DoubleEndedIterator + '_ {
         self.levels[..self.depth].iter().map(|level| FlowLevel {
+            search: level.search,
             extent: [level.width as u32, level.height as u32],
             grid: [level.columns as u32, level.rows as u32],
             step: level.step as u32,
@@ -154,6 +188,14 @@ impl FlowPlan {
     }
 
     pub fn new(extent: [u32; 2], detail: u8) -> Result<Self, FlowError> {
+        Self::with_algorithm(extent, detail, FlowAlgorithm::default())
+    }
+
+    pub fn with_algorithm(
+        extent: [u32; 2],
+        detail: u8,
+        algorithm: FlowAlgorithm,
+    ) -> Result<Self, FlowError> {
         if !extent.iter().all(|d| (1..=MAX_EDGE).contains(d)) {
             return Err(FlowError::InvalidExtent);
         }
@@ -166,7 +208,14 @@ impl FlowPlan {
         let mut cells = 0;
         let mut depth = 0;
         loop {
-            let level = Level::new(shape, step.min(if depth == 0 { 8 } else { 4 }), cells);
+            let mut level = Level::new(shape, step.min(if depth == 0 { 8 } else { 4 }), cells);
+            level.search = match algorithm {
+                FlowAlgorithm::PyramidalBlock => FlowSearch::Block,
+                FlowAlgorithm::TranslationLucasKanade if depth == 0 => {
+                    FlowSearch::TranslationRefinement
+                }
+                FlowAlgorithm::TranslationLucasKanade => FlowSearch::ConsensusOnly,
+            };
             levels[depth] = level;
             depth += 1;
             cells += level.area();
@@ -178,17 +227,19 @@ impl FlowPlan {
         let mut nodes = 0;
         let mut work = 0;
         for (i, level) in levels[..depth].iter().enumerate() {
-            let parent = if i + 1 < depth {
-                levels[i + 1].len()
-            } else {
-                0
-            };
-            // On the last level both final directions and the remaining
-            // parent grids are counted. No frame-sized per-pixel vector copy.
-            nodes = nodes.max(2 * (level.len() + parent));
-            let candidates = if i + 1 == depth { 81 } else { 19 };
             let diameter = 2 * level.consensus_radius() as u64 + 1;
             work += 2 * (diameter * diameter + 25) * 16 * 16;
+            let candidates = match level.search {
+                FlowSearch::ConsensusOnly => continue,
+                FlowSearch::TranslationRefinement => 2,
+                FlowSearch::Block if i + 1 == depth => 81,
+                FlowSearch::Block => 19,
+            };
+            let parent = levels[..depth]
+                .get(i + 1)
+                .filter(|p| p.search.produces_grid())
+                .map_or(0, |p| p.len());
+            nodes = nodes.max(2 * (level.len() + parent));
             work += 2 * level.len() as u64 * (candidates + 1) * 25;
         }
         let peak =
@@ -241,8 +292,6 @@ impl FlowPlan {
             let views = [&a[range.clone()], &b[range]];
             let mut next = [Vec::new(), Vec::new()];
             for k in 0..2 {
-                let parent =
-                    (i + 1 < self.depth).then(|| (self.levels[i + 1], fields[k].as_slice()));
                 dominant[k] = matching::translation(
                     level,
                     views[k],
@@ -250,6 +299,11 @@ impl FlowPlan {
                     dominant[k],
                     &mut canceled,
                 )?;
+                if !level.search.produces_grid() {
+                    continue;
+                }
+                let parent =
+                    (!fields[k].is_empty()).then(|| (self.levels[i + 1], fields[k].as_slice()));
                 next[k] = matching::solve(
                     level,
                     views[k],

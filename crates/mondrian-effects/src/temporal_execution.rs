@@ -3538,9 +3538,7 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                 self.temporal_grain(input, neighbors, grade, control)?
                             }
                             _ if let Some(grade) = op.motion_filter() => {
-                                let input =
-                                    self.temporal_program.address_for_input(context, input)?;
-                                self.temporal_motion(address, input, grade, control)?
+                                self.temporal_motion(address, grade, control)?
                             }
                             crate::EffectRenderOp::Deflicker { grade } => {
                                 let input =
@@ -4504,7 +4502,6 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
     fn temporal_motion(
         &mut self,
         address: TemporalValueAddress,
-        input: TemporalValueAddress,
         grade: crate::motion_window::MotionFilter<'_>,
         control: &mut crate::EffectProcessorControl<'_>,
     ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
@@ -4521,14 +4518,12 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
         let addresses = self
             .temporal_program
             .temporal_reads(address)
-            .and_then(|reads| reads.motion_frames(input, grade.window()))
+            .and_then(|reads| reads.motion_frames(grade.window()))
             .ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
                 reason: "motion filter lost its temporal neighbors",
             })?;
-        let frames = addresses
-            .into_iter()
-            .map(|a| self.take_value(a))
-            .collect::<Result<Vec<_>, _>>()?;
+        let frames =
+            addresses.iter().map(|&a| self.take_value(a)).collect::<Result<Vec<_>, _>>()?;
         let budget = self.working.reserve_motion(grade, extent)?;
         let views = frames.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let output = grade

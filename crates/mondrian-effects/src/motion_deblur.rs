@@ -1,7 +1,7 @@
 //! Reconstruct blurred observations with registered, independently sharper
 //! neighbors. A local, regularized PSF fit must explain the observation before
 //! a prior is allowed to influence the current pixel.
-use crate::dense_flow::{Direction, FlowError, FlowPair};
+use crate::dense_flow::{Direction, FlowAlgorithm, FlowError, FlowPair};
 use crate::motion_window::{IntegrationError, MotionFilter, MotionWindow};
 use crate::EffectFrameContext;
 use mondrian_core::TimelineTime;
@@ -31,6 +31,7 @@ pub struct MotionDeblurGrade {
     controls: Deblur,
     luma: [f32; 3],
     window: MotionWindow,
+    algorithm: FlowAlgorithm,
 }
 
 impl MotionDeblurGrade {
@@ -57,13 +58,25 @@ impl MotionDeblurGrade {
         if window.shifts().len() == 1 || controls.strength == 0. || controls.sensitivity == 0. {
             return Ok(None);
         }
-        Ok(Some(Self { controls, luma, window }))
+        Ok(Some(Self {
+            controls,
+            luma,
+            window,
+            algorithm: FlowAlgorithm::default(),
+        }))
     }
     pub fn window(&self) -> &MotionWindow {
         &self.window
     }
     pub fn luma(&self) -> [f32; 3] {
         self.luma
+    }
+    pub fn with_algorithm(mut self, algorithm: FlowAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self
+    }
+    pub fn algorithm(&self) -> FlowAlgorithm {
+        self.algorithm
     }
     pub fn detail(&self) -> u8 {
         match self.controls.method {
@@ -95,6 +108,7 @@ impl MotionDeblurGrade {
         self.controls.sensitivity.to_bits().hash(state);
         self.luma.map(f32::to_bits).hash(state);
         self.window.hash(state);
+        self.algorithm.hash(state);
     }
     /// Host-resolved values are passed as-is to the device. The two thresholds
     /// are dimensionless ratios; brightness scaling should not create evidence.

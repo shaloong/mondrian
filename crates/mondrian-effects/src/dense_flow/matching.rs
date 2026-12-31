@@ -82,7 +82,10 @@ pub(super) fn solve(
                 field.push(Node { delta: [0; 2], guide, quality: 0 });
                 continue;
             }
-            if let Some((previous, nodes)) = parent {
+            if level.search == super::FlowSearch::TranslationRefinement {
+                search.consider(dominant);
+                search.consider([0, 0]);
+            } else if let Some((previous, nodes)) = parent {
                 search.consider(dominant);
                 search.consider([0, 0]);
                 let [cx, cy] = origin.map(|v| v as usize / (2 * previous.step));

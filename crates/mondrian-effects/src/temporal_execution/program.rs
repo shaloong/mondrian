@@ -29,8 +29,8 @@ pub(super) enum TemporalValueAddress {
 
 #[derive(Debug, Clone)]
 pub(super) enum TemporalReads {
-    /// Chronological, distinct frame neighbors. The current edge is ordinary
-    /// input and is inserted exactly once when the window is consumed.
+    /// Complete chronological set of distinct samples. Retiming may
+    /// reference two frames on the same side of the output time.
     Motion(Arc<[TemporalValueAddress]>),
     Blend(TemporalValueAddress),
     Neighbors([Option<TemporalValueAddress>; 2]),
@@ -58,21 +58,13 @@ pub(super) enum TemporalReads {
 
 impl TemporalReads {
     pub(super) fn motion_frames(
-        &self,
-        current: TemporalValueAddress,
+        self,
         window: &crate::motion_window::MotionWindow,
-    ) -> Option<Vec<TemporalValueAddress>> {
-        let Self::Motion(neighbors) = self else {
+    ) -> Option<Arc<[TemporalValueAddress]>> {
+        let Self::Motion(frames) = self else {
             return None;
         };
-        if neighbors.len() + 1 != window.shifts().len() {
-            return None;
-        }
-        let mut frames = Vec::with_capacity(neighbors.len() + 1);
-        frames.extend_from_slice(&neighbors[..window.current()]);
-        frames.push(current);
-        frames.extend_from_slice(&neighbors[window.current()..]);
-        Some(frames)
+        (frames.len() == window.shifts().len()).then_some(frames)
     }
     pub(super) fn values(&self) -> impl Iterator<Item = TemporalValueAddress> {
         let motion: &[TemporalValueAddress] = if let Self::Motion(values) = self {
@@ -376,7 +368,7 @@ impl TemporalProgramBuilder<'_> {
             }
             EffectGraphNodeKind::UnaryEffect { input, op }
             | EffectGraphNodeKind::DomainEffect { input, op, .. } => {
-                if !matches!(op, crate::EffectRenderOp::TemporalFrameResample { .. }) {
+                if !op.samples_entire_input() {
                     let input_address = self.visit_graph_value(context, input)?;
                     self.add_use(input_address)?;
                 }
@@ -424,11 +416,9 @@ impl TemporalProgramBuilder<'_> {
                     }
                     _ if let Some(grade) = op.motion_filter() => {
                         let stage = self.temporal_owner_stage(context, node_id, input)?;
-                        let mut neighbors = Vec::with_capacity(grade.window().shifts().len() - 1);
+                        let mut neighbors = Vec::with_capacity(grade.window().shifts().len());
                         for &shift in grade.window().shifts() {
-                            if !shift.is_zero() {
-                                neighbors.push(self.visit_sample(context, stage, input, shift)?);
-                            }
+                            neighbors.push(self.visit_sample(context, stage, input, shift)?);
                         }
                         Some(TemporalReads::Motion(neighbors.into()))
                     }

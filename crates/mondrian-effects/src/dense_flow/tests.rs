@@ -357,3 +357,64 @@ fn broad_repeating_pan_has_consistent_global_hypothesis() {
     }
     assert!(exact * 100 > count * 99);
 }
+
+#[test]
+fn translation_refinement_retains_pan_and_skips_intermediate_grids() {
+    let p = FlowPlan::with_algorithm(SIZE, 75, FlowAlgorithm::TranslationLucasKanade).unwrap();
+    let local = FlowPlan::new(SIZE, 75).unwrap();
+    assert!(p.peak_bytes() < local.peak_bytes());
+    assert!(p.work_units() < local.work_units());
+    assert_eq!(p.retained_bytes(), local.retained_bytes());
+    assert_eq!(p.levels().filter(|l| l.search.produces_grid()).count(), 1);
+    let a = translated(0, 0);
+    let b = translated(7, -4);
+    assert!(matches!(
+        p.estimate(&a, &b, LUMA, p.peak_bytes() - 1, || false),
+        Err(FlowError::Budget { .. })
+    ));
+    let pair = p.estimate(&a, &b, LUMA, p.peak_bytes(), || false).unwrap();
+    for (dir, d) in [(Forward, [7., -4.]), (Backward, [-7., 4.])] {
+        assert_eq!(pair.motion(dir, [80, 50]).unwrap().displacement, d);
+    }
+}
+
+#[test]
+fn timewarp_midpoint_reconstructs_a_pan_and_cuts_to_the_nearest_frame() {
+    use crate::motion_window::{InterpolationGrade, MotionFilter};
+    use mondrian_core::TimelineTime;
+    let a = translated(0, 0);
+    let b = translated(4, -2);
+    let expected = translated(2, -1);
+    let blank = vec![[0.; 4]; a.len()];
+    for algorithm in [
+        FlowAlgorithm::PyramidalBlock,
+        FlowAlgorithm::TranslationLucasKanade,
+    ] {
+        let g = InterpolationGrade::new(
+            [TimelineTime::ZERO, TimelineTime::ONE],
+            0.5,
+            algorithm,
+            75,
+            mondrian_core::WorkingColorSpace::LinearRec709,
+            LUMA,
+        );
+        let op = MotionFilter::Interpolate(&g);
+        let budget = op.scratch_bytes(SIZE).unwrap();
+        let pixels = op.frame(SIZE, &[&a, &b], budget, || Ok::<_, ()>(())).unwrap();
+        let mut exact = 0;
+        for y in 20..80 {
+            for x in 30..130 {
+                let i = y * SIZE[0] as usize + x;
+                if (pixels[i][0] - expected[i][0]).abs() < 1e-5 {
+                    exact += 1;
+                }
+            }
+        }
+        assert!(exact > 5700, "{algorithm:?}: {exact} of 6000");
+        assert_eq!(
+            op.frame(SIZE, &[&a, &blank], budget, || Ok::<_, ()>(())).unwrap(),
+            blank
+        );
+        assert!(op.frame(SIZE, &[&a, &b], budget - 1, || Ok::<_, ()>(())).is_err());
+    }
+}

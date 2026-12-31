@@ -1,6 +1,6 @@
 //! Finite shutter integration over actual adjacent frame pairs. The same
 //! resolved phases drive scalar and device evaluation, including owner edges.
-use crate::dense_flow::{Direction, FlowError, FlowPair};
+use crate::dense_flow::{Direction, FlowAlgorithm, FlowError, FlowPair};
 use crate::motion_window::MotionWindow;
 use crate::EffectFrameContext;
 use mondrian_core::TimelineTime;
@@ -46,6 +46,7 @@ pub struct MotionBlurGrade {
     shutter: Shutter,
     luma: [f32; 3],
     window: MotionWindow,
+    algorithm: FlowAlgorithm,
     segments: Box<[Segment]>,
 }
 
@@ -116,6 +117,7 @@ impl MotionBlurGrade {
             }
         }
         Ok(Some(Self {
+            algorithm: FlowAlgorithm::default(),
             shutter,
             luma,
             window,
@@ -132,6 +134,13 @@ impl MotionBlurGrade {
     pub fn samples(&self) -> u32 {
         self.shutter.samples as u32
     }
+    pub fn with_algorithm(mut self, algorithm: FlowAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self
+    }
+    pub fn algorithm(&self) -> FlowAlgorithm {
+        self.algorithm
+    }
     pub fn detail(&self) -> u8 {
         self.shutter.detail as u8
     }
@@ -146,6 +155,7 @@ impl MotionBlurGrade {
         self.shutter.detail.hash(state);
         self.luma.map(f32::to_bits).hash(state);
         self.window.hash(state);
+        self.algorithm.hash(state);
     }
     pub(crate) fn estimated_cost(&self) -> u32 {
         let spacing = 2 + (100 - self.detail() as u32) * 6 / 95;
@@ -217,6 +227,7 @@ pub(super) fn integrate(
     phases: &[f32],
     base: Pixel,
     end: Pixel,
+    interpolate: bool,
     accum: &mut Pixel,
 ) {
     let projected = |direction| pair.motion(direction, p).ok();
@@ -247,6 +258,15 @@ pub(super) fn integrate(
                     }
                     weight += factor;
                 }
+            }
+        }
+        // Retiming has no privileged center: for missing confidence use
+        // associated frame mixing, not a frozen copy of the lower frame.
+        if interpolate && weight < 0.25 {
+            let factor = (0.25 - weight) * phase;
+            let far = associated(end);
+            for k in 0..4 {
+                weighted[k] += (far[k] - base[k]) * factor;
             }
         }
         // Fade a single poorly supported observation into the center rather

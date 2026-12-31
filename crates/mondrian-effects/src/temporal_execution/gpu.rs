@@ -636,6 +636,30 @@ impl PreparedEffectTemporalExecution {
                                 TemporalGpuStepOperation::TemporalHold { input }
                             }
                         }
+                        EffectGraphNodeKind::UnaryEffect { op, .. }
+                        | EffectGraphNodeKind::DomainEffect { op, .. }
+                            if let Some(grade) = op.motion_grade() =>
+                        {
+                            if matches!(&node.kind,EffectGraphNodeKind::DomainEffect{domain_contract,..}
+                                    if *domain_contract!=crate::EffectColorDomainContract::SCENE_LINEAR)
+                            {
+                                return Err(EffectTemporalGpuPlanBlocker::NodeNotAdmitted {
+                                    node_id,
+                                    reason: "motion filtering requires working RGB".into(),
+                                });
+                            }
+                            let missing =
+                                || EffectTemporalGpuPlanBlocker::MissingSampleEdge { node_id };
+                            let values = program
+                                .temporal_reads(*address)
+                                .and_then(|reads| reads.motion_frames(grade.filter().window()))
+                                .ok_or_else(missing)?
+                                .iter()
+                                .copied()
+                                .map(|edge| gpu_value(program, edge))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            TemporalGpuStepOperation::Motion { inputs: values.into(), grade }
+                        }
                         EffectGraphNodeKind::UnaryEffect { input: graph_input, op }
                         | EffectGraphNodeKind::DomainEffect { input: graph_input, op, .. } => {
                             let entering = node_input(program, context, *graph_input)?;
@@ -693,27 +717,6 @@ impl PreparedEffectTemporalExecution {
                                         },
                                     }
                                 }
-                            } else if let Some(grade) = op.motion_grade() {
-                                if matches!(&node.kind,EffectGraphNodeKind::DomainEffect{domain_contract,..}
-                                    if *domain_contract!=crate::EffectColorDomainContract::SCENE_LINEAR)
-                                {
-                                    return Err(EffectTemporalGpuPlanBlocker::NodeNotAdmitted {
-                                        node_id,
-                                        reason: "motion filtering requires working RGB".into(),
-                                    });
-                                }
-                                let missing =
-                                    || EffectTemporalGpuPlanBlocker::MissingSampleEdge { node_id };
-                                let values = program
-                                    .temporal_reads(*address)
-                                    .and_then(|reads| {
-                                        reads.motion_frames(entering, grade.filter().window())
-                                    })
-                                    .ok_or_else(missing)?
-                                    .into_iter()
-                                    .map(|edge| gpu_value(program, edge))
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                TemporalGpuStepOperation::Motion { inputs: values.into(), grade }
                             } else if let Some((pass, plan)) = histogram_grade(op) {
                                 if matches!(&node.kind,EffectGraphNodeKind::DomainEffect{domain_contract,..}
                                     if *domain_contract!=crate::EffectColorDomainContract::SCENE_LINEAR)

@@ -74,7 +74,7 @@ impl EffectTemporalFrameProvider for Source {
 fn motion_blur_graph_round_trip_resolves_unique_window_after_animation() {
     let kind = EffectType::MotionBlur;
     let mut node = EffectNode::with_defaults(kind.clone());
-    assert_eq!(node.properties.iter().count(), 4);
+    assert_eq!(node.properties.iter().count(), 5);
     for (name, value) in [
         ("shutter_control", 2),
         ("shutter_samples", 256),
@@ -186,7 +186,7 @@ fn motion_blur_graph_zero_exposure_and_single_sample_emit_no_motion_node() {
 fn motion_deblur_graph_round_trips_settings_and_clips_to_owner_frames() {
     let kind = EffectType::MotionDeblur;
     let mut node = EffectNode::with_defaults(kind.clone());
-    assert_eq!(node.properties.iter().count(), 4);
+    assert_eq!(node.properties.iter().count(), 5);
     for (key, value) in [
         ("duration", PropertyValue::Int(3)),
         ("method", PropertyValue::Enum("high_quality".to_owned())),
@@ -258,5 +258,54 @@ fn motion_deblur_graph_zero_controls_are_exact_identities_without_neighbors() {
             &n.kind,
             EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::MotionDeblur { .. }, .. }
         )));
+    }
+}
+
+#[test]
+fn every_motion_consumer_requires_its_algorithm_descriptor() {
+    for kind in [
+        EffectType::MotionBlur,
+        EffectType::MotionDeblur,
+        EffectType::Timewarp,
+    ] {
+        let mut node = EffectNode::with_defaults(kind.clone());
+        program(node.clone());
+        node.properties.remove_property(&kind.property_path("flow_algorithm")).unwrap();
+        let Err(crate::EffectGraphBuildError::InvalidAuthorState { reason, .. }) =
+            PreparedEffectProgram::prepare(&[node], &[], WorkingColorSpace::LinearRec709)
+        else {
+            panic!("incomplete {kind:?} should be rejected at schema admission")
+        };
+        assert!(reason.contains("flow_algorithm"), "{reason}");
+    }
+}
+
+#[test]
+fn motion_algorithm_is_frozen_in_both_graph_identities() {
+    for kind in [EffectType::MotionBlur, EffectType::MotionDeblur] {
+        let mut node = EffectNode::with_defaults(kind.clone());
+        let default = program(node.clone()).evaluate(tt(10)).unwrap().semantic_fingerprint();
+        node.set_static_value_by_parameter(
+            &kind.parameter_id("flow_algorithm").unwrap(),
+            PropertyValue::Enum("translation_lk".into()),
+        )
+        .unwrap();
+        let other = program(node);
+        assert_ne!(
+            default,
+            other.evaluate(tt(10)).unwrap().semantic_fingerprint()
+        );
+        let schedule = prepare_temporal_frame_execution(&other, &request(10), |_| Ok(1))
+            .unwrap()
+            .plan_gpu_execution()
+            .unwrap();
+        let TemporalGpuStepOperation::Motion { grade, .. } = schedule.steps()[0].operation() else {
+            panic!()
+        };
+        let plan = grade.filter().flow_plan([100, 100]).unwrap();
+        assert_eq!(
+            plan.levels().filter(|level| level.search.produces_grid()).count(),
+            1
+        );
     }
 }

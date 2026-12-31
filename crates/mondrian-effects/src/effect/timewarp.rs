@@ -1,4 +1,4 @@
-//! Author time mapping for whole-frame and blended retiming.
+//! Author time mapping for held, blended and motion-compensated retiming.
 
 use super::{
     builtin_parameter_id, define_builtin_enum_property, define_builtin_property, EffectEvalContext,
@@ -16,6 +16,11 @@ use std::sync::Arc;
 const GROUP: &str = "时间扭曲";
 const DEFAULT_SPEED: f32 = 50.0;
 const RANGE: f64 = 5000.0;
+const WEIGHTS: [(&str, &str, f32); 3] = [
+    ("red_weight", "红色权重", 29.9),
+    ("green_weight", "绿色权重", 58.7),
+    ("blue_weight", "蓝色权重", 11.44),
+];
 
 pub(super) fn define_properties(properties: &mut PropertyBag) {
     for (key, label, default, options) in [
@@ -23,13 +28,17 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
             "method",
             "方法",
             "frame_mix",
-            [("whole_frames", "整帧保持"), ("frame_mix", "帧混合")],
+            &[
+                ("whole_frames", "整帧保持"),
+                ("frame_mix", "帧混合"),
+                ("pixel_motion", "像素运动"),
+            ][..],
         ),
         (
             "adjust_by",
             "调整时间方式",
             "speed",
-            [("speed", "速度"), ("source_frame", "源帧")],
+            &[("speed", "速度"), ("source_frame", "源帧")][..],
         ),
     ] {
         define_builtin_enum_property(
@@ -40,7 +49,8 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
             label,
             default,
             options
-                .into_iter()
+                .iter()
+                .copied()
                 .map(|(option, name)| {
                     ParameterEnumOption::new(
                         option,
@@ -67,6 +77,31 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
             Some(0.01),
         );
     }
+    super::flow::define(properties, &EffectType::Timewarp, GROUP);
+    for (key, label, default) in WEIGHTS {
+        define_builtin_property(
+            properties,
+            &EffectType::Timewarp,
+            key,
+            GROUP,
+            label,
+            PropertyValue::Float(default),
+            Some(0.),
+            Some(100.),
+            Some(0.01),
+        );
+    }
+    define_builtin_property(
+        properties,
+        &EffectType::Timewarp,
+        "vector_detail",
+        GROUP,
+        "矢量详细信息",
+        PropertyValue::Int(20),
+        Some(5.),
+        Some(100.),
+        Some(1.),
+    );
 }
 
 fn invalid(effect: &EffectNode, reason: impl ToString) -> EffectGraphBuildError {
@@ -77,16 +112,27 @@ fn invalid(effect: &EffectNode, reason: impl ToString) -> EffectGraphBuildError 
     }
 }
 
-pub(super) fn prepare(
-    effect: &EffectNode,
-) -> Result<PreparedEffectEvaluator, EffectGraphBuildError> {
+#[derive(Clone, Copy)]
+enum Method {
+    Hold,
+    Mix,
+    Motion(crate::dense_flow::FlowAlgorithm),
+}
+
+pub(crate) fn uses_motion(effect: &EffectNode) -> bool {
+    let id = builtin_parameter_id(&EffectType::Timewarp, "method");
+    effect.evaluate_enum_parameter(&id, TimelineTime::ZERO).as_deref() == Some("pixel_motion")
+}
+
+fn selection(effect: &EffectNode) -> Result<(Method, bool), EffectGraphBuildError> {
     let option = |key| {
         let id = builtin_parameter_id(&EffectType::Timewarp, key);
         effect.evaluate_enum_parameter(&id, TimelineTime::ZERO)
     };
-    let mix = match option("method").as_deref() {
-        Some("whole_frames") => false,
-        Some("frame_mix") | None => true,
+    let method = match option("method").as_deref() {
+        Some("whole_frames") => Method::Hold,
+        Some("frame_mix") | None => Method::Mix,
+        Some("pixel_motion") => Method::Motion(super::flow::algorithm(effect)?),
         _ => return Err(invalid(effect, "invalid Timewarp interpolation method")),
     };
     let use_speed = match option("adjust_by").as_deref() {
@@ -94,6 +140,66 @@ pub(super) fn prepare(
         Some("source_frame") => false,
         _ => return Err(invalid(effect, "invalid Timewarp time adjustment")),
     };
+    Ok((method, use_speed))
+}
+
+/// Project a closed output interval onto the entering owner grid. Static
+/// speed is monotone even in reverse. A varying speed can turn inside the
+/// interval, so use the finite grid as an audit bound, never as pixel demand.
+pub(crate) fn source_window(
+    effect: &EffectNode,
+    frame: crate::EffectFrameContext,
+    selected: Option<(TimelineTime, TimelineTime)>,
+) -> Result<Option<(TimelineTime, TimelineTime)>, EffectGraphBuildError> {
+    let (method, use_speed) = selection(effect)?;
+    let id = builtin_parameter_id(
+        &EffectType::Timewarp,
+        if use_speed { "speed" } else { "source_frame" },
+    );
+    let animated = crate::auto_correct::parameter_is_animated(effect, &id);
+    let value = effect.evaluate_f32_parameter(
+        &id,
+        TimelineTime::ZERO,
+        if use_speed { DEFAULT_SPEED } else { 0. },
+    );
+    if use_speed && !animated && value == 100. {
+        return Ok(None);
+    }
+    let grid = frame.available_range();
+    let (first, last) = selected.unwrap_or((grid.start, grid.start));
+    let project = |time| {
+        let position = if use_speed {
+            source_position_from_speed(effect, frame, time, None, value)?
+        } else {
+            f64::from(value)
+        };
+        let (lower, upper, _) = source_samples(effect, frame, position, method)?;
+        Ok::<_, EffectGraphBuildError>((lower, upper.unwrap_or(lower)))
+    };
+    if animated || (selected.is_none() && use_speed) {
+        let fps = frame.frame_rate();
+        let n = last_frame(grid.duration, fps).map_err(|error| invalid(effect, error))?;
+        let end = TimelineTime::from_frame_position(FramePosition::new(
+            n,
+            Rational::new(fps.den, fps.num),
+        ))
+        .and_then(|delta| grid.start.checked_add(delta))
+        .map_err(|error| invalid(effect, error))?;
+        return Ok(Some((grid.start, end)));
+    }
+    let a = project(first)?;
+    let b = if use_speed && last != first {
+        project(last)?
+    } else {
+        a
+    };
+    Ok(Some((a.0.min(b.0), a.1.max(b.1))))
+}
+
+pub(super) fn prepare(
+    effect: &EffectNode,
+) -> Result<PreparedEffectEvaluator, EffectGraphBuildError> {
+    let (method, use_speed) = selection(effect)?;
     let speed = builtin_parameter_id(&EffectType::Timewarp, "speed");
     let curve = effect
         .properties
@@ -117,11 +223,14 @@ pub(super) fn prepare(
                 if curve.is_none() && constant == 100.0 {
                     return Ok(());
                 }
-                source_position_from_speed(effect, context, curve.as_ref(), constant)?
+                let frame = context
+                    .frame_context
+                    .ok_or_else(|| invalid(effect, "Timewarp requires an owner frame grid"))?;
+                source_position_from_speed(effect, frame, context.time, curve.as_ref(), constant)?
             } else {
                 f64::from(effect.evaluate_f32_parameter(&source_frame, context.time, 0.0))
             };
-            append_sample(effect, context, graph, source_position, mix)
+            append_sample(effect, context, graph, source_position, method)
         }))
         .with_retained_resource_bytes(retained_bytes),
     )
@@ -129,21 +238,19 @@ pub(super) fn prepare(
 
 fn source_position_from_speed(
     effect: &EffectNode,
-    context: EffectEvalContext,
+    frame: crate::EffectFrameContext,
+    time: TimelineTime,
     curve: Option<&PreparedPropertyQuery>,
     speed: f32,
 ) -> Result<f64, EffectGraphBuildError> {
-    let frame = context
-        .frame_context
-        .ok_or_else(|| invalid(effect, "Timewarp requires an owner frame grid"))?;
     let range = frame.available_range();
     let fps = frame.frame_rate();
-    let elapsed = context.time.distance_from_f64(range.start);
+    let elapsed = time.distance_from_f64(range.start);
     let half_frame = 0.5 / fps.to_f64();
     let (initial_speed, integral) = if let Some(curve) = curve {
         let at = |time| AutomationQueryTime::new(time).map_err(|error| invalid(effect, error));
         let start = at(range.start.to_f64())?;
-        let center = at(context.time.to_f64() + half_frame)?;
+        let center = at(time.to_f64() + half_frame)?;
         let initial_speed = curve
             .evaluate(start)
             .map_err(|error| invalid(effect, error))?
@@ -174,19 +281,30 @@ fn last_frame(
     Ok(duration.to_frame_position(fps, FrameRounding::Ceil)?.frame.saturating_sub(1))
 }
 
-fn append_sample(
+// Weight the motion guide only. Reconstruction samples the original
+// working-space pixels. Normalization keeps confidence independent of gain.
+fn guide_weights(effect: &EffectNode, context: EffectEvalContext) -> [f32; 3] {
+    let weights = WEIGHTS.map(|(key, _, default)| {
+        let id = builtin_parameter_id(&EffectType::Timewarp, key);
+        effect.evaluate_f32_parameter(&id, context.time, default)
+    });
+    let sum = weights.iter().sum::<f32>();
+    if sum > 0. {
+        weights.map(|v| v / sum)
+    } else {
+        context.working_color_space.luminance_coefficients()
+    }
+}
+
+fn source_samples(
     effect: &EffectNode,
-    context: EffectEvalContext,
-    graph: &mut EffectGraphBuilderState,
+    frame: crate::EffectFrameContext,
     position: f64,
-    mix: bool,
-) -> Result<(), EffectGraphBuildError> {
+    method: Method,
+) -> Result<(TimelineTime, Option<TimelineTime>, f32), EffectGraphBuildError> {
     if !position.is_finite() {
         return Err(invalid(effect, "Timewarp source position must be finite"));
     }
-    let frame = context
-        .frame_context
-        .ok_or_else(|| invalid(effect, "Timewarp requires an owner frame grid"))?;
     let range = frame.available_range();
     let fps = frame.frame_rate();
     let last = last_frame(range.duration, fps).map_err(|error| invalid(effect, error))?;
@@ -200,24 +318,64 @@ fn append_sample(
     let position = position.clamp(0.0, last as f64);
     let frame_index = (position.floor() as i64).min(last);
     let weight = (position - frame_index as f64) as f32;
-    let offset = |index| {
+    let instant = |index| {
         TimelineTime::from_frame_position(FramePosition::new(
             index,
             Rational::new(fps.den, fps.num),
         ))
         .and_then(|time| range.start.checked_add(time))
-        .and_then(|time| time.checked_sub(context.time))
         .map_err(|error| invalid(effect, error))
     };
-    let (first, following, weight) = if mix && frame_index < last && weight > 0.0 {
-        if weight == 1.0 {
-            (offset(frame_index + 1)?, None, 0.0)
+    let (first, following, weight) =
+        if !matches!(method, Method::Hold) && frame_index < last && weight > 0.0 {
+            if weight == 1.0 {
+                (instant(frame_index + 1)?, None, 0.0)
+            } else {
+                (
+                    instant(frame_index)?,
+                    Some(instant(frame_index + 1)?),
+                    weight,
+                )
+            }
         } else {
-            (offset(frame_index)?, Some(offset(frame_index + 1)?), weight)
-        }
-    } else {
-        (offset(frame_index)?, None, 0.0)
-    };
+            (instant(frame_index)?, None, 0.0)
+        };
+    Ok((first, following, weight))
+}
+
+fn append_sample(
+    effect: &EffectNode,
+    context: EffectEvalContext,
+    graph: &mut EffectGraphBuilderState,
+    position: f64,
+    method: Method,
+) -> Result<(), EffectGraphBuildError> {
+    let frame = context
+        .frame_context
+        .ok_or_else(|| invalid(effect, "Timewarp requires an owner frame grid"))?;
+    let (first, following, weight) = source_samples(effect, frame, position, method)?;
+    let offset =
+        |time: TimelineTime| time.checked_sub(context.time).map_err(|error| invalid(effect, error));
+    let first = offset(first)?;
+    let following = following.map(offset).transpose()?;
+    if let (Method::Motion(algorithm), Some(next)) = (method, following) {
+        let id = builtin_parameter_id(&EffectType::Timewarp, "vector_detail");
+        let detail = match effect.evaluate_parameter(&id, context.time) {
+            Some(PropertyValue::Int(n @ 5..=100)) => n as u8,
+            None => 20,
+            _ => return Err(invalid(effect, "invalid motion vector detail")),
+        };
+        let grade = crate::motion_window::InterpolationGrade::new(
+            [first, next],
+            weight,
+            algorithm,
+            detail,
+            context.working_color_space,
+            guide_weights(effect, context),
+        );
+        graph.append_unary(EffectRenderOp::MotionInterpolate { grade: Arc::new(grade) });
+        return Ok(());
+    }
     if !first.is_zero() || following.is_some() {
         graph.append_unary(EffectRenderOp::TemporalFrameResample { first, following, weight });
     }
@@ -324,6 +482,165 @@ mod tests {
             gpu.steps().last().unwrap().operation(),
             TemporalGpuStepOperation::TemporalBlend { input, sample, mix }
                 if input != sample && *mix == 0.25
+        ));
+    }
+
+    #[test]
+    fn timewarp_motion_samples_the_prefix_only_at_the_two_source_instants() {
+        let at = |i| TimelineTime::new(i, 25).unwrap();
+        for (position, first) in [(1.25, 1), (12.25, 12), (8.25, 8)] {
+            let prefix = instantiate_effect_node(EffectType::Invert).unwrap();
+            let effect = authored(&[
+                ("adjust_by", PropertyValue::Enum("source_frame".into())),
+                ("method", PropertyValue::Enum("pixel_motion".into())),
+                ("source_frame", PropertyValue::Float(position)),
+                (
+                    "flow_algorithm",
+                    PropertyValue::Enum("translation_lk".into()),
+                ),
+                ("vector_detail", PropertyValue::Int(68)),
+                ("red_weight", PropertyValue::Float(0.)),
+                ("blue_weight", PropertyValue::Float(0.)),
+            ]);
+            let execution = frozen(&program(&[prefix, effect], Rational::FPS_25, at(0)), at(8));
+            let mut times =
+                execution.demands().requests().iter().map(|r| r.time()).collect::<Vec<_>>();
+            times.sort();
+            assert_eq!(times, [at(first), at(first + 1)]);
+            let gpu = execution.plan_gpu_execution().unwrap();
+            assert_eq!(gpu.step_count(), 3);
+            let TemporalGpuStepOperation::Motion { inputs, grade } =
+                gpu.steps().last().unwrap().operation()
+            else {
+                panic!()
+            };
+            assert_eq!(inputs.len(), 2);
+            assert_ne!(inputs[0], inputs[1]);
+            assert_eq!(grade.filter().detail(), 68);
+            assert_eq!(grade.filter().luma(), [0., 1., 0.]);
+            assert!(grade.filter().accepts_working_space(WorkingColorSpace::LinearRec709));
+            assert!(!grade.filter().accepts_working_space(WorkingColorSpace::LinearRec2020));
+            assert_eq!(grade.filter().pairs().next().unwrap().phases, &[0.25]);
+        }
+    }
+
+    #[test]
+    fn timewarp_auxiliary_audit_matches_the_two_real_source_and_map_demands() {
+        use mondrian_core::{SequenceId, VisualSourceReference};
+        let at = |i| TimelineTime::new(i, 25).unwrap();
+        let start = at(7);
+        let reference = VisualSourceReference::Sequence {
+            sequence_id: SequenceId::new(),
+            retime: Default::default(),
+        };
+        let mut prefix = instantiate_effect_node(EffectType::SetMatte).unwrap();
+        prefix
+            .set_static_value_by_parameter(
+                &EffectType::SetMatte.parameter_id("matte_source").unwrap(),
+                PropertyValue::VisualSource(reference),
+            )
+            .unwrap();
+        for (method, value, indices) in [
+            ("pixel_motion", 3.5, vec![10, 11]),
+            ("frame_mix", 35.5, vec![42, 43]),
+            ("whole_frames", 1.5, vec![8]),
+            ("pixel_motion", 5000., vec![56]),
+        ] {
+            let retime = authored(&[
+                ("method", PropertyValue::Enum(method.into())),
+                ("adjust_by", PropertyValue::Enum("source_frame".into())),
+                ("source_frame", PropertyValue::Float(value)),
+            ]);
+            let program = program(&[prefix.clone(), retime], Rational::FPS_25, start);
+            let now = at(27);
+            let mut ranges = vec![];
+            program
+                .visit_visual_source_windows_in_range(
+                    Some((now, now)),
+                    |source, _, _, _, bounds| {
+                        assert_eq!(source, reference);
+                        ranges.push(bounds.unwrap());
+                    },
+                )
+                .unwrap();
+            let expected = indices.into_iter().map(at).collect::<Vec<_>>();
+            assert_eq!(ranges, [(expected[0], *expected.last().unwrap())]);
+            let execution = frozen(&program, now);
+            let mut primary = execution
+                .demands()
+                .requests()
+                .iter()
+                .map(|request| request.time())
+                .collect::<Vec<_>>();
+            let mut auxiliary = execution
+                .auxiliary_demands()
+                .demands()
+                .iter()
+                .map(|request| request.context_time())
+                .collect::<Vec<_>>();
+            primary.sort();
+            auxiliary.sort();
+            assert_eq!(primary, expected);
+            assert_eq!(auxiliary, expected);
+        }
+    }
+
+    #[test]
+    fn timewarp_dependency_projection_handles_reverse_and_non_monotone_curves() {
+        let at = |i| TimelineTime::new(i, 25).unwrap();
+        let start = at(7);
+        let selected = Some((at(15), at(19)));
+        let context = program(&[], Rational::FPS_25, start).frame_context().unwrap();
+        for (speed, expected) in [
+            (100., None),
+            (-100., Some((at(44), at(48)))),
+            (0., Some((start, start))),
+        ] {
+            let effect = authored(&[("speed", PropertyValue::Float(speed))]);
+            assert_eq!(source_window(&effect, context, selected).unwrap(), expected);
+        }
+        let mut effect = authored(&[]);
+        for (time, speed) in [(at(15), 100.), (at(17), -50.), (at(19), 100.)] {
+            effect
+                .properties
+                .set_keyframe(
+                    &EffectType::Timewarp.property_path("speed"),
+                    Keyframe::linear(time, PropertyValue::Float(speed)),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            source_window(&effect, context, selected).unwrap(),
+            Some((start, at(56)))
+        );
+        let execution = frozen(&program(&[effect], Rational::FPS_25, start), at(18));
+        assert!(execution.demands().requests().len() <= 2);
+    }
+
+    #[test]
+    fn timewarp_exact_positions_need_no_flow_and_default_is_frame_mix() {
+        let default = authored(&[]);
+        let exec = frozen(
+            &program(&[default], Rational::FPS_25, TimelineTime::ZERO),
+            TimelineTime::new(3, 25).unwrap(),
+        );
+        assert!(matches!(
+            exec.plan_gpu_execution().unwrap().steps()[0].operation(),
+            TemporalGpuStepOperation::TemporalBlend { .. }
+        ));
+        let effect = authored(&[
+            ("method", PropertyValue::Enum("pixel_motion".into())),
+            ("adjust_by", PropertyValue::Enum("source_frame".into())),
+            ("source_frame", PropertyValue::Float(5.)),
+        ]);
+        let exec = frozen(
+            &program(&[effect], Rational::FPS_25, TimelineTime::ZERO),
+            TimelineTime::ONE,
+        );
+        assert_eq!(exec.demands().requests().len(), 1);
+        assert!(matches!(
+            exec.plan_gpu_execution().unwrap().steps()[0].operation(),
+            TemporalGpuStepOperation::TemporalHold { .. }
         ));
     }
 

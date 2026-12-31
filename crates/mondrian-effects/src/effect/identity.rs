@@ -254,6 +254,7 @@ operation_tags! {
     Shatter => (224, 222),
     Foam => (225, 223),
     WaveWorld => (226, 224),
+    MotionInterpolate => (227, 225),
 }
 
 impl SignatureTag {
@@ -1097,6 +1098,7 @@ impl EffectRenderOp {
             }
             EffectRenderOp::MotionBlur { grade } => grade.hash_controls(state),
             EffectRenderOp::MotionDeblur { grade } => grade.hash_controls(state),
+            EffectRenderOp::MotionInterpolate { grade } => grade.hash_controls(state),
             EffectRenderOp::Deflicker { grade } => {
                 grade.semantic_fingerprint().hash(state);
             }

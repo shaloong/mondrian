@@ -4566,6 +4566,7 @@ fn effect_render_op_supports_rgba_f32(op: &EffectRenderOp) -> bool {
         | EffectRenderOp::TemporalGrain { .. }
         | EffectRenderOp::MotionBlur { .. }
         | EffectRenderOp::MotionDeblur { .. }
+        | EffectRenderOp::MotionInterpolate { .. }
         | EffectRenderOp::Deflicker { .. }
         | EffectRenderOp::DisplacementMap { .. }
         | EffectRenderOp::VideoCollage { .. }
@@ -4794,6 +4795,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::TemporalGrain { .. } => "temporal_grain",
         EffectRenderOp::MotionBlur { .. } => "motion_blur",
         EffectRenderOp::MotionDeblur { .. } => "motion_deblur",
+        EffectRenderOp::MotionInterpolate { .. } => "motion_interpolate",
         EffectRenderOp::Deflicker { .. } => "deflicker",
         EffectRenderOp::SimpleWireRemoval { .. } => "simple_wire_removal",
         EffectRenderOp::SpatialGrain { .. } => "spatial_grain",

@@ -2165,6 +2165,11 @@ fn specialize_builtin_definition(
             ..contract
         },
         crate::EffectType::Timewarp => EffectExecutionContract {
+            roi_propagation: if crate::effect::timewarp::uses_motion(effect) {
+                crate::EffectRoiPropagation::FullFrame
+            } else {
+                contract.roi_propagation
+            },
             temporal_input: frame_context.map_or(EffectTemporalInputExtent::UNBOUNDED, |frame| {
                 let span = crate::EffectTemporalSpan::Finite(frame.available_range().duration);
                 EffectTemporalInputExtent { past: span, future: span }
@@ -3061,6 +3066,40 @@ impl PreparedEffectInput {
     }
 }
 
+// Both motion filters visit adjacent integral shifts of the entering
+// instant, including at a fractional owner phase. Reuse the same boundary
+// admission as the pixel evaluator so neither handle nor trim is crossed.
+fn motion_source_window(
+    effect: &EffectNode,
+    frame: EffectFrameContext,
+    support: EffectTemporalInputExtent,
+    first: TimelineTime,
+    last: TimelineTime,
+) -> Result<(TimelineTime, TimelineTime), EffectGraphBuildError> {
+    use crate::{motion_window::MotionWindow, EffectTemporalSpan};
+    let invalid =
+        |error: mondrian_core::TimelineTimeError| EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason: error.to_string(),
+        };
+    let count = |span| match span {
+        EffectTemporalSpan::None => Ok(0),
+        EffectTemporalSpan::Finite(delta) => delta
+            .to_frame_position(frame.frame_rate(), mondrian_core::FrameRounding::Ceil)
+            .map(|position| position.frame as usize),
+        EffectTemporalSpan::Unbounded => Err(mondrian_core::TimelineTimeError::Overflow),
+    };
+    let early = MotionWindow::resolve(frame, first, count(support.past).map_err(invalid)?, 0)
+        .map_err(invalid)?;
+    let late = MotionWindow::resolve(frame, last, 0, count(support.future).map_err(invalid)?)
+        .map_err(invalid)?;
+    Ok((
+        first.checked_add(early.shifts()[0]).map_err(invalid)?,
+        last.checked_add(late.shifts()[late.shifts().len() - 1]).map_err(invalid)?,
+    ))
+}
+
 /// Additional author-grid samples needed by a downstream Clip history effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EffectVisualSourceWindow {
@@ -3135,6 +3174,25 @@ impl PreparedEffectProgram {
             EffectVisualSourceWindow,
         ),
     ) -> Result<(), EffectGraphBuildError> {
+        self.visit_visual_source_windows_in_range(None, |reference, offset, temporal, window, _| {
+            visit(reference, offset, temporal, window)
+        })
+    }
+
+    /// Audit a closed range of Clip-local output instants. The last callback
+    /// argument is the projected Clip-local input interval, before any
+    /// additional history/offset. No traversal here requests a pixel.
+    pub fn visit_visual_source_windows_in_range(
+        &self,
+        mut selected: Option<(TimelineTime, TimelineTime)>,
+        mut visit: impl FnMut(
+            mondrian_core::VisualSourceReference,
+            TimelineTime,
+            EffectTemporalInputExtent,
+            EffectVisualSourceWindow,
+            Option<(TimelineTime, TimelineTime)>,
+        ),
+    ) -> Result<(), EffectGraphBuildError> {
         let inner = &self.inner;
         let stacks = inner
             .grade_before
@@ -3157,6 +3215,58 @@ impl PreparedEffectProgram {
             {
                 continue;
             }
+            let effect = &instance.effect;
+            if effect.effect_type == crate::EffectType::Timewarp {
+                // An absolute retime replaces the downstream time domain.
+                // Extra downstream reads can lie inside or outside the selected
+                // interval. In that case use the complete available owner grid.
+                let input = selected.filter(|_| {
+                    downstream.is_zero()
+                        && echo == EffectTemporalInputExtent::CURRENT_FRAME
+                        && window == EffectVisualSourceWindow::Selected
+                });
+                if let Some(frame) = self.frame_context() {
+                    if let Some(mapped) =
+                        crate::effect::timewarp::source_window(effect, frame, input)?
+                    {
+                        if selected.is_some() {
+                            selected = Some(mapped);
+                            downstream = TimelineTime::ZERO;
+                            echo = EffectTemporalInputExtent::CURRENT_FRAME;
+                            window = EffectVisualSourceWindow::Selected;
+                        } else {
+                            window = window.max(EffectVisualSourceWindow::WholeClip);
+                        }
+                    }
+                } else {
+                    window = window.max(EffectVisualSourceWindow::WholeClip);
+                }
+                continue;
+            }
+            if matches!(
+                effect.effect_type,
+                crate::EffectType::MotionBlur | crate::EffectType::MotionDeblur
+            ) {
+                let support = instance.definition.execution_contract().temporal_input;
+                if support != EffectTemporalInputExtent::CURRENT_FRAME {
+                    if let (Some(frame), Some((first, last))) = (self.frame_context(), selected)
+                        && downstream.is_zero()
+                        && echo == EffectTemporalInputExtent::CURRENT_FRAME
+                        && window == EffectVisualSourceWindow::Selected
+                    {
+                        selected = Some(motion_source_window(effect, frame, support, first, last)?);
+                    } else {
+                        echo = echo.accumulate(support).map_err(|error| {
+                            EffectGraphBuildError::InvalidAuthorState {
+                                effect_key: effect.effect_type.key(),
+                                effect_id: effect.id,
+                                reason: error.to_string(),
+                            }
+                        })?;
+                    }
+                }
+                continue;
+            }
             if instance.effect.effect_type == crate::EffectType::VideoCollage {
                 let mut local = TimelineTime::ZERO;
                 let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
@@ -3172,7 +3282,7 @@ impl PreparedEffectProgram {
                     if reference == mondrian_core::VisualSourceReference::Unbound {
                         local = local.min(tile.offset);
                     } else {
-                        visit(reference, downstream, echo, window);
+                        visit(reference, downstream, echo, window, selected);
                     }
                 }
                 downstream =
@@ -3184,7 +3294,7 @@ impl PreparedEffectProgram {
                         property.static_value()
                         && *reference != mondrian_core::VisualSourceReference::Unbound
                     {
-                        visit(*reference, downstream, echo, window);
+                        visit(*reference, downstream, echo, window, selected);
                     }
                 }
                 if instance.effect.effect_type == crate::EffectType::Echo {
