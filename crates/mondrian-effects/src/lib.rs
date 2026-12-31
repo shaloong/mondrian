@@ -67,7 +67,7 @@ pub mod field_depth;
 pub mod fog3d;
 mod ocio_color_space_transform;
 pub use ocio_color_space_transform::{
-    OcioColorSpaceTransformError, PreparedOcioColorSpaceTransform,
+    OcioColorSpaceTransformError, OcioTransformMode, PreparedOcioColorSpaceTransform,
 };
 pub mod color_compressor;
 pub mod film_damage;

@@ -37,6 +37,9 @@ use ocio_rs::{
     ViewTransformDirection,
 };
 use sha2::{Digest, Sha256};
+
+mod effect;
+pub use effect::{OcioEffectCatalog, OcioEffectOperation, OcioSceneCdl};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
@@ -74,6 +77,9 @@ struct OcioGlobalState {
     /// persisted author identity because OCIO may change it between engine
     /// builds without changing the authored config or dependency resources.
     validated_custom_runtime_cache_id: Option<String>,
+    /// Choices from that same validated manifest. Never refresh LUTs while
+    /// projecting the inspector. Preparation revalidates before admitting one.
+    validated_custom_files: Vec<CustomOcioExternalFile>,
     /// Monotonically increasing generation counter. Incremented on every
     /// config load. Callers can use this to detect config changes for cache
     /// invalidation without holding the lock.
@@ -85,6 +91,7 @@ static OCIO_STATE: std::sync::Mutex<OcioGlobalState> = std::sync::Mutex::new(Oci
     source: None,
     validated_custom_identity: None,
     validated_custom_runtime_cache_id: None,
+    validated_custom_files: Vec::new(),
     generation: 0,
 });
 
@@ -120,6 +127,7 @@ impl OcioGlobalState {
         self.source = Some(source);
         self.validated_custom_identity = None;
         self.validated_custom_runtime_cache_id = None;
+        self.validated_custom_files.clear();
         self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
@@ -2584,6 +2592,7 @@ fn reload_custom_ocio_identity_locked(
         OCIO_STATE.lock().map_err(|_| "OCIO global state lock is poisoned".to_owned())?;
     state.validated_custom_identity = Some(identity.static_processor_identity());
     state.validated_custom_runtime_cache_id = Some(runtime_cache_id.clone());
+    state.validated_custom_files.clone_from(&files);
     Ok((config, files, runtime_cache_id))
 }
 
@@ -2730,10 +2739,11 @@ fn pin_custom_ocio_project_for_output_selections(
                 resolve_custom_ocio_output_identity(config, output_color_space, display, view)
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let (manifest, files) = custom_ocio_dependency_manifest(config, &working_space, &outputs)?;
         let identity = CustomOcioProjectIdentity::from_resolved(
             source.clone(),
             primary_config_sha256(&source, config)?,
-            custom_ocio_dependency_manifest(config, &working_space, &outputs)?.0,
+            manifest,
             working_space,
             outputs,
             custom_ocio_roles(config)?,
@@ -2741,6 +2751,7 @@ fn pin_custom_ocio_project_for_output_selections(
         if let Ok(mut state) = OCIO_STATE.lock() {
             state.validated_custom_identity = Some(identity.clone());
             state.validated_custom_runtime_cache_id = resolved_config_cache_id(config).ok();
+            state.validated_custom_files = files;
         }
         Ok(ColorEngine::CustomOcio { identity: Box::new(identity) })
     })
@@ -3514,6 +3525,7 @@ enum OcioStaticProcessorRequest {
     NamedColorSpace {
         src: String,
         dst: String,
+        operation: OcioEffectOperation,
     },
 }
 
@@ -3526,6 +3538,7 @@ pub struct OcioNamedColorSpaceTransform {
     engine: ColorEngine,
     src: String,
     dst: String,
+    operation: OcioEffectOperation,
     config_cache_id: Option<Arc<str>>,
     processor_cache_id: Arc<str>,
     processor: SharedOcioStaticProcessor,
@@ -3558,12 +3571,37 @@ impl OcioNamedColorSpaceTransform {
         engine: &ColorEngine,
         pairs: &[(&str, &str)],
     ) -> Result<Vec<Self>, String> {
+        Self::prepare_operations(engine, pairs, OcioEffectOperation::Convert)
+    }
+
+    /// Prepare a project operation whose output is always scene-linear working RGB.
+    pub fn prepare_effect(
+        engine: &ColorEngine,
+        working: WorkingColorSpace,
+        operation: OcioEffectOperation,
+    ) -> Result<Self, String> {
+        let name = ocio_color_space_identity_name(working.into());
+        validate_engine_working_identities(engine, &[working.into()])?;
+        if let OcioEffectOperation::DisplayInput { display, view } = &operation {
+            validate_engine_display_view_selection(engine, display, view)?;
+        }
+        Self::prepare_operations(engine, &[(name, name)], operation)?
+            .pop()
+            .ok_or_else(|| "OCIO effect lost its prepared route".to_owned())
+    }
+
+    fn prepare_operations(
+        engine: &ColorEngine,
+        pairs: &[(&str, &str)],
+        operation: OcioEffectOperation,
+    ) -> Result<Vec<Self>, String> {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
         let request = |src: &str, dst: &str| OcioStaticProcessorRequest::NamedColorSpace {
             src: src.to_owned(),
             dst: dst.to_owned(),
+            operation: operation.clone(),
         };
         let mut transforms = Vec::with_capacity(pairs.len());
         if let ColorEngine::CustomOcio { identity } = engine {
@@ -3575,8 +3613,8 @@ impl OcioNamedColorSpaceTransform {
                 .current_context()
                 .ok_or_else(|| "Custom OCIO config has no current context".to_owned())?;
             for &(src, dst) in pairs {
-                let processor = build_static_processor(&config, &request(src, dst))?;
-                let label = format!("colorspace:{src}->{dst}");
+                let processor = operation.build(&config, src, dst, &pinned_files)?;
+                let label = format!("effect:{operation:?}:{src}->{dst}");
                 let metadata = processor.try_processor_metadata().map_err(|error| {
                     format!("Custom OCIO processor '{label}' metadata failed: {error}")
                 })?;
@@ -3593,6 +3631,7 @@ impl OcioNamedColorSpaceTransform {
                     engine,
                     src,
                     dst,
+                    operation.clone(),
                     Some(Arc::clone(&config_cache_id)),
                     Arc::new(OcioStaticProcessor {
                         processor: Mutex::new(processor),
@@ -3603,7 +3642,14 @@ impl OcioNamedColorSpaceTransform {
         } else {
             for &(src, dst) in pairs {
                 let (processor, _) = resolve_static_processor(engine, &request(src, dst))?;
-                transforms.push(Self::from_processor(engine, src, dst, None, processor)?);
+                transforms.push(Self::from_processor(
+                    engine,
+                    src,
+                    dst,
+                    operation.clone(),
+                    None,
+                    processor,
+                )?);
             }
         }
         Ok(transforms)
@@ -3613,6 +3659,7 @@ impl OcioNamedColorSpaceTransform {
         engine: &ColorEngine,
         src: &str,
         dst: &str,
+        operation: OcioEffectOperation,
         config_cache_id: Option<Arc<str>>,
         processor: SharedOcioStaticProcessor,
     ) -> Result<Self, String> {
@@ -3630,6 +3677,7 @@ impl OcioNamedColorSpaceTransform {
             engine: engine.clone(),
             src: src.to_owned(),
             dst: dst.to_owned(),
+            operation,
             config_cache_id,
             processor_cache_id: processor_cache_id.into(),
             processor,
@@ -3639,6 +3687,11 @@ impl OcioNamedColorSpaceTransform {
     /// Project engine and endpoint names frozen for this transform.
     pub fn identity(&self) -> (&ColorEngine, &str, &str) {
         (&self.engine, &self.src, &self.dst)
+    }
+
+    /// Operation identity is distinct from the encoding of its endpoints.
+    pub const fn operation(&self) -> &OcioEffectOperation {
+        &self.operation
     }
 
     /// Runtime identity of the resolved graph, including its OCIO context.
@@ -3656,6 +3709,7 @@ impl std::fmt::Debug for OcioNamedColorSpaceTransform {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("OcioNamedColorSpaceTransform")
+            .field("operation", &self.operation)
             .field("engine", &self.engine)
             .field("src", &self.src)
             .field("dst", &self.dst)
@@ -3667,6 +3721,7 @@ impl std::fmt::Debug for OcioNamedColorSpaceTransform {
 impl PartialEq for OcioNamedColorSpaceTransform {
     fn eq(&self, other: &Self) -> bool {
         self.identity() == other.identity()
+            && self.operation == other.operation
             && self.config_cache_id == other.config_cache_id
             && self.processor_cache_id == other.processor_cache_id
     }
@@ -3677,6 +3732,7 @@ impl Eq for OcioNamedColorSpaceTransform {}
 impl Hash for OcioNamedColorSpaceTransform {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.identity().hash(state);
+        self.operation.hash(state);
         self.config_cache_id.hash(state);
         self.processor_cache_id.hash(state);
     }
@@ -3805,21 +3861,8 @@ fn build_static_processor(
         OcioStaticProcessorRequest::DisplayView { src, display, view } => {
             ocio_display_processor_from_config(config, *src, display, view)
         }
-        OcioStaticProcessorRequest::NamedColorSpace { src, dst } => {
-            if src.is_empty() || src.contains('\0') || dst.is_empty() || dst.contains('\0') {
-                return Err("OCIO color-space names must be nonempty and contain no NUL".to_owned());
-            }
-            for name in [src, dst] {
-                let canonical = config.color_space(name).and_then(|space| space.name());
-                if canonical.as_deref() != Some(name) {
-                    return Err(format!(
-                        "OCIO config has no color space with canonical name '{name}'"
-                    ));
-                }
-            }
-            config
-                .processor(src, dst)
-                .map_err(|error| format!("OCIO processor '{src}' -> '{dst}': {error}"))
+        OcioStaticProcessorRequest::NamedColorSpace { src, dst, operation } => {
+            operation.build(config, src, dst, &[])
         }
     }
 }
@@ -4101,7 +4144,10 @@ impl OcioCpuProcessorSession {
         transform: &OcioNamedColorSpaceTransform,
         data: &mut [f32],
     ) -> Result<(), String> {
-        if data.is_empty() || transform.src == transform.dst {
+        if data.is_empty()
+            || (transform.operation == OcioEffectOperation::Convert
+                && transform.src == transform.dst)
+        {
             return validate_ocio_float_buffer(data, "input");
         }
         self.apply_with(
@@ -4111,6 +4157,7 @@ impl OcioCpuProcessorSession {
                 request: OcioStaticProcessorRequest::NamedColorSpace {
                     src: transform.src.clone(),
                     dst: transform.dst.clone(),
+                    operation: transform.operation.clone(),
                 },
                 processor_cache_id: Some(Arc::clone(&transform.processor_cache_id)),
             },

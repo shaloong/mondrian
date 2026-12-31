@@ -8,6 +8,10 @@ use mondrian_core::{
 };
 use std::sync::Arc;
 
+mod mode;
+pub use mode::OcioTransformMode;
+pub(crate) use mode::CDL_ROWS;
+
 /// The authored named conversion and its explicit return to the Sequence working space.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PreparedOcioColorSpaceTransform {
@@ -75,7 +79,14 @@ pub(crate) fn prepare(
     let working_name = ocio_color_space_identity_name(working_space.into());
     let input = effect.evaluate_text_parameter(&input_id, TimelineTime::ZERO);
     let output = effect.evaluate_text_parameter(&output_id, TimelineTime::ZERO);
-    if input.is_none() && output.is_none() {
+    let mode = OcioTransformMode::from_node(effect).ok_or_else(|| {
+        EffectGraphBuildError::InvalidAuthorState {
+            effect_key: kind.key(),
+            effect_id: effect.id,
+            reason: "OCIO effect requires a valid transform mode".to_owned(),
+        }
+    })?;
+    if mode == OcioTransformMode::Convert && input.is_none() && output.is_none() {
         return Ok(PreparedEffectEvaluator::new(Arc::new(|_, _, _| Ok(()))));
     }
     let input = input.as_deref().unwrap_or(working_name);
@@ -87,36 +98,72 @@ pub(crate) fn prepare(
         recovery,
         reason,
     };
+    let id = |key: &str| kind.parameter_id(key).expect("OCIO parameter");
+    let operation = mode
+        .operation(effect)
+        .map_err(|(key, reason)| failure(id(key), EffectResourceRecovery::AuthorEdit, reason))?;
+    let active = match mode {
+        OcioTransformMode::Convert => output_id.clone(),
+        OcioTransformMode::DisplayInput => id("view"),
+        OcioTransformMode::Look => id("look"),
+        OcioTransformMode::File => id("file"),
+        OcioTransformMode::Cdl => id("mode"),
+    };
     let engine = resources.color_engine().ok_or_else(|| {
         failure(
-            input_id.clone(),
+            active.clone(),
             EffectResourceRecovery::AuthorEdit,
             "OCIO color-space conversion requires the project color engine".to_owned(),
         )
     })?;
-    let route_error = |reason: String| {
-        let (parameter_id, recovery) =
-            if reason.contains("canonical name") || reason.contains("contain no NUL") {
-                let id = if reason.contains(&format!("'{output}'")) {
-                    output_id.clone()
-                } else {
-                    input_id.clone()
-                };
-                (id, EffectResourceRecovery::AuthorEdit)
-            } else {
-                (output_id.clone(), EffectResourceRecovery::ExternalChange)
-            };
-        failure(parameter_id, recovery, reason)
-    };
-    if input == output {
-        OcioNamedColorSpaceTransform::prepare(engine, input, output).map_err(route_error)?;
-        return Ok(PreparedEffectEvaluator::new(Arc::new(|_, _, _| Ok(()))));
+    if let ColorEngine::CustomOcio { identity } = engine
+        && identity.working_space() != working_name
+    {
+        return Err(failure(
+            active,
+            EffectResourceRecovery::ExternalChange,
+            "OCIO effect requires the pinned project working space".to_owned(),
+        ));
     }
-    let routes = [(input, output), (output, working_name)];
-    let count = if output == working_name { 1 } else { 2 };
-    let mut prepared = OcioNamedColorSpaceTransform::prepare_batch(engine, &routes[..count])
-        .map_err(route_error)?
-        .into_iter();
+    let mut prepared = if mode == OcioTransformMode::Convert {
+        let route_error = |reason: String| {
+            let (parameter_id, recovery) =
+                if reason.contains("canonical name") || reason.contains("contain no NUL") {
+                    let id = if reason.contains(&format!("'{output}'")) {
+                        output_id.clone()
+                    } else {
+                        input_id.clone()
+                    };
+                    (id, EffectResourceRecovery::AuthorEdit)
+                } else {
+                    (output_id.clone(), EffectResourceRecovery::ExternalChange)
+                };
+            failure(parameter_id, recovery, reason)
+        };
+        if input == output {
+            OcioNamedColorSpaceTransform::prepare(engine, input, output).map_err(route_error)?;
+            return Ok(PreparedEffectEvaluator::new(Arc::new(|_, _, _| Ok(()))));
+        }
+        let routes = [(input, output), (output, working_name)];
+        let count = if output == working_name { 1 } else { 2 };
+        OcioNamedColorSpaceTransform::prepare_batch(engine, &routes[..count])
+            .map_err(route_error)?
+    } else {
+        vec![
+            OcioNamedColorSpaceTransform::prepare_effect(engine, working_space, operation)
+                .map_err(|reason| {
+                    let recovery = if reason.contains("dependency resources changed")
+                        || reason.contains("outside the pinned manifest")
+                    {
+                        EffectResourceRecovery::ExternalChange
+                    } else {
+                        EffectResourceRecovery::AuthorEdit
+                    };
+                    failure(active.clone(), recovery, reason)
+                })?,
+        ]
+    }
+    .into_iter();
     let route = Arc::new(PreparedOcioColorSpaceTransform {
         to_output: Arc::new(prepared.next().expect("first OCIO route")),
         to_working: prepared.next().map(Arc::new),
@@ -132,7 +179,7 @@ pub(crate) fn prepare(
         .with_retained_resource_bytes(std::mem::size_of::<PreparedOcioColorSpaceTransform>());
     if matches!(engine, ColorEngine::CustomOcio { .. }) {
         let dependency = EffectResourceDependency::project_ocio(engine)
-            .map_err(|reason| failure(output_id, EffectResourceRecovery::ExternalChange, reason))?;
+            .map_err(|reason| failure(active, EffectResourceRecovery::ExternalChange, reason))?;
         evaluator = evaluator.with_dependency(dependency);
     }
     Ok(evaluator)
@@ -168,6 +215,16 @@ roles:
 displays:
   Test Display:
     - !<View> {name: Test View, colorspace: Authored Output}
+    - !<View> {name: Decode View, colorspace: Authored Input}
+looks:
+  - !<Look>
+    name: Test Look
+    process_space: Linear Rec.2020
+    transform: !<MatrixTransform> {matrix: [0.5, 0, 0, 0, 0, 0.75, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]}
+  - !<Look>
+    name: Missing LUT
+    process_space: Linear Rec.2020
+    transform: !<FileTransform> {src: not-in-manifest.cube}
 colorspaces:
   - !<ColorSpace>
     name: Linear Rec.2020
@@ -184,7 +241,7 @@ colorspaces:
         std::fs::write(&lut, "LUT_3D_SIZE 2\n0 0 0\n0.5 0 0\n0 0.5 0\n0.5 0.5 0\n0 0 0.5\n0.5 0 0.5\n0 0.5 0.5\n0.5 0.5 0.5\n").unwrap();
         let working = WorkingColorSpace::LinearRec2020;
         let engine = ColorEngine::custom_ocio(
-            OcioConfigSource::Path { path: config },
+            OcioConfigSource::Path { path: config.clone() },
             working,
             ColorSpace::Rec709,
             "Test Display",
@@ -237,6 +294,108 @@ colorspaces:
             }
         }
         assert!(program.root_resources_are_current().expect("same pinned dependency"));
+        let decode = ColorEngine::custom_ocio(
+            OcioConfigSource::Path { path: config },
+            working,
+            ColorSpace::Rec709,
+            "Test Display",
+            "Decode View",
+        )
+        .unwrap();
+        use mondrian_core::{OcioEffectCatalog, OcioEffectOperation, OcioSceneCdl};
+        let catalog = OcioEffectCatalog::for_engine(&engine).unwrap();
+        assert_eq!(
+            catalog.displays,
+            vec![("Test Display".to_owned(), vec!["Test View".to_owned()])]
+        );
+        let file = catalog.files.first().expect("a frozen LUT reference");
+        let compile = |engine: &ColorEngine, mode: &str, key: &str, selection: &str| {
+            let kind = EffectType::OcioColorSpaceTransform;
+            let mut node = instantiate_effect_node(kind.clone()).unwrap();
+            for (name, value) in [
+                ("mode", PropertyValue::Enum(mode.to_owned())),
+                ("display", PropertyValue::Text("Test Display".to_owned())),
+                // A hidden endpoint must not influence another operation.
+                (
+                    "input_color_space",
+                    PropertyValue::Text("stale space".to_owned()),
+                ),
+                ("slope_red", PropertyValue::Float(0.5)),
+                ("offset_green", PropertyValue::Float(0.5)),
+                ("power_blue", PropertyValue::Float(2.0)),
+                (key, PropertyValue::Text(selection.to_owned())),
+            ] {
+                node.set_static_value_by_parameter(&kind.parameter_id(name).unwrap(), value)
+                    .unwrap();
+            }
+            PreparedEffectProgram::prepare_hierarchical_with_resources(
+                &[node],
+                &[],
+                &[],
+                &[],
+                working,
+                None,
+                EffectPreparationContext::with_project_color_engine(&cache, engine),
+                false,
+            )
+        };
+        assert!(compile(&engine, "file", "file", "../test.cube").is_err());
+        assert!(compile(&engine, "display_input", "view", "Decode View").is_err());
+        assert!(compile(&engine, "look", "look", "Missing LUT").is_err());
+        assert!(compile(&engine, "look", "look", "Missing|Test Look").is_err());
+        let mut fingerprints = std::collections::HashSet::new();
+        let mut frozen_file = None;
+        for (engine, mode, key, selection, expected) in [
+            (&engine, "file", "file", file.as_str(), [0.2, 0.4, 0.3]),
+            (
+                &decode,
+                "display_input",
+                "view",
+                "Decode View",
+                [0.2, 0.6, 0.6],
+            ),
+            (&engine, "look", "look", "Test Look", [0.2, 0.6, 0.6]),
+            (&engine, "cdl", "look", "Test Look", [0.2, 1.3, 0.36]),
+        ] {
+            let prepared = compile(engine, mode, key, selection).unwrap();
+            let matched = prepared.evaluate(TimelineTime::ZERO).unwrap();
+            assert!(fingerprints.insert(matched.semantic_fingerprint()));
+            let applied = apply_compiled_effect_graph_rgba_f32(source, &matched, 0).unwrap();
+            for (actual, reference) in applied.pixels()[0].iter().zip(expected) {
+                assert!(
+                    (actual - reference).abs() < 1e-4,
+                    "{mode}: {actual} vs {reference}"
+                );
+            }
+            for (actual, before) in applied.pixels().iter().zip(pixels) {
+                assert_eq!(actual[3].to_bits(), before[3].to_bits());
+            }
+            if mode == "file" {
+                frozen_file = Some((matched, applied.pixels().to_vec()));
+            }
+        }
+        let (frozen_file, original_file_pixels) = frozen_file.unwrap();
+        // Same endpoints and even the same native matrix may be authored in
+        // different ways. Both request and processor identity must survive.
+        let custom = |operation| {
+            OcioNamedColorSpaceTransform::prepare_effect(&engine, working, operation).unwrap()
+        };
+        let cdl = |slope| {
+            let mut values = OcioSceneCdl::IDENTITY;
+            values[0] = slope;
+            values[1] = 0.75;
+            custom(OcioEffectOperation::Cdl(OcioSceneCdl::new(values).unwrap()))
+        };
+        let a = cdl(0.5);
+        let b = cdl(1.5);
+        assert_ne!(a, b);
+        assert_ne!(a, custom(OcioEffectOperation::Look("Test Look".to_owned())));
+        let mut session = OcioCpuProcessorSession::default();
+        for (transform, expected) in [(&a, 0.2), (&b, 0.6), (&a, 0.2)] {
+            let mut value = pixels[0];
+            session.convert_named_float(transform, &mut value).unwrap();
+            assert!((value[0] - expected).abs() < 1e-5);
+        }
         std::fs::write(
             lut,
             "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
@@ -248,6 +407,10 @@ colorspaces:
         ));
         let historical = apply_compiled_effect_graph_rgba_f32(source, &graph, 0).unwrap();
         assert_eq!(historical.pixels(), output.pixels());
+        assert!(compile(&engine, "file", "file", file).is_err());
+        let historical_file =
+            apply_compiled_effect_graph_rgba_f32(source, &frozen_file, 0).unwrap();
+        assert_eq!(historical_file.pixels(), original_file_pixels);
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

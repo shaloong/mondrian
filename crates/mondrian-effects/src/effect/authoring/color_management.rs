@@ -1952,21 +1952,61 @@ pub(super) static ACES_TRANSFORM: Builtin = Builtin {
 
 pub(super) static OCIO_COLOR_SPACE_TRANSFORM: Builtin = Builtin {
     define: |properties, effect_type| {
+        use crate::ocio_color_space_transform::{OcioTransformMode, CDL_ROWS};
+        use mondrian_core::OcioSceneCdl;
+        let group = "OCIO 色彩配置转换";
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "mode",
+            group,
+            "变换模式",
+            OcioTransformMode::Convert.key(),
+            OcioTransformMode::ALL
+                .into_iter()
+                .map(|mode| {
+                    let key = mode.key();
+                    ParameterEnumOption::new(
+                        key,
+                        mode.caption(),
+                        format!("builtin.ocio_color_space_transform.mode.{key}"),
+                    )
+                })
+                .collect(),
+        );
         for (parameter, label) in [
             ("input_color_space", "输入色彩空间"),
             ("output_color_space", "输出色彩空间"),
+            ("display", "输入显示器"),
+            ("view", "输入视图"),
+            ("look", "外观"),
+            ("file", "项目查找表"),
         ] {
-            let mut descriptor = PropertyDescriptor::new(
-                effect_type.property_path(parameter),
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                group,
                 label,
                 PropertyValue::Text(String::new()),
-            )
-            .with_parameter_id(builtin_parameter_id(effect_type, parameter))
-            .with_animatable(false)
-            .with_cache_impact(ParameterCacheImpact::Resource);
-            descriptor.ui_metadata.group_name = Some("OCIO 色彩配置转换".to_owned());
-            descriptor.ui_metadata.display_order = Some(properties.iter().count() as u32);
-            properties.define(descriptor);
+                None,
+                None,
+                None,
+            );
+        }
+        for (index, (parameter, label)) in CDL_ROWS.into_iter().enumerate() {
+            let (min, max) = OcioSceneCdl::LIMITS[index];
+            define_builtin_property(
+                properties,
+                effect_type,
+                parameter,
+                group,
+                label,
+                PropertyValue::Float(OcioSceneCdl::IDENTITY[index]),
+                Some(f64::from(min)),
+                Some(f64::from(max)),
+                Some(0.01),
+            );
         }
     },
     factory: Factory::Prepared(|_| Arc::new(crate::ocio_color_space_transform::prepare)),

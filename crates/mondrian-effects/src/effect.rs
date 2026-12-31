@@ -5415,6 +5415,11 @@ fn define_builtin_property(
                 vec!["cube".to_owned()],
             ));
     }
+    if *effect_type == EffectType::OcioColorSpaceTransform {
+        descriptor = descriptor
+            .with_animatable(false)
+            .with_cache_impact(ParameterCacheImpact::Resource);
+    }
     if *effect_type == EffectType::ColorProfileConverter {
         descriptor = descriptor.with_animatable(false);
         if matches!(parameter, "input_profile" | "output_profile") {
@@ -5514,6 +5519,7 @@ fn define_builtin_enum_property(
             | (EffectType::VideoCollage, "playback")
             | (EffectType::RadioWaves, "shape")
             | (EffectType::IdMatte | EffectType::ChannelExtract, "channel")
+            | (EffectType::OcioColorSpaceTransform, "mode")
     ) {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
     }
