@@ -7,6 +7,7 @@
 
 mod brush_input;
 mod clip_transform;
+pub mod correspondence;
 mod mask_selection;
 mod model;
 mod paint;
@@ -402,6 +403,7 @@ pub struct ViewerSurface {
     on_zoom: Option<Box<ViewerZoomAction>>,
     on_preview_quality: Option<Box<ViewerPreviewQualityAction>>,
     power_window_editor: Option<PowerWindowEditor>,
+    correspondence_editor: Option<correspondence::Editor>,
     on_power_window_edit: Option<Box<ViewerPowerWindowAction>>,
     release_replaced_capture: bool,
     clip_transform_editor: Option<ClipTransformEditor>,
@@ -465,6 +467,7 @@ impl ViewerSurface {
             on_zoom: None,
             on_preview_quality: None,
             power_window_editor: None,
+            correspondence_editor: None,
             on_power_window_edit: None,
             release_replaced_capture: false,
             clip_transform_editor: None,
@@ -1042,7 +1045,9 @@ impl ViewerSurface {
             || self.pressed_dropdown_index.is_some()
             || self.focused
             || self.focus_visible;
-        // Both editors must be cancelled even when another interaction changed.
+        // Clear every editor even when another interaction changed.
+        let correspondence_changed =
+            self.correspondence_editor.as_mut().is_some_and(correspondence::Editor::cancel);
         let power_window_changed =
             self.power_window_editor.as_mut().is_some_and(PowerWindowEditor::cancel);
         let transform_changed =
@@ -1060,11 +1065,19 @@ impl ViewerSurface {
         self.pressed_dropdown_index = None;
         self.focused = false;
         self.focus_visible = false;
-        changed || power_window_changed || transform_changed || paint_changed
+        changed
+            || power_window_changed
+            || transform_changed
+            || paint_changed
+            || correspondence_changed
     }
 
     fn cancel_pointer_interaction(&mut self, ctx: &mut EventContext) {
         if self.power_window_editor.as_ref().is_some_and(PowerWindowEditor::is_dragging)
+            || self
+                .correspondence_editor
+                .as_ref()
+                .is_some_and(correspondence::Editor::dragging)
             || self.brush_input.as_ref().is_some_and(BrushInput::is_drawing)
             || self
                 .clip_transform_editor
@@ -1076,6 +1089,22 @@ impl ViewerSurface {
         if self.clear_interaction_state() {
             ctx.request_repaint();
         }
+    }
+
+    /// Replace a Clip's correspondence overlay when its author projection changes.
+    pub fn replace_correspondence_projection(
+        &mut self,
+        model: Option<(
+            correspondence::ViewerCorrespondence,
+            Box<correspondence::CorrespondenceAction>,
+        )>,
+    ) {
+        self.release_replaced_capture |= self
+            .correspondence_editor
+            .as_ref()
+            .is_some_and(correspondence::Editor::dragging);
+        self.correspondence_editor =
+            model.and_then(|(model, edit)| correspondence::Editor::new(model, edit));
     }
 }
 
@@ -1105,6 +1134,15 @@ impl Widget for ViewerSurface {
         match event {
             UiEvent::MouseMove { position, .. } => {
                 let canvas = self.canvas_rect();
+                if let Some(editor) = self.correspondence_editor.as_mut().filter(|e| e.dragging()) {
+                    editor.update(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    );
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
                 if let Some(brush) = self.brush_input.as_mut()
                     && brush.hover(
                         canvas,
@@ -1132,6 +1170,7 @@ impl Widget for ViewerSurface {
                     return EventResult::Handled;
                 }
                 if let Some(editor) = self.clip_transform_editor.as_mut()
+                    && self.correspondence_editor.is_none()
                     && (editor.is_dragging() || canvas.contains(*position))
                     && editor.pointer_move(
                         canvas,
@@ -1207,6 +1246,18 @@ impl Widget for ViewerSurface {
                 }
                 self.focus_from_pointer(ctx);
                 let canvas = self.canvas_rect();
+                if let Some(editor) = self.correspondence_editor.as_mut()
+                    && editor.begin(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                        modifiers.shift,
+                    )
+                {
+                    ctx.request_pointer_capture(self.id);
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
                 if let Some(paint) = self.brush_input.as_mut()
                     && paint.begin(
                         canvas,
@@ -1263,6 +1314,7 @@ impl Widget for ViewerSurface {
                     return EventResult::Handled;
                 }
                 if let Some(editor) = self.clip_transform_editor.as_mut()
+                    && self.correspondence_editor.is_none()
                     && editor.pointer_down(
                         canvas,
                         [self.source_width as f32, self.source_height as f32],
@@ -1315,6 +1367,19 @@ impl Widget for ViewerSurface {
             }
             UiEvent::MouseUp { position, button: MouseButton::Left, .. } => {
                 let canvas = self.canvas_rect();
+                if let Some(editor) = self.correspondence_editor.as_mut().filter(|e| e.dragging()) {
+                    let action = editor.finish(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    );
+                    ctx.release_pointer_capture(self.id);
+                    if let Some(action) = action {
+                        (ctx.dispatch)(action);
+                    }
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
                 if let Some(paint) = self.brush_input.as_mut().filter(|paint| paint.is_drawing()) {
                     let path = paint.finish(
                         canvas,
@@ -1437,6 +1502,10 @@ impl Widget for ViewerSurface {
                 }
                 if *key == KeyCode::Escape
                     && (self.power_window_editor.as_mut().is_some_and(PowerWindowEditor::cancel)
+                        || self
+                            .correspondence_editor
+                            .as_mut()
+                            .is_some_and(correspondence::Editor::cancel)
                         || self
                             .clip_transform_editor
                             .as_mut()
@@ -1605,7 +1674,15 @@ impl Widget for ViewerSurface {
         if let Some(editor) = &self.power_window_editor {
             editor.paint(ctx, canvas);
         }
+        if let Some(editor) = &self.correspondence_editor {
+            editor.paint(
+                ctx,
+                canvas,
+                [self.source_width as f32, self.source_height as f32],
+            );
+        }
         if let Some(editor) = &self.clip_transform_editor
+            && self.correspondence_editor.is_none()
             && self.brush_input.is_none()
         {
             editor.paint(
@@ -2890,6 +2967,99 @@ mod tests {
         );
         assert_eq!(actions.borrow().as_slice(), &[Action::DeselectAll]);
         assert_eq!(ctx.requests.pointer_capture, None);
+    }
+
+    #[test]
+    fn reshape_correspondence_insert_shift_drag_and_cancel_use_projected_arcs() {
+        use correspondence::{ViewerContourVertex, ViewerCorrespondence};
+        use mondrian_core::MaskCorrespondencePoints;
+        use std::rc::Rc;
+
+        let transform = ViewerClipTransform {
+            frame_extent: [100.; 2],
+            position: [50.; 2],
+            scale: [1.; 2],
+            rotation_degrees: 90.,
+            anchor: [50.; 2],
+            editable: true,
+        };
+        let path: Arc<[_]> = [[10., 10.], [90., 10.], [90., 90.], [10., 90.], [10., 10.]]
+            .into_iter()
+            .enumerate()
+            .map(|(i, local)| ViewerContourVertex { local, arc: i as f64 / 4. })
+            .collect();
+        let mut viewer = ViewerSurface::new("Pairs", 100, 100)
+            .with_clip_transform(transform)
+            .on_clip_transform_edit(|_| panic!("unexpected transform gesture"));
+        viewer.layout(Rect::new(0., 0., 500., 420.));
+        let edits = Rc::new(RefCell::new(Vec::<MaskCorrespondencePoints>::new()));
+        let project = |viewer: &mut ViewerSurface, points| {
+            let recorded = edits.clone();
+            let model = ViewerCorrespondence {
+                transform,
+                paths: [path.clone(), path.clone()],
+                points,
+            };
+            viewer.replace_correspondence_projection(Some((
+                model,
+                Box::new(move |value| {
+                    recorded.borrow_mut().push(value);
+                    Action::DeselectAll
+                }),
+            )));
+        };
+        project(&mut viewer, MaskCorrespondencePoints::default());
+        let canvas = viewer.canvas_rect();
+        let start = Point::new(canvas.x + 0.9 * canvas.width, canvas.center().y);
+        let end = Point::new(canvas.center().x, canvas.y + 0.9 * canvas.height);
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+        let down = UiEvent::MouseDown {
+            position: start,
+            button: MouseButton::Left,
+            modifiers: Modifiers { shift: true, ..Modifiers::none() },
+        };
+        let up = |position| UiEvent::MouseUp {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        };
+        assert_eq!(viewer.event(&down, &mut ctx), EventResult::Handled);
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Capture(viewer.id()))
+        );
+        assert!(actions.borrow().is_empty());
+        viewer.event(&up(start), &mut ctx);
+        let initial = edits.borrow()[0].clone();
+        assert!((initial.points()[0].source - 0.125).abs() < 1e-6);
+        project(&mut viewer, initial.clone());
+        viewer.event(&down, &mut ctx);
+        viewer.event(
+            &UiEvent::MouseMove { position: end, modifiers: Modifiers::none() },
+            &mut ctx,
+        );
+        viewer.event(
+            &UiEvent::KeyDown { key: KeyCode::Escape, modifiers: Modifiers::none() },
+            &mut ctx,
+        );
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Release(viewer.id()))
+        );
+        viewer.event(&up(end), &mut ctx);
+        assert_eq!(actions.borrow().len(), 1);
+        viewer.event(&down, &mut ctx);
+        viewer.event(&up(end), &mut ctx);
+        assert_eq!(actions.borrow().len(), 2);
+        let point = edits.borrow()[1].points()[0];
+        assert_eq!(point.id, initial.points()[0].id);
+        assert_eq!(point.source, initial.points()[0].source);
+        assert!((point.destination - 0.375).abs() < 1e-6);
     }
 
     #[test]

@@ -5460,6 +5460,7 @@ effect-liquify = Liquify
 parameter-group-liquify-brush = Liquify Brush
 parameter-group-liquify-mesh = Distortion Mesh
 viewer-liquify-hint = Drag on the image to distort it. Release to commit one undoable stroke.
+viewer-reshape-hint = Click a contour to add a pair. Drag square source or round destination handles. Hold Shift to pick an overlapping destination.
 viewer-liquify-clone-hint = Alt-click to set the clone source, then drag to copy its distortion.
 parameter-mondrian-effect-builtin-liquify-tool-label = Tool
 parameter-mondrian-effect-liquify-tool-warp = Warp

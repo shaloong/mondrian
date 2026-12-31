@@ -2423,6 +2423,11 @@ impl AppUiAppRoot {
         action: &Action,
         state: &AppState,
     ) -> Option<Option<Action>> {
+        if let Some(edit) =
+            super::panels::reshape::resolve(action, state, self.models.viewer.reshape.as_ref())
+        {
+            return Some(edit);
+        }
         let Some(MaskEditorAction { target, edit }) = MaskEditorAction::decode(action)? else {
             return Some(None);
         };
@@ -2675,7 +2680,8 @@ impl AppUiAppRoot {
             self.models.scopes.settings,
             self.models.scopes.signal_color_space,
         );
-        let mask_projection_changed = self.models.viewer.power_window != viewer.power_window;
+        let mask_projection_changed = self.models.viewer.power_window != viewer.power_window
+            || self.models.viewer.reshape != viewer.reshape;
         let paint_projection_changed = self.models.viewer.paint != viewer.paint;
         self.models.viewer = viewer;
         self.models.timeline.playhead_frame = frame;
@@ -4228,6 +4234,7 @@ pub(super) fn update_viewer_widgets(
     if let Some(viewer) = widget.as_any_mut().and_then(|any| any.downcast_mut::<ViewerSurface>()) {
         if mask_projection_changed {
             configure_viewer_power_window(viewer, model.power_window.as_ref());
+            super::panels::reshape::configure(viewer, model.reshape.as_ref());
         }
         if paint_projection_changed {
             configure_viewer_paint(viewer, model.paint.as_ref());

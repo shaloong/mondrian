@@ -1132,6 +1132,7 @@ pub struct ViewerPanelModel {
     /// Selected visible Clip transform projected at the current author time.
     pub clip_transform: Option<ViewerClipTransformModel>,
     pub(super) paint: Option<ViewerPaintModel>,
+    pub(super) reshape: Option<reshape::ViewerReshapeModel>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1139,17 +1140,17 @@ pub(super) struct ViewerPaintModel {
     capture: crate::app::paint_authoring::PaintCapture,
     overlay: ViewerClipTransform,
     guides: Vec<mondrian_ui_widgets::ViewerRepairGuide>,
-    repair_geometry: Option<ViewerRepairGeometry>,
+    repair_geometry: Option<ViewerSourceGeometry>,
     liquify_guides: Option<crate::app::paint_authoring::LiquifyGuides>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct ViewerRepairGeometry {
+struct ViewerSourceGeometry {
     source_extent: [f32; 2],
     display_from_source: [f32; 6],
 }
 
-impl ViewerRepairGeometry {
+impl ViewerSourceGeometry {
     fn media(geometry: mondrian_core::ResolvedPictureGeometry) -> Self {
         let encoded = geometry.encoded_resolution();
         let [width, height] = [encoded.width as f32, encoded.height as f32];
@@ -1215,7 +1216,7 @@ fn dead_pixel_repair_guide_and_pointer_agree_on_rotated_anamorphic_media() {
         Default::default(),
     )
     .unwrap();
-    let geometry = ViewerRepairGeometry::media(picture);
+    let geometry = ViewerSourceGeometry::media(picture);
     let patch = RepairPatch {
         id: 1,
         center: [0.25, 0.75],
@@ -1569,6 +1570,22 @@ impl ViewerPanelModel {
                 (status, status_tone, None)
             };
         let paint = viewer_paint_model(state, sequence);
+        let clip_transform = source_id
+            .is_none()
+            .then(|| viewer_clip_transform_model(state, sequence))
+            .flatten();
+        let reshape = clip_transform
+            .as_ref()
+            .and_then(|transform| reshape::project(state, sequence, transform));
+        let status_detail = status_detail.or_else(|| {
+            reshape.as_ref().map(|_| {
+                viewer_text(
+                    localizer,
+                    "viewer-reshape-hint",
+                    "单击轮廓添加点对，拖动方形源点或圆形目标点。重叠时按住 Shift 选择目标点。",
+                )
+            })
+        });
         let status_detail = status_detail.or_else(|| {
             paint.as_ref().map(|model| {
                 if let Some(brush) = model.capture.liquify_brush() {
@@ -1667,11 +1684,9 @@ impl ViewerPanelModel {
                 .is_none()
                 .then(|| viewer_power_window_model(state, sequence))
                 .flatten(),
-            clip_transform: source_id
-                .is_none()
-                .then(|| viewer_clip_transform_model(state, sequence))
-                .flatten(),
+            clip_transform,
             paint,
+            reshape,
         }
     }
 
@@ -1716,6 +1731,7 @@ impl ViewerPanelModel {
             power_window: None,
             clip_transform: None,
             paint: None,
+            reshape: None,
         }
     }
 }
@@ -1845,6 +1861,30 @@ fn viewer_auxiliary_detail(
     Some(localizer.format("viewer-auxiliary-detail", Some(&args)))
 }
 
+fn viewer_source_geometry(
+    state: &AppState,
+    sequence: &Sequence,
+    clip: &Clip,
+    [width, height]: [f32; 2],
+) -> Option<ViewerSourceGeometry> {
+    if clip.media_asset_id().is_some() {
+        return Some(ViewerSourceGeometry::media(viewer_media_picture_geometry(
+            state, clip,
+        )?));
+    }
+    let owner = match clip.nested_sequence_id() {
+        Some(id) => state.sequences().iter().find(|child| child.id == id)?,
+        None => sequence,
+    };
+    Some(ViewerSourceGeometry {
+        source_extent: [
+            width * owner.settings.pixel_aspect_ratio.ratio().unwrap_or(1.0),
+            height,
+        ],
+        display_from_source: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    })
+}
+
 fn viewer_paint_model(state: &AppState, sequence: &Sequence) -> Option<ViewerPaintModel> {
     let capture = state.selected_paint_capture()?;
     let transform = viewer_clip_transform_model(state, sequence)?;
@@ -1855,23 +1895,12 @@ fn viewer_paint_model(state: &AppState, sequence: &Sequence) -> Option<ViewerPai
     let repair_geometry = if capture.repair_hint().is_some() || capture.liquify_brush().is_some() {
         let (_, clip) = clip_for_selection(sequence, &state.primary_selected_clip()?)?;
         liquify_guides = capture.liquify_guides(clip);
-        let geometry = if clip.media_asset_id().is_some() {
-            ViewerRepairGeometry::media(viewer_media_picture_geometry(state, clip)?)
-        } else {
-            let owner = match clip.nested_sequence_id() {
-                Some(id) => state.sequences().iter().find(|child| child.id == id)?,
-                None => sequence,
-            };
-            let [width, height] = transform.overlay.frame_extent;
-            ViewerRepairGeometry {
-                source_extent: [
-                    width * owner.settings.pixel_aspect_ratio.ratio().unwrap_or(1.0),
-                    height,
-                ],
-                display_from_source: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            }
-        };
-        Some(geometry)
+        Some(viewer_source_geometry(
+            state,
+            sequence,
+            clip,
+            transform.overlay.frame_extent,
+        )?)
     } else {
         None
     };
@@ -5607,6 +5636,7 @@ fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
     };
     let mut surface = surface;
     configure_viewer_power_window(&mut surface, model.power_window.as_ref());
+    reshape::configure(&mut surface, model.reshape.as_ref());
     configure_viewer_paint(&mut surface, model.paint.as_ref());
     if let Some(transform) = model.clip_transform.clone() {
         surface
@@ -7193,6 +7223,7 @@ fn demo_panel_action(name: &str) -> Action {
 mod inspector_analysis;
 pub(super) mod inspector_groups;
 pub(super) mod parametric_editor;
+pub(super) mod reshape;
 pub(super) use timeline_panel::default_clip_label;
 mod export_panel;
 use export_panel::*;

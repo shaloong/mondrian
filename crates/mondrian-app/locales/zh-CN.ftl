@@ -5388,6 +5388,7 @@ effect-liquify = 液化
 parameter-group-liquify-brush = 液化笔刷
 parameter-group-liquify-mesh = 扭曲网格
 viewer-liquify-hint = 在画面上拖动以扭曲图像，松开后可撤销整笔。
+viewer-reshape-hint = 单击轮廓添加点对，拖动方形源点或圆形目标点。重叠时按住 Shift 选择目标点。
 viewer-liquify-clone-hint = 按住 Alt 单击以选择仿制源，再拖动以复制该处的变形。
 parameter-mondrian-effect-builtin-liquify-tool-label = 工具
 parameter-mondrian-effect-liquify-tool-warp = 推拉
