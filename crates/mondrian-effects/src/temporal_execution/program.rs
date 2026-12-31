@@ -336,6 +336,7 @@ impl TemporalProgramBuilder<'_> {
                             | crate::EffectRenderOp::AmbientOcclusion { .. }
                             | crate::EffectRenderOp::FieldDepth { .. }
                             | crate::EffectRenderOp::DepthBlur { .. }
+                            | crate::EffectRenderOp::EnvironmentMap { .. }
                             | crate::EffectRenderOp::SurfaceMap { .. }
                             | crate::EffectRenderOp::LightingEffects { .. }
                     )

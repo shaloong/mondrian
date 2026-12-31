@@ -426,6 +426,7 @@ pub const fn render_op_auxiliary_scratch_frames(op: &EffectRenderOp) -> usize {
             | EffectRenderOp::AmbientOcclusion { .. }
             | EffectRenderOp::FieldDepth { .. }
             | EffectRenderOp::DepthBlur { .. }
+            | EffectRenderOp::EnvironmentMap { .. }
             | EffectRenderOp::SurfaceMap { .. }
             | EffectRenderOp::LightingEffects { .. }
     ) {
@@ -466,6 +467,7 @@ pub(crate) fn supports_auxiliary_f32(op: &EffectRenderOp) -> bool {
             | EffectRenderOp::AmbientOcclusion { .. }
             | EffectRenderOp::FieldDepth { .. }
             | EffectRenderOp::DepthBlur { .. }
+            | EffectRenderOp::EnvironmentMap { .. }
             | EffectRenderOp::SurfaceMap { .. }
             | EffectRenderOp::LightingEffects { .. }
             // Vegas has a dedicated CPU Float32 auxiliary sampling stage. Its

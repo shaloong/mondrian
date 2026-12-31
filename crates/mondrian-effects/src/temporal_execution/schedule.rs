@@ -107,7 +107,8 @@ pub(super) fn temporal_scalar_required_bytes(
                                         grade.scratch_bytes(demand.frame_extent()),
                                     ))?;
                             }
-                            crate::EffectRenderOp::SurfaceMap { .. }
+                            crate::EffectRenderOp::EnvironmentMap { .. }
+                            | crate::EffectRenderOp::SurfaceMap { .. }
                             | crate::EffectRenderOp::LightingEffects { .. } => {
                                 working.ensure_transient(frame_bytes)?;
                             }

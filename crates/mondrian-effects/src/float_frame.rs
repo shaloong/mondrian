@@ -10,6 +10,9 @@ const BLEND_CHECKPOINT_PIXELS: usize = 4096;
 /// Failure to materialize or consume one exact Float image representation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EffectFloatFrameError {
+    /// The supplied environment does not contain the selected chart.
+    #[error("Float environment raster {actual:?} cannot represent this projection layout")]
+    EnvironmentLayoutMismatch { actual: EffectFrameExtent },
     /// The frame extent cannot be represented in this process.
     #[error("Float frame extent cannot be represented")]
     ExtentOverflow,

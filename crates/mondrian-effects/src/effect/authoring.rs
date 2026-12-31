@@ -35,6 +35,10 @@ mod transforms;
 mod vr_converter;
 
 use super::*;
+static ENVIRONMENT_MAP: Builtin = Builtin {
+    define: super::environment_map::define_properties,
+    factory: Factory::Frame(super::environment_map::graph_builder),
+};
 static SURFACE_MAP: Builtin = Builtin {
     define: super::surface_map::define_properties,
     factory: Factory::Frame(super::surface_map::graph_builder),
@@ -217,6 +221,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::VrRotateSphere => &remaps::VR_ROTATE_SPHERE,
         EffectType::VrSphereToPlane => &remaps::VR_SPHERE_TO_PLANE,
         EffectType::VrProject2D => &remaps::VR_PROJECT_2D,
+        EffectType::EnvironmentMap => &ENVIRONMENT_MAP,
         EffectType::SurfaceMap => &SURFACE_MAP,
         EffectType::DisplacementMap => &remaps::DISPLACEMENT_MAP,
         EffectType::Smear => &remaps::SMEAR,

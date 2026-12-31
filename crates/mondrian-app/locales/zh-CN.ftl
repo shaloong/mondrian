@@ -52,7 +52,7 @@ music-signature = 拍号（例如 7/8）
 music-invalid-tempo = 请输入支持的精确时间范围内的正速度。
 music-invalid-origin = 请输入有效的第一拍时间，以秒为单位。
 music-invalid-signature = 请输入正拍号，例如 7/8；未知时可留空。
-sequence-settings-description = 调整活动序列的时间线格式和预览设置。
+sequence-settings-description = 调整活动序列的格式、色彩、预览、灯光和相机。
 sequence-tab-format = 格式
 sequence-tab-color = 色彩
 sequence-tab-preview = 预览
@@ -3574,6 +3574,28 @@ parameter-mondrian-effect-builtin-vr-sphere-to-plane-projection-tilt-z-label = �
 parameter-mondrian-effect-builtin-vr-sphere-to-plane-invert-label = 反旋转
 
 ## VR 平面到球面
+effect-environment-map = 环境贴图
+parameter-group-environment-map = 环境贴图
+parameter-mondrian-effect-builtin-environment-map-environment-label = 环境图层
+parameter-mondrian-effect-builtin-environment-map-mapping-label = 映射
+parameter-mondrian-effect-builtin-environment-map-horizontal-pan-label = 水平旋转
+parameter-mondrian-effect-builtin-environment-map-filter-environment-label = 过滤环境
+parameter-mondrian-effect-builtin-environment-map-lens-distortion-label = 镜头畸变
+parameter-mondrian-effect-environment-map-mapping-equirectangular = 经纬球面
+parameter-mondrian-effect-environment-map-mapping-angular-probe = 角度探针
+parameter-mondrian-effect-environment-map-mapping-vertical-cross = 垂直十字
+sequence-tab-camera = 相机
+sequence-camera-yaw = 水平转角 (°)
+sequence-camera-pitch = 俯仰角 (°)
+sequence-camera-roll = 滚转角 (°)
+sequence-camera-fov = 水平视场 (°)
+sequence-camera-key-add = 添加关键帧
+sequence-camera-key-remove = 删除关键帧
+sequence-camera-solved = 已应用跟踪相机
+sequence-camera-manual = 手动相机
+sequence-camera-reset = 重置为手动相机
+sequence-camera-frame = 序列帧
+
 effect-surface-map = 曲面贴图
 parameter-group-surface-map-geometry = 曲面几何
 parameter-group-surface-map-light = 曲面光照

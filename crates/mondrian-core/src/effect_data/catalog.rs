@@ -254,6 +254,7 @@ builtin_catalog! {
     ColorCompressor => ("color_compressor", "色彩压缩", ["颜色", "调色"]),
     GamutMapping => ("gamut_mapping", "色域映射", ["颜色", "调色"]),
     LumetriColor => ("lumetri_color", "综合调色", ["颜色", "调色"]),
+    EnvironmentMap => ("environment_map", "环境贴图", ["变形"]),
     SurfaceMap => ("surface_map", "曲面贴图", ["变形"]),
     DepthBlur => ("depth_blur", "深度模糊", ["模糊与锐化"]),
     Caustics => ("caustics", "焦散", ["粒子与模拟"]),

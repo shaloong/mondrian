@@ -1090,6 +1090,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "漩涡条纹" => Some("parameter-group-smear"),
         "改变形状" => Some("parameter-group-reshape"),
         "超分放大" => Some("parameter-group-detail-preserving-upscale"),
+        "环境贴图" => Some("parameter-group-environment-map"),
         "曲面几何" => Some("parameter-group-surface-map-geometry"),
         "曲面光照" => Some("parameter-group-surface-map-light"),
         "曲面材质" => Some("parameter-group-surface-map-material"),
@@ -1336,7 +1337,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6527;
+    const EXPECTED_MESSAGE_COUNT: usize = 6548;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -1673,6 +1674,17 @@ mod tests {
             "sequence-tab-color",
             "sequence-tab-format",
             "sequence-tab-lighting",
+            "sequence-tab-camera",
+            "sequence-camera-yaw",
+            "sequence-camera-pitch",
+            "sequence-camera-roll",
+            "sequence-camera-fov",
+            "sequence-camera-key-add",
+            "sequence-camera-key-remove",
+            "sequence-camera-solved",
+            "sequence-camera-manual",
+            "sequence-camera-reset",
+            "sequence-camera-frame",
             "sequence-tab-preview",
             "sequence-timecode-start",
             "sequence-tone-map-always",
@@ -2521,8 +2533,9 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 213);
+        assert_eq!(registered.len(), 214);
         assert!(registered.contains("builtin.vr_converter"));
+        assert!(registered.contains("builtin.environment_map"));
         assert!(registered.contains("builtin.vector_motion"));
         assert!(registered.contains("builtin.time_displacement"));
         assert_eq!(universe, registered);

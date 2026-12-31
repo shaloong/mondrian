@@ -10,6 +10,7 @@ mod caustics;
 mod clean_plate;
 mod dead_pixel_fixer;
 pub(crate) mod denoise;
+mod environment_map;
 mod film_damage;
 pub(crate) mod identity;
 mod light_rays;
@@ -1841,6 +1842,10 @@ pub enum EffectRenderOp {
     AdvancedLightning {
         grade: Arc<crate::advanced_lightning::AdvancedLightningGrade>,
     },
+    /// Sample an environment through the frozen scene camera.
+    EnvironmentMap {
+        grade: Arc<crate::environment_map::EnvironmentMapGrade>,
+    },
     /// Project a layer onto an analytic surface with optional reflections.
     SurfaceMap {
         grade: Arc<crate::surface_map::SurfaceMapGrade>,
@@ -2591,6 +2596,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::AdvancedLightning { grade } => {
                 formatter.debug_struct("AdvancedLightning").field("grade", grade).finish()
+            }
+            Self::EnvironmentMap { grade } => {
+                formatter.debug_struct("EnvironmentMap").field("grade", grade).finish()
             }
             Self::SurfaceMap { grade } => {
                 formatter.debug_struct("SurfaceMap").field("grade", grade).finish()
@@ -3412,6 +3420,7 @@ impl EffectRenderOp {
             EffectRenderOp::LightRays { grade } => grade.estimated_cost(),
             EffectRenderOp::CameraLensBlur { .. } | EffectRenderOp::DepthBlur { .. } => 192,
             EffectRenderOp::AdvancedLightning { grade } => grade.estimated_cost(),
+            EffectRenderOp::EnvironmentMap { .. } => 16,
             EffectRenderOp::SurfaceMap { .. } => 76,
             EffectRenderOp::LightingEffects { .. } => 35,
             EffectRenderOp::Paint { grade } => grade.estimated_cost(),
@@ -6722,6 +6731,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::DepthBlur, "radius_x" | "radius_y") => ParameterUnit::Pixels,
         (EffectType::DepthBlur, "focal_point" | "depth_of_field") => ParameterUnit::Normalized,
         (EffectType::DepthBlur, "z_scale") => ParameterUnit::Percent,
+        (EffectType::EnvironmentMap, "horizontal_pan") => ParameterUnit::Degrees,
+        (EffectType::EnvironmentMap, "lens_distortion") => ParameterUnit::Percent,
         (EffectType::SurfaceMap, "radius" | "offset") => ParameterUnit::Pixels,
         (
             EffectType::SurfaceMap,
@@ -7690,6 +7701,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::Fog3D
         | EffectType::DepthBlur
         | EffectType::FieldDepth
+        | EffectType::EnvironmentMap
         | EffectType::SurfaceMap
         | EffectType::LightingEffects
         | EffectType::Glass

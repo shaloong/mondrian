@@ -3396,6 +3396,14 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                     control,
                                 )?;
                                 true
+                            } else if let crate::EffectRenderOp::EnvironmentMap { grade } = &op {
+                                output = self.environment_map(
+                                    output,
+                                    Some((raster, sampling)),
+                                    **grade,
+                                    control,
+                                )?;
+                                true
                             } else if let crate::EffectRenderOp::SurfaceMap { grade } = &op {
                                 output = self.surface_map(
                                     output,
@@ -3564,6 +3572,12 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                     self.temporal_program.address_for_input(context, input)?;
                                 let pixels = self.take_value(input)?;
                                 self.camera_lens_blur(pixels, None, *grade, control)?
+                            }
+                            crate::EffectRenderOp::EnvironmentMap { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                self.environment_map(pixels, None, *grade, control)?
                             }
                             crate::EffectRenderOp::SurfaceMap { grade } => {
                                 let input =
@@ -4244,6 +4258,39 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
         )
     }
 
+    fn environment_map(
+        &mut self,
+        pixels: Vec<[f32; 4]>,
+        environment: Option<(crate::AuxiliaryFloatFrame<'_>, crate::AuxiliarySampling)>,
+        grade: crate::environment_map::EnvironmentMapGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::UnsupportedRenderOperation {
+                op: "environment_map",
+            });
+        }
+
+        self.working.ensure_transient(self.working.frame_bytes)?;
+        let extent = self.request.frame_extent;
+        let view = crate::EffectFloatFrameView::new(
+            extent,
+            crate::EffectValueFormat::new(
+                crate::EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling,
+            &pixels,
+        );
+        crate::environment_map::render_environment(
+            view,
+            crate::EffectRasterBounds::from_extent(extent),
+            environment,
+            grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        )
+    }
     fn surface_map(
         &mut self,
         pixels: Vec<[f32; 4]>,

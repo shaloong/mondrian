@@ -410,6 +410,8 @@ pub enum EffectType {
     VectorMotion,
     /// Spherical projection and packed frame regridding.
     VrConverter,
+    /// Infinite environment projected by the active sequence camera.
+    EnvironmentMap,
 }
 
 mod catalog;

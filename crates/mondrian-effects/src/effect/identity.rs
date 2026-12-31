@@ -250,6 +250,7 @@ operation_tags! {
     MotionDeblur => (220, 218),
     TimeDisplacement => (221, 219),
     VrConverter => (222, 220),
+    EnvironmentMap => (223, 221),
 }
 
 impl SignatureTag {
@@ -1390,6 +1391,9 @@ impl EffectRenderOp {
             }
             EffectRenderOp::DepthBlur { grade } => grade.0.hash_state(state),
             EffectRenderOp::AdvancedLightning { grade } => {
+                grade.hash_state(state);
+            }
+            EffectRenderOp::EnvironmentMap { grade } => {
                 grade.hash_state(state);
             }
             EffectRenderOp::SurfaceMap { grade } => {

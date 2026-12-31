@@ -651,6 +651,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::DepthBlur { .. }
         | EffectRenderOp::FieldDepth { .. }
+        | EffectRenderOp::EnvironmentMap { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
@@ -2079,7 +2080,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::DepthBlur { .. }
         | EffectRenderOp::FieldDepth { .. } => 1,
-        EffectRenderOp::SurfaceMap { .. } | EffectRenderOp::LightingEffects { .. } => 1,
+        EffectRenderOp::EnvironmentMap { .. }
+        | EffectRenderOp::SurfaceMap { .. }
+        | EffectRenderOp::LightingEffects { .. } => 1,
         EffectRenderOp::AdvancedLightning { .. } => 1,
         EffectRenderOp::Paint { .. } => 2,
         EffectRenderOp::MotionWarp { .. } => 1,
@@ -3440,6 +3443,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::DepthBlur { .. }
         | EffectRenderOp::FieldDepth { .. }
+        | EffectRenderOp::EnvironmentMap { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::VideoCollage { .. }

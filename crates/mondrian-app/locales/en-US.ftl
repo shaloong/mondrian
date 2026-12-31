@@ -52,7 +52,7 @@ music-signature = Time signature (e.g. 7/8)
 music-invalid-tempo = Enter a positive tempo within the supported exact time range.
 music-invalid-origin = Enter a valid first-beat time in seconds.
 music-invalid-signature = Enter a positive time signature, such as 7/8, or leave it blank.
-sequence-settings-description = Adjust the active sequence's timeline format and preview settings.
+sequence-settings-description = Adjust the active sequence’s format, color, preview, lighting, and camera.
 sequence-tab-format = Format
 sequence-tab-color = Color
 sequence-tab-preview = Preview
@@ -3646,6 +3646,28 @@ parameter-mondrian-effect-builtin-vr-sphere-to-plane-projection-tilt-z-label = P
 parameter-mondrian-effect-builtin-vr-sphere-to-plane-invert-label = Invert Rotation
 
 ## VR Project 2D VR 平面到球面
+effect-environment-map = Environment Map
+parameter-group-environment-map = Environment Map
+parameter-mondrian-effect-builtin-environment-map-environment-label = Environment Layer
+parameter-mondrian-effect-builtin-environment-map-mapping-label = Mapping
+parameter-mondrian-effect-builtin-environment-map-horizontal-pan-label = Horizontal Pan
+parameter-mondrian-effect-builtin-environment-map-filter-environment-label = Filter Environment
+parameter-mondrian-effect-builtin-environment-map-lens-distortion-label = Lens Distortion
+parameter-mondrian-effect-environment-map-mapping-equirectangular = Equirectangular
+parameter-mondrian-effect-environment-map-mapping-angular-probe = Angular Probe
+parameter-mondrian-effect-environment-map-mapping-vertical-cross = Vertical Cross
+sequence-tab-camera = Camera
+sequence-camera-yaw = Yaw (°)
+sequence-camera-pitch = Pitch (°)
+sequence-camera-roll = Roll (°)
+sequence-camera-fov = Horizontal FOV (°)
+sequence-camera-key-add = Add Keyframe
+sequence-camera-key-remove = Remove Keyframe
+sequence-camera-solved = Tracked camera active
+sequence-camera-manual = Manual camera
+sequence-camera-reset = Reset to Manual
+sequence-camera-frame = Sequence frame
+
 effect-surface-map = Surface Map
 parameter-group-surface-map-geometry = Surface Geometry
 parameter-group-surface-map-light = Surface Lighting

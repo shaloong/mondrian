@@ -13,6 +13,7 @@ use crate::{
 pub(super) enum MapKernel<'a> {
     Vector(&'a crate::VectorBlurGrade),
     Lens(&'a crate::CameraLensBlurGrade),
+    Environment(&'a crate::environment_map::EnvironmentMapGrade),
     Surface(&'a crate::surface_map::SurfaceMapGrade),
     Lighting(&'a crate::lighting_effects::LightingGrade),
     Glass(
@@ -42,6 +43,7 @@ impl EffectRenderOp {
             | crate::EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade(grade) } => {
                 Some(MapKernel::Lens(grade))
             }
+            Self::EnvironmentMap { grade } => Some(MapKernel::Environment(grade)),
             Self::SurfaceMap { grade } => Some(MapKernel::Surface(grade)),
             Self::LightingEffects { grade } => Some(MapKernel::Lighting(grade)),
             Self::Glass { grade, lighting, projection } => {
@@ -82,6 +84,9 @@ impl MapKernel<'_> {
                 crate::vector_blur::execute_vector_blur_node(frame, original, map, *grade, control)?
             }
             Self::Lens(grade) => crate::camera_lens_blur::execute_lens_blur_node(
+                frame, original, map, *grade, control,
+            )?,
+            Self::Environment(grade) => crate::environment_map::apply_environment_map_controlled(
                 frame, original, map, *grade, control,
             )?,
             Self::Surface(grade) => crate::surface_map::apply_surface_map_controlled(
@@ -148,7 +153,7 @@ pub(super) fn auxiliary_layout(
         MapKernel::Vector(grade) => grade.is_identity(),
         MapKernel::Lens(grade) => grade.is_identity(),
         MapKernel::Lighting(grade) => grade.is_identity(),
-        MapKernel::Glass(..) | MapKernel::Surface(_) => false,
+        MapKernel::Glass(..) | MapKernel::Surface(_) | MapKernel::Environment(_) => false,
     });
     if !mask && (input.raster().is_none() || identity) {
         return Ok(input);

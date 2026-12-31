@@ -1486,6 +1486,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::Caustics,
         EffectType::CardDance,
         EffectType::AdvancedLightning,
+        EffectType::EnvironmentMap,
         EffectType::SurfaceMap,
         EffectType::LightingEffects,
         EffectType::Paint,

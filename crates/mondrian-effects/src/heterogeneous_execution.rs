@@ -2914,6 +2914,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// A Camera Lens Blur node could not materialize its Float32 output.
     #[error("heterogeneous Camera Lens Blur execution failed: {0:?}")]
     CameraLensBlur(crate::EffectFloatExecutionError),
+    /// A environment projection node could not materialize its Float32 output.
+    #[error("heterogeneous environment projection execution failed: {0:?}")]
+    EnvironmentMap(crate::EffectFloatExecutionError),
     /// A surface projection node could not materialize its Float32 output.
     #[error("heterogeneous surface projection execution failed: {0:?}")]
     SurfaceMap(crate::EffectFloatExecutionError),
@@ -3256,6 +3259,7 @@ fn hash_effect_operation_shape(
                 | EffectRenderOp::ChannelExtract { .. }
                 | EffectRenderOp::AmbientOcclusion { .. }
                 | EffectRenderOp::FieldDepth { .. }
+                | EffectRenderOp::EnvironmentMap { .. }
                 | EffectRenderOp::SurfaceMap { .. }
                 | EffectRenderOp::LightingEffects { .. }),
             role: crate::AuxiliaryRole::Map,
@@ -4223,6 +4227,21 @@ fn execute_cpu_dag_prefix(
                 result.map_err(PreparedHeterogeneousEffectWorkError::CameraLensBlur)?
             }
             EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::EnvironmentMap { grade },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::EnvironmentMap { grade },
+                ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::environment_map::apply_environment_map_controlled(
+                    primary, extent, None, *grade, control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::EnvironmentMap)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
                 op: EffectRenderOp::SurfaceMap { grade }, ..
             }
             | EffectGraphNodeKind::DomainEffect {
@@ -4688,6 +4707,31 @@ fn execute_cpu_dag_prefix(
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::CameraLensBlur)?
+            }
+            EffectGraphNodeKind::AuxiliaryEffect {
+                op: EffectRenderOp::EnvironmentMap { grade },
+                role: crate::AuxiliaryRole::Map,
+                sampling,
+                ..
+            } => {
+                let [primary, auxiliary]: [crate::EffectFloatFrame; 2] = inputs
+                    .try_into()
+                    .map_err(|_| PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    })?;
+                let raster = crate::AuxiliaryFloatFrame::new(
+                    auxiliary.view(),
+                    crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                );
+                let result = crate::environment_map::apply_environment_map_controlled(
+                    primary,
+                    extent,
+                    Some((raster, sampling)),
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::EnvironmentMap)?
             }
             EffectGraphNodeKind::AuxiliaryEffect {
                 op: EffectRenderOp::SurfaceMap { grade },
@@ -5806,7 +5850,7 @@ fn prepare_gpu_suffix(
                                         pass,
                                     }
                                 }
-                                crate::EffectGpuSpatialPass::SurfaceMap { .. } => {
+                                crate::EffectGpuSpatialPass::SurfaceMap { .. } | crate::EffectGpuSpatialPass::EnvironmentMap { .. } => {
                                     PreparedHeterogeneousGpuDispatch::SurfaceProjection {
                                         node: *node_id,
                                         input: *input,
@@ -6416,6 +6460,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Liquify { .. }
             | crate::EffectRenderOp::DeadPixelFixer { .. }
             | crate::EffectRenderOp::FilmDamage { .. }
+            | crate::EffectRenderOp::EnvironmentMap { .. }
             | crate::EffectRenderOp::SurfaceMap { .. }
             | crate::EffectRenderOp::LightingEffects { .. }
             | crate::EffectRenderOp::DisplacementMap { .. }

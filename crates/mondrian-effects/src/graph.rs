@@ -1322,6 +1322,58 @@ impl CompiledEffectGraph {
         })
     }
 
+    /// A camera is consumed by either a single-source panorama or an
+    /// environment chart supplied through a visual source port.
+    pub fn requires_scene_camera(&self) -> bool {
+        self.schedule.ordered_nodes.iter().any(|id| {
+            self.graph.node(*id).is_some_and(|node| {
+                matches!(
+                    node.kind,
+                    EffectGraphNodeKind::UnaryEffect {
+                        op: EffectRenderOp::EnvironmentMap { .. },
+                        ..
+                    } | EffectGraphNodeKind::DomainEffect {
+                        op: EffectRenderOp::EnvironmentMap { .. },
+                        ..
+                    } | EffectGraphNodeKind::AuxiliaryEffect {
+                        op: EffectRenderOp::EnvironmentMap { .. },
+                        ..
+                    }
+                )
+            })
+        })
+    }
+
+    /// Rebind only directional consumers. Producer addresses and prepared
+    /// lifetime decisions stay attached to the original stage.
+    pub fn bind_scene_camera(
+        self: &Arc<Self>,
+        camera: crate::environment_map::EnvironmentCamera,
+    ) -> Arc<Self> {
+        if !self.requires_scene_camera() {
+            return Arc::clone(self);
+        }
+        let mut graph = self.graph.clone();
+        for node in &mut graph.nodes {
+            if let EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::EnvironmentMap { grade },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::EnvironmentMap { grade },
+                ..
+            }
+            | EffectGraphNodeKind::AuxiliaryEffect {
+                op: EffectRenderOp::EnvironmentMap { grade },
+                ..
+            } = &mut node.kind
+            {
+                *grade = Arc::new(grade.with_camera(camera));
+            }
+        }
+        self.with_bound_graph(graph)
+    }
+
     /// Whether a reachable operation consumes Sequence lighting.
     pub fn requires_scene_lighting(&self) -> bool {
         self.scene_dependencies().next().is_some()
@@ -4482,6 +4534,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::AmbientOcclusion { .. }
         | EffectRenderOp::ChannelExtract { .. }
         | EffectRenderOp::FieldDepth { .. }
+        | EffectRenderOp::EnvironmentMap { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
