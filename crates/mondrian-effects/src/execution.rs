@@ -4751,6 +4751,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Calculations { .. } => "calculations",
         EffectRenderOp::SetChannels { .. } => "set_channels",
         EffectRenderOp::AnaglyphStereo { .. } => "anaglyph_stereo",
+        EffectRenderOp::DataMatte { .. } => "data_matte",
         EffectRenderOp::CleanPlate { .. } => "clean_plate",
         EffectRenderOp::CompoundBlur { .. } => "compound_blur",
         EffectRenderOp::Texturize { .. } => "texturize",

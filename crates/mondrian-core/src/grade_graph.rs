@@ -442,6 +442,7 @@ mod tests {
             EffectType::AutoReframe,
             EffectType::RollingShutterRepair,
             EffectType::SphericalStabilizer,
+            EffectType::DepthMatte,
         ] {
             let input = GradeGraphNodeId::new();
             let output = GradeGraphNodeId::new();

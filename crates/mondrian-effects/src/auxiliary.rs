@@ -420,6 +420,7 @@ pub const fn render_op_auxiliary_scratch_frames(op: &EffectRenderOp) -> usize {
             | EffectRenderOp::Glass { .. }
             | EffectRenderOp::VectorBlur { .. }
             | EffectRenderOp::CameraLensBlur { .. }
+            | EffectRenderOp::DataMatte { .. }
             | EffectRenderOp::DepthBlur { .. }
             | EffectRenderOp::SurfaceMap { .. }
             | EffectRenderOp::LightingEffects { .. }
@@ -455,6 +456,7 @@ pub(crate) fn supports_auxiliary_f32(op: &EffectRenderOp) -> bool {
             | EffectRenderOp::Glass { .. }
             | EffectRenderOp::VectorBlur { .. }
             | EffectRenderOp::CameraLensBlur { .. }
+            | EffectRenderOp::DataMatte { .. }
             | EffectRenderOp::DepthBlur { .. }
             | EffectRenderOp::SurfaceMap { .. }
             | EffectRenderOp::LightingEffects { .. }
@@ -475,6 +477,11 @@ pub(crate) fn apply_auxiliary_effect_f32<E>(
     sampling: AuxiliarySampling,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
+    if let EffectRenderOp::DataMatte { grade } = op {
+        return crate::data_plane::apply_data_matte_auxiliary_controlled(
+            primary, width, height, frame, *grade, checkpoint,
+        );
+    }
     if let EffectRenderOp::SetMatte { grade } = op {
         return crate::set_matte::apply_set_matte_auxiliary_controlled(
             primary, width, height, frame, *grade, sampling, checkpoint,
@@ -540,6 +547,11 @@ pub(crate) fn apply_auxiliary_effect_f32_region<E>(
 ) -> Result<bool, E> {
     if !region.is_valid_for(primary.len()) {
         return Ok(false);
+    }
+    if let EffectRenderOp::DataMatte { grade } = op {
+        return crate::data_plane::apply_data_matte_auxiliary_region_controlled(
+            primary, region, frame, *grade, checkpoint,
+        );
     }
     if matches!(op, EffectRenderOp::CleanPlate { .. }) {
         return crate::clean_plate::copy_plate_region(primary, region, frame, checkpoint);

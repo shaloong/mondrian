@@ -1802,12 +1802,30 @@ impl CompiledEffectGraph {
         &CompiledEffectStageBinding,
         crate::clean_plate::CleanPlateGrade,
     )> {
+        let (stage, EffectRenderOp::CleanPlate { grade }) = self.stage_auxiliary_op(slot)? else {
+            return None;
+        };
+        Some((stage, *grade))
+    }
+
+    /// Return the exact original-media plane required by this stage-owned slot.
+    pub fn data_plane_binding(
+        &self,
+        slot: u32,
+    ) -> Option<(&CompiledEffectStageBinding, crate::data_plane::PlaneKind)> {
+        let (stage, EffectRenderOp::DataMatte { grade }) = self.stage_auxiliary_op(slot)? else {
+            return None;
+        };
+        Some((stage, grade.plane()))
+    }
+
+    fn stage_auxiliary_op(
+        &self,
+        slot: u32,
+    ) -> Option<(&CompiledEffectStageBinding, &EffectRenderOp)> {
         self.schedule.ordered_nodes.iter().find_map(|id| {
-            let EffectGraphNodeKind::AuxiliaryEffect {
-                auxiliary,
-                op: EffectRenderOp::CleanPlate { grade },
-                ..
-            } = &self.graph.node(*id)?.kind
+            let EffectGraphNodeKind::AuxiliaryEffect { auxiliary, op, .. } =
+                &self.graph.node(*id)?.kind
             else {
                 return None;
             };
@@ -1822,7 +1840,7 @@ impl CompiledEffectGraph {
             self.stage_bindings
                 .iter()
                 .find(|stage| stage.emitted_nodes().contains(id))
-                .map(|stage| (stage, *grade))
+                .map(|stage| (stage, op))
         })
     }
 
@@ -1844,6 +1862,10 @@ impl CompiledEffectGraph {
                     node.kind,
                     EffectGraphNodeKind::PreviewWindow { .. }
                         | EffectGraphNodeKind::GrainSampleBoxes { .. }
+                        | EffectGraphNodeKind::AuxiliaryEffect {
+                            op: EffectRenderOp::DataMatte { .. },
+                            ..
+                        }
                 )
             })
         })
@@ -3438,6 +3460,30 @@ impl EffectGraphBuilderState {
         &mut self,
         grade: crate::clean_plate::CleanPlateGrade,
     ) -> Result<(), crate::EffectGraphBuildError> {
+        self.append_stage_auxiliary(
+            EffectRenderOp::CleanPlate { grade },
+            AuxiliaryRole::Layer,
+            crate::clean_plate::PLATE_SAMPLING,
+        )
+    }
+
+    pub(crate) fn append_data_matte(
+        &mut self,
+        grade: crate::data_plane::DataMatteGrade,
+    ) -> Result<(), crate::EffectGraphBuildError> {
+        self.append_stage_auxiliary(
+            EffectRenderOp::DataMatte { grade },
+            AuxiliaryRole::Map,
+            grade.sampling(),
+        )
+    }
+
+    fn append_stage_auxiliary(
+        &mut self,
+        op: EffectRenderOp,
+        role: AuxiliaryRole,
+        sampling: AuxiliarySampling,
+    ) -> Result<(), crate::EffectGraphBuildError> {
         let slot = self.next_auxiliary_slot()?;
         let alpha = mondrian_core::ColorFrameAlpha::StraightCoverage;
         let format = crate::EffectValueFormat::new(
@@ -3445,20 +3491,15 @@ impl EffectGraphBuilderState {
             EffectColorDomain::SceneLinearRgb,
             alpha,
         );
-        let plate = self.append_external_input_with(
+        let source = self.append_external_input_with(
             slot,
             format,
             mondrian_core::ColorFrameAlphaFormats::only(alpha),
             EffectColorDomainContract::SCENE_LINEAR,
             TimelineTime::ZERO,
         );
-        self.current_output = self.add_auxiliary_effect(
-            self.current_output,
-            plate,
-            EffectRenderOp::CleanPlate { grade },
-            AuxiliaryRole::Layer,
-            crate::clean_plate::PLATE_SAMPLING,
-        );
+        self.current_output =
+            self.add_auxiliary_effect(self.current_output, source, op, role, sampling);
         Ok(())
     }
 
@@ -4223,6 +4264,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::DepthBlur { .. }
+        | EffectRenderOp::DataMatte { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
@@ -5156,6 +5198,13 @@ fn compile_node_alpha_contracts(
                     }
                     binding.alpha_contract()
                 }
+                EffectGraphNodeKind::AuxiliaryEffect {
+                    op: EffectRenderOp::DataMatte { .. },
+                    ..
+                } => {
+                    image_scale_requirement = crate::EffectImageScaleRequirement::Unit;
+                    crate::EffectAlphaContract::COVERAGE_OPERATION
+                }
                 EffectGraphNodeKind::UnaryEffect {
                     op: EffectRenderOp::DeadPixelFixer { grade },
                     ..
@@ -5284,8 +5333,14 @@ fn auxiliary_slot_declarations(
             {
                 return Err(EffectGraphError::InvalidMultiSourceInputs { node: node.id });
             }
-            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::DepthBlur { .. }, .. }
-            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::DepthBlur { .. }, .. } => {
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::DepthBlur { .. } | EffectRenderOp::DataMatte { .. },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::DepthBlur { .. } | EffectRenderOp::DataMatte { .. },
+                ..
+            } => {
                 return Err(EffectGraphError::InvalidAuxiliaryFormat { node: node.id });
             }
             EffectGraphNodeKind::AuxiliaryEffect {
@@ -5319,9 +5374,17 @@ fn auxiliary_slot_declarations(
                 {
                     return Err(EffectGraphError::InvalidAuxiliaryFormat { node: node.id });
                 }
-                if matches!(op, EffectRenderOp::CleanPlate { .. })
-                    && (*role != AuxiliaryRole::Layer
-                        || *sampling != crate::clean_plate::PLATE_SAMPLING
+                let stage_source = match op {
+                    EffectRenderOp::CleanPlate { .. } => {
+                        Some((AuxiliaryRole::Layer, crate::clean_plate::PLATE_SAMPLING))
+                    }
+                    EffectRenderOp::DataMatte { grade } => {
+                        Some((AuxiliaryRole::Map, grade.sampling()))
+                    }
+                    _ => None,
+                };
+                if let Some(expected) = stage_source
+                    && ((*role, *sampling) != expected
                         || !matches!(auxiliary.kind, EffectGraphNodeKind::ExternalInput {
                             format, time_offset, ..
                         } if format.precision() == crate::EffectWorkingPrecision::Float32

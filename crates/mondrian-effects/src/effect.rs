@@ -1846,6 +1846,10 @@ pub enum EffectRenderOp {
     FilmDamage {
         grade: Arc<crate::film_damage::FilmDamage>,
     },
+    /// Interpret a typed original-media plane as coverage, without color conversion.
+    DataMatte {
+        grade: crate::data_plane::DataMatteGrade,
+    },
     CleanPlate {
         grade: crate::clean_plate::CleanPlateGrade,
     },
@@ -2553,6 +2557,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::FilmDamage { grade } => {
                 formatter.debug_struct("FilmDamage").field("grade", grade).finish()
+            }
+            Self::DataMatte { grade } => {
+                formatter.debug_struct("DataMatte").field("grade", grade).finish()
             }
             Self::CleanPlate { grade } => {
                 formatter.debug_struct("CleanPlate").field("grade", grade).finish()
@@ -3346,6 +3353,7 @@ impl EffectRenderOp {
             EffectRenderOp::Paint { grade } => grade.estimated_cost(),
             EffectRenderOp::Liquify { grade } => grade.estimated_cost(),
             EffectRenderOp::FilmDamage { grade } => 1 + u32::from(grade.has_blur()),
+            EffectRenderOp::DataMatte { grade } => grade.estimated_cost(),
             EffectRenderOp::CleanPlate { .. } => 1,
             EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
             EffectRenderOp::Caustics { grade } => grade.estimated_cost(),
@@ -5359,7 +5367,10 @@ fn define_builtin_enum_property(
             .with_parameter_id(builtin_parameter_id(effect_type, parameter))
             .with_enum_options(options)
             .with_animatable(false);
-    if *effect_type == EffectType::VideoCollage && parameter == "playback" {
+    if matches!(
+        (effect_type, parameter),
+        (EffectType::VideoCollage, "playback")
+    ) {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
     }
     descriptor.ui_metadata = AnimatablePropertyUiMetadata {
@@ -7546,6 +7557,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::DisplacementMap
         | EffectType::VectorBlur
         | EffectType::CameraLensBlur
+        | EffectType::DepthMatte
         | EffectType::DepthBlur
         | EffectType::SurfaceMap
         | EffectType::LightingEffects

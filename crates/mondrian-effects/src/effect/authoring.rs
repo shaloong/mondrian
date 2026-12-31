@@ -178,6 +178,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::Choker => &mattes::CHOKER,
         EffectType::KeyCleaner => &mattes::KEY_CLEANER,
         EffectType::SetMatte => &mattes::SET_MATTE,
+        EffectType::DepthMatte => &mattes::DEPTH_MATTE,
         EffectType::CleanPlate => &mattes::CLEAN_PLATE,
 
         EffectType::EyedropperFill => &paint_and_stroke::EYEDROPPER_FILL,

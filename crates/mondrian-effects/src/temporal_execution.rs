@@ -3419,6 +3419,13 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                     &mut checkpoint,
                                 )?
                             } else {
+                                self.working.ensure_transient(
+                                    crate::adjustment::render_op_tile_scratch_bytes(
+                                        &op,
+                                        self.raster_region.width(),
+                                        self.raster_region.height(),
+                                    ),
+                                )?;
                                 crate::auxiliary::apply_auxiliary_effect_f32_region(
                                     &mut output,
                                     self.raster_region,

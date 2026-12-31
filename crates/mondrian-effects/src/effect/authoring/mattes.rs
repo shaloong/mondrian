@@ -1276,3 +1276,68 @@ pub(super) static CLEAN_PLATE: Builtin = Builtin {
     define: clean_plate::define_properties,
     factory: Factory::Frame(clean_plate::graph_builder),
 };
+
+#[cfg(test)]
+mod data_matte_tests;
+
+pub(super) static DEPTH_MATTE: Builtin = Builtin {
+    define: |properties, kind| {
+        for (key, label) in [("depth", "深度阈值"), ("feather", "深度羽化")] {
+            define_builtin_property(
+                properties,
+                kind,
+                key,
+                "通道",
+                label,
+                PropertyValue::Float(0.),
+                None,
+                None,
+                None,
+            );
+        }
+        define_matte_switch(properties, kind, "invert", "反转遮罩");
+    },
+    factory: Factory::Frame(data_matte_builder),
+};
+
+fn define_matte_switch(properties: &mut PropertyBag, kind: &EffectType, key: &str, label: &str) {
+    define_builtin_property(
+        properties,
+        kind,
+        key,
+        "通道",
+        label,
+        PropertyValue::Bool(false),
+        None,
+        None,
+        None,
+    );
+}
+
+fn data_matte_builder(kind: &EffectType) -> EffectGraphBuilder {
+    use crate::data_plane::DataMatteGrade;
+    let key = |name| builtin_parameter_id(kind, name);
+    let depth = key("depth");
+    let invert = key("invert");
+    let feather = key("feather");
+    Arc::new(move |effect, context, graph| {
+        let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason,
+        };
+        let number = |key: &ParameterId| match effect.evaluate_parameter(key, context.time) {
+            Some(PropertyValue::Float(value)) => Ok(value),
+            _ => Err(invalid(format!("expected a float for {key}"))),
+        };
+        let toggle = |key: &ParameterId| match effect.evaluate_parameter(key, context.time) {
+            Some(PropertyValue::Bool(value)) => Ok(value),
+            _ => Err(invalid(format!("expected a toggle for {key}"))),
+        };
+        let feather = number(&feather)?;
+        let invert = toggle(&invert)?;
+        let grade = DataMatteGrade::depth(number(&depth)?, feather, invert)
+            .map_err(|error| invalid(error.to_string()))?;
+        graph.append_data_matte(grade)
+    })
+}

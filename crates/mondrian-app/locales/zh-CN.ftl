@@ -6720,6 +6720,14 @@ parameter-mondrian-effect-builtin-auto-reframe-smoothing-label = 关键帧平滑
 parameter-mondrian-effect-builtin-auto-reframe-max-zoom-label = 缩放上限
 parameter-mondrian-effect-builtin-auto-reframe-reference-frame-label = 起始参考帧
 
+effect-depth-matte = 深度遮罩
+parameter-mondrian-effect-builtin-depth-matte-depth-label = 深度阈值
+parameter-mondrian-effect-builtin-depth-matte-depth-description = 根据原片 Z 通道保留深度小于或等于阈值的像素。
+parameter-mondrian-effect-builtin-depth-matte-feather-label = 深度羽化
+parameter-mondrian-effect-builtin-depth-matte-feather-description = 控制阈值两侧的过渡宽度，单位与原片的深度通道一致。
+parameter-mondrian-effect-builtin-depth-matte-invert-label = 反转遮罩
+parameter-mondrian-effect-builtin-depth-matte-invert-description = 选择阈值远侧。缺失深度的像素保持透明。
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 时域平滑（秒）

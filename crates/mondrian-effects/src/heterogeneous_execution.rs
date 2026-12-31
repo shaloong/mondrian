@@ -2373,6 +2373,16 @@ pub enum PreparedHeterogeneousGpuDispatch {
         signal: EffectCompletionToken,
         pass: crate::EffectGpuSpatialPass,
     },
+    /// Use original numeric media samples without interpreting them as color.
+    DataPlane {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        auxiliary: EffectMaterializationId,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+        pass: crate::EffectGpuSpatialPass,
+    },
     /// Project the primary using a graph-local reflection map.
     SurfaceProjection {
         node: EffectGraphNodeId,
@@ -2455,6 +2465,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::GlassMap { output, .. }
             | Self::VectorBlurMap { output, .. }
             | Self::CameraLensBlurMap { output, .. }
+            | Self::DataPlane { output, .. }
             | Self::SurfaceProjection { output, .. }
             | Self::LightingEffectsMap { output, .. }
             | Self::MaskCombine { output, .. }
@@ -2483,6 +2494,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::GlassMap { waits, .. }
             | Self::VectorBlurMap { waits, .. }
             | Self::CameraLensBlurMap { waits, .. }
+            | Self::DataPlane { waits, .. }
             | Self::SurfaceProjection { waits, .. }
             | Self::LightingEffectsMap { waits, .. }
             | Self::MaskCombine { waits, .. }
@@ -2511,6 +2523,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::GlassMap { signal, .. }
             | Self::VectorBlurMap { signal, .. }
             | Self::CameraLensBlurMap { signal, .. }
+            | Self::DataPlane { signal, .. }
             | Self::SurfaceProjection { signal, .. }
             | Self::LightingEffectsMap { signal, .. }
             | Self::MaskCombine { signal, .. }
@@ -2538,6 +2551,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::GlassMap { node, .. }
             | Self::VectorBlurMap { node, .. }
             | Self::CameraLensBlurMap { node, .. }
+            | Self::DataPlane { node, .. }
             | Self::SurfaceProjection { node, .. }
             | Self::LightingEffectsMap { node, .. }
             | Self::MaskCombine { node, .. }
@@ -2576,6 +2590,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::GlassMap { input, auxiliary: mask, .. }
             | Self::VectorBlurMap { input, auxiliary: mask, .. }
             | Self::CameraLensBlurMap { input, auxiliary: mask, .. }
+            | Self::DataPlane { input, auxiliary: mask, .. }
             | Self::SurfaceProjection { input, auxiliary: mask, .. }
             | Self::LightingEffectsMap { input, auxiliary: mask, .. } => {
                 visit(*input)?;
@@ -3236,6 +3251,7 @@ fn hash_effect_operation_shape(
                 | EffectRenderOp::VectorBlur { .. }
                 | EffectRenderOp::CameraLensBlur { .. }
                 | EffectRenderOp::DepthBlur { .. }
+                | EffectRenderOp::DataMatte { .. }
                 | EffectRenderOp::SurfaceMap { .. }
                 | EffectRenderOp::LightingEffects { .. }),
             role: crate::AuxiliaryRole::Map,
@@ -4795,6 +4811,7 @@ fn execute_cpu_dag_prefix(
                 op:
                     op @ (EffectRenderOp::DisplacementMap { .. }
                     | EffectRenderOp::CompoundBlur { .. }
+                    | EffectRenderOp::DataMatte { .. }
                     | EffectRenderOp::Texturize { .. }),
                 role: crate::AuxiliaryRole::Map,
                 sampling,
@@ -5770,6 +5787,17 @@ fn prepare_gpu_suffix(
                                         pass,
                                     }
                                 }
+                                crate::EffectGpuSpatialPass::DataMatte { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::DataPlane {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
                                 crate::EffectGpuSpatialPass::SurfaceMap { .. } => {
                                     PreparedHeterogeneousGpuDispatch::SurfaceProjection {
                                         node: *node_id,
@@ -6389,6 +6417,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::SetChannels { .. }
             | crate::EffectRenderOp::AnaglyphStereo { .. }
             | crate::EffectRenderOp::CleanPlate { .. }
+            | crate::EffectRenderOp::DataMatte { .. }
             | crate::EffectRenderOp::CompoundBlur { .. }
             | crate::EffectRenderOp::Texturize { .. }
             | crate::EffectRenderOp::PictureInPicture { .. }

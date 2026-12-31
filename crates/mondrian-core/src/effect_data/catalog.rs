@@ -258,6 +258,7 @@ builtin_catalog! {
     RollingShutterRepair => ("rolling_shutter_repair", "果冻效应修复", ["修复"]),
     AutoReframe => ("auto_reframe", "自动改幅", ["变换"]),
     SphericalStabilizer => ("spherical_stabilizer", "球面稳定", ["修复"]),
+    DepthMatte => ("depth_matte", "深度遮罩", ["通道"]),
 }
 
 impl EffectType {
@@ -272,6 +273,7 @@ impl EffectType {
                 | Self::RollingShutterRepair
                 | Self::SphericalStabilizer
                 | Self::AutoReframe
+                | Self::DepthMatte
         )
     }
 

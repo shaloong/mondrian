@@ -75,6 +75,16 @@ pub(super) fn temporal_scalar_required_bytes(
                             bytes,
                         )?;
                         match op {
+                            crate::EffectRenderOp::DataMatte { .. } => {
+                                let region = demand.input_roi().region();
+                                working.ensure_transient(
+                                    crate::adjustment::render_op_tile_scratch_bytes(
+                                        op,
+                                        region.width(),
+                                        region.height(),
+                                    ),
+                                )?;
+                            }
                             crate::EffectRenderOp::VectorBlur { .. } => {
                                 working.ensure_transient(frame_bytes.saturating_add(
                                     crate::GlassHeightPlan::scratch_bytes(demand.frame_extent()),

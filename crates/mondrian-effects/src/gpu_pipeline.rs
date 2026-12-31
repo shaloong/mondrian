@@ -648,6 +648,11 @@ pub enum EffectGpuSpatialPass {
         grade: Arc<crate::advanced_lightning::AdvancedLightningGrade>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Select coverage from an original-media data plane.
+    DataMatte {
+        grade: crate::data_plane::DataMatteGrade,
+        external_slot: Option<u32>,
+    },
     /// Shaped lens gather over associated-color mips with an optional focus map.
     CameraLensBlur {
         grade: Arc<crate::CameraLensBlurGrade>,
@@ -752,6 +757,7 @@ impl EffectGpuSpatialPass {
             | Self::CompoundArithmetic { external_slot, .. }
             | Self::Calculations { external_slot, .. }
             | Self::SetChannels { external_slot, .. }
+            | Self::DataMatte { external_slot, .. }
             | Self::AnaglyphStereo { external_slot, .. }
             | Self::CompoundBlur { external_slot, .. }
             | Self::Texturize { external_slot, .. }
@@ -906,6 +912,7 @@ impl EffectGpuSpatialPass {
             Self::Glass { .. } => "glass",
             Self::VectorBlur { .. } => "vector_blur",
             Self::LightRays { .. } => "light_rays",
+            Self::DataMatte { .. } => "data_matte",
             Self::CameraLensBlur { .. } => "camera_lens_blur",
             Self::AdvancedLightning { .. } => "advanced_lightning",
             Self::Paint { .. } => "paint",
@@ -1072,6 +1079,7 @@ impl EffectGpuSpatialPass {
             Self::Calculations { .. } => 0,
             Self::SetChannels { .. } | Self::OcioColorSpaceTransform { .. } => 0,
             Self::AnaglyphStereo { .. } => u32::MAX,
+            Self::DataMatte { grade, .. } => grade.required_input_halo_pixels(),
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
             // reach is finite, so the plane can still be tiled.
@@ -1236,6 +1244,7 @@ impl EffectGpuSpatialPass {
             Self::Calculations { .. } => 0,
             Self::SetChannels { .. } => 0,
             Self::AnaglyphStereo { .. } => u32::MAX,
+            Self::DataMatte { grade, .. } => grade.required_input_halo_pixels(),
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
             // reach is finite, so the plane can still be tiled.
@@ -1333,6 +1342,11 @@ pub(crate) fn lower_auxiliary_spatial_pass(
         }
         (EffectRenderOp::AnaglyphStereo { grade }, crate::AuxiliaryRole::Layer) => {
             Some(EffectGpuSpatialPass::AnaglyphStereo { grade: *grade, sampling, external_slot })
+        }
+        (EffectRenderOp::DataMatte { grade }, crate::AuxiliaryRole::Map)
+            if sampling == grade.sampling() =>
+        {
+            Some(EffectGpuSpatialPass::DataMatte { grade: *grade, external_slot })
         }
         (EffectRenderOp::CleanPlate { .. }, crate::AuxiliaryRole::Layer) => {
             Some(EffectGpuSpatialPass::SetChannels {
@@ -2308,6 +2322,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             output_matte: false,
         }),
         EffectRenderOp::DisplacementMap { .. } => None,
+        EffectRenderOp::DataMatte { .. } => None,
         EffectRenderOp::DepthBlur { .. } => None,
         // A difference matte always reads a second raster, so a unary node has
         // no slot to lower; the auxiliary path supplies one.

@@ -6792,6 +6792,14 @@ parameter-mondrian-effect-builtin-auto-reframe-smoothing-label = Keyframe Smooth
 parameter-mondrian-effect-builtin-auto-reframe-max-zoom-label = Maximum Zoom
 parameter-mondrian-effect-builtin-auto-reframe-reference-frame-label = Starting Reference Frame
 
+effect-depth-matte = Depth Matte
+parameter-mondrian-effect-builtin-depth-matte-depth-label = Depth Threshold
+parameter-mondrian-effect-builtin-depth-matte-depth-description = Keep samples at or nearer than this depth in the source Z channel.
+parameter-mondrian-effect-builtin-depth-matte-feather-label = Depth Feather
+parameter-mondrian-effect-builtin-depth-matte-feather-description = Width of the transition around the threshold, in the source depth units.
+parameter-mondrian-effect-builtin-depth-matte-invert-label = Invert Matte
+parameter-mondrian-effect-builtin-depth-matte-invert-description = Select the far side of the threshold. Missing depth samples remain transparent.
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (s)
