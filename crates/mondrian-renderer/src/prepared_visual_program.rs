@@ -4138,15 +4138,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn selected_range_preflight_rejects_deserialized_invalid_basic_title() {
-        let mut sequence = Sequence::new("invalid selected title");
+    fn basic_title_text_limit_is_enforced_before_selected_range_preflight() {
+        let mut sequence = Sequence::new("selected title at text limit");
         sequence.video_tracks.clear();
         let rate = sequence.time_base();
         let mut track = Track::new_video("V1");
         track
             .add_clip(
                 Clip::new_basic_title(
-                    "valid",
+                    "x".repeat(mondrian_core::BASIC_TITLE_MAX_TEXT_BYTES),
                     "Mondrian Test Face",
                     TimelineTime::ZERO,
                     tt(5, rate),
@@ -4157,18 +4157,19 @@ pub(crate) mod tests {
         sequence.video_tracks.push(track);
 
         let mut encoded = serde_json::to_value(&sequence).expect("serialize Sequence");
+        let decoded: Sequence = serde_json::from_value(encoded.clone()).expect("exact byte limit");
+        let reachability = prepare_stable(&decoded)
+            .preflight_range_dependencies(TimelineTime::ZERO, tt(5, rate))
+            .expect("selected title at byte limit");
+        assert_eq!(reachability.basic_title_font_queries.len(), 1);
+
         encoded["video_tracks"][0]["clips"][0]["content"]["title"]["properties"]["properties"]
             [mondrian_core::BasicTitle::TEXT_PATH]["static_value"]["Text"] =
             serde_json::Value::String(
                 "x".repeat(mondrian_core::BASIC_TITLE_MAX_TEXT_BYTES.saturating_add(1)),
             );
-        let invalid: Sequence =
-            serde_json::from_value(encoded).expect("deserialize invalid author");
-        let program = prepare_stable(&invalid);
-
-        let error = program
-            .preflight_range_dependencies(TimelineTime::ZERO, tt(5, rate))
-            .expect_err("selected invalid title must fail");
+        let error = serde_json::from_value::<Sequence>(encoded)
+            .expect_err("invalid title must never enter a prepared visual program");
         assert!(error.to_string().contains("UTF-8 bytes"));
     }
 

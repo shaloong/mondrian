@@ -20,10 +20,37 @@ fn draw(
 }
 
 #[test]
+fn basic_title_shadow_angle_discriminates_plain_and_projected_raster_requests() {
+    let mut owner = BasicTitleRasterizer::new();
+    let mut title = evaluated("Ink");
+    title.appearance.shadow_distance = 20.;
+    title.appearance.shadow_softness = 1.;
+    let request = |t: &EvaluatedBasicTitle| {
+        basic_title_raster_request_identity(t, AUTHOR, 0.1, AUTHOR, SPACE, RATIO)
+    };
+    for rotation in [0., 25.] {
+        title.vector_transform = VectorMotionParameters { rotation, ..Default::default() }
+            .project(AUTHOR, RATIO)
+            .unwrap();
+        title.appearance.shadow_angle = 45.;
+        let a = request(&title);
+        let right = draw(&mut owner, &title, AUTHOR);
+        title.appearance.shadow_angle = 225.;
+        assert_ne!(a, request(&title));
+        let left = draw(&mut owner, &title, AUTHOR);
+        assert_ne!(left.identity(), right.identity());
+        assert_ne!(
+            left.sampled_source_to_author(),
+            right.sampled_source_to_author()
+        );
+    }
+}
+
+#[test]
 fn vector_motion_rotated_glyphs_and_positioned_lines_have_exact_request_identity() {
     let mut owner = BasicTitleRasterizer::new();
     let mut title = positioned_title();
-    let legacy = draw(&mut owner, &title, AUTHOR);
+    let original = draw(&mut owner, &title, AUTHOR);
     title.vector_transform = VectorMotionParameters {
         rotation: 360.,
         scale_width: 300.,
@@ -32,7 +59,7 @@ fn vector_motion_rotated_glyphs_and_positioned_lines_have_exact_request_identity
     .project(AUTHOR, RATIO)
     .unwrap();
     let identity = draw(&mut owner, &title, AUTHOR);
-    assert_eq!(legacy.identity(), identity.identity());
+    assert_eq!(original.identity(), identity.identity());
     assert!(identity.diagnostics().cache_hit);
     title.vector_transform = VectorMotionParameters {
         rotation: -33.,
@@ -44,7 +71,7 @@ fn vector_motion_rotated_glyphs_and_positioned_lines_have_exact_request_identity
     .project(AUTHOR, RATIO)
     .unwrap();
     let request = basic_title_raster_request_identity(&title, AUTHOR, 0.1, AUTHOR, SPACE, RATIO);
-    assert!(!legacy.metadata().matches_request(request));
+    assert!(!original.metadata().matches_request(request));
     let measured = owner
         .metadata_with_admission(&title, AUTHOR, 0.1, AUTHOR, SPACE, RATIO, |bytes| {
             assert_eq!(bytes, 0);
@@ -66,14 +93,14 @@ fn vector_motion_rotated_glyphs_and_positioned_lines_have_exact_request_identity
     assert_eq!(raster.metadata(), measured);
     assert_eq!(grant, raster.retained_bytes());
     assert!(measured.matches_request(request));
-    assert_eq!(raster.diagnostics().glyphs, legacy.diagnostics().glyphs);
+    assert_eq!(raster.diagnostics().glyphs, original.diagnostics().glyphs);
     assert!(raster.frame().rgba_f32().data.iter().any(|p| p[3] > 0.));
     assert!(raster.frame().rgba_f32().data.iter().all(|p| p[3] <= 0.6));
     assert!(draw(&mut owner, &title, AUTHOR).diagnostics().cache_hit);
-    let union = BasicTitleImageDomain::from_rasters([&legacy, &raster]).unwrap();
+    let union = BasicTitleImageDomain::from_rasters([&original, &raster]).unwrap();
     assert_eq!(
         union,
-        BasicTitleImageDomain::from_metadata([legacy.metadata(), measured]).unwrap()
+        BasicTitleImageDomain::from_metadata([original.metadata(), measured]).unwrap()
     );
 }
 

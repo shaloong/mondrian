@@ -27293,21 +27293,45 @@ colorspaces:
         assert!(error <= 1e-4, "vector motion composite error {error}");
     }
 
+    #[tokio::test]
+    async fn gpu_compositor_basic_title_shadow_angle_survives_vector_motion_and_changes_coverage() {
+        let motion = mondrian_core::VectorMotionParameters {
+            rotation: 23.0,
+            scale: 92.0,
+            scale_width: 114.0,
+            uniform_scale: false,
+            ..Default::default()
+        };
+        let (left, left_error) = composite_title_with_shadow(motion, 211.0).await;
+        let (right, right_error) = composite_title_with_shadow(motion, 31.0).await;
+        assert!(
+            left_error.max(right_error) <= 1.0e-4,
+            "{left_error}, {right_error}"
+        );
+        assert_eq!(left.len(), right.len());
+        let changed = left.iter().zip(right).filter(|(a, b)| (a[3] - b[3]).abs() > 0.01).count();
+        assert!(
+            changed > 100,
+            "only {changed} pixels changed with shadow angle"
+        );
+    }
+
     async fn composite_decorated_title(
         motion: mondrian_core::VectorMotionParameters,
     ) -> (Vec<[f32; 4]>, f32) {
-        use crate::{
-            composite_timeline_elements_color_frame, project_basic_title_transform,
-            BasicTitleRasterizer, TimelineCompositeElement, TimelineCompositeOptions,
-            TimelineCompositeScratch, TimelineEffectColorRuntime, TimelineMediaLayer,
-        };
+        composite_title_with_shadow(motion, 45.0).await
+    }
+
+    async fn composite_title_with_shadow(
+        motion: mondrian_core::VectorMotionParameters,
+        angle: f32,
+    ) -> (Vec<[f32; 4]>, f32) {
         use mondrian_core::{
-            default_basic_title_font_family, BasicTitle, ColorEngine, ImageSampling, Resolution,
-            SampleAspectRatio, TimelineTime,
+            default_basic_title_font_family, BasicTitle, Resolution, SampleAspectRatio,
+            TimelineTime,
         };
 
         let canvas = Resolution { width: 192, height: 108 };
-        let working = WorkingColorSpace::LinearRec709;
         let mut title = BasicTitle::new("Mondrian\nTitle", default_basic_title_font_family())
             .unwrap()
             .evaluate(TimelineTime::ZERO)

@@ -13,6 +13,7 @@ pub(super) struct Style {
     pub(super) stroke_width: f32,
     pub(super) stroke_color: Pixel,
     pub(super) shadow_distance: f32,
+    pub(super) shadow_angle: f32,
     pub(super) shadow_softness: f32,
     pub(super) shadow_color: Pixel,
     pub(super) background_color: Pixel,
@@ -27,6 +28,33 @@ impl Style {
 
     pub(super) fn shadow_active(self) -> bool {
         self.shadow_distance > 0.0 && self.shadow_color[3] > 0.0
+    }
+
+    /// Exact cardinal and diagonal components keep opposite directions
+    /// symmetric at half-pixel rounding boundaries.
+    pub(super) fn shadow_offset(self, scale: f64) -> [f64; 2] {
+        let distance = f64::from(self.shadow_distance) * scale;
+        match self.shadow_angle {
+            0.0 | 360.0 => [distance, 0.0],
+            angle @ (45.0 | 135.0 | 225.0 | 315.0) => {
+                let component = distance / std::f64::consts::SQRT_2;
+                [
+                    if (90.0..270.0).contains(&angle) {
+                        -component
+                    } else {
+                        component
+                    },
+                    if angle > 180.0 { -component } else { component },
+                ]
+            }
+            90.0 => [0.0, distance],
+            180.0 => [-distance, 0.0],
+            270.0 => [0.0, -distance],
+            angle => {
+                let (sine, cosine) = f64::from(angle).to_radians().sin_cos();
+                [cosine * distance, sine * distance]
+            }
+        }
     }
 
     pub(super) fn background_active(self) -> bool {
@@ -66,12 +94,12 @@ impl Rect {
         })
     }
 
-    fn shifted(self, distance: i64) -> Result<Self, Error> {
+    fn shifted(self, [dx, dy]: [i64; 2]) -> Result<Self, Error> {
         Ok(Self {
-            x0: self.x0.checked_add(distance).ok_or(Error::Overflow)?,
-            y0: self.y0.checked_add(distance).ok_or(Error::Overflow)?,
-            x1: self.x1.checked_add(distance).ok_or(Error::Overflow)?,
-            y1: self.y1.checked_add(distance).ok_or(Error::Overflow)?,
+            x0: self.x0.checked_add(dx).ok_or(Error::Overflow)?,
+            y0: self.y0.checked_add(dy).ok_or(Error::Overflow)?,
+            x1: self.x1.checked_add(dx).ok_or(Error::Overflow)?,
+            y1: self.y1.checked_add(dy).ok_or(Error::Overflow)?,
         })
     }
 
@@ -114,7 +142,7 @@ pub(super) struct Raster {
     height: usize,
     style: Style,
     stroke_radius: usize,
-    shadow_shift: usize,
+    shadow_shift: [i64; 2],
     shadow_radius: usize,
     // Pre-admitted denominator for the full square, including exterior zeros.
     shadow_divisor: f64,
@@ -138,7 +166,7 @@ pub(super) struct Plan {
     height: usize,
     style: Style,
     stroke_radius: usize,
-    shadow_shift: usize,
+    shadow_shift: [i64; 2],
     shadow_radius: usize,
     shadow_divisor: f64,
     queue_len: usize,
@@ -163,14 +191,17 @@ impl Plan {
         };
         let outline = ink.expanded(stroke)?;
         let (shift, blur, mut crop) = if style.shadow_active() {
-            let shift = checked_sample(
-                (f64::from(style.shadow_distance) * scale / std::f64::consts::SQRT_2).round(),
-            )?;
+            let [dx, dy] = style.shadow_offset(scale);
+            let component = |v: f64| {
+                let magnitude = checked_sample(v.abs().round())?;
+                Ok::<_, Error>(if v < 0.0 { -magnitude } else { magnitude })
+            };
+            let shift = [component(dx)?, component(dy)?];
             let blur = checked_sample((f64::from(style.shadow_softness) * scale).ceil())?;
             let shadow = outline.shifted(shift)?.expanded(blur)?;
             (shift, blur, outline.union(shadow))
         } else {
-            (0, 0, outline)
+            ([0, 0], 0, outline)
         };
         let background = if style.background_active() {
             let background = ink.expanded(checked_sample((BACKGROUND_PAD * scale).ceil())?)?;
@@ -193,7 +224,7 @@ impl Plan {
         let height = as_usize(i64::from(h))?;
         let len = width.checked_mul(height).ok_or(Error::Overflow)?;
         let stroke_radius = as_usize(stroke)?;
-        let shadow_shift = as_usize(shift)?;
+        let shadow_shift = shift;
         let shadow_radius = as_usize(blur)?;
         let window =
             |r: usize| r.checked_mul(2).and_then(|n| n.checked_add(1)).ok_or(Error::Overflow);
@@ -392,7 +423,8 @@ impl Raster {
         } else {
             &self.ink_mask
         };
-        let shifted = |x, y| shifted_sample(caster, self.width, x, y, self.shadow_shift);
+        let shifted =
+            |x, y| shifted_sample(caster, self.width, self.height, x, y, self.shadow_shift);
         if shadow_active && self.shadow_radius != 0 {
             box_axis(
                 &mut self.pixels,
@@ -492,9 +524,21 @@ pub(super) fn over(dst: &mut Pixel, straight: Pixel, coverage: f32) {
     }
 }
 
-fn shifted_sample(mask: &[u8], width: usize, x: usize, y: usize, shift: usize) -> u8 {
-    if x >= shift && y >= shift {
-        mask[(y - shift) * width + (x - shift)]
+fn shifted_sample(
+    mask: &[u8],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    [dx, dy]: [i64; 2],
+) -> u8 {
+    // The admitted crop encloses both caster and shadow, bounding each
+    // signed shift by MAX_PIXELS. Reject outside coordinates before indexing,
+    // including right-edge samples that could wrap to the following row.
+    let sx = x as i64 - dx;
+    let sy = y as i64 - dy;
+    if (0..width as i64).contains(&sx) && (0..height as i64).contains(&sy) {
+        mask[sy as usize * width + sx as usize]
     } else {
         0
     }
@@ -605,6 +649,7 @@ mod tests {
             stroke_width: 0.0,
             stroke_color: BLACK,
             shadow_distance: 0.0,
+            shadow_angle: 45.0,
             shadow_softness: 10.0,
             shadow_color: BLACK,
             background_color: BLACK,
@@ -683,6 +728,52 @@ mod tests {
         assert_eq!(at(&out, -2, 3), WHITE);
         assert_eq!(at(&out, 2, 7), [1.0, 0.0, 0.0, 0.5]);
         assert_eq!(at(&out, 2, 2), [0.0; 4]);
+    }
+
+    #[test]
+    fn basic_title_shadow_angle_signed_crop_and_coverage_are_exact_at_proxy_scale() {
+        for (shadow_angle, dx, dy) in [
+            (0.0, 4, 0),
+            (45.0, 3, 3),
+            (90.0, 0, 4),
+            (135.0, -3, 3),
+            (180.0, -4, 0),
+            (225.0, -3, -3),
+            (270.0, 0, -4),
+            (315.0, 3, -3),
+            (360.0, 4, 0),
+        ] {
+            for radius in [0_i64, 1] {
+                let style = Style {
+                    shadow_angle,
+                    shadow_distance: 8.,
+                    shadow_softness: 2. * radius as f32,
+                    ..style()
+                };
+                let mut raster = Raster::prepare(dot(-3, 7), style, 0.5).unwrap();
+                raster.add_coverage(-3, 7, 1, 1, 255).unwrap();
+                let out = raster.finish();
+                let (cx, cy) = (-3 + dx, 7 + dy);
+                assert_eq!(
+                    (out.crop_x, out.crop_y),
+                    ((cx - radius).min(-3), (cy - radius).min(7))
+                );
+                assert_eq!(out.crop_x + i64::from(out.width), (cx + radius).max(-3) + 1);
+                assert_eq!(out.crop_y + i64::from(out.height), (cy + radius).max(7) + 1);
+                for y in out.crop_y..out.crop_y + i64::from(out.height) {
+                    for x in out.crop_x..out.crop_x + i64::from(out.width) {
+                        let expected = if [x, y] == [-3, 7] {
+                            WHITE
+                        } else if (x - cx).abs() <= radius && (y - cy).abs() <= radius {
+                            [0., 0., 0., 1. / (2 * radius + 1).pow(2) as f32]
+                        } else {
+                            [0.; 4]
+                        };
+                        close(at(&out, x, y), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -780,6 +871,7 @@ mod tests {
             fill: [1.0, 1.0, 1.0, 0.5],
             stroke_width: 0.5,
             stroke_color: [0.0, 0.0, 1.0, 0.5],
+            shadow_angle: 45.0,
             shadow_distance: 0.5, // active, but rounds to 0 pixels per component
             shadow_softness: 0.0,
             shadow_color: [0.0, 1.0, 0.0, 0.5],

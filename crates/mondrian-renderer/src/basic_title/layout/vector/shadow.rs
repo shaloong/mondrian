@@ -90,10 +90,10 @@ pub(super) struct Shadow {
 
 impl Shadow {
     pub(super) fn new(style: Style, transform: Projection) -> Result<Self> {
-        let shift = f64::from(style.shadow_distance) / std::f64::consts::SQRT_2;
+        let shift = style.shadow_offset(1.0);
         let radius = f64::from(style.shadow_softness);
         Ok(Self {
-            offset: transform.direction([shift; 2]),
+            offset: transform.direction(shift),
             axes: [
                 Axis::new(transform.direction([radius, 0.]))?,
                 Axis::new(transform.direction([0., radius]))?,
@@ -129,6 +129,16 @@ impl Shadow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basic_title_shadow_angle_is_local_and_never_inherits_translation() {
+        let mut title = crate::basic_title::tests::evaluated("Ink");
+        title.appearance.shadow_angle = 270.0;
+        title.appearance.shadow_distance = 6.0;
+        let projection = Projection([0., -0.5, 12., 1.5, 0., -123.]);
+        let shadow = Shadow::new(super::super::decoration_style(&title), projection).unwrap();
+        assert_eq!(shadow.offset, [3., 0.]);
+    }
 
     #[test]
     fn vector_motion_projected_shadow_matches_direct_sum_in_all_quadrants() {

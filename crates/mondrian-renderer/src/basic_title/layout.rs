@@ -124,8 +124,8 @@ impl TitleLayout {
     }
 }
 
-/// Layout is shared. The legacy bitmap path uses sampled glyph metrics,
-/// whereas vector groups transform author-grid outlines at their final density.
+/// Plain text uses sampled glyph metrics. Vector groups transform the
+/// shaped author-grid outlines at their final density.
 fn shape_runs(
     font_system: &mut FontSystem,
     title: &EvaluatedBasicTitle,
@@ -218,6 +218,7 @@ fn decoration_style(title: &EvaluatedBasicTitle) -> title_decoration::Style {
         stroke_width: appearance.stroke_width,
         stroke_color: color_channels(appearance.stroke_color),
         shadow_distance: appearance.shadow_distance,
+        shadow_angle: appearance.shadow_angle,
         shadow_softness: appearance.shadow_softness,
         shadow_color: color_channels(appearance.shadow_color),
         background_color: color_channels(appearance.background_color),

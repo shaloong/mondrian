@@ -837,7 +837,7 @@ pub fn basic_title_raster_request_identity(
     owner_sample_aspect_ratio: mondrian_core::SampleAspectRatio,
 ) -> BasicTitleRasterRequestIdentity {
     let mut hasher =
-        BasicTitleIdentityHasher::new(b"mondrian.renderer.basic-title-raster-request.v1");
+        BasicTitleIdentityHasher::new(b"mondrian.renderer.basic-title-raster-request.v2");
     hash_title_raster_request(
         &mut hasher,
         title,
@@ -1092,15 +1092,7 @@ fn hash_title_raster_request(
     sampled: Resolution,
     working: WorkingColorSpace,
 ) {
-    // Revision tag prevents an implementation contract change from reusing
-    // an earlier session key.
-    3u8.hash(hasher);
-    if !title.vector_transform.is_identity() {
-        // A distinct namespace while retaining old request bytes verbatim
-        // for projects and frames with no effective group transform.
-        b"vector-group-v1".hash(hasher);
-        title.vector_transform.hash(hasher);
-    }
+    title.vector_transform.hash(hasher);
     title.text.hash(hasher);
     title.font_family.hash(hasher);
     title.font_weight.hash(hasher);
@@ -1118,6 +1110,7 @@ fn hash_title_raster_request(
     for value in [
         appearance.stroke_width,
         appearance.shadow_distance,
+        appearance.shadow_angle,
         appearance.shadow_softness,
         appearance.background_opacity,
         appearance.opacity,
@@ -1129,13 +1122,11 @@ fn hash_title_raster_request(
     title.horizontal_align.hash(hasher);
     title.vertical_align.hash(hasher);
     title.layout_anchor.map(|anchor| anchor.map(f32::to_bits)).hash(hasher);
-    if !title.positioned_lines.is_empty() {
-        title.positioned_lines.len().hash(hasher);
-        for line in &title.positioned_lines {
-            line.text.hash(hasher);
-            line.anchor.map(f32::to_bits).hash(hasher);
-            line.font_size.to_bits().hash(hasher);
-        }
+    title.positioned_lines.len().hash(hasher);
+    for line in &title.positioned_lines {
+        line.text.hash(hasher);
+        line.anchor.map(f32::to_bits).hash(hasher);
+        line.font_size.to_bits().hash(hasher);
     }
     author.width.hash(hasher);
     author.height.hash(hasher);
@@ -2197,6 +2188,12 @@ mod tests {
             0.25
         };
         variants.push(("fill", changed));
+        let mut changed = title.clone();
+        changed.appearance.shadow_angle = 315.0;
+        variants.push(("shadow_angle", changed));
+        let mut changed = title.clone();
+        changed.positioned_lines = positioned_title().positioned_lines;
+        variants.push(("positioned_lines", changed));
         let mut changed = title.clone();
         changed.tracking_em += 0.01;
         variants.push(("tracking", changed));
