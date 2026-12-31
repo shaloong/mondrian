@@ -35,6 +35,7 @@ slots!(Shader {
     Composite,
     BlankingFill,
     Fractal,
+    VrConverter,
     GamutLimiter,
     SelectiveColor,
     Stroke,
@@ -78,6 +79,7 @@ kernels! {
     ColorEmboss => (Spatial, Primary, "color-emboss", "fs_color_emboss"),
     Convolution => (Spatial, Primary, "convolution", "fs_convolution"),
     Offset => (Spatial, Primary, "offset", "fs_offset"),
+    VrConverter => (VrConverter, Primary, "vr_converter", "fs_vr_converter"),
     VrRotateSphere => (Spatial, Primary, "vr_rotate_sphere", "fs_vr_rotate_sphere"),
     VrSphereToPlane => (Spatial, Primary, "vr_sphere_to_plane", "fs_vr_sphere_to_plane"),
     VrProject2D => (Spatial, Primary, "vr_project_2d", "fs_vr_project_2d"),
@@ -170,6 +172,12 @@ impl Shader {
             Self::Composite => spatial_composite_shader_source().into(),
             Self::BlankingFill => blanking_fill_shader_source().into(),
             Self::Fractal => SPATIAL_FRACTAL_NOISE_SHADER.into(),
+            Self::VrConverter => concat!(
+                include_str!("rounded_f32.wgsl"),
+                include_str!("vr_sampling.wgsl"),
+                include_str!("vr_converter.wgsl"),
+            )
+            .into(),
             Self::GamutLimiter => concat!(
                 include_str!("../float_pair.wgsl"),
                 include_str!("gamut_limiter.wgsl"),

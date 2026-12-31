@@ -6484,6 +6484,7 @@ mod tests {
     mod time_displacement;
     mod twirl;
     mod vegas_path;
+    mod vr_converter;
     mod wave_warp;
 
     use super::*;

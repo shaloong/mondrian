@@ -643,6 +643,15 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     EffectGpuSpatialPass::GamutLimiter { .. } => {
                         Some(EffectSpatialGpu::GAMUT_LIMITER_BYTES)
                     }
+                    EffectGpuSpatialPass::VrConverter { grade } => {
+                        if !grade.accepts_input(input_extent) {
+                            return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: "incomplete packed projection".into(),
+                            });
+                        }
+                        Some(EffectSpatialGpu::SPATIAL_UNIFORM_BYTES)
+                    }
                     EffectGpuSpatialPass::CropZoom { .. }
                     | EffectGpuSpatialPass::Convolution { .. }
                     | EffectGpuSpatialPass::Emboss { .. }
@@ -1562,6 +1571,46 @@ mod tests {
         assert!(matches!(
             gpu_spatial_chain_plan(&pipeline, 7680, 4320),
             Err(GpuSpatialChainBlocker::ScratchBudgetExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn spatial_chain_vr_converter_admits_only_complete_source_faces_and_exact_target_size() {
+        use mondrian_effects::{VrConverterGrade, VrFrameLayout, VrProjection};
+        let pipeline = |width| {
+            let grade = VrConverterGrade::new(
+                VrProjection::Cube,
+                VrProjection::Fisheye,
+                VrFrameLayout::OverUnder,
+                width,
+                180.,
+                [0.; 3],
+                false,
+            )
+            .unwrap();
+            let mut graph = EffectGraphBuilderState::new();
+            graph.append_unary(EffectRenderOp::VrConverter { grade });
+            lower_effect_graph_to_gpu_pipeline(
+                &compile_reference_render_graph(graph.finish()).unwrap(),
+            )
+            .unwrap()
+        };
+        let plan = gpu_spatial_chain_plan(&pipeline(257), 800, 400).unwrap();
+        assert_eq!(
+            plan.output_bounds.extent(),
+            EffectFrameExtent::new(257, 514)
+        );
+        assert_eq!(plan.output_bounds.origin_half_pixels(), [543, -114]);
+        assert_eq!(plan.spatial_passes, 1);
+        assert_eq!(plan.scratch_textures, 0);
+        assert_eq!(plan.scratch_bytes, EffectSpatialGpu::SPATIAL_UNIFORM_BYTES);
+        assert!(matches!(
+            gpu_spatial_chain_plan(&pipeline(257), 17, 3),
+            Err(GpuSpatialChainBlocker::UnsupportedPass { .. })
+        ));
+        assert!(matches!(
+            gpu_spatial_chain_plan(&pipeline(16384), 800, 400),
+            Err(GpuSpatialChainBlocker::ExtentExceedsDeviceLimit { .. })
         ));
     }
 

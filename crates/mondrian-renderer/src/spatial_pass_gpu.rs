@@ -1916,7 +1916,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::WireRemoval { .. }
             | EffectGpuSpatialPass::RoughenEdges { .. } => Ok(1),
             EffectGpuSpatialPass::PolarCoordinates { .. } => Ok(0),
-            EffectGpuSpatialPass::Offset { .. } => Ok(0),
+            EffectGpuSpatialPass::VrConverter { .. } | EffectGpuSpatialPass::Offset { .. } => Ok(0),
             EffectGpuSpatialPass::Convolution { .. } | EffectGpuSpatialPass::Flip { .. } => Ok(0),
             EffectGpuSpatialPass::Ripple { .. } => Ok(0),
             EffectGpuSpatialPass::RadialBlur { .. } | EffectGpuSpatialPass::WaveWarp { .. } => Ok(0),
@@ -3150,6 +3150,40 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::BlankingFill { grade } => {
                 return self.record_blanking_fill(device, encoder, *grade, source, scratch);
+            }
+            EffectGpuSpatialPass::VrConverter { grade } => {
+                let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let input =
+                    mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
+                if !grade.accepts_input(input)
+                    || grade.output_extent()
+                        != mondrian_effects::EffectFrameExtent::new(width, height)
+                    || (destination.width(), destination.height()) != (width, height)
+                {
+                    return Err(EffectSpatialGpuError::UnsupportedPass("vr_converter_grid"));
+                }
+                let [params, extra, aces, extra1] = grade.gpu_controls();
+                let uniforms = SpatialPassUniform {
+                    size: [
+                        source.width() as f32,
+                        source.height() as f32,
+                        width as f32,
+                        height as f32,
+                    ],
+                    params,
+                    extra,
+                    aces,
+                    extra1,
+                };
+                self.record_pass(
+                    device,
+                    encoder,
+                    Kernel::VrConverter,
+                    &source.create_view(&Default::default()),
+                    &destination.create_view(&Default::default()),
+                    &uniforms,
+                );
+                return Ok(destination.clone());
             }
             EffectGpuSpatialPass::GrowBounds { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
