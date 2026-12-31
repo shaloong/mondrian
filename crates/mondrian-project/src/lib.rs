@@ -3589,8 +3589,15 @@ mod tests {
             let options = fields[paths.field]["descriptor"]["schema"]["enum_options"]
                 .as_array_mut()
                 .unwrap();
-            assert_eq!(options.len(), 10);
+            assert_eq!(options.len(), 16);
             options.truncate(index + 5);
+            assert_eq!(
+                fields[paths.display_rate]["descriptor"]["schema"]["enum_options"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                11
+            );
             let archive = root.join(format!("missing-options-{index}.mdp"));
             ttl01_write_title_archive(&archive, &invalid);
             assert!(

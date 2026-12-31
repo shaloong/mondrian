@@ -6996,6 +6996,7 @@ fn reduced_test_stream() -> crate::info::VideoStreamInfo {
         frame_rate: Rational::new(25, 1),
         frame_rate_proven: true,
         source_timecode: None,
+        production: Default::default(),
         pixel_format: PixelFormat::Yuv420p,
         pixel_format_proven: true,
         color_range: DecodedVideoRange::Limited,

@@ -98,10 +98,7 @@ pub(super) fn descriptors() -> [PropertyDescriptor; 9] {
             "起始帧",
             PropertyValue::Int(0),
         )
-        .with_numeric_contract(
-            ParameterUnit::Unitless,
-            numeric(-100_000.0, 10_000_000.0, 1.0),
-        ),
+        .with_unit(ParameterUnit::Unitless),
         field(
             BasicTitle::TIMECODE_POSITION_PATH,
             "mondrian.title.timecode.position",
@@ -415,6 +412,41 @@ fn film_label(frame: i64, frames_per_foot: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_clock_preserves_signed_origins_and_reports_overflow() {
+        for start_frame in [i64::MIN, -100_001, 10_000_001, i64::MAX] {
+            let clock = TitleTimecode {
+                source: TitleTimecodeSource::Custom {
+                    frames_per_second: 25,
+                    drop_frame: false,
+                    start_frame,
+                },
+                format: TitleTimecodeFormat::Frames,
+                ..TitleTimecode::default()
+            };
+            let title = BasicTitle::new_timecode(clock, "Arial").unwrap();
+            let restored: BasicTitle =
+                serde_json::from_value(serde_json::to_value(&title).unwrap()).unwrap();
+            let read = restored.timecode().unwrap().unwrap();
+            assert_eq!(read, clock);
+            let label = |t| {
+                read.label(
+                    TimelineTime::ZERO,
+                    t,
+                    Rational::FPS_25,
+                    TimelineDisplaySettings::frames(0),
+                )
+            };
+            assert_eq!(label(TimelineTime::ZERO).unwrap(), start_frame.to_string());
+            if start_frame == i64::MAX {
+                assert!(matches!(
+                    label(TimelineTime::new(1, 25).unwrap()),
+                    Err(DisplayTimecodeError::FrameOffsetOverflow)
+                ));
+            }
+        }
+    }
 
     #[test]
     fn drop_frame_uses_owner_grid_and_actual_start_frame() {

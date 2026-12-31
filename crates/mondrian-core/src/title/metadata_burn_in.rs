@@ -19,6 +19,7 @@ pub struct TitleMetadataLinePaths {
     pub scale: &'static str,
     pub track: &'static str,
     pub format: &'static str,
+    pub display_rate: &'static str,
     pub time_origin: &'static str,
     pub offset: &'static str,
     pub start_frame: &'static str,
@@ -34,6 +35,7 @@ impl TitleMetadataLinePaths {
             self.scale,
             self.track,
             self.format,
+            self.display_rate,
             self.time_origin,
             self.offset,
             self.start_frame,
@@ -51,6 +53,7 @@ macro_rules! line_paths {
             scale: concat!("title.metadata.line_", $n, ".scale"),
             track: concat!("title.metadata.line_", $n, ".track"),
             format: concat!("title.metadata.line_", $n, ".format"),
+            display_rate: concat!("title.metadata.line_", $n, ".display_rate"),
             time_origin: concat!("title.metadata.line_", $n, ".time_origin"),
             offset: concat!("title.metadata.line_", $n, ".offset"),
             start_frame: concat!("title.metadata.line_", $n, ".start_frame"),
@@ -106,8 +109,81 @@ pub struct TitleMetadataLine {
     pub scale_percent: f32,
     pub track_id: Option<TrackId>,
     pub format: TitleTimecodeFormat,
+    /// Absent preserves the clock of this line's own source.
+    pub display_grid: Option<(Rational, SmpteCountingMode)>,
     pub offset_frames: i64,
     pub custom_start_frame: Option<i64>,
+}
+
+const FIXED_GRIDS: &[(&str, &str, Rational, SmpteCountingMode)] = &[
+    (
+        "fps_23976",
+        "23.976",
+        Rational::FPS_23976,
+        SmpteCountingMode::NonDropFrame,
+    ),
+    (
+        "fps_24",
+        "24",
+        Rational::FPS_24,
+        SmpteCountingMode::NonDropFrame,
+    ),
+    (
+        "fps_25",
+        "25",
+        Rational::FPS_25,
+        SmpteCountingMode::NonDropFrame,
+    ),
+    (
+        "fps_2997",
+        "29.97",
+        Rational::FPS_2997,
+        SmpteCountingMode::NonDropFrame,
+    ),
+    (
+        "fps_2997_df",
+        "29.97 DF",
+        Rational::FPS_2997,
+        SmpteCountingMode::DropFrame,
+    ),
+    (
+        "fps_30",
+        "30",
+        Rational::FPS_30,
+        SmpteCountingMode::NonDropFrame,
+    ),
+    (
+        "fps_50",
+        "50",
+        Rational::FPS_50,
+        SmpteCountingMode::NonDropFrame,
+    ),
+    (
+        "fps_5994",
+        "59.94",
+        Rational::FPS_5994,
+        SmpteCountingMode::NonDropFrame,
+    ),
+    (
+        "fps_5994_df",
+        "59.94 DF",
+        Rational::FPS_5994,
+        SmpteCountingMode::DropFrame,
+    ),
+    (
+        "fps_60",
+        "60",
+        Rational::FPS_60,
+        SmpteCountingMode::NonDropFrame,
+    ),
+];
+
+fn display_rates() -> Vec<super::ParameterEnumOption> {
+    let mut choices = enum_options(&[("source_grid", "Follow source")]);
+    choices.extend(FIXED_GRIDS.iter().map(|&(key, caption, _, _)| {
+        super::ParameterEnumOption::new(key, caption, format!("mondrian.title.option.{key}"))
+    }));
+    choices
 }
 
 impl TitleMetadataLine {
@@ -117,17 +193,13 @@ impl TitleMetadataLine {
     ) -> Result<Self> {
         let time = TimelineTime::ZERO;
         let field = match required_enum(properties, paths.field, time)?.as_str() {
-            "clip_name" => TitleMetadataField::Clip(TitleClipInfoField::ClipName),
-            "reel_name" => TitleMetadataField::Clip(TitleClipInfoField::ReelName),
-            "asset_name" => TitleMetadataField::Clip(TitleClipInfoField::AssetName),
-            "file_name" => TitleMetadataField::Clip(TitleClipInfoField::FileName),
-            "media_frame_rate" => TitleMetadataField::Clip(TitleClipInfoField::MediaFrameRate),
-            "video_codec" => TitleMetadataField::Clip(TitleClipInfoField::VideoCodec),
-            "encoded_resolution" => TitleMetadataField::Clip(TitleClipInfoField::EncodedResolution),
             "sequence_timecode" => TitleMetadataField::SequenceTimecode,
             "source_timecode" => TitleMetadataField::SourceTimecode,
             "sound_timecode" => TitleMetadataField::SoundTimecode,
-            _ => return Err(title_error("unknown Metadata Burn-in field")),
+            key => TitleMetadataField::Clip(
+                TitleClipInfoField::from_key(key)
+                    .ok_or_else(|| title_error("unknown Metadata Burn-in field"))?,
+            ),
         };
         let Some(PropertyValue::Vec2(position)) = properties.evaluate(paths.position, time) else {
             return Err(title_error(
@@ -140,6 +212,16 @@ impl TitleMetadataLine {
             "feet_35mm" => TitleTimecodeFormat::FeetAndFrames35mm,
             "feet_16mm" => TitleTimecodeFormat::FeetAndFrames16mm,
             _ => return Err(title_error("unknown Metadata Burn-in timecode format")),
+        };
+        let selected = required_enum(properties, paths.display_rate, time)?;
+        let display_grid = if selected == "source_grid" {
+            None
+        } else {
+            let &(_, _, rate, mode) = FIXED_GRIDS
+                .iter()
+                .find(|entry| entry.0 == selected)
+                .ok_or_else(|| title_error("unknown Metadata Burn-in display rate"))?;
+            Some((rate, mode))
         };
         let custom_start_frame = match required_enum(properties, paths.time_origin, time)?.as_str()
         {
@@ -154,13 +236,54 @@ impl TitleMetadataLine {
             scale_percent: required_float(properties, paths.scale, time)?,
             track_id: clip_info::read_metadata_track(properties, paths.track)?,
             format,
+            display_grid,
             offset_frames: required_int(properties, paths.offset, time)?,
             custom_start_frame,
         })
     }
 
-    /// Format a resolved clock using this line's origin, offset and display settings.
+    /// The selected picture owns the source clock even during a reverse retime.
     pub fn format_timecode(
+        self,
+        rate: Rational,
+        counting: SmpteCountingMode,
+        original_start_frame: i64,
+        frame: i64,
+    ) -> std::result::Result<String, DisplayTimecodeError> {
+        if self.display_grid.is_none() {
+            return self.label(rate, counting, original_start_frame, frame);
+        }
+        let time = TimelineTime::from_frame_position(crate::FramePosition::new(
+            frame,
+            Rational::new(rate.den, rate.num),
+        ))?;
+        self.format_timeline_time(rate, counting, original_start_frame, time)
+    }
+
+    /// Preserve subframe sequence time. Combine the physical source origin
+    /// and elapsed time before the one rounding operation on the display grid.
+    pub fn format_timeline_time(
+        self,
+        rate: Rational,
+        counting: SmpteCountingMode,
+        original_start_frame: i64,
+        time: TimelineTime,
+    ) -> std::result::Result<String, DisplayTimecodeError> {
+        let (grid, mode) = self.display_grid.unwrap_or((rate, counting));
+        let (elapsed, origin) = if self.custom_start_frame.is_none() && grid != rate {
+            let offset = TimelineTime::from_frame_position(crate::FramePosition::new(
+                original_start_frame,
+                Rational::new(rate.den, rate.num),
+            ))?;
+            (time.checked_add(offset)?, 0)
+        } else {
+            (time, original_start_frame)
+        };
+        let frame = elapsed.to_frame_position(grid, crate::FrameRounding::Floor)?.frame;
+        self.label(grid, mode, origin, frame)
+    }
+
+    fn label(
         self,
         rate: Rational,
         counting: SmpteCountingMode,
@@ -183,31 +306,29 @@ impl TitleMetadataLine {
         sequence_rate: Rational,
         sequence_counting: SmpteCountingMode,
     ) -> std::result::Result<String, DisplayTimecodeError> {
-        let (rate, counting) =
+        let (rate, counting) = self.display_grid.unwrap_or_else(|| {
             recording.grid().map_or((sequence_rate, sequence_counting), |grid| {
                 (grid.frame_rate(), grid.mode())
-            });
+            })
+        });
         let frame = if self.custom_start_frame.is_some() {
             source.to_frame_position(rate)?
         } else {
             recording.frame_at(source, rate)?
         };
-        self.format_timecode(rate, counting, 0, frame.frame)
+        self.label(rate, counting, 0, frame.frame)
     }
 }
 
-const FIELD_CHOICES: &[(&str, &str)] = &[
-    ("clip_name", "Clip name"),
-    ("reel_name", "Reel name"),
-    ("asset_name", "Asset Library name"),
-    ("file_name", "File name"),
-    ("sequence_timecode", "Sequence timecode"),
-    ("source_timecode", "Source timecode"),
-    ("media_frame_rate", "Media frame rate"),
-    ("sound_timecode", "Sound timecode"),
-    ("video_codec", "Video codec"),
-    ("encoded_resolution", "Encoded resolution"),
-];
+fn field_choices() -> Vec<super::ParameterEnumOption> {
+    let mut fields = TitleClipInfoField::choices();
+    fields.extend(enum_options(&[
+        ("sequence_timecode", "Sequence timecode"),
+        ("source_timecode", "Source timecode"),
+        ("sound_timecode", "Sound timecode"),
+    ]));
+    fields
+}
 
 pub(super) fn descriptors() -> impl Iterator<Item = PropertyDescriptor> {
     let field = |path: &'static str, name, value| {
@@ -244,7 +365,7 @@ pub(super) fn descriptors() -> impl Iterator<Item = PropertyDescriptor> {
                         .into(),
                     ),
                 )
-                .with_enum_options(enum_options(FIELD_CHOICES)),
+                .with_enum_options(field_choices()),
                 field(
                     paths.position,
                     "位置",
@@ -263,6 +384,12 @@ pub(super) fn descriptors() -> impl Iterator<Item = PropertyDescriptor> {
                         ("feet_16mm", "16 mm"),
                     ]),
                 ),
+                field(
+                    paths.display_rate,
+                    "显示帧率",
+                    PropertyValue::Enum("source_grid".into()),
+                )
+                .with_enum_options(display_rates()),
                 field(
                     paths.time_origin,
                     "时间显示",
@@ -288,11 +415,13 @@ mod tests {
     fn metadata_burn_in_requires_the_full_canonical_menu_even_on_disabled_lines() {
         let title = crate::BasicTitle::new_metadata_burn_in("Arial").unwrap();
         let value = serde_json::to_value(&title).unwrap();
+        let expected = field_choices().len();
+        assert_eq!(expected, 16);
         for paths in TITLE_METADATA_LINE_PATHS {
             let menu = &value["properties"]["properties"][paths.field]["descriptor"]["schema"]
                 ["enum_options"];
-            assert_eq!(menu.as_array().unwrap().len(), FIELD_CHOICES.len());
-            for count in 0..FIELD_CHOICES.len() {
+            assert_eq!(menu.as_array().unwrap().len(), expected);
+            for count in 0..expected {
                 let mut changed = value.clone();
                 changed["properties"]["properties"][paths.field]["descriptor"]["schema"]
                     ["enum_options"]
@@ -317,6 +446,62 @@ mod tests {
                 ["enum_options"][0]["key"] = serde_json::json!("changed");
             assert!(serde_json::from_value::<crate::BasicTitle>(changed).is_err());
         }
+    }
+
+    #[test]
+    fn metadata_display_grid_resolves_origins_before_rounding_and_offsets_after() {
+        let title = crate::BasicTitle::new_metadata_burn_in("Arial").unwrap();
+        let mut line = title.metadata_lines().unwrap().unwrap()[0];
+        let mode = SmpteCountingMode::NonDropFrame;
+        line.format = TitleTimecodeFormat::Frames;
+        line.display_grid = Some((Rational::FPS_24, mode));
+        // Two separate conversions of 1/25 would each give zero.
+        assert_eq!(
+            line.format_timecode(Rational::FPS_25, mode, 1, 1).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            line.format_timecode(Rational::FPS_25, mode, 0, -1).unwrap(),
+            "-1"
+        );
+        line.display_grid = Some((Rational::FPS_60, mode));
+        line.custom_start_frame = Some(100);
+        line.offset_frames = -5;
+        assert_eq!(
+            line.format_timeline_time(
+                Rational::FPS_25,
+                mode,
+                900,
+                TimelineTime::new(1, 30).unwrap()
+            )
+            .unwrap(),
+            "97"
+        );
+        let audio = AudioSourceTimecode::from_sample_count(10, 48000, None).unwrap();
+        assert_eq!(
+            line.format_sound_timecode(
+                audio,
+                SourceSampleTarget::strict_predecessor(TimelineTime::ZERO),
+                Rational::FPS_25,
+                mode
+            )
+            .unwrap(),
+            "94"
+        );
+        line.display_grid = Some((Rational::FPS_2997, SmpteCountingMode::DropFrame));
+        line.format = TitleTimecodeFormat::Smpte;
+        line.offset_frames = 0;
+        line.custom_start_frame = None;
+        assert_eq!(
+            line.format_timeline_time(
+                Rational::FPS_25,
+                mode,
+                0,
+                TimelineTime::new(6006, 100).unwrap()
+            )
+            .unwrap(),
+            "00:01:00;02"
+        );
     }
 
     #[test]

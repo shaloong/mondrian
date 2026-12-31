@@ -1,4 +1,4 @@
-use super::{enum_options, required_enum, required_text, title_error};
+use super::{required_enum, required_text, title_error};
 use crate::automation::{
     ParameterInvalidValuePolicy, ParameterNumericContract, ParameterTextMode, ParameterUnit,
     PropertyBag, PropertyDescriptor, PropertyValue,
@@ -31,9 +31,56 @@ pub enum TitleClipInfoField {
     MediaFrameRate,
     VideoCodec,
     EncodedResolution,
+    Scene,
+    Shot,
+    Take,
+    Camera,
+    Keywords,
+    ExternalSourceId,
 }
 
 impl TitleClipInfoField {
+    const CHOICES: &'static [(&'static str, &'static str, Self)] = &[
+        ("clip_name", "Clip name", Self::ClipName),
+        ("reel_name", "Reel name", Self::ReelName),
+        ("asset_name", "Asset Library name", Self::AssetName),
+        ("file_name", "File name", Self::FileName),
+        ("media_frame_rate", "Media frame rate", Self::MediaFrameRate),
+        ("video_codec", "Video codec", Self::VideoCodec),
+        (
+            "encoded_resolution",
+            "Encoded resolution",
+            Self::EncodedResolution,
+        ),
+        ("scene", "Scene", Self::Scene),
+        ("shot", "Shot", Self::Shot),
+        ("take", "Take", Self::Take),
+        ("camera", "Camera", Self::Camera),
+        ("keywords", "Keywords", Self::Keywords),
+        (
+            "external_source_id",
+            "External source ID",
+            Self::ExternalSourceId,
+        ),
+    ];
+
+    pub(super) fn from_key(key: &str) -> Option<Self> {
+        Self::CHOICES.iter().find(|entry| entry.0 == key).map(|entry| entry.2)
+    }
+
+    pub(super) fn choices() -> Vec<super::ParameterEnumOption> {
+        Self::CHOICES
+            .iter()
+            .map(|&(key, caption, _)| {
+                super::ParameterEnumOption::new(
+                    key,
+                    caption,
+                    format!("mondrian.title.option.{key}"),
+                )
+            })
+            .collect()
+    }
+
     /// Whether the field requires source asset metadata at evaluation time.
     pub const fn uses_asset_metadata(self) -> bool {
         matches!(self, Self::AssetName | Self::FileName) || self.uses_video_stream()
@@ -43,7 +90,15 @@ impl TitleClipInfoField {
     pub const fn uses_video_stream(self) -> bool {
         matches!(
             self,
-            Self::MediaFrameRate | Self::VideoCodec | Self::EncodedResolution
+            Self::MediaFrameRate
+                | Self::VideoCodec
+                | Self::EncodedResolution
+                | Self::ReelName
+                | Self::Scene
+                | Self::Shot
+                | Self::Take
+                | Self::Camera
+                | Self::Keywords
         )
     }
 }
@@ -56,6 +111,7 @@ pub struct TitleAssetNames {
     pub media_frame_rate: Option<String>,
     pub video_codec: Option<String>,
     pub encoded_resolution: Option<String>,
+    pub production: crate::VideoProductionMetadata,
     pub sound_timecodes: HashMap<AudioSourceComponentId, AudioSourceTimecode>,
 }
 
@@ -68,6 +124,7 @@ impl TitleAssetNames {
             media_frame_rate: None,
             video_codec: None,
             encoded_resolution: None,
+            production: Default::default(),
             sound_timecodes: HashMap::new(),
         }
     }
@@ -75,6 +132,7 @@ impl TitleAssetNames {
     /// Freeze the admitted original video stream. The encoded raster precedes
     /// display orientation, pixel aspect correction and proxy sampling.
     pub fn set_video_stream(&mut self, video: &crate::VideoStreamInfo) {
+        self.production.clone_from(&video.production);
         self.set_media_frame_rate(video);
         self.video_codec = codec_label(&video.codec).map(str::to_owned);
         self.encoded_resolution = (video.width > 0 && video.height > 0)
@@ -144,19 +202,12 @@ pub struct TitleClipInfo {
 
 impl TitleClipInfo {
     pub(super) fn read_from(properties: &PropertyBag) -> Result<Self> {
-        let field = match required_enum(
+        let field = TitleClipInfoField::from_key(&required_enum(
             properties,
             BasicTitle::CLIP_INFO_FIELD_PATH,
             TimelineTime::ZERO,
-        )?
-        .as_str()
-        {
-            "clip_name" => TitleClipInfoField::ClipName,
-            "reel_name" => TitleClipInfoField::ReelName,
-            "asset_name" => TitleClipInfoField::AssetName,
-            "file_name" => TitleClipInfoField::FileName,
-            _ => return Err(title_error("unknown Clip Info field")),
-        };
+        )?)
+        .ok_or_else(|| title_error("unknown Clip Info field"))?;
         let track_id = read_metadata_track(properties, BasicTitle::CLIP_INFO_TRACK_PATH)?;
         let Some(PropertyValue::Vec2(position)) =
             properties.evaluate(BasicTitle::CLIP_INFO_POSITION_PATH, TimelineTime::ZERO)
@@ -196,12 +247,7 @@ pub(super) fn descriptors() -> [PropertyDescriptor; 3] {
             "显示",
             PropertyValue::Enum("clip_name".to_owned()),
         )
-        .with_enum_options(enum_options(&[
-            ("clip_name", "Clip name"),
-            ("reel_name", "Reel name"),
-            ("asset_name", "Asset Library name"),
-            ("file_name", "File name"),
-        ])),
+        .with_enum_options(TitleClipInfoField::choices()),
         field(
             BasicTitle::CLIP_INFO_TRACK_PATH,
             "mondrian.title.clip_info.track",

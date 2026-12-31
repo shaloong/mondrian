@@ -1992,6 +1992,7 @@ mod tests {
         info.video_streams[0].width = 1080;
         info.video_streams[0].height = 1920;
         info.video_streams[0].frame_rate_proven = false;
+        info.video_streams[0].production.scene = Some("12A".to_owned().try_into().unwrap());
         let id = commit_info(&library, &path, info.clone());
         let (_, names_only) = library.capture_title_asset_metadata(false, false).unwrap();
         assert_eq!(names_only[&id].video_codec, None);
@@ -1999,6 +2000,7 @@ mod tests {
         let (before, frozen) = library.capture_title_asset_metadata(true, false).unwrap();
         assert_eq!(frozen[&id].media_frame_rate, None);
         assert_eq!(frozen[&id].video_codec.as_deref(), Some("H.264"));
+        info.video_streams[0].production.scene = None;
         info.video_streams[0].codec = VideoCodec::H265;
         info.video_streams[0].width = 1920;
         info.video_streams[0].height = 1080;
@@ -2006,6 +2008,11 @@ mod tests {
         let (after, current) = library.capture_title_asset_metadata(true, false).unwrap();
         assert!(after > before);
         assert_eq!(current[&id].video_codec.as_deref(), Some("H.265"));
+        assert_eq!(
+            frozen[&id].production.scene.as_ref().unwrap().as_str(),
+            "12A"
+        );
+        assert_eq!(current[&id].production.scene, None);
         assert_eq!(
             current[&id].encoded_resolution.as_deref(),
             Some("1920 x 1080")
@@ -2146,6 +2153,7 @@ mod tests {
                 frame_rate: mondrian_core::types::Rational::FPS_30,
                 frame_rate_proven: true,
                 source_timecode: None,
+                production: Default::default(),
                 pixel_format: PixelFormat::Yuv420p,
                 pixel_format_proven: true,
                 color_range: DecodedVideoRange::Unknown,

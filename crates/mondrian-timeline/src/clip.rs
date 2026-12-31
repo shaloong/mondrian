@@ -742,6 +742,11 @@ impl Clip {
     ) -> Option<&'a str> {
         use mondrian_core::TitleClipInfoField;
 
+        let asset = || match self.content {
+            ClipContent::Media { asset_id, .. } => title_assets?.get(&asset_id),
+            _ => None,
+        };
+        let editorial = || self.media_interpretation()?.editorial_source.as_ref();
         let label = match field {
             TitleClipInfoField::ClipName => match self.content {
                 ClipContent::Media { .. }
@@ -749,28 +754,20 @@ impl Clip {
                 | ClipContent::NestedSequence { .. } => self.label.as_deref(),
                 ClipContent::BasicTitle { .. } | ClipContent::AdjustmentLayer { .. } => None,
             },
-            TitleClipInfoField::ReelName => self
-                .media_interpretation()
-                .and_then(|interpretation| interpretation.editorial_source.as_ref())
-                .and_then(|source| source.reel_name()),
-            TitleClipInfoField::AssetName
-            | TitleClipInfoField::FileName
-            | TitleClipInfoField::MediaFrameRate
-            | TitleClipInfoField::VideoCodec
-            | TitleClipInfoField::EncodedResolution => {
-                let ClipContent::Media { asset_id, .. } = self.content else {
-                    return None;
-                };
-                let names = title_assets?.get(&asset_id)?;
-                match field {
-                    TitleClipInfoField::AssetName => names.asset_name.as_deref(),
-                    TitleClipInfoField::FileName => names.file_name.as_deref(),
-                    TitleClipInfoField::MediaFrameRate => names.media_frame_rate.as_deref(),
-                    TitleClipInfoField::VideoCodec => names.video_codec.as_deref(),
-                    TitleClipInfoField::EncodedResolution => names.encoded_resolution.as_deref(),
-                    TitleClipInfoField::ClipName | TitleClipInfoField::ReelName => unreachable!(),
-                }
-            }
+            TitleClipInfoField::ReelName => editorial()
+                .and_then(|source| source.reel_name())
+                .or_else(|| Some(asset()?.production.reel.as_ref()?.as_str())),
+            TitleClipInfoField::ExternalSourceId => editorial()?.external_source_id(),
+            TitleClipInfoField::AssetName => asset()?.asset_name.as_deref(),
+            TitleClipInfoField::FileName => asset()?.file_name.as_deref(),
+            TitleClipInfoField::MediaFrameRate => asset()?.media_frame_rate.as_deref(),
+            TitleClipInfoField::VideoCodec => asset()?.video_codec.as_deref(),
+            TitleClipInfoField::EncodedResolution => asset()?.encoded_resolution.as_deref(),
+            TitleClipInfoField::Scene => Some(asset()?.production.scene.as_ref()?.as_str()),
+            TitleClipInfoField::Shot => Some(asset()?.production.shot.as_ref()?.as_str()),
+            TitleClipInfoField::Take => Some(asset()?.production.take.as_ref()?.as_str()),
+            TitleClipInfoField::Camera => Some(asset()?.production.camera.as_ref()?.as_str()),
+            TitleClipInfoField::Keywords => Some(asset()?.production.keywords.as_ref()?.as_str()),
         };
         label.filter(|label| !label.trim().is_empty())
     }

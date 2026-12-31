@@ -130,6 +130,8 @@ pub struct EvaluatedBasicTitle {
     pub fill: Color,
     /// Additional glyph tracking in em units.
     pub tracking_em: f32,
+    /// Fraction of shaped clusters visible in logical reading order.
+    pub reveal: f32,
     /// Line height as a multiplier of font size.
     pub line_height: f32,
     /// Horizontal canvas alignment.
@@ -217,6 +219,8 @@ impl BasicTitle {
     pub const FILL_PATH: &'static str = "title.fill";
     /// Current property address for glyph tracking.
     pub const TRACKING_PATH: &'static str = "title.tracking";
+    /// Animated text reveal, normalized over the complete laid-out text.
+    pub const REVEAL_PATH: &'static str = "title.reveal";
     /// Current property address for line-height multiplier.
     pub const LINE_HEIGHT_PATH: &'static str = "title.line_height";
     /// Current property address for horizontal alignment.
@@ -242,7 +246,7 @@ impl BasicTitle {
     /// Current property address for generated title opacity.
     pub const OPACITY_PATH: &'static str = "title.opacity";
     /// Canonical Basic Title property order used by authoring Adapters.
-    pub const PROPERTY_PATHS: [&'static str; 19] = [
+    pub const PROPERTY_PATHS: [&'static str; 20] = [
         Self::TEXT_PATH,
         Self::FONT_FAMILY_PATH,
         Self::FONT_WEIGHT_PATH,
@@ -250,6 +254,7 @@ impl BasicTitle {
         Self::FONT_SIZE_PATH,
         Self::FILL_PATH,
         Self::TRACKING_PATH,
+        Self::REVEAL_PATH,
         Self::LINE_HEIGHT_PATH,
         Self::HORIZONTAL_ALIGN_PATH,
         Self::VERTICAL_ALIGN_PATH,
@@ -666,6 +671,7 @@ impl BasicTitle {
             font_size: required_float(&self.properties, Self::FONT_SIZE_PATH, time)?,
             fill: required_color(&self.properties, Self::FILL_PATH, time)?,
             tracking_em: required_float(&self.properties, Self::TRACKING_PATH, time)?,
+            reveal: required_float(&self.properties, Self::REVEAL_PATH, time)?,
             line_height: required_float(&self.properties, Self::LINE_HEIGHT_PATH, time)?,
             horizontal_align,
             vertical_align,
@@ -787,6 +793,22 @@ fn canonical_descriptors(content_kind: BasicTitleContentKind) -> Vec<PropertyDes
                 )
                 .expect("Basic Title tracking constants form a valid numeric contract"),
             ),
+        PropertyDescriptor::new(
+            BasicTitle::REVEAL_PATH,
+            "逐字显示",
+            PropertyValue::Float(1.0),
+        )
+        .with_parameter_id(ParameterId::new_static("mondrian.title.reveal"))
+        .with_numeric_contract(
+            ParameterUnit::Normalized,
+            ParameterNumericContract::closed(
+                0.0,
+                1.0,
+                Some(0.01),
+                ParameterInvalidValuePolicy::Reject,
+            )
+            .expect("valid title reveal interval"),
+        ),
         PropertyDescriptor::new(
             BasicTitle::LINE_HEIGHT_PATH,
             "行高",
@@ -1177,6 +1199,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn title_reveal_is_animated_and_persisted_as_an_author_property() {
+        let mut title = BasicTitle::new("Text", default_basic_title_font_family()).unwrap();
+        assert_eq!(title.evaluate(tt(0)).unwrap().reveal, 1.);
+        for (frame, value) in [(0, 0.), (24, 1.)] {
+            title
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: BasicTitle::REVEAL_PATH.to_owned(),
+                    keyframe: Keyframe::linear(tt(frame), PropertyValue::Float(value)),
+                })
+                .unwrap();
+        }
+        let copy: BasicTitle =
+            serde_json::from_slice(&serde_json::to_vec(&title).unwrap()).unwrap();
+        assert_eq!(copy.evaluate(tt(12)).unwrap().reveal, 0.5);
+        assert_eq!(copy.evaluate(tt(12)).unwrap().text, "Text");
     }
 
     #[test]
