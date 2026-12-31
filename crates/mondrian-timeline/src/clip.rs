@@ -179,6 +179,21 @@ impl Transform2D {
         )
     }
 
+    /// Project display pixels into the sequence in compositor row order.
+    /// Keep the column-to-row conversion here so the Viewer, prepared
+    /// schedule and direct timeline evaluation agree even for reflections.
+    pub fn evaluate_affine(&self, time: TimelineTime) -> [f32; 6] {
+        let matrix = self.evaluate_matrix(time);
+        [
+            matrix.x_axis.x,
+            matrix.y_axis.x,
+            matrix.z_axis.x,
+            matrix.x_axis.y,
+            matrix.y_axis.y,
+            matrix.z_axis.y,
+        ]
+    }
+
     pub fn evaluate_opacity(&self, time: TimelineTime) -> f32 {
         self.evaluate_f32(Self::OPACITY_PATH, time)
     }
