@@ -3,22 +3,38 @@ use super::*;
 use crate::{AuxiliaryFilter, DepthBlurGrade, DepthBlurParameters};
 
 const GROUP: &str = "深度模糊";
-const SOURCES: OptionSet<()> = &[("visual", "深度图", ()), ("native_z", "原片 Z 通道", ())];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DepthSource {
+    Visual,
+    Automatic,
+    Named,
+}
 
-pub(crate) const DEPTH_SOURCE_KEYS: [&str; 3] =
-    ["depth_source", "source_z_focus", "source_z_width"];
+const SOURCES: OptionSet<DepthSource> = &[
+    ("visual", "深度图", DepthSource::Visual),
+    ("native_z", "原片 Z 通道", DepthSource::Automatic),
+    ("named_z", "按名称选择原片 Z", DepthSource::Named),
+];
+
+pub(crate) const DEPTH_SOURCE_KEYS: [&str; 5] = [
+    "depth_source",
+    "source_z_focus",
+    "source_z_width",
+    "source_z_part",
+    "source_z_channel",
+];
 
 /// The non-animated topology switch controls both source collection and
 /// lowering. Schema validation requires an explicit choice before execution.
 pub(crate) fn uses_source_z(effect: &EffectNode) -> bool {
     effect.effect_type == EffectType::DepthBlur
-        && effect
-            .evaluate_enum_parameter(
-                &builtin_parameter_id(&effect.effect_type, DEPTH_SOURCE_KEYS[0]),
-                TimelineTime::ZERO,
-            )
-            .as_deref()
-            == Some("native_z")
+        && read_menu(
+            effect,
+            TimelineTime::ZERO,
+            &builtin_parameter_id(&effect.effect_type, DEPTH_SOURCE_KEYS[0]),
+            SOURCES,
+        )
+        .is_ok_and(|s| s != DepthSource::Visual)
 }
 
 const FILTERS: OptionSet<AuxiliaryFilter> = &[
@@ -35,8 +51,24 @@ const NUMBERS: [(&str, &str, f32, f32, f64); 5] = [
 ];
 
 pub(in crate::effect) fn define_properties(bag: &mut PropertyBag, kind: &EffectType) {
-    let [mode, focus, width] = DEPTH_SOURCE_KEYS;
+    let [mode, focus, width, part, channel] = DEPTH_SOURCE_KEYS;
     menu(bag, kind, mode, GROUP, "深度来源", "visual", SOURCES);
+    for (key, label, default) in [
+        (part, "原片部件名（可留空）", ""),
+        (channel, "原片 Z 通道名（如 near.Z）", "Z"),
+    ] {
+        define_builtin_property(
+            bag,
+            kind,
+            key,
+            GROUP,
+            label,
+            PropertyValue::Text(default.to_owned()),
+            None,
+            None,
+            None,
+        );
+    }
     define_builtin_property(
         bag,
         kind,
@@ -107,7 +139,8 @@ pub(in crate::effect) fn define_properties(bag: &mut PropertyBag, kind: &EffectT
 
 pub(in crate::effect) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
     let numbers = NUMBERS.map(|(key, _, default, _, _)| (builtin_parameter_id(kind, key), default));
-    let [_, z_focus, z_width] = DEPTH_SOURCE_KEYS.map(|key| builtin_parameter_id(kind, key));
+    let [mode, z_focus, z_width, part, z_channel] =
+        DEPTH_SOURCE_KEYS.map(|key| builtin_parameter_id(kind, key));
     let [map, channel, filter, lock] = ["depth_map", "map_channel", "map_filter", "lock_xy"]
         .map(|key| builtin_parameter_id(kind, key));
     Arc::new(move |effect, context, graph| {
@@ -130,11 +163,25 @@ pub(in crate::effect) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder 
             map_filter: read_menu(effect, time, &filter, FILTERS)?,
             luminance: context.working_color_space.luminance_coefficients(),
         };
-        let grade = if uses_source_z(effect) {
+        let source_mode = read_menu(effect, TimelineTime::ZERO, &mode, SOURCES)?;
+        let grade = if source_mode != DepthSource::Visual {
+            let source_channel = if source_mode == DepthSource::Named {
+                let read = |id| match effect.evaluate_parameter(id, TimelineTime::ZERO) {
+                    Some(PropertyValue::Text(text)) => Ok(text),
+                    _ => Err(invalid(effect, "invalid source Z selector")),
+                };
+                Some(
+                    crate::data_plane::DepthChannel::new(&read(&part)?, &read(&z_channel)?)
+                        .map_err(|e| invalid(effect, e.to_string()))?,
+                )
+            } else {
+                None
+            };
             DepthBlurGrade::from_source_z(
                 params,
                 effect.evaluate_f32_parameter(&z_focus, time, 0.),
                 effect.evaluate_f32_parameter(&z_width, time, 0.),
+                source_channel,
             )
         } else {
             DepthBlurGrade::new(params)

@@ -38,7 +38,7 @@ fn depth_blur_validates_controls_and_bounds_the_sharp_band() {
         ..Default::default()
     };
     let grade = DepthBlurGrade::new(p).unwrap();
-    let response = grade.0.depth.unwrap();
+    let response = grade.kernel.depth.unwrap();
     for (z, expected) in [
         (-8., 6.),
         (0.125, 3.),
@@ -81,7 +81,7 @@ fn depth_blur_locked_axes_preserve_serialized_y_and_exact_map_time() {
         VisualSourceReference::Sequence { sequence_id: SequenceId::new(), retime },
     ] {
         let mut node = source(reference);
-        assert_eq!(node.properties.iter().count(), 12);
+        assert_eq!(node.properties.iter().count(), 14);
         set(&mut node, "radius_x", PropertyValue::Float(5.));
         set(&mut node, "radius_y", PropertyValue::Float(20.));
         set(
@@ -232,7 +232,7 @@ fn depth_blur_zero_axis_and_zero_coverage_never_leak_between_rows() {
             ..Default::default()
         };
         let grade = DepthBlurGrade::new(p).unwrap();
-        assert_eq!(grade.0.mip_levels(extent), 1);
+        assert_eq!(grade.kernel.mip_levels(extent), 1);
         let result = depth_blur_frame_f32(input, map, &grade).unwrap();
         let mut spread = 0;
         for (i, px) in result.pixels().iter().enumerate() {
@@ -284,7 +284,7 @@ fn depth_blur_uniform_matches_lens_layout_and_scales_non_square_pixels() {
         transform: [1., 0., 0., 0., 1., 0.],
         policy: grade.auxiliary_sampling(),
     };
-    let controls = grade.0.gpu_controls(extent, stage, sampling, Some(grid));
+    let controls = grade.kernel.gpu_controls(extent, stage, sampling, Some(grid));
     assert_eq!(std::mem::size_of_val(&controls.cells), 128);
     assert_eq!(controls.cells[3].map(f32::from_bits), [0.375, 0.25, 1., 0.]);
     assert_eq!(controls.cells[2].map(f32::from_bits), [12., 0., 0.125, 1.]);
@@ -377,6 +377,85 @@ fn original_z() -> EffectNode {
     set(&mut node, "source_z_focus", PropertyValue::Float(8.));
     set(&mut node, "source_z_width", PropertyValue::Float(2.));
     node
+}
+
+#[test]
+fn depth_blur_named_z_changes_frozen_demand_and_graph_identity_without_affecting_visual_mode() {
+    use crate::data_plane::{DepthChannel, PlaneKind};
+    let mut node = original_z();
+    let automatic = compiled(&node);
+    set(
+        &mut node,
+        "source_z_channel",
+        PropertyValue::Text("near.Z".into()),
+    );
+    set(
+        &mut node,
+        "source_z_part",
+        PropertyValue::Text("camera".into()),
+    );
+    assert_eq!(compiled(&node).signature_hash(), automatic.signature_hash());
+    set(
+        &mut node,
+        "depth_source",
+        PropertyValue::Enum("named_z".into()),
+    );
+    set(
+        &mut node,
+        "depth_map",
+        PropertyValue::VisualSource(VisualSourceReference::Clip {
+            clip_id: ClipId::new(),
+            retime: Default::default(),
+        }),
+    );
+    let restored: EffectNode = serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+    assert_eq!(restored, node);
+    let selected = compiled(&restored);
+    let (_, plane) = selected.data_plane_binding(0).unwrap();
+    assert_eq!(
+        plane,
+        PlaneKind::NamedDepth(DepthChannel::new("camera", "near.Z").unwrap())
+    );
+    assert!(selected.uses_source_grid_observation());
+    assert!(selected.auxiliary_source_binding(0).is_none());
+    assert_ne!(selected.signature_hash(), automatic.signature_hash());
+    assert!(
+        matches!(lower_effect_graph_to_gpu_pipeline(&selected).unwrap().stages(),[EffectGpuStage::Spatial{
+        pass:EffectGpuSpatialPass::CameraLensBlur{grade,external_slot:Some(_),..},..
+    }] if grade.uses_source_z())
+    );
+    set(
+        &mut node,
+        "source_z_part",
+        PropertyValue::Text("other".into()),
+    );
+    assert_ne!(selected.signature_hash(), compiled(&node).signature_hash());
+    set(
+        &mut node,
+        "source_z_channel",
+        PropertyValue::Text("near.N.Z".into()),
+    );
+    assert!(compile_clip_effect_graph(
+        std::slice::from_ref(&node),
+        &[],
+        TimelineTime::ZERO,
+        WorkingColorSpace::LinearRec709
+    )
+    .is_err());
+    set(
+        &mut node,
+        "depth_source",
+        PropertyValue::Enum("visual".into()),
+    );
+    let visual = compiled(&node);
+    assert!(visual.data_plane_binding(0).is_none());
+    assert!(visual.auxiliary_source_binding(0).is_some());
+    set(
+        &mut node,
+        "source_z_channel",
+        PropertyValue::Text("other.Z".into()),
+    );
+    assert_eq!(visual.signature_hash(), compiled(&node).signature_hash());
 }
 
 #[test]
@@ -521,12 +600,12 @@ fn depth_blur_source_z_uses_unclamped_units_and_keeps_missing_pixels_sharp() {
 fn depth_blur_source_z_validates_ranges_and_rejects_retimed_planes() {
     for (focus, width) in [(-1., 0.), (0., -1.), (f32::INFINITY, 0.), (0., f32::NAN)] {
         assert_eq!(
-            DepthBlurGrade::from_source_z(Default::default(), focus, width).unwrap_err(),
+            DepthBlurGrade::from_source_z(Default::default(), focus, width, None).unwrap_err(),
             DepthBlurError::Range
         );
     }
-    let grade = DepthBlurGrade::from_source_z(Default::default(), 8., 2.).unwrap();
-    let response = grade.0.depth.unwrap();
+    let grade = DepthBlurGrade::from_source_z(Default::default(), 8., 2., None).unwrap();
+    let response = grade.kernel.depth.unwrap();
     assert_eq!(response.radius(9.25, 0., 4.), 2.);
     assert_eq!(response.radius(f32::MAX, 0., 4.), 4.);
     let mut graph = crate::EffectGraphBuilderState::new();

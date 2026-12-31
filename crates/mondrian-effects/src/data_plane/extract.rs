@@ -84,7 +84,7 @@ impl ChannelExtractGrade {
 
     pub fn gpu_controls(self) -> [[u32; 4]; 2] {
         let channel = match self.plane {
-            PlaneKind::Depth | PlaneKind::FogDepth => 0,
+            PlaneKind::Depth | PlaneKind::NamedDepth(_) | PlaneKind::FogDepth => 0,
             PlaneKind::MultiId { .. } | PlaneKind::Occlusion(_) => {
                 unreachable!("derived data cannot be extracted")
             }
@@ -123,7 +123,9 @@ impl ChannelExtractGrade {
             return None;
         }
         let rgb = match self.plane {
-            PlaneKind::Depth if x >= 0. && y == 0. && z == 0. => [self.depth(x); 3],
+            PlaneKind::Depth | PlaneKind::NamedDepth(_) if x >= 0. && y == 0. && z == 0. => {
+                [self.depth(x); 3]
+            }
             PlaneKind::TextureUv if z == 0. => [x, y, 0.],
             PlaneKind::SurfaceNormal => [x, y, z].map(|v| v * 0.5 + 0.5),
             PlaneKind::Coverage if (0. ..=1.).contains(&x) && y == 0. && z == 0. => [x; 3],

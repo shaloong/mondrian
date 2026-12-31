@@ -41,9 +41,9 @@ impl EffectRenderOp {
         match self {
             Self::VectorBlur { grade } => Some(MapKernel::Vector(grade)),
             Self::CameraLensBlur { grade }
-            | crate::EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade(grade) } => {
-                Some(MapKernel::Lens(grade))
-            }
+            | crate::EffectRenderOp::DepthBlur {
+                grade: crate::DepthBlurGrade { kernel: grade, .. },
+            } => Some(MapKernel::Lens(grade)),
             Self::EnvironmentMap { grade } => Some(MapKernel::Environment(grade)),
             Self::SurfaceMap { grade } => Some(MapKernel::Surface(grade)),
             Self::LightingEffects { grade } => Some(MapKernel::Lighting(grade)),

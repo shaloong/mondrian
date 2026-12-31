@@ -1,6 +1,8 @@
 //! Native depth, coverage, vector and exact identifier samples. These
 //! planes carry data. Their channels never pass through a color transform.
+mod depth_channel;
 pub(crate) mod depth_range;
+pub use depth_channel::{DepthChannel, InvalidDepthChannel};
 pub mod extract;
 mod filter;
 pub mod multi_id;
@@ -18,6 +20,7 @@ use std::hash::{Hash, Hasher};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaneKind {
     Depth,
+    NamedDepth(DepthChannel),
     ObjectId {
         coverage: bool,
     },
@@ -44,6 +47,7 @@ impl PlaneKind {
     pub fn identity_bytes(self) -> impl Iterator<Item = u8> {
         let tag = match self {
             Self::Depth => [0, 0],
+            Self::NamedDepth(_) => [11, 0],
             Self::ObjectId { coverage } => [1, coverage as u8],
             Self::MaterialId { coverage } => [2, coverage as u8],
             Self::TextureUv => [3, 0],
@@ -57,6 +61,7 @@ impl PlaneKind {
         };
         let digest = match self {
             Self::MultiId { selection, .. } => Some(selection),
+            Self::NamedDepth(channel) => Some(channel.identity()),
             Self::Occlusion(request) => Some(request.identity()),
             _ => None,
         };
@@ -277,6 +282,7 @@ impl DataMatteGrade {
                         coverage
                     }
                     PlaneKind::Depth
+                    | PlaneKind::NamedDepth(_)
                     | PlaneKind::TextureUv
                     | PlaneKind::SurfaceNormal
                     | PlaneKind::Coverage

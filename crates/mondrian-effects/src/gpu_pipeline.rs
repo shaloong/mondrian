@@ -1544,7 +1544,7 @@ pub(crate) fn lower_auxiliary_spatial_pass(
         }
         (
             EffectRenderOp::CameraLensBlur { grade }
-            | crate::EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade(grade) },
+            | crate::EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade { kernel: grade, .. } },
             crate::AuxiliaryRole::Map,
         ) => Some(EffectGpuSpatialPass::CameraLensBlur {
             grade: Arc::clone(grade),

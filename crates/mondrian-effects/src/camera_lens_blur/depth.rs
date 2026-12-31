@@ -1,6 +1,7 @@
 //! Depth image and native Z profiles of the scene-linear aperture integrator.
 
 use super::*;
+use crate::data_plane::{DepthChannel, PlaneKind};
 use std::sync::Arc;
 
 /// Maximum physical radii, normalized focal band and map sampling policy.
@@ -97,7 +98,12 @@ impl From<CameraLensBlurError> for DepthBlurError {
 
 /// A depth-map operation can only be built with this validated aperture profile.
 #[derive(Debug, Clone, PartialEq)]
-pub struct DepthBlurGrade(pub(crate) Arc<CameraLensBlurGrade>);
+pub struct DepthBlurGrade {
+    pub(crate) kernel: Arc<CameraLensBlurGrade>,
+    // The source selector belongs to graph admission and identity. The
+    // aperture integrator receives exactly one already resolved numeric grid.
+    source_channel: Option<DepthChannel>,
+}
 
 impl DepthBlurGrade {
     /// Validate every stored component, including Y while the lock is active.
@@ -112,11 +118,12 @@ impl DepthBlurGrade {
         p: DepthBlurParameters,
         focus: f32,
         width: f32,
+        source_channel: Option<DepthChannel>,
     ) -> Result<Self, DepthBlurError> {
         if ![focus, width].into_iter().all(|v| v.is_finite() && v >= 0.) {
             return Err(DepthBlurError::Range);
         }
-        Self::build(
+        let mut grade = Self::build(
             DepthBlurParameters {
                 radius_x: p.radius_x,
                 radius_y: p.radius_y,
@@ -127,13 +134,29 @@ impl DepthBlurGrade {
                 ..Default::default()
             },
             Some([focus.max(0.), width.max(0.)]),
-        )
+        )?;
+        grade.source_channel = source_channel;
+        Ok(grade)
     }
 
     /// Whether this operation consumes an original-media data plane.
     #[must_use]
     pub fn uses_source_z(&self) -> bool {
-        self.0.uses_source_z()
+        self.kernel.uses_source_z()
+    }
+
+    pub(crate) fn source_plane(&self) -> Option<PlaneKind> {
+        self.uses_source_z()
+            .then(|| self.source_channel.map_or(PlaneKind::Depth, PlaneKind::NamedDepth))
+    }
+
+    pub(crate) fn hash_state(&self, state: &mut impl std::hash::Hasher) {
+        self.kernel.hash_state(state);
+        if let Some(channel) = self.source_channel {
+            for byte in PlaneKind::NamedDepth(channel).identity_bytes() {
+                state.write_u8(byte);
+            }
+        }
     }
 
     fn build(
@@ -178,19 +201,19 @@ impl DepthBlurGrade {
             ..Default::default()
         })?;
         kernel.depth = Some(response);
-        Ok(Self(Arc::new(kernel)))
+        Ok(Self { kernel: Arc::new(kernel), source_channel: None })
     }
 
     /// A zero response needs no depth input.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.0.is_identity()
+        self.kernel.is_identity()
     }
 
     /// Same policy for frame execution and external graph admission.
     #[must_use]
     pub fn auxiliary_sampling(&self) -> AuxiliarySampling {
-        self.0.auxiliary_sampling()
+        self.kernel.auxiliary_sampling()
     }
 }
 
@@ -200,5 +223,5 @@ pub fn depth_blur_frame_f32(
     map: AuxiliaryFloatFrame<'_>,
     grade: &DepthBlurGrade,
 ) -> Result<crate::EffectFloatFrame, EffectFloatFrameError> {
-    camera_lens_blur_frame_f32(primary, Some(map), *grade.0)
+    camera_lens_blur_frame_f32(primary, Some(map), *grade.kernel)
 }

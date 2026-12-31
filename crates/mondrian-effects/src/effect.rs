@@ -5434,6 +5434,7 @@ fn define_builtin_property(
             "focal_x" | "focal_y" | "center_x" | "center_y"
         ) | (EffectType::IdMatte, "use_coverage")
             | (EffectType::MultiIdMatte, "id_list")
+            | (EffectType::DepthBlur, "source_z_part" | "source_z_channel")
     ) {
         descriptor = descriptor
             .with_animatable(false)

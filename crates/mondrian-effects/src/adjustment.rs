@@ -1799,7 +1799,7 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
         EffectRenderOp::CameraLensBlur { grade }
-        | crate::EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade(grade) } => {
+        | crate::EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade { kernel: grade, .. } } => {
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
         EffectRenderOp::AdvancedLightning { grade } if grade.has_emission() => {

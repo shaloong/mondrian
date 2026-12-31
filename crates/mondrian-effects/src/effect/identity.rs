@@ -1385,7 +1385,7 @@ impl EffectRenderOp {
             EffectRenderOp::CameraLensBlur { grade } => {
                 grade.hash_state(state);
             }
-            EffectRenderOp::DepthBlur { grade } => grade.0.hash_state(state),
+            EffectRenderOp::DepthBlur { grade } => grade.hash_state(state),
             EffectRenderOp::AdvancedLightning { grade } => {
                 grade.hash_state(state);
             }

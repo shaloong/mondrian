@@ -4715,7 +4715,7 @@ fn execute_cpu_dag_prefix(
             EffectGraphNodeKind::AuxiliaryEffect {
                 op:
                     EffectRenderOp::CameraLensBlur { grade }
-                    | EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade(grade) },
+                    | EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade { kernel: grade, .. } },
                 role: crate::AuxiliaryRole::Map,
                 sampling,
                 ..

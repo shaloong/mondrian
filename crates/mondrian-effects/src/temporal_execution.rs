@@ -3412,7 +3412,7 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                 true
                             } else if let crate::EffectRenderOp::CameraLensBlur { grade }
                             | crate::EffectRenderOp::DepthBlur {
-                                grade: crate::DepthBlurGrade(grade),
+                                grade: crate::DepthBlurGrade { kernel: grade, .. },
                             } = &op
                             {
                                 output = self.camera_lens_blur(

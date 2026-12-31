@@ -1259,9 +1259,7 @@ impl EffectRenderOp {
             Self::ChannelExtract { grade } => grade.plane(),
             Self::AmbientOcclusion { grade } => grade.plane(),
             Self::FieldDepth { .. } => crate::data_plane::PlaneKind::Depth,
-            Self::DepthBlur { grade } if grade.uses_source_z() => {
-                crate::data_plane::PlaneKind::Depth
-            }
+            Self::DepthBlur { grade } => grade.source_plane()?,
             _ => return None,
         };
         Some(StageAuxiliary::Plane(plane))
