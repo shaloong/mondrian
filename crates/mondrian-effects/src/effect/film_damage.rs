@@ -8,12 +8,13 @@ use mondrian_core::{
 use super::{
     builtin_parameter_id, define_builtin_property, EffectGraphBuildError, EffectGraphBuilder,
 };
-use crate::film_damage::{Dirt, FilmDamage, Parameters, Scratch, Vignette};
+use crate::film_damage::{Dirt, FilmDamage, FilmWear, Parameters, Scratch, Vignette, MAX_FIBERS};
 use crate::{EffectRenderOp, EffectType};
 
 const BASE: &str = "胶片模糊与偏色";
 const VIGNETTE: &str = "胶片暗角";
 const DIRT: &str = "胶片污迹";
+const WEAR: &str = "胶片纤维与曝光";
 const SCRATCH_GROUPS: [&str; 5] = [
     "胶片划痕 1",
     "胶片划痕 2",
@@ -82,6 +83,63 @@ impl Control {
 
 const UNIT: [f64; 2] = [0.0, 1.0];
 const SIGNED: [f64; 2] = [-1.0, 1.0];
+const DEFAULT_WEAR: FilmWear = FilmWear::DEFAULT;
+const WEAR_CONTROLS: [Control; 9] = [
+    Control {
+        key: "wear_seed",
+        label: "纤维与曝光种子",
+        default: PropertyValue::Int(DEFAULT_WEAR.seed as i64),
+        limits: Some([0., 65535.]),
+    },
+    Control {
+        key: "fiber_count",
+        label: "纤维数量",
+        default: PropertyValue::Int(DEFAULT_WEAR.fiber_count as i64),
+        limits: Some([0., MAX_FIBERS as f64]),
+    },
+    Control::scalar(
+        "fiber_length",
+        "纤维长度",
+        DEFAULT_WEAR.fiber_length,
+        [1., 30.],
+    ),
+    Control::scalar(
+        "fiber_width",
+        "纤维宽度",
+        DEFAULT_WEAR.fiber_width,
+        [0.1, 6.],
+    ),
+    Control::scalar(
+        "fiber_opacity",
+        "纤维不透明度",
+        DEFAULT_WEAR.fiber_opacity,
+        UNIT,
+    ),
+    Control::scalar(
+        "edge_exposure",
+        "边缘曝光",
+        DEFAULT_WEAR.edge_exposure,
+        [0., 4.],
+    ),
+    Control::scalar(
+        "edge_width",
+        "曝光边缘宽度",
+        DEFAULT_WEAR.edge_width,
+        [1., 50.],
+    ),
+    Control::scalar(
+        "flicker_stops",
+        "全局闪烁幅度",
+        DEFAULT_WEAR.flicker_stops,
+        [0., 2.],
+    ),
+    Control::scalar(
+        "flicker_hz",
+        "全局闪烁频率（Hz）",
+        DEFAULT_WEAR.flicker_hz,
+        [0., 24.],
+    ),
+];
 const GLOBAL: [(&str, Control); 17] = [
     (BASE, Control::scalar("blur", "胶片模糊", 0.15, UNIT)),
     (
@@ -161,6 +219,21 @@ pub(super) fn define_properties(bag: &mut PropertyBag, kind: &EffectType) {
     for (group, control) in GLOBAL {
         control.define(bag, kind, control.key, group, control.default.clone());
     }
+    for control in WEAR_CONTROLS {
+        control.define(bag, kind, control.key, WEAR, control.default.clone());
+    }
+    let [r, g, b, a] = DEFAULT_WEAR.edge_color;
+    define_builtin_property(
+        bag,
+        kind,
+        "edge_color",
+        WEAR,
+        "边缘漏光颜色",
+        PropertyValue::Color(mondrian_core::types::Color { r, g, b, a }),
+        Some(0.),
+        Some(1.),
+        None,
+    );
     for (index, group) in SCRATCH_GROUPS.into_iter().enumerate() {
         for control in SCRATCH {
             control.define(
@@ -183,14 +256,20 @@ fn number(value: PropertyValue) -> f32 {
 }
 
 pub(super) fn parameter_unit(key: &str) -> ParameterUnit {
-    if key == "vignette_angle" {
-        ParameterUnit::Degrees
-    } else {
-        ParameterUnit::Unitless
+    match key {
+        "vignette_angle" => ParameterUnit::Degrees,
+        "fiber_width" => ParameterUnit::Pixels,
+        "fiber_length" | "edge_width" => ParameterUnit::Percent,
+        "fiber_opacity" => ParameterUnit::Normalized,
+        "edge_exposure" | "flicker_stops" => ParameterUnit::Stops,
+        _ => ParameterUnit::Unitless,
     }
 }
 
 pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
+    let wear =
+        WEAR_CONTROLS.map(|control| (builtin_parameter_id(kind, control.key), control.default));
+    let edge_color = builtin_parameter_id(kind, "edge_color");
     let global =
         GLOBAL.map(|(_, control)| (builtin_parameter_id(kind, control.key), control.default));
     let scratches: [[(ParameterId, PropertyValue); 14]; 5] = std::array::from_fn(|index| {
@@ -208,6 +287,15 @@ pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
         };
         let [blur, temperature, tint, vignette, focal, geometry, tilt, angle, dirt, r, g, b, changing, density, size, dirt_blur, seed] =
             std::array::from_fn(|i| read(&global[i]));
+        let [wear_seed, fiber_count, fiber_length, fiber_width, fiber_opacity, edge_exposure, edge_width, flicker_stops, flicker_hz] =
+            std::array::from_fn(|i| read(&wear[i]));
+        let Some(PropertyValue::Color(light)) = effect.evaluate_parameter(&edge_color, time) else {
+            return Err(EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: "invalid film edge color".into(),
+            });
+        };
         let scratches = std::array::from_fn(|index| {
             let [group, enabled, r, g, b, position, width, strength, blur, moving, amplitude, speed, randomness, flicker] =
                 std::array::from_fn(|i| read(&scratches[index][i]));
@@ -230,6 +318,18 @@ pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
             (i128::from(time.numerator()) * 24).div_euclid(i128::from(time.denominator())) as i64;
         let grade = FilmDamage::new(
             Parameters {
+                wear: FilmWear {
+                    seed: wear_seed as u16,
+                    fiber_count: fiber_count as u8,
+                    fiber_length,
+                    fiber_width,
+                    fiber_opacity,
+                    edge_exposure,
+                    edge_width,
+                    edge_color: [light.r, light.g, light.b, light.a],
+                    flicker_stops,
+                    flicker_hz,
+                },
                 blur,
                 temperature,
                 tint,
@@ -278,10 +378,10 @@ mod tests {
     use mondrian_core::{ImageSampling, TimelineTime, WorkingColorSpace};
 
     #[test]
-    fn film_damage_defaults_lower_all_87_controls_to_the_float32_pass() {
+    fn film_damage_defaults_lower_all_97_controls_to_the_float32_pass() {
         let kind = EffectType::FilmDamage;
         let node = instantiate_effect_node(kind.clone()).unwrap();
-        assert_eq!(node.properties.iter().count(), 87);
+        assert_eq!(node.properties.iter().count(), 97);
         let contract = effect_definition(&kind).unwrap().execution_contract();
         assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
         assert_eq!(
@@ -317,6 +417,81 @@ mod tests {
             .unwrap()
         };
         assert_eq!(controls(**grade), controls(default));
+    }
+
+    #[test]
+    fn film_damage_graph_freezes_seeded_curves_colored_edges_and_exposure_frames() {
+        let kind = EffectType::FilmDamage;
+        let mut node = instantiate_effect_node(kind.clone()).unwrap();
+        let set = |node: &mut crate::EffectNode, key: &str, value| {
+            node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap()
+        };
+        for (key, value) in [
+            ("dirt", PropertyValue::Bool(false)),
+            ("scratch_1_enabled", PropertyValue::Bool(false)),
+            ("wear_seed", PropertyValue::Int(45)),
+            ("fiber_count", PropertyValue::Int(5)),
+            ("fiber_opacity", PropertyValue::Float(0.5)),
+            ("fiber_length", PropertyValue::Float(24.)),
+            ("fiber_width", PropertyValue::Float(2.)),
+            ("edge_exposure", PropertyValue::Float(1.)),
+            ("edge_width", PropertyValue::Float(25.)),
+            (
+                "edge_color",
+                PropertyValue::Color(mondrian_core::types::Color {
+                    r: 0.75,
+                    g: 0.4,
+                    b: 0.25,
+                    a: 0.5,
+                }),
+            ),
+        ] {
+            set(&mut node, key, value);
+        }
+        let compile = |node: &crate::EffectNode, frame| {
+            compile_clip_effect_graph(
+                std::slice::from_ref(node),
+                &[],
+                TimelineTime::new(frame, 24).unwrap(),
+                WorkingColorSpace::LinearRec709,
+            )
+            .unwrap()
+        };
+        let original = compile(&node, -1);
+        assert_eq!(original.identity(), compile(&node, 3).identity());
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&original).unwrap();
+        let [EffectGpuStage::Spatial {
+            pass: EffectGpuSpatialPass::FilmDamage { grade, .. },
+            ..
+        }] = pipeline.stages()
+        else {
+            panic!("missing film damage pass")
+        };
+        let extent = EffectFrameExtent::new(48, 32);
+        let packet = crate::film_damage::film_damage_gpu_controls(
+            **grade,
+            extent,
+            EffectRasterBounds::from_extent(extent),
+            ImageSampling::UNIT_SQUARE,
+        )
+        .unwrap();
+        assert_eq!(packet[16].map(f32::from_bits), [0.375, 0.2, 0.125, 8.]);
+        assert_eq!(f32::from_bits(packet[17][1]), 5.);
+        assert_eq!(f32::from_bits(packet[19][2]), 1.);
+        assert_eq!(f32::from_bits(packet[19][3]), 0.5);
+        assert_eq!(packet[28], [0; 4]);
+        set(&mut node, "wear_seed", PropertyValue::Int(55));
+        assert_ne!(original.identity(), compile(&node, -1).identity());
+        set(&mut node, "flicker_stops", PropertyValue::Float(0.25));
+        set(&mut node, "flicker_hz", PropertyValue::Float(12.));
+        assert_ne!(compile(&node, -1).identity(), compile(&node, 0).identity());
+        let restored: crate::EffectNode =
+            serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+        assert_eq!(
+            compile(&node, -1).identity(),
+            compile(&restored, -1).identity()
+        );
     }
 
     #[test]

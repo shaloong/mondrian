@@ -1,5 +1,8 @@
 //! Resolution-aware parameters and a scalar reference for Film Damage.
 
+mod wear;
+pub use wear::{FilmDamageControls, FilmWear, MAX_FIBERS};
+
 const SCRATCH_COUNT: usize = 5;
 const DIRT_GRID: f32 = 12.0;
 
@@ -68,6 +71,7 @@ pub struct Parameters {
     pub vignette: Vignette,
     pub dirt: Dirt,
     pub scratches: [Scratch; SCRATCH_COUNT],
+    pub wear: FilmWear,
 }
 
 impl Default for Parameters {
@@ -97,6 +101,7 @@ impl Default for Parameters {
                 seed: 5,
             },
             scratches,
+            wear: FilmWear::DEFAULT,
         }
     }
 }
@@ -117,6 +122,7 @@ pub struct FilmDamage {
     basis: [[f32; 4]; 2],
     scratches: [[f32; 4]; 2 * SCRATCH_COUNT],
     dirt_seed: u32,
+    exposure: f32,
 }
 
 impl FilmDamage {
@@ -127,8 +133,17 @@ impl FilmDamage {
         dirt_tick: i64,
         luminance: [f32; 3],
     ) -> Result<Self, FilmDamageError> {
-        let Parameters { blur, temperature, tint, vignette, dirt, scratches } = parameters;
+        let Parameters {
+            blur,
+            temperature,
+            tint,
+            vignette,
+            dirt,
+            scratches,
+            wear,
+        } = parameters;
         if !unit(blur)
+            || !wear.valid()
             || !(-1.0..=1.0).contains(&temperature)
             || !(-1.0..=1.0).contains(&tint)
             || ![vignette.focal, vignette.geometry, vignette.tilt, dirt.blur]
@@ -222,7 +237,14 @@ impl FilmDamage {
             ];
             frozen[2 * index + 1] = [r, g, b, 0.0];
         }
-        Ok(Self { parameters, basis, scratches: frozen, dirt_seed })
+        let exposure = wear.exposure(seconds).ok_or(FilmDamageError::InvalidClock)?;
+        Ok(Self {
+            parameters,
+            basis,
+            scratches: frozen,
+            dirt_seed,
+            exposure,
+        })
     }
 
     /// Whether all optical and defect contributions leave the image unchanged.
@@ -234,13 +256,18 @@ impl FilmDamage {
             && (!p.vignette.enabled || p.vignette.geometry == 0.0)
             && (!p.dirt.enabled || p.dirt.density == 0.0 || p.dirt.size == 0.0)
             && p.scratches.into_iter().all(|scratch| !scratch.active())
+            && !p.wear.has_defects()
+            && self.exposure == 1.
     }
 
-    pub(super) fn gpu_controls(self, raster: Raster) -> Result<[[u32; 4]; 16], FilmDamageError> {
+    pub(super) fn gpu_controls(
+        self,
+        raster: Raster,
+    ) -> Result<FilmDamageControls, FilmDamageError> {
         if !raster.valid() {
             return Err(FilmDamageError::InvalidRaster);
         }
-        let mut values = [[0; 4]; 16];
+        let mut values = [[0; 4]; 18 + 2 * MAX_FIBERS];
         values[0] = self.basis[0].map(f32::to_bits);
         values[1] = self.basis[1].map(f32::to_bits);
         values[2] = [
@@ -262,13 +289,20 @@ impl FilmDamage {
             values[4] = [r, g, b, density * (1.0 / 64.0)].map(f32::to_bits);
             values[5] = [size.to_bits(), blur.to_bits(), self.dirt_seed, 0];
         }
-        for (dst, value) in values[6..].iter_mut().zip(self.scratches) {
+        for (dst, value) in values[6..16].iter_mut().zip(self.scratches) {
             *dst = value.map(f32::to_bits);
         }
+        self.parameters.wear.for_grid(raster, self.exposure).pack(&mut values);
         Ok(values)
     }
 
-    fn overlay(self, raster: Raster, [x, y]: [f32; 2], mut rgb: [f32; 3]) -> [f32; 3] {
+    fn overlay(
+        &self,
+        raster: Raster,
+        [x, y]: [f32; 2],
+        mut rgb: [f32; 3],
+        wear: &wear::WearGrid,
+    ) -> [f32; 3] {
         let step = raster.physical_step;
         let p = [
             (x + raster.origin[0]) * step[0],
@@ -319,7 +353,7 @@ impl FilmDamage {
                 opacity * coverage,
             );
         }
-        rgb.map(|v| v.clamp(-f32::MAX, f32::MAX))
+        wear.apply(raster, p, rgb).map(|v| v.clamp(-f32::MAX, f32::MAX))
     }
 
     pub(super) fn render<E: From<crate::EffectFloatFrameError>>(
@@ -383,6 +417,7 @@ impl FilmDamage {
                 }));
             }
         }
+        let wear = self.parameters.wear.for_grid(raster, self.exposure);
         for (index, &original) in input.iter().enumerate() {
             if index.is_multiple_of(64) {
                 checkpoint()?;
@@ -406,6 +441,7 @@ impl FilmDamage {
                 raster,
                 point.map(|position| position as f32 + 0.5),
                 [r, g, b],
+                &wear,
             );
             rgba.push([r, g, b, alpha]);
         }
@@ -598,6 +634,7 @@ mod tests {
             vignette: Vignette { enabled: false, ..defaults.vignette },
             dirt: Dirt { enabled: false, ..defaults.dirt },
             scratches: [Scratch::DORMANT; SCRATCH_COUNT],
+            wear: FilmWear::DEFAULT,
         }
     }
 
@@ -607,6 +644,64 @@ mod tests {
         let grade = FilmDamage::new(clear(), -3.0, -72, LUMA).unwrap();
         assert!(grade.is_identity());
         assert_eq!(render(grade, &pixels, [2, 1]).unwrap(), pixels);
+    }
+
+    #[test]
+    fn seeded_fibers_do_not_move_with_the_dirt_clock_or_require_the_dirt_layer() {
+        let mut p = clear();
+        p.wear.fiber_count = 8;
+        p.wear.fiber_length = 30.;
+        p.wear.fiber_width = 2.;
+        let pixels = vec![[1., 1., 1., 1.]; 24 * 23];
+        let sample = |p, seconds, tick| {
+            let grade = FilmDamage::new(p, seconds, tick, LUMA).unwrap();
+            render(grade, &pixels, [24, 23]).unwrap()
+        };
+        let first = sample(p, 0., 0);
+        assert_ne!(first, pixels);
+        assert_eq!(first, sample(p, 1.5, 36));
+        assert_eq!(first, sample(p, -1., -24));
+        p.wear.seed += 1;
+        assert_ne!(first, sample(p, 0., 0));
+        p.wear.fiber_opacity = 0.;
+        assert!(FilmDamage::new(p, 0., 0, LUMA).unwrap().is_identity());
+    }
+
+    #[test]
+    fn edge_exposure_adds_scene_light_without_changing_center_or_coverage() {
+        let mut p = clear();
+        p.wear.edge_exposure = 2.;
+        p.wear.edge_color = [1., 0.25, 0., 0.5];
+        let mut pixels = vec![[0.5, 0.25, -0.5, 0.25]; 24 * 23];
+        pixels[1] = [0.9, 4., -0.5, 0.];
+        let grade = FilmDamage::new(p, 0., 0, LUMA).unwrap();
+        let actual = render(grade, &pixels, [24, 23]).unwrap();
+        assert_eq!(actual[0], [2., 0.625, -0.5, 0.25]);
+        assert_eq!(actual[1], pixels[1]);
+        assert_eq!(actual[24 * 12 + 12], pixels[24 * 12 + 12]);
+        p.wear.edge_color[3] = 0.;
+        assert!(FilmDamage::new(p, 0., 0, LUMA).unwrap().is_identity());
+    }
+
+    #[test]
+    fn global_flicker_is_continuous_across_zero_and_stable_after_reverse_seeks() {
+        let mut p = clear();
+        p.wear.flicker_stops = 1.;
+        p.wear.flicker_hz = 4.;
+        let pixels = [[1., -2., 4., 0.5], [1., -2., 4., 1.], [1., -2., 4., 0.]];
+        let frame =
+            |time| render(FilmDamage::new(p, time, 0, LUMA).unwrap(), &pixels, [3, 1]).unwrap();
+        let start = frame(-0.25);
+        assert_ne!(start, frame(0.));
+        assert_eq!(start, frame(-0.25));
+        let gain = start[0][0];
+        assert!((0.5..=2.).contains(&gain));
+        assert_eq!(start[0], [gain, -2. * gain, 4. * gain, 0.5]);
+        assert_eq!(start[1], [gain, -2. * gain, 4. * gain, 1.]);
+        assert_eq!(start[2], pixels[2]);
+        assert!((frame(-1.0e-6)[0][0] - frame(1.0e-6)[0][0]).abs() < 1.0e-5);
+        p.wear.flicker_hz = 0.;
+        assert!(FilmDamage::new(p, -3., 0, LUMA).unwrap().is_identity());
     }
 
     #[test]
@@ -663,17 +758,19 @@ mod tests {
         let mut p = clear();
         p.vignette.enabled = true;
         let points = [[4.0, 5.0], [18.0, 13.0]];
+        let wear = p.wear.for_grid(RASTER, 1.);
         let before = FilmDamage::new(p, 0.0, 0, LUMA).unwrap();
         p.vignette.angle_degrees = 80.0;
         let after = FilmDamage::new(p, 0.0, 0, LUMA).unwrap();
-        assert!(points
-            .into_iter()
-            .all(|x| before.overlay(RASTER, x, [1.0; 3]) == after.overlay(RASTER, x, [1.0; 3])));
+        assert!(
+            points.into_iter().all(|x| before.overlay(RASTER, x, [1.0; 3], &wear)
+                == after.overlay(RASTER, x, [1.0; 3], &wear))
+        );
         p.vignette.tilt = 0.8;
         let tilted = FilmDamage::new(p, 0.0, 0, LUMA).unwrap();
         assert_ne!(
-            tilted.overlay(RASTER, points[0], [1.0; 3]),
-            before.overlay(RASTER, points[0], [1.0; 3])
+            tilted.overlay(RASTER, points[0], [1.0; 3], &wear),
+            before.overlay(RASTER, points[0], [1.0; 3], &wear)
         );
     }
 

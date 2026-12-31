@@ -2,7 +2,10 @@
 
 mod model;
 
-pub use model::{Dirt, FilmDamage, FilmDamageError, Parameters, Scratch, Vignette};
+pub use model::{
+    Dirt, FilmDamage, FilmDamageControls, FilmDamageError, FilmWear, Parameters, Scratch, Vignette,
+    MAX_FIBERS,
+};
 
 use crate::{
     materialize_finite_coverage_controlled, EffectAlphaConsumer, EffectColorDomain,
@@ -33,7 +36,7 @@ pub fn film_damage_gpu_controls(
     source: EffectFrameExtent,
     stage: EffectRasterBounds,
     sampling: ImageSampling,
-) -> Result<[[u32; 4]; 16], FilmDamageError> {
+) -> Result<FilmDamageControls, FilmDamageError> {
     grade.gpu_controls(raster(source, stage, sampling))
 }
 
