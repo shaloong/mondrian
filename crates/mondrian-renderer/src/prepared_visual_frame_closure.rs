@@ -38,7 +38,9 @@ use std::sync::Arc;
 const MAX_CLIP_EFFECT_INPUT_SAMPLES: usize = 512;
 
 mod simulation;
-pub use simulation::{PreparedSimulationPicture, SimulationConsumer};
+pub use simulation::{
+    asset_simulation_revision, AssetSimulationHost, PreparedSimulationPicture, SimulationConsumer,
+};
 
 /// Stable index of one exact Sequence instance in a prepared frame closure.
 ///

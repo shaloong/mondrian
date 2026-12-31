@@ -390,12 +390,12 @@ pub use prepared_visual_execution::{
     PreparedVisualExecutionNodeInputs, PreparedVisualExecutionStructureError,
 };
 pub use prepared_visual_frame_closure::{
-    prepare_bound_clip_effect_input_closure, prepare_bound_visual_frame_closure,
-    prepare_bound_visual_frame_closure_for_targets, prepare_nested_visual_frame_closure,
-    prepare_visual_frame_closure, PreparedAuxiliaryVisualSource,
-    PreparedAuxiliaryVisualUnavailable, PreparedSimulationPicture, PreparedVisualAuxiliaryAddress,
-    PreparedVisualAuxiliaryKey, PreparedVisualChildCanvasPolicy, PreparedVisualFrameClosure,
-    PreparedVisualFrameClosureError, PreparedVisualFrameClosureRequest,
+    asset_simulation_revision, prepare_bound_clip_effect_input_closure,
+    prepare_bound_visual_frame_closure, prepare_bound_visual_frame_closure_for_targets,
+    prepare_nested_visual_frame_closure, prepare_visual_frame_closure, AssetSimulationHost,
+    PreparedAuxiliaryVisualSource, PreparedAuxiliaryVisualUnavailable, PreparedSimulationPicture,
+    PreparedVisualAuxiliaryAddress, PreparedVisualAuxiliaryKey, PreparedVisualChildCanvasPolicy,
+    PreparedVisualFrameClosure, PreparedVisualFrameClosureError, PreparedVisualFrameClosureRequest,
     PreparedVisualFrameEvaluation, PreparedVisualFrameInvocation, PreparedVisualFrameNode,
     PreparedVisualFrameNodeId, PreparedVisualFrameSourceContext, PreparedVisualFrameTarget,
     PreparedVisualInstanceStep, PreparedVisualNestedBinding, PreparedVisualNestedInstanceStep,

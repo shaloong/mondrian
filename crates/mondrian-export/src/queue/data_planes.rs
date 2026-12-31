@@ -122,7 +122,7 @@ pub(super) fn active_bytes(closure: &PreparedExportVisualClosure) -> Result<u64,
         .ok_or_else(|| "native plane working set overflow".into())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Plan {
     planes: Vec<(NativePlanePlan, ImageSampling)>,
     bindings: HashMap<PreparedVisualAuxiliaryKey, usize>,

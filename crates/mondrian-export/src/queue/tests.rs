@@ -19,6 +19,7 @@ mod encoding;
 mod fixed_media_calibration;
 mod motion_admission;
 mod output_pixels;
+mod simulation;
 mod spatial_effect_export;
 mod title_export;
 

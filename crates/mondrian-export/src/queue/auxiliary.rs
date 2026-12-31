@@ -16,6 +16,9 @@ use mondrian_renderer::{
 };
 use mondrian_timeline::PictureSourceExtent;
 
+mod simulation;
+pub(super) use simulation::bind_simulations;
+
 type ImageDomain = (EffectFrameExtent, ImageSampling);
 type Media = HashMap<AssetId, crate::preset::ExportMediaDependency>;
 pub(super) type FrozenFrames = HashMap<PreparedVisualAuxiliaryKey, Arc<CpuColorFrame>>;
@@ -646,12 +649,25 @@ pub(super) fn displacement_map(
         ) => visual_source(inputs, key)?,
         _ => return Err("required displacement map is unbound".into()),
     };
+    scheduling_picture(node, source, domain, u64::MAX, context)
+}
+
+fn scheduling_picture(
+    node: &PreparedVisualFrameNode<PreparedExportNode>,
+    source: Source<'_>,
+    domain: ImageDomain,
+    limit: u64,
+    context: &mut ExportFrameRenderContext<'_>,
+) -> Result<CpuColorFrame, String> {
     let bytes = frame_bytes(domain.0)?;
     let held = if matches!(source, Source::Asset(_)) {
         add_bytes(bytes, bytes)?
     } else {
         bytes
     };
+    if held > limit {
+        return Err("historical Asset exceeds the available CPU working set".into());
+    }
     context
         .visual_session
         .composite_scratch

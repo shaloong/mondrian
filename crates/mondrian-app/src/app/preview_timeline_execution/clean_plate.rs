@@ -214,6 +214,16 @@ where
 }
 
 impl Plan {
+    pub(super) fn needs_simulation_worker(&self) -> bool {
+        self.plates
+            .values()
+            .flat_map(|plate| plate.references.values())
+            .any(|reference| {
+                reference.closure.nodes().iter().any(Node::needs_asset_simulation_history)
+                    || reference.plates.needs_simulation_worker()
+            })
+    }
+
     fn needs_range(&self, closure: &Closure) -> bool {
         closure.nodes().iter().any(ordered::has_displacement)
             || self
@@ -802,13 +812,29 @@ impl Reference {
         // A detached stage may itself sample pictures from another layer.
         // Resolve this wave's actual domains before charging the Viewer.
         // Drop the lease at this turn's boundary, never at the end of the window.
+        let projection_bytes = self.projection.as_ref().map_or(0, |context| context.bytes);
+        let retained = if let Some((bound, held)) = ordered::bind_simulations(
+            &closure,
+            &sources,
+            scratch,
+            control,
+            client.as_deref_mut(),
+            None,
+            projection_bytes as u64,
+        )? {
+            closure = Arc::new(bound);
+            title_bytes
+                .checked_add(held)
+                .ok_or_else(|| history_error("stage simulation working set overflowed"))?
+        } else {
+            title_bytes
+        };
         let working =
             auxiliary_budget::estimate_prepared_auxiliary_working_set(&closure, &sources)?
                 .working_bytes;
-        let projection_bytes = self.projection.as_ref().map_or(0, |context| context.bytes);
         admit(
             materialization
-                .checked_add(title_bytes)
+                .checked_add(retained)
                 .and_then(|bytes| bytes.checked_add(working as u64))
                 .and_then(|bytes| bytes.checked_add(projection_bytes as u64))
                 .ok_or_else(|| history_error("stage reference working set overflowed"))?,
@@ -870,11 +896,11 @@ impl Reference {
             execute_prepared_visual_closure(&closure, &mut adapter)
                 .map_err(|error| history_error(format!("{error:?}")))
         };
-        let output = if title_bytes == 0 {
+        let output = if retained == 0 {
             execute()?
         } else {
-            let active = grant.max_active_bytes.checked_sub(title_bytes).ok_or_else(|| {
-                history_error("Clean Plate titles exceed the Preview working-set grant")
+            let active = grant.max_active_bytes.checked_sub(retained).ok_or_else(|| {
+                history_error("retained stage inputs exceed the Preview working-set grant")
             })?;
             with_cpu_limit(scratch, active, execute)?
         };
@@ -895,8 +921,8 @@ impl Reference {
 pub(super) fn with_cpu_limit<T>(
     scratch: &RefCell<TimelineCompositeScratch>,
     max_active_bytes: u64,
-    run: impl FnOnce() -> Result<T, PreviewTimelineAbort>,
-) -> Result<T, PreviewTimelineAbort> {
+    run: impl FnOnce() -> T,
+) -> T {
     let previous = scratch.borrow().cpu_working_set_diagnostics().grant;
     scratch.borrow_mut().reconfigure_cpu_working_set(
         mondrian_renderer::TimelineCpuWorkingSetGrant { max_active_bytes, ..previous },

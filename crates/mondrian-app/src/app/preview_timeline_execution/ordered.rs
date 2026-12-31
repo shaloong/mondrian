@@ -14,6 +14,7 @@ use crate::app::preview_processor_sources::{
     PreviewTimelineProcessorSources,
 };
 mod displacement;
+mod simulation;
 use auxiliary_projection::PreviewAuxiliaryProjectionContext;
 pub(super) use displacement::{
     has_displacement, materialize_displacements, RangeSession, SparseRange,
@@ -22,6 +23,7 @@ use mondrian_assets::AssetRecord;
 use mondrian_effects::{EffectSequentialRender, EffectSequentialRenderPreflight};
 use mondrian_playback::ViewerFrameWorkLease;
 use mondrian_renderer::{PreparedVisualNestedRange, PreparedVisualRangeClosure};
+pub(super) use simulation::bind_simulations;
 use std::ops::RangeInclusive;
 use std::sync::Mutex;
 
@@ -801,6 +803,19 @@ impl OrderedPreview {
         admit_prepared_preview_source_pixels(&mut sources, &demands, &mut media, &mut title)
             .map_err(frozen_failure)?;
         bind_ready_preview_domains(&mut closure, &sources)?;
+        let mut history_bytes = 0;
+        if let Some((bound, held)) = bind_simulations(
+            &closure,
+            &sources,
+            scratch,
+            io.control,
+            Some(&mut *io.client),
+            None,
+            projection.as_ref().map_or(0, |p| p.bytes as u64),
+        )? {
+            closure = bound;
+            history_bytes = held;
+        }
         let materialization = closure
             .conservative_cpu_materialization_active_bytes()
             .map_err(|error| unavailable(error.to_string()))?;
@@ -810,6 +825,7 @@ impl OrderedPreview {
         let active = sources
             .title_bytes()
             .and_then(|titles| materialization.checked_add(titles))
+            .and_then(|bytes| bytes.checked_add(history_bytes))
             .and_then(|bytes| bytes.checked_add(auxiliary as u64))
             .and_then(|bytes| {
                 bytes.checked_add(projection.as_ref().map_or(0, |value| value.bytes as u64))
@@ -875,6 +891,7 @@ impl OrderedPreview {
         let (root_output, nested_facts) = execute_preview_closure(
             &closure,
             PreviewFrameInputs {
+                simulation_bytes: history_bytes,
                 sources: &sources,
                 plates: &plates,
                 range: Some(RangeSession { owner: self, sources: Some(inputs), active: &[] }),
@@ -906,7 +923,7 @@ impl OrderedPreview {
             authority,
             &mut input_sources,
         );
-        let output =
+        let mut composite = || {
             crate::app::preview_cpu_execution::composite_resolved_preview_working_with_inputs(
                 resolution.width,
                 resolution.height,
@@ -921,7 +938,17 @@ impl OrderedPreview {
             .map_err(|error| {
                 *blocked = error.processor_blocked().map(Arc::clone);
                 error.unavailability()
-            })?;
+            })
+        };
+        let output = if history_bytes == 0 {
+            composite()
+        } else {
+            let available = scratch.borrow().cpu_working_set_diagnostics().grant.max_active_bytes;
+            let limit = available
+                .checked_sub(history_bytes)
+                .ok_or_else(|| unavailable("simulation exhausted the ordered Preview grant"))?;
+            clean_plate::with_cpu_limit(scratch, limit, composite)
+        }?;
         let Some(facts) = facts else {
             control
                 .discard_feedback_since(feedback_start)

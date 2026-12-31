@@ -1213,6 +1213,7 @@ fn dispatch_prepared_preview_work(
         Arc::new(PreviewTimelineWorkInterest { cancellation: std::sync::OnceLock::new() });
     let clean_plate_evidence = plates.evidence();
     let work = Arc::new(PreparedPreviewTimelineWork {
+        graph_budget: preparation.graph_budget,
         source_definitions: preparation.source_definitions.clone(),
         key: super::preview_visual_execution_task::VisualExecutionTaskKey::from_complete_semantic_fingerprint(
             identity.finish_identity().semantic_fingerprint()),
@@ -1271,6 +1272,7 @@ pub(crate) enum PreviewTimelineWorkPoll {
 /// Immutable, source-ready work. Its owners survive producer/Broker waits;
 /// execution never reopens author state or calls the initial source adapters.
 pub(crate) struct PreparedPreviewTimelineWork {
+    graph_budget: EffectGraphExecutionBudget,
     source_definitions:
         Option<Arc<super::preview_processor_sources::PreviewProcessorSourceDefinitions>>,
     key: super::preview_visual_execution_task::VisualExecutionTaskKey,
@@ -1366,11 +1368,13 @@ impl PreparedPreviewTimelineWork {
     /// that can execute an Effect or materialize a child during preparation.
     pub(crate) fn needs_visual_worker(&self) -> bool {
         self.ordered.is_some()
+            || self.plates.needs_simulation_worker()
             || self.closure.nodes().len() > 1
             || self.closure.nodes().iter().any(|node| {
                 !node.evaluation().temporal_batches().is_empty()
                     || native_plane::needs_worker(node)
                     || ordered::has_displacement(node)
+                    || node.needs_asset_simulation_history()
                     || node.evaluation().plan().elements.iter().any(|element| {
                         matches!(element, TimelineRenderPlanElement::RegisteredTransition(_))
                     })
@@ -1627,7 +1631,7 @@ impl PreparedPreviewTimelineWork {
         &self,
         scratch: &RefCell<TimelineCompositeScratch>,
         control: &mut mondrian_effects::EffectProcessorControl<'_>,
-        client: Option<&mut super::preview_processor_sources::PreviewProcessorSourceClient<'_>>,
+        mut client: Option<&mut super::preview_processor_sources::PreviewProcessorSourceClient<'_>>,
         blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
     ) -> PreviewTimelineResolution {
         if self.ordered.is_some() {
@@ -1639,7 +1643,28 @@ impl PreparedPreviewTimelineWork {
             };
         }
         let work = self;
-        let closure = &self.closure;
+        let simulations = match ordered::bind_simulations(
+            &self.closure,
+            &self.sources,
+            scratch,
+            control,
+            client.as_deref_mut(),
+            Some(self.graph_budget),
+            self.projection_context.as_ref().map_or(0, |p| p.bytes as u64),
+        ) {
+            Ok(bound) => bound,
+            Err(reason) => return PreviewTimelineResolution::Unavailable { reason },
+        };
+        let (closure, held) =
+            simulations.as_ref().map_or((&*self.closure, 0), |(bound, held)| (bound, *held));
+        let Some(materialization_bytes) = self.materialization_bytes.checked_add(held) else {
+            return PreviewTimelineResolution::Unavailable {
+                reason: PreviewUnavailability::blocked(
+                    PreviewOutputStage::TimelineComposite,
+                    "simulation materialization size overflow",
+                ),
+            };
+        };
         let root_node = closure.node(closure.root()).expect("prepared closure root");
         let processor_sources =
             match client.as_deref().map(|client| client.snapshot_for_node(root_node)).transpose() {
@@ -1659,6 +1684,7 @@ impl PreparedPreviewTimelineWork {
         let (root, facts) = match execute_preview_closure(
             closure,
             PreviewFrameInputs {
+                simulation_bytes: held,
                 sources: &work.sources,
                 plates: &work.plates,
                 range: work.plates.sparse.as_ref().map(ordered::SparseRange::session),
@@ -1733,7 +1759,7 @@ impl PreparedPreviewTimelineWork {
                 processor_sources,
                 working: None,
                 sampling,
-                cpu_materialization_active_bytes: work.materialization_bytes,
+                cpu_materialization_active_bytes: materialization_bytes,
                 elements,
                 cache_key,
                 cache_reusable,
@@ -1785,6 +1811,7 @@ fn attach_projection_context(
 }
 
 struct PreviewFrameInputs<'a> {
+    simulation_bytes: u64,
     sources: &'a PreviewSourcePreparation,
     plates: &'a clean_plate::Plan,
     range: Option<ordered::RangeSession<'a>>,
@@ -1848,7 +1875,20 @@ fn execute_preview_closure(
         reference_titles: &reference_titles,
         facts: Vec::new(),
     };
-    let root = match execute_prepared_visual_closure(closure, &mut adapter) {
+    let mut run = || execute_prepared_visual_closure(closure, &mut adapter);
+    let execution = if frame.simulation_bytes == 0 {
+        run()
+    } else {
+        let available = scratch.borrow().cpu_working_set_diagnostics().grant.max_active_bytes;
+        let limit = available.checked_sub(frame.simulation_bytes).ok_or_else(|| {
+            PreviewUnavailability::blocked(
+                PreviewOutputStage::TimelineComposite,
+                "simulation exhausted the Preview working set",
+            )
+        })?;
+        clean_plate::with_cpu_limit(scratch, limit, run)
+    };
+    let root = match execution {
         Ok(root) => root,
         Err(PreparedVisualExecutionError::Adapter(PreviewTimelineAbort::Pending { .. })) => {
             return Err(PreviewUnavailability::failed(
@@ -3350,6 +3390,51 @@ enum PreviewClosureMode<'a> {
     Projected(&'a auxiliary_projection::SourceProjection),
 }
 
+fn prepare_preview_routes<T>(
+    node: &PreparedVisualFrameNode<T>,
+    closure: &PreparedVisualFrameClosure<T>,
+    budget: EffectGraphExecutionBudget,
+    scratch: &mut TimelineCompositeScratch,
+    allow_interactive_approximation: bool,
+) -> Result<PreparedTimelinePreviewEffectRoutes, TimelinePreviewEffectRouteError> {
+    // Temporal extraction rewrites the current Clip graph. Inspect the
+    // retained original graph before any source demand can be materialized.
+    for batch in node.evaluation().temporal_batches() {
+        if batch.graph().image_scale_requirement()
+            == mondrian_effects::EffectImageScaleRequirement::Unit
+        {
+            return Err(
+                TimelinePreviewEffectRouteError::UnitScaleTemporalUnsupported {
+                    placement: batch.placement(),
+                },
+            );
+        }
+    }
+    let node_resolution = node.execution_resolution();
+    let prepare_routes = if allow_interactive_approximation && node.is_current_sample() {
+        PreparedTimelinePreviewEffectRoutes::prepare_interactive
+    } else {
+        PreparedTimelinePreviewEffectRoutes::prepare
+    };
+    prepare_routes(
+        node.evaluation().plan(),
+        EffectFrameExtent::new(node_resolution.width, node_resolution.height),
+        budget,
+        scratch,
+        |placement| {
+            let child = node.nested_child(placement, PreparedVisualNestedSample::Current)?;
+            let child_resolution = closure.node(child)?.execution_resolution();
+            Some(EffectFrameExtent::new(
+                child_resolution.width,
+                child_resolution.height,
+            ))
+        },
+    )
+    .and_then(|routes| {
+        routes.bind_clip_processor_inputs(node.program(), node.evaluation().execution_request())
+    })
+}
+
 fn prepare_preview_frame_closure_with_admission(
     graph: PreviewTimelineGraph<'_>,
     request: &PreviewTimelineFrameRequest<'_>,
@@ -3440,46 +3525,13 @@ fn prepare_preview_frame_closure_with_admission(
             if needs_ordered {
                 return Ok(PreparedTimelinePreviewEffectRoutes::default());
             }
-            // Temporal extraction rewrites the current Clip graph. Inspect the
-            // retained original graph before any source demand can be materialized.
-            for batch in node.evaluation().temporal_batches() {
-                if batch.graph().image_scale_requirement()
-                    == mondrian_effects::EffectImageScaleRequirement::Unit
-                {
-                    return Err(
-                        TimelinePreviewEffectRouteError::UnitScaleTemporalUnsupported {
-                            placement: batch.placement(),
-                        },
-                    );
-                }
-            }
-            let node_resolution = node.execution_resolution();
-            let prepare_routes = if allow_interactive_approximation && node.is_current_sample() {
-                PreparedTimelinePreviewEffectRoutes::prepare_interactive
-            } else {
-                PreparedTimelinePreviewEffectRoutes::prepare
-            };
-            prepare_routes(
-                node.evaluation().plan(),
-                EffectFrameExtent::new(node_resolution.width, node_resolution.height),
+            prepare_preview_routes(
+                node,
+                closure,
                 graph.heterogeneous_graph_budget,
                 &mut scratch,
-                |placement| {
-                    let child =
-                        node.nested_child(placement, PreparedVisualNestedSample::Current)?;
-                    let child_resolution = closure.node(child)?.execution_resolution();
-                    Some(EffectFrameExtent::new(
-                        child_resolution.width,
-                        child_resolution.height,
-                    ))
-                },
+                allow_interactive_approximation,
             )
-            .and_then(|routes| {
-                routes.bind_clip_processor_inputs(
-                    node.program(),
-                    node.evaluation().execution_request(),
-                )
-            })
         })
         .map_err(|error| {
             PreviewTimelineAbort::Unavailable(PreviewUnavailability::blocked(

@@ -277,6 +277,146 @@ fn ordered_fixture_at(
     (result, requested, live)
 }
 
+fn simulation_sequence(asset: &mondrian_assets::AssetRecord) -> Sequence {
+    let kind = EffectType::WaveWorld;
+    let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+    effect
+        .set_static_value_by_parameter(
+            &kind.parameter_id("ground").unwrap(),
+            mondrian_core::PropertyValue::VisualSource(VisualSourceReference::Asset {
+                asset_id: asset.id,
+                retime: Default::default(),
+            }),
+        )
+        .unwrap();
+    effect
+        .set_static_value_by_parameter(
+            &kind.parameter_id("wave_strength").unwrap(),
+            mondrian_core::PropertyValue::Float(1.),
+        )
+        .unwrap();
+    let mut sequence = auxiliary_sequence_with_effect(effect);
+    sequence.settings.frame_rate = Rational::new(24, 1);
+    sequence
+}
+
+#[test]
+fn preview_worker_binds_simulation_assets_before_resolving_the_root_route() {
+    let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
+    let sequence = simulation_sequence(&asset);
+    let grid = sequence.settings.resolution;
+    let color = sequence.settings.root_program_color_context(&Default::default()).unwrap();
+    let store = RefCell::new(PreviewFrameStoreAdapter::new(
+        PreviewFrameStoreAdapterConfig { viewer_byte_budget: 1 << 22, ..Default::default() },
+    ));
+    let mut ticks = Vec::new();
+    let frame_at = |time| {
+        let mut intent = request(&asset, time, VisualSourceBoundary::Clamp);
+        intent.target_resolution = grid;
+        intent.input_color = color.media_input(false);
+        ready(&planned(&asset, &intent), 8)
+    };
+    let mut dispatch = |work: Arc<PreparedPreviewTimelineWork>| {
+        assert!(work.needs_visual_worker());
+        assert!(work.ordered_media_assets().is_none());
+        let sources = PreviewProcessorSourceWork::from_node_bindings(
+            PreviewMediaWorkPolicy {
+                intent: MediaPreviewRequestIntent::Prefetch,
+                access_mode: mondrian_media::PreviewDecodeAccessMode::RandomAccessStillFrame,
+                deadline: None,
+                demand_identity: None,
+                direction: mondrian_media::PreviewPlaybackDirection::Forward,
+            },
+            [],
+        );
+        let scope = PreviewProcessorFeedbackScope {
+            key: None,
+            generation: 42,
+            epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
+        };
+        let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
+            assert!(request.poll_with_store(
+                &store,
+                |key, _| {
+                    ticks.push(key.source_sample().time());
+                    frame_at(key.source_sample().time())
+                },
+                |_| panic!("no title"),
+                |_| panic!("no title metadata")
+            ));
+            Ok(())
+        };
+        work.admit_auxiliary_working_set(&mut store.borrow_mut()).unwrap();
+        work.validate_auxiliary_working_set().unwrap();
+        let mut client = PreviewProcessorSourceClient::new(scope, &sources, &mut publish);
+        PreviewTimelineWorkPoll::Finished(work.execute(
+            &RefCell::new(TimelineCompositeScratch::default()),
+            &mut EffectProcessorControl::uncancelled(),
+            Some(&mut client),
+            &mut None,
+        ))
+    };
+    let result = resolve_preview_timeline_with_graph(
+        PreviewTimelineFrameRequest::new(
+            &sequence,
+            &[],
+            1,
+            grid,
+            PreviewResolutionScale::Full,
+            color.clone(),
+        ),
+        PreviewTimelineSourceAdapters::new(
+            &mut |media: PreviewTimelineMediaRequest| frame_at(media.source_sample.time()),
+            &mut |_| panic!("no title"),
+        )
+        .with_auxiliary_assets(&mut |intent| Ok(planned(&asset, intent)))
+        .with_execution(&mut dispatch),
+        PreviewTimelineGraph {
+            programs: &RefCell::new(PreparedVisualProgramCache::default()),
+            scratch: &RefCell::new(TimelineCompositeScratch::default()),
+            generation: 42,
+            cancellation: &ExecutionCancellationToken::new(),
+            author_snapshot: None,
+            dependency_observer: None,
+            heterogeneous_graph_budget: standalone_preview_heterogeneous_graph_budget(),
+        },
+        None,
+    );
+    let PreviewTimelineResolution::Ready(output) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(
+        ticks,
+        (0..5).map(|tick| TimelineTime::new(tick, 120).unwrap()).collect::<Vec<_>>()
+    );
+    let ResolvedPreviewElement::WithAuxiliary { inputs, .. } = &output.plan.elements[0] else {
+        panic!("simulation must retain the present Asset for shading");
+    };
+    assert!(!inputs[0].graph.needs_simulation_history());
+}
+
+#[test]
+fn ordered_worker_replays_simulation_assets_at_subframe_times_and_releases_transport() {
+    let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
+    let mut sequence = simulation_sequence(&asset);
+    let calls = require_ordered(&mut sequence);
+    let (result, requested, live) = ordered_fixture(&sequence, &[], Some(&asset), 1 << 22);
+    let PreviewTimelineResolution::Ready(output) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Requests between output frames cannot come from ordinary current inputs.
+    let ticks = requested
+        .into_iter()
+        .filter(|&time| time > TimelineTime::ZERO && time < TimelineTime::new(1, 24).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ticks,
+        (1..5).map(|tick| TimelineTime::new(tick, 120).unwrap()).collect::<Vec<_>>()
+    );
+    assert_eq!(live, 3 * 16 + output.ordered_projection.unwrap().bytes);
+}
+
 #[test]
 fn ordered_worker_reads_each_auxiliary_asset_sample_on_its_actual_grid() {
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));

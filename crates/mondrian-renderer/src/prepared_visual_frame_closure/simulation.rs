@@ -4,6 +4,9 @@ use super::*;
 use crate::PreparedVisualRangeClosure;
 use mondrian_effects::simulation_history::{SimulationOccurrence, SimulationSample};
 
+mod asset;
+pub use asset::{asset_simulation_revision, AssetSimulationHost};
+
 /// One exact external request. Rendering and registration stay in the normal
 /// host adapters, so missing sources and transparent boundaries remain distinct.
 pub enum PreparedSimulationPicture<T> {

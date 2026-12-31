@@ -209,6 +209,9 @@ pub(crate) struct PreviewAuxiliaryAssetPlan {
     /// The ordinary media authority's complete key, including current revision.
     /// For transparency, this proves the source at ZERO without requesting decode.
     pub(crate) validated_key: MediaPreviewKey,
+    /// The same physical interval governs ordinary presentation and every
+    /// sub-frame replay. Never reconstruct it from a rounded frame count.
+    pub(crate) extent: mondrian_timeline::PictureSourceExtent,
     pub(crate) time: VisualSourceTimeSample,
     pub(crate) media_request: Option<PreviewTimelineMediaRequest>,
 }
@@ -361,16 +364,14 @@ pub(crate) fn resolve_preview_auxiliary_asset(
             "auxiliary Asset {asset_id} has no admitted picture probe"
         ))
     })?;
-    let time = match asset.kind {
-        AssetKind::StillImage => VisualSourceTimeSample {
-            requested_time: request
-                .sequence_time
-                .checked_add(retime.time_offset)
+    use mondrian_timeline::PictureSourceExtent;
+    let extent = match (&asset.kind, video.exact_duration) {
+        (AssetKind::StillImage, _) => PictureSourceExtent::Still,
+        (AssetKind::Video, Some(duration)) => PictureSourceExtent::TimelineRange(
+            TimelineTimeRange::new(TimelineTime::ZERO, duration)
                 .map_err(|error| refused(error.to_string()))?,
-            source_sample: Some(SourceSampleTarget::covering(TimelineTime::ZERO)),
-            out_of_range: false,
-        },
-        AssetKind::Video => {
+        ),
+        (AssetKind::Video, None) => {
             let duration = video.duration.ok_or_else(|| {
                 refused(format!(
                     "auxiliary Asset {asset_id} has no proven video duration"
@@ -386,18 +387,16 @@ pub(crate) fn resolve_preview_auxiliary_asset(
                     )?)
                 })
                 .map_err(|error| refused(error.to_string()))?;
-            retime
-                .sample(
-                    request.sequence_time,
-                    TimelineTimeRange::new(TimelineTime::ZERO, exact_duration)
-                        .map_err(|error| refused(error.to_string()))?,
-                )
-                .map_err(|error| refused(error.to_string()))?
+            PictureSourceExtent::TimelineRange(
+                TimelineTimeRange::new(TimelineTime::ZERO, exact_duration)
+                    .map_err(|error| refused(error.to_string()))?,
+            )
         }
-        AssetKind::Audio | AssetKind::AdjustmentLayer | AssetKind::SolidColor => {
+        (AssetKind::Audio | AssetKind::AdjustmentLayer | AssetKind::SolidColor, _) => {
             return Err(refused("auxiliary source is not picture media".into()));
         }
     };
+    let time = auxiliary_asset_time(extent, retime, request.sequence_time).map_err(refused)?;
     let media = PreviewTimelineMediaRequest {
         analysis_sources: Vec::new(),
         image_scale_requirement: mondrian_effects::EffectImageScaleRequirement::Unit,
@@ -452,9 +451,29 @@ pub(crate) fn resolve_preview_auxiliary_asset(
     };
     Ok(PreviewAuxiliaryAssetPlan {
         validated_key,
+        extent,
         time,
         media_request: time.source_sample.map(|_| media),
     })
+}
+
+pub(super) fn auxiliary_asset_time(
+    extent: mondrian_timeline::PictureSourceExtent,
+    retime: mondrian_core::VisualSourceRetime,
+    sequence_time: TimelineTime,
+) -> Result<VisualSourceTimeSample, String> {
+    match extent {
+        mondrian_timeline::PictureSourceExtent::Still => Ok(VisualSourceTimeSample {
+            requested_time: sequence_time
+                .checked_add(retime.time_offset)
+                .map_err(|e| e.to_string())?,
+            source_sample: Some(SourceSampleTarget::covering(TimelineTime::ZERO)),
+            out_of_range: false,
+        }),
+        mondrian_timeline::PictureSourceExtent::TimelineRange(range) => {
+            retime.sample(sequence_time, range).map_err(|e| e.to_string())
+        }
+    }
 }
 
 #[cfg(test)]

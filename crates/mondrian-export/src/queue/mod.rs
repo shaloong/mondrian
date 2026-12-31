@@ -2464,32 +2464,40 @@ pub fn check_ancillary_export_selection(
 
 fn validate_snapshot_media_revisions(timeline: &TimelineExportSnapshot) -> Result<(), String> {
     for (asset_id, dependency) in &timeline.media {
-        if !dependency.source_fingerprint.authorizes_reuse() {
-            return Err(format!(
+        validate_snapshot_media_revision(*asset_id, dependency)?;
+    }
+    Ok(())
+}
+
+fn validate_snapshot_media_revision(
+    asset_id: AssetId,
+    dependency: &crate::preset::ExportMediaDependency,
+) -> Result<(), String> {
+    if !dependency.source_fingerprint.authorizes_reuse() {
+        return Err(format!(
                 "export source revision evidence admitted for the snapshot is incomplete: asset={} path={} admitted={:?}",
                 asset_id,
                 dependency.path.display(),
                 dependency.source_fingerprint
             ));
-        }
-        let actual = MediaFileFingerprint::capture(dependency.path.as_path());
-        if !actual.authorizes_reuse() {
-            return Err(format!(
+    }
+    let actual = MediaFileFingerprint::capture(dependency.path.as_path());
+    if !actual.authorizes_reuse() {
+        return Err(format!(
                 "export source revision evidence cannot be observed completely: asset={} path={} actual={:?}",
                 asset_id,
                 dependency.path.display(),
                 actual
             ));
-        }
-        if actual != dependency.source_fingerprint {
-            return Err(format!(
-                "export source revision changed: asset={} path={} admitted={:?} actual={:?}",
-                asset_id,
-                dependency.path.display(),
-                dependency.source_fingerprint,
-                actual
-            ));
-        }
+    }
+    if actual != dependency.source_fingerprint {
+        return Err(format!(
+            "export source revision changed: asset={} path={} admitted={:?} actual={:?}",
+            asset_id,
+            dependency.path.display(),
+            dependency.source_fingerprint,
+            actual
+        ));
     }
     Ok(())
 }
@@ -4858,7 +4866,7 @@ fn record_export_media_input_color_count(
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct PreparedExportNode {
     heterogeneous: Vec<PreparedExportHeterogeneousElement>,
     planes: data_planes::Plan,
@@ -5656,6 +5664,24 @@ fn render_sequence_sample_into(
 }
 
 fn execute_export_visual_frame_closure(
+    timeline: &TimelineExportSnapshot,
+    context: &mut ExportFrameRenderContext<'_>,
+    closure: &PreparedExportVisualClosure,
+    target: SequenceRenderTarget<'_>,
+) -> Result<(), String> {
+    // Bind once, before choosing a backend. A GPU refusal can retry on the
+    // CPU without replaying or changing the exact historical state.
+    let Some((bound, held)) = auxiliary::bind_simulations(closure, context)? else {
+        return execute_bound_visual_frame(timeline, context, closure, target);
+    };
+    auxiliary::with_cpu_reservation(context, held, |context| {
+        execute_bound_visual_frame(timeline, context, &bound, target)
+            .map_err(ExportPreparedVisualError::Execution)
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn execute_bound_visual_frame(
     timeline: &TimelineExportSnapshot,
     context: &mut ExportFrameRenderContext<'_>,
     closure: &PreparedExportVisualClosure,
