@@ -165,7 +165,7 @@ pub(super) fn materialize<M, T>(
     if keys.is_empty() {
         return Ok(());
     }
-    let mut retained = inputs
+    let retained = inputs
         .retained_outputs()
         .filter_map(|output| match output {
             PreparedPreviewVisualOutput::Nested(frame) => Some(frame),
@@ -176,82 +176,106 @@ pub(super) fn materialize<M, T>(
             bytes.checked_add(frame.reserved_cpu_bytes() as u64)
         })
         .ok_or_else(|| refused("native plane retained input size overflowed"))?;
-    let mut ready = HashMap::new();
-    let mut catalogs = NativePlaneCatalogs::default();
-    let deadline = node.evaluation().execution_request().cancellation().deadline();
-    let client = execution
-        .processor_client
-        .as_deref_mut()
-        .ok_or_else(|| refused("native plane requires a visual worker residency transport"))?;
-    for Slot { key, selection } in keys {
-        let PreparedVisualAuxiliaryAddress::DataPlane(kind) = key.address else {
-            return Err(refused("native plane slot changed its binding").into());
-        };
-        let original = original(execution.sources, node, key)?;
-        let cache_key = (
-            original.key.asset_id,
-            original.source.clone(),
-            kind,
-            original.sampling,
-        );
-        let frame = match ready.entry(cache_key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                execution.control.checkpoint().map_err(|reason| {
-                    PreviewUnavailability::stopped(
-                        PreviewOutputStage::InputAdaptation,
-                        format!("native plane decode stopped: {reason:?}"),
-                    )
-                })?;
-                let mut reserve = |bytes: usize, total: usize| {
-                    let active = retained
-                        .checked_add(total as u64)
-                        .ok_or_else(|| refused("native plane working set overflowed"))?;
-                    execution
-                        .scratch
-                        .borrow()
-                        .admit_cpu_active_working_set(
-                            active,
-                            TimelineCpuCompositePrecision::Float32,
-                        )
-                        .map_err(refused)?;
-                    client
-                        .reserve_auxiliary(bytes, None, deadline, execution.control)
-                        .map_err(refused)?
-                        .ok_or_else(|| refused("native plane has no original Viewer reservation"))
-                };
-                let plan = catalogs
-                    .acquire(&original.source, &mut reserve, refused)?
-                    .plan(kind, selection.as_deref())
-                    .map_err(refused)?;
-                let required = plan.working_set_bytes();
-                let total = catalogs
-                    .reserved_bytes()
-                    .checked_add(required)
-                    .ok_or_else(|| refused("native plane working set overflowed"))?;
-                let reservation = reserve(required, total)?;
-                let space = node.color_context().working_color_space();
-                let working = plan
-                    .decode_frame(original.sampling, space, || {
-                        execution.control.checkpoint().is_err()
-                    })
-                    .map_err(refused)?;
-                let capacity = working
-                    .rgba_f32()
-                    .data
-                    .capacity()
-                    .checked_mul(size_of::<[f32; 4]>())
-                    .ok_or_else(|| refused("native plane capacity overflowed"))?;
-                let lease = reservation.finish(capacity)?;
-                retained = retained
-                    .checked_add(capacity as u64)
-                    .ok_or_else(|| refused("native plane retained input size overflowed"))?;
-                entry.insert(retain(original, kind, working, lease))
-            }
-        };
-        resolved.insert(key, frame.clone());
+    PlaneReader {
+        sources: execution.sources,
+        scratch: execution.scratch,
+        control: execution.control,
+        client: execution
+            .processor_client
+            .as_deref_mut()
+            .ok_or_else(|| refused("native plane requires a visual worker residency transport"))?,
     }
-    Ok(())
+    .read_into(node, keys, retained, resolved)
+}
+
+struct PlaneReader<'a, 'control, 'client> {
+    sources: &'a PreviewSourcePreparation,
+    scratch: &'a RefCell<TimelineCompositeScratch>,
+    control: &'a mut mondrian_effects::EffectProcessorControl<'control>,
+    client: &'a mut crate::app::preview_processor_sources::PreviewProcessorSourceClient<'client>,
+}
+
+impl PlaneReader<'_, '_, '_> {
+    fn read_into(
+        &mut self,
+        node: &Node,
+        keys: Vec<Slot>,
+        mut retained: u64,
+        resolved: &mut ResolvedNodeAuxiliaries,
+    ) -> Result<(), PreviewTimelineAbort> {
+        let Self { sources, scratch, control, client } = self;
+        let mut ready = HashMap::new();
+        let mut catalogs = NativePlaneCatalogs::default();
+        let deadline = node.evaluation().execution_request().cancellation().deadline();
+        for Slot { key, selection } in keys {
+            let PreparedVisualAuxiliaryAddress::DataPlane(kind) = key.address else {
+                return Err(refused("native plane slot changed its binding").into());
+            };
+            let original = original(sources, node, key)?;
+            let cache_key = (
+                original.key.asset_id,
+                original.source.clone(),
+                kind,
+                original.sampling,
+            );
+            let frame = match ready.entry(cache_key) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    control.checkpoint().map_err(|reason| {
+                        PreviewUnavailability::stopped(
+                            PreviewOutputStage::InputAdaptation,
+                            format!("native plane decode stopped: {reason:?}"),
+                        )
+                    })?;
+                    let mut reserve = |bytes: usize, total: usize| {
+                        let active = retained
+                            .checked_add(total as u64)
+                            .ok_or_else(|| refused("native plane working set overflowed"))?;
+                        scratch
+                            .borrow()
+                            .admit_cpu_active_working_set(
+                                active,
+                                TimelineCpuCompositePrecision::Float32,
+                            )
+                            .map_err(refused)?;
+                        client
+                            .reserve_auxiliary(bytes, None, deadline, control)
+                            .map_err(refused)?
+                            .ok_or_else(|| {
+                                refused("native plane has no original Viewer reservation")
+                            })
+                    };
+                    let plan = catalogs
+                        .acquire(&original.source, &mut reserve, refused)?
+                        .plan(kind, selection.as_deref())
+                        .map_err(refused)?;
+                    let required = plan.working_set_bytes();
+                    let total = catalogs
+                        .reserved_bytes()
+                        .checked_add(required)
+                        .ok_or_else(|| refused("native plane working set overflowed"))?;
+                    let reservation = reserve(required, total)?;
+                    let space = node.color_context().working_color_space();
+                    let working = plan
+                        .decode_frame(original.sampling, space, || control.checkpoint().is_err())
+                        .map_err(refused)?;
+                    let capacity = working
+                        .rgba_f32()
+                        .data
+                        .capacity()
+                        .checked_mul(size_of::<[f32; 4]>())
+                        .ok_or_else(|| refused("native plane capacity overflowed"))?;
+                    let lease = reservation.finish(capacity)?;
+                    retained = retained
+                        .checked_add(capacity as u64)
+                        .ok_or_else(|| refused("native plane retained input size overflowed"))?;
+                    entry.insert(retain(original, kind, working, lease))
+                }
+            };
+            resolved.insert(key, frame.clone());
+        }
+        Ok(())
+    }
 }
 
 fn retain(

@@ -138,18 +138,25 @@ fn run(
     sequence: &Sequence,
     store: &RefCell<PreviewFrameStoreAdapter>,
 ) -> PreviewTimelineResolution {
+    run_with_inspection(path, sequence, store, |_, _| {})
+}
+
+// Inspect the actual worker inputs independently of the resulting Viewer
+// layer. The source-grid program consumes these planes before that layer
+// exists, including when there is just one sample time.
+fn run_with_inspection(
+    path: &Path,
+    sequence: &Sequence,
+    store: &RefCell<PreviewFrameStoreAdapter>,
+    mut inspect: impl FnMut(&PreparedPreviewTimelineWork, &mut PreviewProcessorSourceClient<'_>),
+) -> PreviewTimelineResolution {
     let context = sequence.settings.root_program_color_context(&Default::default()).unwrap();
     let mut dispatch = |work: Arc<PreparedPreviewTimelineWork>| {
         assert!(
             work.needs_visual_worker(),
             "native I/O must never run in UI resolution"
         );
-        if let Err(reason) = work.admit_auxiliary_working_set(&mut store.borrow_mut()) {
-            return PreviewTimelineWorkPoll::Finished(PreviewTimelineResolution::Unavailable {
-                reason,
-            });
-        }
-        work.validate_auxiliary_working_set().unwrap();
+
         let policy = PreviewMediaWorkPolicy {
             intent: MediaPreviewRequestIntent::Prefetch,
             access_mode: mondrian_media::PreviewDecodeAccessMode::RandomAccessStillFrame,
@@ -175,6 +182,13 @@ fn run(
             Ok(())
         };
         let mut client = PreviewProcessorSourceClient::new(scope, &sources, &mut publish);
+        inspect(&work, &mut client);
+        if let Err(reason) = work.admit_auxiliary_working_set(&mut store.borrow_mut()) {
+            return PreviewTimelineWorkPoll::Finished(PreviewTimelineResolution::Unavailable {
+                reason,
+            });
+        }
+        work.validate_auxiliary_working_set().unwrap();
         let result = work.execute(
             &RefCell::new(TimelineCompositeScratch::default()),
             &mut EffectProcessorControl::uncancelled(),
@@ -216,6 +230,88 @@ fn store(bytes: usize) -> RefCell<PreviewFrameStoreAdapter> {
     ))
 }
 
+fn read_planes(
+    work: &PreparedPreviewTimelineWork,
+    client: &mut PreviewProcessorSourceClient<'_>,
+) -> ResolvedNodeAuxiliaries {
+    let node = work.closure.node(work.closure.root()).unwrap();
+    let mut planes = ResolvedNodeAuxiliaries::new();
+    PlaneReader {
+        sources: &work.sources,
+        scratch: &RefCell::new(TimelineCompositeScratch::default()),
+        client,
+        control: &mut EffectProcessorControl::uncancelled(),
+    }
+    .read_into(node, slots(node).unwrap(), 0, &mut planes)
+    .unwrap_or_else(|_| panic!("native plane registration failed"));
+    planes
+}
+
+fn registered_layer(
+    path: &Path,
+    work: &PreparedPreviewTimelineWork,
+    client: &mut PreviewProcessorSourceClient<'_>,
+) -> ResolvedPreviewElement {
+    use crate::app::preview_auxiliary::{
+        PreviewAuxiliaryEvidence, ResolvedPreviewAuxiliaryInputs, ResolvedPreviewAuxiliarySource,
+    };
+    let node = work.closure.node(work.closure.root()).unwrap();
+    let mut planes = read_planes(work, client);
+    assert_eq!(planes.len(), 1);
+    let mut binding = None;
+    node.evaluation()
+        .visit_temporal_auxiliary_demands(
+            |key, graph, _| {
+                assert!(binding.replace((key, Arc::clone(graph))).is_none());
+                Ok::<_, ()>(())
+            },
+            |_| (),
+        )
+        .unwrap();
+    let (key, graph) = binding.unwrap();
+    let plane = planes.remove(&key).unwrap();
+    let PreviewTimelineMediaFrame::Ready(frame) = original_frame(path, request(node, key).unwrap())
+    else {
+        unreachable!()
+    };
+    let (primary_extent, primary_sampling) = frame.cpu_image_domain().unwrap();
+    let evidence = ResolvedAuxiliaryVisualEvidence {
+        address: key.address,
+        sequence_id: node.sequence_id(),
+        revision: node.sequence_revision(),
+        time: mondrian_core::VisualSourceTimeSample {
+            requested_time: node.time(),
+            source_sample: Some(mondrian_core::SourceSampleTarget::covering(node.time())),
+            out_of_range: false,
+        },
+        domain: plane.cpu_image_domain().unwrap(),
+        working_color_space: node.color_context().working_color_space(),
+    };
+    ResolvedPreviewElement::WithAuxiliary {
+        element: Box::new(ResolvedPreviewElement::Media {
+            frame,
+            opacity: 1.,
+            blend_mode: mondrian_core::types::BlendMode::Normal,
+            transform: [1., 0., 0., 0., 1., 0.],
+            effect_graph: Arc::clone(&graph),
+            prepared_effect_route: None,
+            frame_seed: 0,
+        }),
+        inputs: Box::new([ResolvedPreviewAuxiliaryInputs {
+            graph,
+            side: mondrian_renderer::TimelineAuxiliarySide::Element,
+            primary_extent,
+            primary_sampling,
+            sources: Box::new([ResolvedPreviewAuxiliarySource {
+                slot: key.slot,
+                evidence: PreviewAuxiliaryEvidence::Visual(Box::new(evidence)),
+                frame: Some(plane),
+            }]),
+            projection_context: None,
+        }]),
+    }
+}
+
 #[test]
 fn native_plane_preview_registers_the_same_raw_values_for_cpu_and_gpu_and_pins_capacity() {
     let dir = tempfile::tempdir().unwrap();
@@ -227,14 +323,55 @@ fn native_plane_preview_registers_the_same_raw_values_for_cpu_and_gpu_and_pins_c
     ] {
         let seq = sequence(effect, false);
         let store = store(1 << 20);
-        let result = run(&path, &seq, &store);
+        let result = run_with_inspection(&path, &seq, &store, |work, client| {
+            assert_eq!(work.auxiliary_preparation_bytes, SAMPLES * 16);
+            let layers = [registered_layer(&path, work, client)];
+            assert_eq!(
+                store.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+                SAMPLES * 16
+            );
+            let mut scratch = TimelineCompositeScratch::default();
+            let prepared = crate::app::preview_auxiliary::prepare_viewer_auxiliary_rasters(
+                &layers,
+                &mut scratch,
+            )
+            .unwrap();
+            let cpu = prepared[0].inputs();
+            let gpu = prepared[0].gpu_inputs();
+            let GpuVisualAuxiliaryPicture::Cpu(frame) = &gpu[0].picture else {
+                panic!("expected original data")
+            };
+            assert_eq!(frame.rgba_f32().data[fixture::WIDTH - 1], right);
+            assert!(std::ptr::eq(
+                frame.rgba_f32().data.as_slice(),
+                cpu[0].raster.frame.pixels()
+            ));
+            let guards = crate::app::preview_viewer_plan::resolved_preview_media_residency(&layers);
+            drop(cpu);
+            drop(gpu);
+            drop(prepared);
+            drop(layers);
+            assert_eq!(
+                store.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+                SAMPLES * 16
+            );
+            drop(guards);
+            assert_eq!(
+                store.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+                0
+            );
+        });
         let PreviewTimelineResolution::Ready(output) = result else {
             panic!("{result:?}");
         };
         let layers = &output.plan.elements;
+        assert!(matches!(
+            layers.as_slice(),
+            [ResolvedPreviewElement::Media { .. }]
+        ));
         assert_eq!(
             store.borrow().diagnostics().viewer_aggregate_reserved_bytes,
-            SAMPLES * 16
+            0
         );
         let mut scratch = TimelineCompositeScratch::default();
         let converted = crate::app::preview_cpu_execution::composite_resolved_preview_working(
@@ -250,33 +387,6 @@ fn native_plane_preview_registers_the_same_raw_values_for_cpu_and_gpu_and_pins_c
         let pixels = &converted.frame.rgba_f32().data;
         assert!((pixels[0][3] - alpha).abs() < 1e-6);
         assert_eq!(pixels[fixture::WIDTH - 1][3], 0.0);
-        let prepared =
-            crate::app::preview_auxiliary::prepare_viewer_auxiliary_rasters(layers, &mut scratch)
-                .unwrap();
-        let cpu = prepared[0].inputs();
-        let gpu = prepared[0].gpu_inputs();
-        let GpuVisualAuxiliaryPicture::Cpu(frame) = &gpu[0].picture else {
-            panic!("expected original data")
-        };
-        assert_eq!(frame.rgba_f32().data[fixture::WIDTH - 1], right);
-        assert!(std::ptr::eq(
-            frame.rgba_f32().data.as_slice(),
-            cpu[0].raster.frame.pixels()
-        ));
-        let guards = crate::app::preview_viewer_plan::resolved_preview_media_residency(layers);
-        drop(cpu);
-        drop(gpu);
-        drop(prepared);
-        drop(output);
-        assert_eq!(
-            store.borrow().diagnostics().viewer_aggregate_reserved_bytes,
-            SAMPLES * 16
-        );
-        drop(guards);
-        assert_eq!(
-            store.borrow().diagnostics().viewer_aggregate_reserved_bytes,
-            0
-        );
     }
 }
 
@@ -301,7 +411,9 @@ fn native_plane_preview_rejects_missing_channels_and_short_grants_and_invalidate
     let plan = source.plan(PlaneKind::Depth).unwrap();
     let catalog = source.catalog_bytes().unwrap();
     assert!(catalog > 0);
-    let required = catalog + plan.working_set_bytes();
+    // The scheduled source-grid input owns a temporal pixel copy while
+    // the directory and decoding reservation are still live.
+    let required = SAMPLES * 16 + catalog + plan.working_set_bytes();
     for bytes in [catalog - 1, plan.working_set_bytes() - 1, required - 1] {
         let tight = store(bytes);
         assert!(matches!(
@@ -343,15 +455,34 @@ fn native_plane_preview_shares_the_directory_until_both_outputs_are_leased() {
     };
     let catalog = source.catalog_bytes().unwrap();
     let largest = source.plan(PlaneKind::ObjectId { coverage: true }).unwrap().working_set_bytes();
-    let exact = store(catalog + SAMPLES * 16 + largest);
-    let ready = run(&path, &seq, &exact);
+    let retained = 2 * SAMPLES * 16;
+    let required = retained + catalog + SAMPLES * 16 + largest;
+    let short = store(required - 1);
+    assert!(matches!(
+        run(&path, &seq, &short),
+        PreviewTimelineResolution::Unavailable { .. }
+    ));
+    assert_eq!(
+        short.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+        0
+    );
+    let exact = store(required);
+    let ready = run_with_inspection(&path, &seq, &exact, |work, client| {
+        assert_eq!(work.auxiliary_preparation_bytes, retained);
+        let planes = read_planes(work, client);
+        assert_eq!(planes.len(), 2);
+        assert_eq!(
+            exact.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+            retained
+        );
+    });
     assert!(
         matches!(&ready, PreviewTimelineResolution::Ready(_)),
         "{ready:?}"
     );
     assert_eq!(
         exact.borrow().diagnostics().viewer_aggregate_reserved_bytes,
-        2 * SAMPLES * 16
+        0
     );
     drop(ready);
     assert_eq!(
