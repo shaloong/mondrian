@@ -6740,6 +6740,16 @@ parameter-mondrian-effect-builtin-id-matte-invert-description = 在羽化前反�
 parameter-mondrian-effect-builtin-id-matte-use-coverage-label = 使用覆盖率
 parameter-mondrian-effect-builtin-id-matte-use-coverage-description = 按原片中的覆盖率调整选中像素的不透明度。原片须包含覆盖率通道。
 
+effect-field-depth = 场深度
+parameter-mondrian-effect-builtin-field-depth-focal-plane-label = 焦平面
+parameter-mondrian-effect-builtin-field-depth-focal-plane-description = 以原片 Z 通道的距离单位指定清晰位置。
+parameter-mondrian-effect-builtin-field-depth-max-radius-label = 最大半径
+parameter-mondrian-effect-builtin-field-depth-max-radius-description = 限制散景半径，单位为像素。设为零时保留原图，无需读取深度通道。
+parameter-mondrian-effect-builtin-field-depth-focal-plane-thickness-label = 焦平面厚度
+parameter-mondrian-effect-builtin-field-depth-focal-plane-thickness-description = 在焦平面两侧各保留一半厚度的清晰区域。
+parameter-mondrian-effect-builtin-field-depth-focal-bias-label = 焦点偏移
+parameter-mondrian-effect-builtin-field-depth-focal-bias-description = 增大数值会加快离开清晰区域后的模糊速度，焦平面位置保持不变。
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 时域平滑（秒）

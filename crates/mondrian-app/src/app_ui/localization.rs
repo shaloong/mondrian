@@ -1330,7 +1330,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6345;
+    const EXPECTED_MESSAGE_COUNT: usize = 6354;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2515,11 +2515,12 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 202);
+        assert_eq!(registered.len(), 203);
         assert_eq!(universe, registered);
         assert!(universe.contains("builtin.spherical_stabilizer"));
         assert!(universe.contains("builtin.depth_matte"));
         assert!(universe.contains("builtin.id_matte"));
+        assert!(universe.contains("builtin.field_depth"));
         assert!(universe.contains("builtin.card_dance"));
         assert!(universe.contains("builtin.caustics"));
         assert!(universe.contains("builtin.depth_blur"));
@@ -2637,6 +2638,33 @@ mod tests {
                 en.parameter_group_text(&schema.message_id, "卡片动画"),
                 "Card Dance"
             );
+        }
+    }
+
+    #[test]
+    fn field_depth_original_channel_controls_are_localized() {
+        let kind = EffectType::FieldDepth;
+        let node = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
+        let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+        let title = builtin_effect_message_id(&kind).unwrap();
+        assert_eq!(zh.text(&title), "场深度");
+        assert_eq!(en.text(&title), "Field Depth");
+        for (name, chinese, english) in [
+            ("focal_plane", "焦平面", "Focal Plane"),
+            ("max_radius", "最大半径", "Maximum Radius"),
+            (
+                "focal_plane_thickness",
+                "焦平面厚度",
+                "Focal Plane Thickness",
+            ),
+            ("focal_bias", "焦点偏移", "Focal Bias"),
+        ] {
+            let control = node.properties.property(&kind.property_path(name)).unwrap();
+            let label = &control.descriptor.schema.message_id;
+            assert_eq!(zh.parameter_text(label, "missing"), chinese);
+            assert_eq!(en.parameter_text(label, "missing"), english);
+            assert_eq!(en.parameter_group_text(label, "模糊"), "Blur");
         }
     }
 

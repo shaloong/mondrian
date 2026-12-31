@@ -421,6 +421,7 @@ pub const fn render_op_auxiliary_scratch_frames(op: &EffectRenderOp) -> usize {
             | EffectRenderOp::VectorBlur { .. }
             | EffectRenderOp::CameraLensBlur { .. }
             | EffectRenderOp::DataMatte { .. }
+            | EffectRenderOp::FieldDepth { .. }
             | EffectRenderOp::DepthBlur { .. }
             | EffectRenderOp::SurfaceMap { .. }
             | EffectRenderOp::LightingEffects { .. }
@@ -457,6 +458,7 @@ pub(crate) fn supports_auxiliary_f32(op: &EffectRenderOp) -> bool {
             | EffectRenderOp::VectorBlur { .. }
             | EffectRenderOp::CameraLensBlur { .. }
             | EffectRenderOp::DataMatte { .. }
+            | EffectRenderOp::FieldDepth { .. }
             | EffectRenderOp::DepthBlur { .. }
             | EffectRenderOp::SurfaceMap { .. }
             | EffectRenderOp::LightingEffects { .. }
@@ -477,6 +479,11 @@ pub(crate) fn apply_auxiliary_effect_f32<E>(
     sampling: AuxiliarySampling,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
+    if let EffectRenderOp::FieldDepth { grade } = op {
+        return crate::field_depth::apply_field_depth_controlled(
+            primary, width, height, frame, *grade, checkpoint,
+        );
+    }
     if let EffectRenderOp::DataMatte { grade } = op {
         return crate::data_plane::apply_data_matte_auxiliary_controlled(
             primary, width, height, frame, *grade, checkpoint,
@@ -547,6 +554,19 @@ pub(crate) fn apply_auxiliary_effect_f32_region<E>(
 ) -> Result<bool, E> {
     if !region.is_valid_for(primary.len()) {
         return Ok(false);
+    }
+    if let EffectRenderOp::FieldDepth { grade } = op {
+        if !region.is_full_frame() {
+            return Ok(false);
+        }
+        return crate::field_depth::apply_field_depth_controlled(
+            primary,
+            region.width(),
+            region.height(),
+            frame,
+            *grade,
+            checkpoint,
+        );
     }
     if let EffectRenderOp::DataMatte { grade } = op {
         return crate::data_plane::apply_data_matte_auxiliary_region_controlled(

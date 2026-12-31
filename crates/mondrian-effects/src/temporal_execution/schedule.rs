@@ -75,6 +75,12 @@ pub(super) fn temporal_scalar_required_bytes(
                             bytes,
                         )?;
                         match op {
+                            crate::EffectRenderOp::FieldDepth { grade } => {
+                                working
+                                    .ensure_transient(frame_bytes.saturating_add(
+                                        grade.scratch_bytes(demand.frame_extent()),
+                                    ))?;
+                            }
                             crate::EffectRenderOp::DataMatte { .. } => {
                                 let region = demand.input_roi().region();
                                 working.ensure_transient(

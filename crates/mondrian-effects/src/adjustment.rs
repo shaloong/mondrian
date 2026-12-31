@@ -647,6 +647,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::DepthBlur { .. }
+        | EffectRenderOp::FieldDepth { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
@@ -1733,6 +1734,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::DataMatte { grade } => {
             usize::try_from(grade.scratch_bytes(width)).unwrap_or(usize::MAX)
         }
+        EffectRenderOp::FieldDepth { grade } => {
+            grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
+        }
         EffectRenderOp::Emboss { grade } => grade.plan().scratch_bytes(width, height),
         EffectRenderOp::ColorEmboss { grade } => grade.plan().scratch_bytes(width, height),
         EffectRenderOp::EyedropperFill { grade } => grade.scratch_bytes(width, height),
@@ -2059,7 +2063,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::DetailPreservingUpscale { .. } => 1,
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => 1,
         EffectRenderOp::LightRays { .. } => 1,
-        EffectRenderOp::CameraLensBlur { .. } | EffectRenderOp::DepthBlur { .. } => 1,
+        EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::DepthBlur { .. }
+        | EffectRenderOp::FieldDepth { .. } => 1,
         EffectRenderOp::SurfaceMap { .. } | EffectRenderOp::LightingEffects { .. } => 1,
         EffectRenderOp::AdvancedLightning { .. } => 1,
         EffectRenderOp::Paint { .. } => 2,
@@ -3413,6 +3419,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::DepthBlur { .. }
+        | EffectRenderOp::FieldDepth { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::VideoCollage { .. }

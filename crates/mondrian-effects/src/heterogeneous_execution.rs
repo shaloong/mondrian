@@ -3252,6 +3252,7 @@ fn hash_effect_operation_shape(
                 | EffectRenderOp::CameraLensBlur { .. }
                 | EffectRenderOp::DepthBlur { .. }
                 | EffectRenderOp::DataMatte { .. }
+                | EffectRenderOp::FieldDepth { .. }
                 | EffectRenderOp::SurfaceMap { .. }
                 | EffectRenderOp::LightingEffects { .. }),
             role: crate::AuxiliaryRole::Map,
@@ -4812,6 +4813,7 @@ fn execute_cpu_dag_prefix(
                     op @ (EffectRenderOp::DisplacementMap { .. }
                     | EffectRenderOp::CompoundBlur { .. }
                     | EffectRenderOp::DataMatte { .. }
+                    | EffectRenderOp::FieldDepth { .. }
                     | EffectRenderOp::Texturize { .. }),
                 role: crate::AuxiliaryRole::Map,
                 sampling,
@@ -5787,7 +5789,7 @@ fn prepare_gpu_suffix(
                                         pass,
                                     }
                                 }
-                                crate::EffectGpuSpatialPass::DataMatte { .. } => {
+                                crate::EffectGpuSpatialPass::DataMatte { .. } | crate::EffectGpuSpatialPass::FieldDepth { .. } => {
                                     PreparedHeterogeneousGpuDispatch::DataPlane {
                                         node: *node_id,
                                         input: *input,
@@ -6418,6 +6420,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::AnaglyphStereo { .. }
             | crate::EffectRenderOp::CleanPlate { .. }
             | crate::EffectRenderOp::DataMatte { .. }
+            | crate::EffectRenderOp::FieldDepth { .. }
             | crate::EffectRenderOp::CompoundBlur { .. }
             | crate::EffectRenderOp::Texturize { .. }
             | crate::EffectRenderOp::PictureInPicture { .. }

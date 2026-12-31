@@ -388,6 +388,8 @@ pub enum EffectType {
     DepthMatte,
     /// Select a material or object by its original integer identifier.
     IdMatte,
+    /// Defocus original media from a camera depth channel.
+    FieldDepth,
 }
 
 mod catalog;

@@ -57,6 +57,7 @@ pub mod clean_plate;
 mod color_profile_converter;
 pub mod data_plane;
 pub mod dead_pixel_fixer;
+pub mod field_depth;
 mod ocio_color_space_transform;
 pub use ocio_color_space_transform::{
     OcioColorSpaceTransformError, PreparedOcioColorSpaceTransform,
@@ -76,7 +77,7 @@ mod scene_lighting;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 202;
+const EXPECTED_BUILTIN_COUNT: usize = 203;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,

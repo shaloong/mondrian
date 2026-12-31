@@ -1813,10 +1813,12 @@ impl CompiledEffectGraph {
         &self,
         slot: u32,
     ) -> Option<(&CompiledEffectStageBinding, crate::data_plane::PlaneKind)> {
-        let (stage, EffectRenderOp::DataMatte { grade }) = self.stage_auxiliary_op(slot)? else {
-            return None;
-        };
-        Some((stage, grade.plane()))
+        let (stage, op) = self.stage_auxiliary_op(slot)?;
+        match op {
+            EffectRenderOp::DataMatte { grade } => Some((stage, grade.plane())),
+            EffectRenderOp::FieldDepth { .. } => Some((stage, crate::data_plane::PlaneKind::Depth)),
+            _ => None,
+        }
     }
 
     fn stage_auxiliary_op(
@@ -1863,7 +1865,8 @@ impl CompiledEffectGraph {
                     EffectGraphNodeKind::PreviewWindow { .. }
                         | EffectGraphNodeKind::GrainSampleBoxes { .. }
                         | EffectGraphNodeKind::AuxiliaryEffect {
-                            op: EffectRenderOp::DataMatte { .. },
+                            op: EffectRenderOp::DataMatte { .. }
+                                | EffectRenderOp::FieldDepth { .. },
                             ..
                         }
                 )
@@ -3478,6 +3481,17 @@ impl EffectGraphBuilderState {
         )
     }
 
+    pub(crate) fn append_field_depth(
+        &mut self,
+        grade: crate::field_depth::FieldDepthGrade,
+    ) -> Result<(), crate::EffectGraphBuildError> {
+        self.append_stage_auxiliary(
+            EffectRenderOp::FieldDepth { grade },
+            AuxiliaryRole::Map,
+            grade.sampling(),
+        )
+    }
+
     fn append_stage_auxiliary(
         &mut self,
         op: EffectRenderOp,
@@ -4265,6 +4279,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::DepthBlur { .. }
         | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::FieldDepth { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
@@ -5199,7 +5214,7 @@ fn compile_node_alpha_contracts(
                     binding.alpha_contract()
                 }
                 EffectGraphNodeKind::AuxiliaryEffect {
-                    op: EffectRenderOp::DataMatte { .. },
+                    op: EffectRenderOp::DataMatte { .. } | EffectRenderOp::FieldDepth { .. },
                     ..
                 } => {
                     image_scale_requirement = crate::EffectImageScaleRequirement::Unit;
@@ -5334,11 +5349,17 @@ fn auxiliary_slot_declarations(
                 return Err(EffectGraphError::InvalidMultiSourceInputs { node: node.id });
             }
             EffectGraphNodeKind::UnaryEffect {
-                op: EffectRenderOp::DepthBlur { .. } | EffectRenderOp::DataMatte { .. },
+                op:
+                    EffectRenderOp::DepthBlur { .. }
+                    | EffectRenderOp::DataMatte { .. }
+                    | EffectRenderOp::FieldDepth { .. },
                 ..
             }
             | EffectGraphNodeKind::DomainEffect {
-                op: EffectRenderOp::DepthBlur { .. } | EffectRenderOp::DataMatte { .. },
+                op:
+                    EffectRenderOp::DepthBlur { .. }
+                    | EffectRenderOp::DataMatte { .. }
+                    | EffectRenderOp::FieldDepth { .. },
                 ..
             } => {
                 return Err(EffectGraphError::InvalidAuxiliaryFormat { node: node.id });
@@ -5379,6 +5400,9 @@ fn auxiliary_slot_declarations(
                         Some((AuxiliaryRole::Layer, crate::clean_plate::PLATE_SAMPLING))
                     }
                     EffectRenderOp::DataMatte { grade } => {
+                        Some((AuxiliaryRole::Map, grade.sampling()))
+                    }
+                    EffectRenderOp::FieldDepth { grade } => {
                         Some((AuxiliaryRole::Map, grade.sampling()))
                     }
                     _ => None,

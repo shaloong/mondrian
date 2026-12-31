@@ -180,6 +180,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::SetMatte => &mattes::SET_MATTE,
         EffectType::DepthMatte => &mattes::DEPTH_MATTE,
         EffectType::IdMatte => &mattes::ID_MATTE,
+        EffectType::FieldDepth => &mattes::FIELD_DEPTH,
         EffectType::CleanPlate => &mattes::CLEAN_PLATE,
 
         EffectType::EyedropperFill => &paint_and_stroke::EYEDROPPER_FILL,

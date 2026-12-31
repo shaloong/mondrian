@@ -242,6 +242,76 @@ impl DataMatteGrade {
     }
 }
 
+/// Original-media kernels share the same clip-bound slot and resource accounting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DataPlaneOperation {
+    Matte(DataMatteGrade),
+    FieldDepth(crate::field_depth::FieldDepthGrade),
+}
+
+impl From<DataMatteGrade> for DataPlaneOperation {
+    fn from(grade: DataMatteGrade) -> Self {
+        Self::Matte(grade)
+    }
+}
+
+impl DataPlaneOperation {
+    pub const fn plane(self) -> PlaneKind {
+        match self {
+            Self::Matte(grade) => grade.plane(),
+            Self::FieldDepth(_) => PlaneKind::Depth,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NativeGrid<'a> {
+    frame: crate::EffectFloatFrameView<'a>,
+    width: u32,
+    height: u32,
+}
+
+impl<'a> NativeGrid<'a> {
+    pub(crate) fn new(
+        len: usize,
+        region: EffectRasterRegion,
+        plane: AuxiliaryFloatFrame<'a>,
+    ) -> Option<Self> {
+        let extent = plane.frame.extent();
+        let (w, h) = (extent.width(), extent.height());
+        if !region.is_valid_for(len)
+            || region.width() == 0
+            || region.height() == 0
+            || region.x() < 0
+            || region.y() < 0
+            || region.x() + i64::from(region.width()) > i64::from(region.frame_width())
+            || region.y() + i64::from(region.height()) > i64::from(region.frame_height())
+            || plane.transform != crate::IDENTITY_AFFINE
+            || w == 0
+            || h == 0
+            || (w as usize).checked_mul(h as usize) != Some(plane.frame.pixels().len())
+        {
+            return None;
+        }
+        Some(Self {
+            frame: plane.frame,
+            width: region.frame_width(),
+            height: region.frame_height(),
+        })
+    }
+
+    pub(crate) fn sample(self, x: u32, y: u32) -> [f32; 4] {
+        let index = |i: u32, source: u32, dest: u32| {
+            // floor((i + 0.5) * source / dest), safe even at u32::MAX.
+            ((u64::from(i) * u64::from(source) + u64::from(source / 2)) / u64::from(dest)) as usize
+        };
+        let extent = self.frame.extent();
+        let col = index(x, extent.width(), self.width);
+        let row = index(y, extent.height(), self.height);
+        self.frame.pixels()[row * extent.width() as usize + col]
+    }
+}
+
 /// Apply a data plane to a complete straight Float32 frame, preserving RGB.
 pub fn data_matte_frame_f32(
     primary: &mut [[f32; 4]],
@@ -280,32 +350,11 @@ pub(crate) fn apply_data_matte_auxiliary_region_controlled<E>(
     grade: DataMatteGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    let extent = plane.frame.extent();
-    let (w, h) = (extent.width(), extent.height());
-    if !region.is_valid_for(primary.len())
-        || region.width() == 0
-        || region.height() == 0
-        || region.x() < 0
-        || region.y() < 0
-        || region.x() + i64::from(region.width()) > i64::from(region.frame_width())
-        || region.y() + i64::from(region.height()) > i64::from(region.frame_height())
-        || plane.transform != crate::IDENTITY_AFFINE
-        || w == 0
-        || h == 0
-        || (w as usize).checked_mul(h as usize) != Some(plane.frame.pixels().len())
-    {
+    let Some(grid) = NativeGrid::new(primary.len(), region, plane) else {
         return Ok(false);
-    }
+    };
     checkpoint()?;
-    let index = |i: u32, source: u32, dest: u32| {
-        // floor((i + 0.5) * source / dest), safe even at u32::MAX.
-        ((u64::from(i) * u64::from(source) + u64::from(source / 2)) / u64::from(dest)) as usize
-    };
-    let sample = |x: u32, y: u32| {
-        let col = index(x, w, region.frame_width());
-        let row = index(y, h, region.frame_height());
-        grade.selection(plane.frame.pixels()[row * w as usize + col])
-    };
+    let sample = |x, y| grade.selection(grid.sample(x, y));
     if let DataMatteGrade::Id(p) = grade
         && p.feather > 0.
     {

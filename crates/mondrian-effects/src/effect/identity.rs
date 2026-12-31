@@ -241,6 +241,7 @@ operation_tags! {
     PointTrails => (211, 209),
     MotionWarp => (212, 210),
     DataMatte => (213, 211),
+    FieldDepth => (214, 212),
 }
 
 impl SignatureTag {
@@ -1412,6 +1413,7 @@ impl EffectRenderOp {
             EffectRenderOp::PointTrails { grade } => grade.hash_state(state),
             EffectRenderOp::MotionWarp { grade } => grade.hash_state(state),
             EffectRenderOp::DataMatte { grade } => grade.hash(state),
+            EffectRenderOp::FieldDepth { grade } => grade.hash(state),
             EffectRenderOp::VideoCollage { grade } => {
                 grade.hash_signature(state);
             }

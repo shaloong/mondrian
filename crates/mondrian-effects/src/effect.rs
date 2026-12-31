@@ -1850,6 +1850,10 @@ pub enum EffectRenderOp {
     DataMatte {
         grade: crate::data_plane::DataMatteGrade,
     },
+    /// Project separate near and far apertures from the original camera depth.
+    FieldDepth {
+        grade: crate::field_depth::FieldDepthGrade,
+    },
     CleanPlate {
         grade: crate::clean_plate::CleanPlateGrade,
     },
@@ -2560,6 +2564,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::DataMatte { grade } => {
                 formatter.debug_struct("DataMatte").field("grade", grade).finish()
+            }
+            Self::FieldDepth { grade } => {
+                formatter.debug_struct("FieldDepth").field("grade", grade).finish()
             }
             Self::CleanPlate { grade } => {
                 formatter.debug_struct("CleanPlate").field("grade", grade).finish()
@@ -3354,6 +3361,7 @@ impl EffectRenderOp {
             EffectRenderOp::Liquify { grade } => grade.estimated_cost(),
             EffectRenderOp::FilmDamage { grade } => 1 + u32::from(grade.has_blur()),
             EffectRenderOp::DataMatte { grade } => grade.estimated_cost(),
+            EffectRenderOp::FieldDepth { grade } => grade.estimated_cost(),
             EffectRenderOp::CleanPlate { .. } => 1,
             EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
             EffectRenderOp::Caustics { grade } => grade.estimated_cost(),
@@ -6607,6 +6615,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::CameraLensBlur, "roundness" | "saturation" | "gain") => ParameterUnit::Percent,
         (EffectType::CameraLensBlur, "focal_distance" | "threshold") => ParameterUnit::Normalized,
         (EffectType::IdMatte, "feather") => ParameterUnit::Pixels,
+        (EffectType::FieldDepth, "max_radius") => ParameterUnit::Pixels,
         (EffectType::DepthBlur, "radius_x" | "radius_y") => ParameterUnit::Pixels,
         (EffectType::DepthBlur, "focal_point" | "depth_of_field") => ParameterUnit::Normalized,
         (EffectType::DepthBlur, "z_scale") => ParameterUnit::Percent,
@@ -7569,6 +7578,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::DepthMatte
         | EffectType::IdMatte
         | EffectType::DepthBlur
+        | EffectType::FieldDepth
         | EffectType::SurfaceMap
         | EffectType::LightingEffects
         | EffectType::Glass

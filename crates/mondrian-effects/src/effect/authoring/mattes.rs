@@ -1429,3 +1429,60 @@ fn data_matte_builder(kind: &EffectType) -> EffectGraphBuilder {
         graph.append_data_matte(grade)
     })
 }
+
+#[cfg(test)]
+mod field_depth_tests;
+
+pub(super) static FIELD_DEPTH: Builtin = Builtin {
+    define: |properties, kind| {
+        for (key, label, default, high) in [
+            ("focal_plane", "焦平面", 0., None),
+            ("max_radius", "最大半径", 0., Some(1000.)),
+            ("focal_plane_thickness", "焦平面厚度", 0., Some(10000.)),
+            ("focal_bias", "焦点偏移", 50., Some(100.)),
+        ] {
+            define_builtin_property(
+                properties,
+                kind,
+                key,
+                "模糊",
+                label,
+                PropertyValue::Float(default),
+                high.map(|_| 0.),
+                high,
+                Some(0.1),
+            );
+        }
+    },
+    factory: Factory::Frame(|kind| {
+        let [focus, radius, thickness, bias] = [
+            "focal_plane",
+            "max_radius",
+            "focal_plane_thickness",
+            "focal_bias",
+        ]
+        .map(|key| builtin_parameter_id(kind, key));
+        Arc::new(move |effect, context, graph| {
+            let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            };
+            let number = |key: &ParameterId| match effect.evaluate_parameter(key, context.time) {
+                Some(PropertyValue::Float(v)) => Ok(v),
+                _ => Err(invalid(format!("expected a numeric value for {key}"))),
+            };
+            let grade = crate::field_depth::FieldDepthGrade::new(
+                number(&focus)?,
+                number(&radius)?,
+                number(&thickness)?,
+                number(&bias)?,
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+            if !grade.is_identity() {
+                graph.append_field_depth(grade)?;
+            }
+            Ok(())
+        })
+    }),
+};

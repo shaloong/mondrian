@@ -444,6 +444,7 @@ mod tests {
             EffectType::SphericalStabilizer,
             EffectType::DepthMatte,
             EffectType::IdMatte,
+            EffectType::FieldDepth,
         ] {
             let input = GradeGraphNodeId::new();
             let output = GradeGraphNodeId::new();

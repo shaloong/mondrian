@@ -1472,6 +1472,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::DepthBlur,
         EffectType::DepthMatte,
         EffectType::IdMatte,
+        EffectType::FieldDepth,
         EffectType::Caustics,
         EffectType::CardDance,
         EffectType::AdvancedLightning,

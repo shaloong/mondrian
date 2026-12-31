@@ -260,6 +260,7 @@ builtin_catalog! {
     SphericalStabilizer => ("spherical_stabilizer", "球面稳定", ["修复"]),
     DepthMatte => ("depth_matte", "深度遮罩", ["通道"]),
     IdMatte => ("id_matte", "ID 遮罩", ["通道"]),
+    FieldDepth => ("field_depth", "场深度", ["模糊与锐化"]),
 }
 
 impl EffectType {
@@ -276,6 +277,7 @@ impl EffectType {
                 | Self::AutoReframe
                 | Self::DepthMatte
                 | Self::IdMatte
+                | Self::FieldDepth
         )
     }
 

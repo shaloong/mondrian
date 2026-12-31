@@ -6812,6 +6812,16 @@ parameter-mondrian-effect-builtin-id-matte-invert-description = Invert the selec
 parameter-mondrian-effect-builtin-id-matte-use-coverage-label = Use Coverage
 parameter-mondrian-effect-builtin-id-matte-use-coverage-description = Weight selected pixels by their coverage in the source file. Requires a coverage channel.
 
+effect-field-depth = Field Depth
+parameter-mondrian-effect-builtin-field-depth-focal-plane-label = Focal Plane
+parameter-mondrian-effect-builtin-field-depth-focal-plane-description = Set the focus distance in the units of the source Z channel.
+parameter-mondrian-effect-builtin-field-depth-max-radius-label = Maximum Radius
+parameter-mondrian-effect-builtin-field-depth-max-radius-description = Limit the blur radius in pixels. Zero preserves the input without reading a depth channel.
+parameter-mondrian-effect-builtin-field-depth-focal-plane-thickness-label = Focal Plane Thickness
+parameter-mondrian-effect-builtin-field-depth-focal-plane-thickness-description = Keep half this depth range in focus on each side of the focal plane.
+parameter-mondrian-effect-builtin-field-depth-focal-bias-label = Focal Bias
+parameter-mondrian-effect-builtin-field-depth-focal-bias-description = Increase how quickly blur builds outside the focused band while keeping the focus distance fixed.
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (s)

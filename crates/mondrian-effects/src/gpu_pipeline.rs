@@ -653,6 +653,11 @@ pub enum EffectGpuSpatialPass {
         grade: crate::data_plane::DataMatteGrade,
         external_slot: Option<u32>,
     },
+    /// Depth-dependent aperture on the original camera grid.
+    FieldDepth {
+        grade: crate::field_depth::FieldDepthGrade,
+        external_slot: Option<u32>,
+    },
     /// Shaped lens gather over associated-color mips with an optional focus map.
     CameraLensBlur {
         grade: Arc<crate::CameraLensBlurGrade>,
@@ -723,6 +728,20 @@ pub enum EffectGpuSpatialPass {
 }
 
 impl EffectGpuSpatialPass {
+    /// Native non-color inputs cannot be sampled by ordinary image-map paths.
+    pub fn data_plane(&self) -> Option<(crate::data_plane::DataPlaneOperation, Option<u32>)> {
+        use crate::data_plane::DataPlaneOperation;
+        match self {
+            Self::DataMatte { grade, external_slot } => {
+                Some((DataPlaneOperation::Matte(*grade), *external_slot))
+            }
+            Self::FieldDepth { grade, external_slot } => {
+                Some((DataPlaneOperation::FieldDepth(*grade), *external_slot))
+            }
+            _ => None,
+        }
+    }
+
     /// Checked raster geometry operation applied before this pass is recorded.
     pub fn raster_change(&self) -> crate::EffectRasterChange {
         use crate::EffectRasterChange::{Outset, Preserve};
@@ -758,6 +777,7 @@ impl EffectGpuSpatialPass {
             | Self::Calculations { external_slot, .. }
             | Self::SetChannels { external_slot, .. }
             | Self::DataMatte { external_slot, .. }
+            | Self::FieldDepth { external_slot, .. }
             | Self::AnaglyphStereo { external_slot, .. }
             | Self::CompoundBlur { external_slot, .. }
             | Self::Texturize { external_slot, .. }
@@ -913,6 +933,7 @@ impl EffectGpuSpatialPass {
             Self::VectorBlur { .. } => "vector_blur",
             Self::LightRays { .. } => "light_rays",
             Self::DataMatte { .. } => "data_matte",
+            Self::FieldDepth { .. } => "field_depth",
             Self::CameraLensBlur { .. } => "camera_lens_blur",
             Self::AdvancedLightning { .. } => "advanced_lightning",
             Self::Paint { .. } => "paint",
@@ -1080,6 +1101,7 @@ impl EffectGpuSpatialPass {
             Self::SetChannels { .. } | Self::OcioColorSpaceTransform { .. } => 0,
             Self::AnaglyphStereo { .. } => u32::MAX,
             Self::DataMatte { grade, .. } => grade.required_input_halo_pixels(),
+            Self::FieldDepth { .. } => u32::MAX,
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
             // reach is finite, so the plane can still be tiled.
@@ -1245,6 +1267,7 @@ impl EffectGpuSpatialPass {
             Self::SetChannels { .. } => 0,
             Self::AnaglyphStereo { .. } => u32::MAX,
             Self::DataMatte { grade, .. } => grade.required_input_halo_pixels(),
+            Self::FieldDepth { .. } => u32::MAX,
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
             // reach is finite, so the plane can still be tiled.
@@ -1347,6 +1370,11 @@ pub(crate) fn lower_auxiliary_spatial_pass(
             if sampling == grade.sampling() =>
         {
             Some(EffectGpuSpatialPass::DataMatte { grade: *grade, external_slot })
+        }
+        (EffectRenderOp::FieldDepth { grade }, crate::AuxiliaryRole::Map)
+            if sampling == grade.sampling() =>
+        {
+            Some(EffectGpuSpatialPass::FieldDepth { grade: *grade, external_slot })
         }
         (EffectRenderOp::CleanPlate { .. }, crate::AuxiliaryRole::Layer) => {
             Some(EffectGpuSpatialPass::SetChannels {
@@ -2322,7 +2350,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             output_matte: false,
         }),
         EffectRenderOp::DisplacementMap { .. } => None,
-        EffectRenderOp::DataMatte { .. } => None,
+        EffectRenderOp::DataMatte { .. } | EffectRenderOp::FieldDepth { .. } => None,
         EffectRenderOp::DepthBlur { .. } => None,
         // A difference matte always reads a second raster, so a unary node has
         // no slot to lower; the auxiliary path supplies one.
