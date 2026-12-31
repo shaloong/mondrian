@@ -20127,6 +20127,12 @@ roles:
 displays:
   Test Display:
     - !<View> {name: Test View, colorspace: Authored Output}
+    - !<View> {name: Decode View, colorspace: Authored Input}
+looks:
+  - !<Look>
+    name: Test Look
+    process_space: Linear Rec.2020
+    transform: !<MatrixTransform> {matrix: [0.5, 0, 0, 0, 0, 0.75, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]}
 colorspaces:
   - !<ColorSpace>
     name: Linear Rec.2020
@@ -20143,7 +20149,7 @@ colorspaces:
         std::fs::write(directory.path().join("test.cube"), "LUT_3D_SIZE 2\n0 0 0\n0.5 0 0\n0 0.5 0\n0.5 0.5 0\n0 0 0.5\n0.5 0 0.5\n0 0.5 0.5\n0.5 0.5 0.5\n").unwrap();
         let space = WorkingColorSpace::LinearRec2020;
         let engine = ColorEngine::custom_ocio(
-            OcioConfigSource::Path { path: config },
+            OcioConfigSource::Path { path: config.clone() },
             space,
             mondrian_core::ColorSpace::Rec709,
             "Test Display",
@@ -20179,11 +20185,44 @@ colorspaces:
             ColorFrameAlpha::StraightCoverage,
         );
         let cache = LutPreparationCache::uncached();
-        for (destination, draws) in [("", 1), ("Authored Output", 2)] {
+        let decode_engine = ColorEngine::custom_ocio(
+            OcioConfigSource::Path { path: config },
+            space,
+            mondrian_core::ColorSpace::Rec709,
+            "Test Display",
+            "Decode View",
+        )
+        .unwrap();
+        let catalog = mondrian_core::OcioEffectCatalog::for_engine(&engine).unwrap();
+        let file = catalog.files.first().expect("pinned project LUT");
+        for (mode, destination, draws) in [
+            ("convert", "", 1),
+            ("convert", "Authored Output", 2),
+            ("display_input", "", 1),
+            ("look", "", 1),
+            ("file", "", 1),
+            ("cdl", "", 1),
+        ] {
+            let engine = if mode == "display_input" {
+                &decode_engine
+            } else {
+                &engine
+            };
             let mut node = instantiate_effect_node(EffectType::OcioColorSpaceTransform).unwrap();
+            let id = |key: &str| EffectType::OcioColorSpaceTransform.parameter_id(key).unwrap();
+            node.set_static_value_by_parameter(&id("mode"), PropertyValue::Enum(mode.to_owned()))
+                .unwrap();
+            node.set_static_value_by_parameter(&id("slope_red"), PropertyValue::Float(0.5))
+                .unwrap();
+            node.set_static_value_by_parameter(&id("power_green"), PropertyValue::Float(1.2))
+                .unwrap();
             for (parameter, value) in [
                 ("input_color_space", "Authored Input"),
                 ("output_color_space", destination),
+                ("look", "Test Look"),
+                ("file", file.as_str()),
+                ("display", "Test Display"),
+                ("view", "Decode View"),
             ] {
                 let id = node.effect_type.parameter_id(parameter).unwrap();
                 node.set_static_value_by_parameter(&id, PropertyValue::Text(value.to_owned()))
@@ -20196,7 +20235,7 @@ colorspaces:
                 &[],
                 space,
                 None,
-                EffectPreparationContext::with_project_color_engine(&cache, &engine),
+                EffectPreparationContext::with_project_color_engine(&cache, engine),
                 false,
             )
             .unwrap();
@@ -20227,7 +20266,7 @@ colorspaces:
                 .map(|pixel| spatial_test_normal_over_opaque([0.0; 4], *pixel))
                 .collect::<Vec<_>>();
             let error = max_spatial_float_error(&expected, &actual);
-            eprintln!("OCIO color space {draws} draw(s), Float32 maximum error {error:.9e}");
+            eprintln!("OCIO {mode} {draws} draw(s), Float32 maximum error {error:.9e}");
             assert_spatial_chain_matches(&expected, &actual);
         }
     }

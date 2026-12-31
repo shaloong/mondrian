@@ -6105,6 +6105,7 @@ fn static_request_identity(request: &OcioGpuShaderRequest) -> OcioGpuCanonicalId
                     engine.static_processor_identity(),
                     src,
                     dst,
+                    transform.operation(),
                     transform.config_cache_id(),
                     transform.processor_cache_id(),
                     *language as i32,

@@ -238,6 +238,16 @@ pub(in crate::app_ui::panels) fn inspector_property_value_widget_with_masks(
             Box::new(Label::new(format!("{} B", bytes.as_slice().len())))
         }
         PropertyValue::Text(value) => {
+            if !property.enum_labels.is_empty() {
+                let (label, items) = inspector_choice_menu(property, value, target.as_ref());
+                return Box::new(
+                    Dropdown::new(label, items)
+                        .with_control_inspection_key(
+                            target.as_ref().and_then(inspector_choice_control_key),
+                        )
+                        .enabled(can_edit && property.enum_labels.len() > 1),
+                );
+            }
             let text = value.clone();
             if matches!(&target, Some(InspectorPropertyTarget::Clip { .. }))
                 && property.schema.parameter_id
@@ -768,7 +778,14 @@ fn inspector_choice_menu(
     value: &str,
     target: Option<&InspectorPropertyTarget>,
 ) -> (String, Vec<MenuItem>) {
-    let mut choices: Vec<_> = if let Some(rows) = &property.presented_choices {
+    let text_choice = matches!(property.value, PropertyValue::Text(_));
+    let mut choices: Vec<_> = if text_choice {
+        property
+            .enum_labels
+            .iter()
+            .map(|(key, label)| (key.as_str(), label.as_str(), None))
+            .collect()
+    } else if let Some(rows) = &property.presented_choices {
         rows.iter()
             .map(|option| {
                 (
@@ -800,7 +817,9 @@ fn inspector_choice_menu(
     let items = choices
         .into_iter()
         .map(|(key, caption, _)| {
-            let action = if property.schema.enum_domain
+            let action = if text_choice {
+                inspector_property_action(target.cloned(), PropertyValue::Text(key.to_owned()))
+            } else if property.schema.enum_domain
                 != mondrian_core::automation::ParameterEnumDomain::Declared
                 && let Some(target @ InspectorPropertyTarget::Effect { .. }) = target
             {
@@ -825,7 +844,7 @@ pub(crate) fn update_inspector_choice_widget(
     property: &InspectorEffectPropertyModel,
     target: InspectorPropertyTarget,
 ) {
-    let (Some(key), PropertyValue::Enum(value)) =
+    let (Some(key), PropertyValue::Enum(value) | PropertyValue::Text(value)) =
         (inspector_choice_control_key(&target), &property.value)
     else {
         return;

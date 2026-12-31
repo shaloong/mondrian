@@ -11879,9 +11879,16 @@ fn ocio_color_space_transform_inspector_uses_canonical_project_spaces() {
     });
     let english = Localizer::new(AppUiLocale::EnUs).unwrap();
     let model = InspectorPanelModel::from_app_state(&state, &english);
-    let [input, output] = model.effects[0].properties.as_slice() else {
-        panic!("OCIO exposes exactly two endpoint controls");
+    let [mode, input, output] = model.effects[0].properties.as_slice() else {
+        panic!("OCIO conversion exposes its selector and two endpoint controls");
     };
+    assert_eq!(mode.value, PropertyValue::Enum("convert".into()));
+    assert_eq!(mode.enum_labels.len(), 5);
+    assert_eq!(
+        mode.enum_labels["display_input"],
+        "Decode Display Input (Inverse View)"
+    );
+    assert_eq!(input.enum_labels[""], "Sequence Working Space");
     assert_eq!(input.label, "Input Color Space");
     assert_eq!(
         input.value,
@@ -11895,6 +11902,27 @@ fn ocio_color_space_transform_inspector_uses_canonical_project_spaces() {
         Some("Linear Rec.2020")
     );
     assert!(!input.schema.is_animatable && !output.schema.is_animatable);
+    for (key, count) in [("cdl", 11), ("display_input", 3), ("look", 2), ("file", 2)] {
+        let clip = state.active_sequence_mut_uncommitted().unwrap().find_clip_mut(clip_id).unwrap();
+        clip.effects[0]
+            .set_static_value_by_parameter(
+                &kind.parameter_id("mode").unwrap(),
+                PropertyValue::Enum(key.into()),
+            )
+            .unwrap();
+        let model = InspectorPanelModel::from_app_state(&state, &english);
+        let rows = &model.effects[0].properties;
+        assert_eq!(rows.len(), count);
+        assert!(rows.iter().all(|row| !row.schema.is_animatable));
+        if key == "cdl" {
+            assert_eq!(rows[1].label, "Red Slope");
+            assert!(rows[1..]
+                .iter()
+                .all(|row| row.schema.numeric.is_some() && row.enum_labels.is_empty()));
+        } else {
+            assert!(rows[1..].iter().all(|row| row.enum_labels.contains_key("")));
+        }
+    }
 }
 
 #[test]

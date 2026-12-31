@@ -3657,6 +3657,47 @@ fn inspector_property_model(
     }
 }
 
+fn project_ocio_choices(
+    model: &mut InspectorEffectPropertyModel,
+    effect: &mondrian_effects::EffectNode,
+    catalog: &mondrian_core::OcioEffectCatalog,
+    localizer: &Localizer,
+) {
+    let parameter = model.schema.parameter_id.as_str().rsplit('.').next().unwrap_or_default();
+    let blank = if matches!(parameter, "input_color_space" | "output_color_space") {
+        localizer.text("ocio-effect-working-space")
+    } else {
+        localizer.text("resource-unbound")
+    };
+    model.enum_labels.insert(String::new(), blank);
+    let choices: &[String] = match parameter {
+        "input_color_space" | "output_color_space" => &catalog.color_spaces,
+        "display" => {
+            model
+                .enum_labels
+                .extend(catalog.displays.iter().map(|(name, _)| (name.clone(), name.clone())));
+            return;
+        }
+        "view" => {
+            let selected = effect.evaluate_text_parameter(
+                &effect.effect_type.parameter_id("display").expect("OCIO display"),
+                TimelineTime::ZERO,
+            );
+            catalog
+                .displays
+                .iter()
+                .find(|(name, _)| Some(name) == selected.as_ref())
+                .map_or(&[][..], |(_, views)| views.as_slice())
+        }
+        "look" => &catalog.looks,
+        "file" => &catalog.files,
+        _ => &[],
+    };
+    model
+        .enum_labels
+        .extend(choices.iter().map(|name| (name.clone(), name.clone())));
+}
+
 fn inspector_effect_property_model(
     path: &str,
     property: &mondrian_core::automation::AnimatedProperty,
@@ -4436,114 +4477,141 @@ impl InspectorPanelModel {
             clip_properties,
             title_font_catalog: Default::default(),
             effects: {
-                let ocio_names = std::cell::OnceCell::new();
+                let ocio_catalog = std::cell::OnceCell::new();
                 clip.effects
-                .iter()
-                .map(|effect| {
-                    let definition = mondrian_effects::effect_definition(&effect.effect_type);
-                    let properties: Vec<InspectorEffectPropertyModel> = if mondrian_effects::tracking::baked_mesh::BakedMesh::is_baked(effect) {
-                        // Baked destinations retain the effect row but have no measurement controls.
-                        Vec::new()
-                    } else {
-                        let collage_grid =
-                            (effect.effect_type == EffectType::VideoCollage).then(|| {
-                                ["columns", "rows"].map(|key| {
-                                    match effect.evaluate_property(
-                                        &effect.effect_type.property_path(key),
-                                        clip_author_time,
-                                    ) {
-                                        Some(PropertyValue::Int(value)) => {
-                                            u32::try_from(value).unwrap_or(0)
-                                        }
-                                        _ => 0,
-                                    }
-                                })
-                            });
-
-                        let mut properties = effect.properties.iter().collect::<Vec<_>>();
-                        properties.sort_by(|(left_path, left), (right_path, right)| {
-                            left.descriptor
-                                .ui_metadata
-                                .display_order
-                                .unwrap_or(u32::MAX)
-                                .cmp(
-                                    &right.descriptor.ui_metadata.display_order.unwrap_or(u32::MAX),
-                                )
-                                .then_with(|| left_path.cmp(right_path))
-                        });
-                        properties
-                            .into_iter()
-                            .filter(|(_, property)| {
-
-                                let Some([columns, rows]) = collage_grid else {
-                                    return true;
-                                };
-                                mondrian_effects::video_collage_source_position(
-                                    property.descriptor.parameter_id(),
-                                )
-                                .is_none_or(|(column, row)| column < columns && row < rows)
-                            })
-                            .map(|(path, property)| {
-                                let mut model = inspector_effect_property_model(
-                                    path,
-                                    property,
-                                    clip_author_time,
-                                    clip,
-                                    localizer,
-                                    sequence.time_base(),
-                                );
-                                if effect.effect_type == EffectType::OcioColorSpaceTransform {
-                                    let names = ocio_names.get_or_init(|| {
-                                        mondrian_core::OcioNamedColorSpaceTransform::available_color_spaces(
-                                            state.project_color_environment().engine(),
-                                        ).unwrap_or_default()
+                    .iter()
+                    .map(|effect| {
+                        let definition = mondrian_effects::effect_definition(&effect.effect_type);
+                        let properties: Vec<InspectorEffectPropertyModel> =
+                            if mondrian_effects::tracking::baked_mesh::BakedMesh::is_baked(effect) {
+                                // Baked destinations retain the effect row but have no measurement controls.
+                                Vec::new()
+                            } else {
+                                let ocio_mode = (effect.effect_type
+                                    == EffectType::OcioColorSpaceTransform)
+                                    .then(|| {
+                                        mondrian_effects::OcioTransformMode::from_node(effect)
+                                            .unwrap_or(mondrian_effects::OcioTransformMode::Convert)
                                     });
-                                    model.enum_labels.extend(names.iter().map(|name| (name.clone(), name.clone())));
-                                }
-                                model
-                            })
-                            .collect()
-                    };
-                    let channel_matrix = (effect.effect_type == EffectType::ChannelMixer)
-                        .then(|| project_channel_matrix(effect, &properties))
-                        .flatten();
-                    let mut model = InspectorEffectModel {
-                        native_author_view: matches!(effect.effect_type, EffectType::External(_))
+                                let collage_grid = (effect.effect_type == EffectType::VideoCollage)
+                                    .then(|| {
+                                        ["columns", "rows"].map(|key| {
+                                            match effect.evaluate_property(
+                                                &effect.effect_type.property_path(key),
+                                                clip_author_time,
+                                            ) {
+                                                Some(PropertyValue::Int(value)) => {
+                                                    u32::try_from(value).unwrap_or(0)
+                                                }
+                                                _ => 0,
+                                            }
+                                        })
+                                    });
+
+                                let mut properties = effect.properties.iter().collect::<Vec<_>>();
+                                properties.sort_by(|(left_path, left), (right_path, right)| {
+                                    left.descriptor
+                                        .ui_metadata
+                                        .display_order
+                                        .unwrap_or(u32::MAX)
+                                        .cmp(
+                                            &right
+                                                .descriptor
+                                                .ui_metadata
+                                                .display_order
+                                                .unwrap_or(u32::MAX),
+                                        )
+                                        .then_with(|| left_path.cmp(right_path))
+                                });
+                                properties
+                                    .into_iter()
+                                    .filter(|(_, property)| {
+                                        if let Some(mode) = ocio_mode {
+                                            return property
+                                                .descriptor
+                                                .parameter_id()
+                                                .as_str()
+                                                .rsplit('.')
+                                                .next()
+                                                .is_some_and(|name| mode.uses(name));
+                                        }
+                                        let Some([columns, rows]) = collage_grid else {
+                                            return true;
+                                        };
+                                        mondrian_effects::video_collage_source_position(
+                                            property.descriptor.parameter_id(),
+                                        )
+                                        .is_none_or(|(column, row)| column < columns && row < rows)
+                                    })
+                                    .map(|(path, property)| {
+                                        let mut model = inspector_effect_property_model(
+                                            path,
+                                            property,
+                                            clip_author_time,
+                                            clip,
+                                            localizer,
+                                            sequence.time_base(),
+                                        );
+                                        if ocio_mode.is_some()
+                                            && matches!(model.value, PropertyValue::Text(_))
+                                        {
+                                            let catalog = ocio_catalog.get_or_init(|| {
+                                                mondrian_core::OcioEffectCatalog::for_engine(
+                                                    state.project_color_environment().engine(),
+                                                )
+                                                .unwrap_or_default()
+                                            });
+                                            project_ocio_choices(
+                                                &mut model, effect, catalog, localizer,
+                                            );
+                                        }
+                                        model
+                                    })
+                                    .collect()
+                            };
+                        let channel_matrix = (effect.effect_type == EffectType::ChannelMixer)
+                            .then(|| project_channel_matrix(effect, &properties))
+                            .flatten();
+                        let mut model = InspectorEffectModel {
+                            native_author_view: matches!(
+                                effect.effect_type,
+                                EffectType::External(_)
+                            )
                             .then(|| {
                                 state
                                     .native_visual_author_view(sequence.id, clip.id, effect.id)
                                     .ok()
                             })
                             .flatten(),
-                        native_gui_controller: None,
-                        effect_id: effect.id,
-                        analysis: inspector_analysis::InspectorAnalysis::project(
-                            state, sequence, clip, effect,
-                        ),
-                        label: localized_effect_name(&effect.effect_type, Some(localizer)),
-                        enabled: effect.is_enabled,
-                        has_image_inputs: definition.as_ref().is_some_and(|definition| {
-                            !definition.image_input_declaration().is_empty()
-                        }),
-                        buttons: definition
-                            .as_ref()
-                            .map_or_else(Vec::new, |definition| definition.buttons().to_vec()),
-                        groups: None,
-                        properties,
-                        channel_matrix,
-                    };
-                    if let Some(layout) =
-                        definition.as_ref().and_then(|definition| definition.inspector_layout())
-                    {
-                        model.groups = Some(inspector_groups::InspectorEffectGroups::project(
-                            layout.clone(),
-                            &mut model.properties,
-                            &model.buttons,
-                        ));
-                    }
-                    model
-                })
-                .collect()
+                            native_gui_controller: None,
+                            effect_id: effect.id,
+                            analysis: inspector_analysis::InspectorAnalysis::project(
+                                state, sequence, clip, effect,
+                            ),
+                            label: localized_effect_name(&effect.effect_type, Some(localizer)),
+                            enabled: effect.is_enabled,
+                            has_image_inputs: definition.as_ref().is_some_and(|definition| {
+                                !definition.image_input_declaration().is_empty()
+                            }),
+                            buttons: definition
+                                .as_ref()
+                                .map_or_else(Vec::new, |definition| definition.buttons().to_vec()),
+                            groups: None,
+                            properties,
+                            channel_matrix,
+                        };
+                        if let Some(layout) =
+                            definition.as_ref().and_then(|definition| definition.inspector_layout())
+                        {
+                            model.groups = Some(inspector_groups::InspectorEffectGroups::project(
+                                layout.clone(),
+                                &mut model.properties,
+                                &model.buttons,
+                            ));
+                        }
+                        model
+                    })
+                    .collect()
             },
             grade: inspector_grade_hierarchy_model(state, sequence, clip),
             masks: clip
