@@ -5404,8 +5404,12 @@ fn define_builtin_property(
     } else {
         descriptor = descriptor.with_unit(builtin_parameter_unit(effect_type, parameter));
     }
-    if matches!(effect_type, EffectType::Lut3D) && parameter == "path" {
+    if matches!(
+        (effect_type, parameter),
+        (EffectType::Lut3D, "path") | (EffectType::IntegratedColor, "input_lut")
+    ) {
         descriptor = descriptor
+            .with_animatable(false)
             .with_cache_impact(ParameterCacheImpact::Resource)
             .with_resource_contract(mondrian_core::ParameterResourceContract::external_file(
                 vec!["cube".to_owned()],
@@ -7592,6 +7596,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::IntegratedColor => EffectExecutionContract {
+            resource_lifetime: EffectResourceLifetime::PreparedProgram,
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             topology: EffectGraphTopology::GeneralDag,

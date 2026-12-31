@@ -6,7 +6,7 @@
 //! # Workbook scope (Stage A+B+C)
 //!
 //! The COL-01 reference lists 50 controls. Integrated Color
-//! exposes 41 controls in workbook order. These include the thirteen
+//! exposes 43 controls. An optional input cube and processing space precede the thirteen
 //! Stage A Basic Correction rows under `基本校正` (Basic Correction), the seven
 //! Creative rows, five editable secondary curves, the twelve HSL Secondary rows
 //! under `HSL 辅助` (HSL Secondary) and the four Vignette rows under `晕影`
@@ -14,6 +14,8 @@
 //!
 //! | # | key | type | default | hard range | step | unit |
 //! |---:|---|---|---:|---|---:|---|
+//! | 2 | `input_lut` | Resource | unbound | cube | — | — |
+//! | — | `input_lut_space` | Enum | scene_linear | — | — | — |
 //! | 1 | `high_dynamic_range` | Bool | `false` | — | — | — |
 //! | 3 | `basic_hdr_white` | Float | `100` | `100..=1000` | `1` | Nits |
 //! | 5 | `white_balance` | Color | `192/255,192/255,192/255,a=1` | RGB/A `0..=1` | — | — |
@@ -51,7 +53,7 @@
 //! | 46 | `vignette_roundness` | Float | `0` | `-100..=100` | `0.1` | — |
 //! | 47 | `vignette_feather` | Float | `50` | `0..=100` | `0.1` | — |
 //!
-//! The three Bools and the Enum are non-animatable; all twenty-eight Floats
+//! The three Bools, the two Enums and the input resource are non-animatable; all twenty-eight Floats
 //! and the four Color rows are animatable. The workbook has no Brightness row:
 //! row 10 is the single `contrast` control, with "Light" only a group caption.
 //! The Look menu is the Mondrian clean-room eight-profile set (`none`,
@@ -61,7 +63,7 @@
 //! Five normalized curves run in working space after the creative look.
 //! Neutral curves keep both processing halves in the same grade. Active
 //! curves lower to the existing point-pass operator between two grades.
-//! Transform resources and automated analysis require separate host support.
+//! The input LUT runs before basic correction in its own processing space.
 //!
 //! # Clean-room contract
 //!
@@ -284,7 +286,9 @@ pub const INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
 ];
 
 /// The complete implemented parameter set: Stage A, Stage B and Stage C.
-pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 41] = [
+pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 43] = [
+    "input_lut",
+    "input_lut_space",
     "high_dynamic_range",
     "basic_hdr_white",
     "white_balance",
@@ -3034,17 +3038,17 @@ mod tests {
         assert_eq!(INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS.len(), 13);
         assert_eq!(INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS.len(), 7);
         assert_eq!(INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.len(), 16);
-        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 41);
+        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 43);
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[..13],
+            &INTEGRATED_COLOR_PARAMETER_IDS[2..15],
             &INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS
         );
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[13..20],
+            &INTEGRATED_COLOR_PARAMETER_IDS[15..22],
             &INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS
         );
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[25..],
+            &INTEGRATED_COLOR_PARAMETER_IDS[27..],
             &INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS
         );
         assert_eq!(INTEGRATED_COLOR_DEFAULT_GRAY, 192.0 / 255.0);

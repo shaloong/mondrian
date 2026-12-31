@@ -3469,6 +3469,113 @@ mod tests {
             .expect("prepared LUT operation")
     }
 
+    fn integrated_input(path: &Path, space: &str) -> EffectNode {
+        let kind = EffectType::IntegratedColor;
+        let mut effect = EffectNode::with_defaults(kind.clone());
+        for (key, value) in [
+            (
+                "input_lut",
+                PropertyValue::Resource(ParameterResourceReference::ExternalFile {
+                    path: path.to_path_buf().into(),
+                }),
+            ),
+            ("input_lut_space", PropertyValue::Enum(space.into())),
+            ("exposure", PropertyValue::Float(1.0)),
+        ] {
+            effect
+                .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        effect
+    }
+
+    #[test]
+    fn integrated_color_input_lut_reuses_frozen_cube_before_gpu_grade() {
+        let path = temporary_cube("integrated-input");
+        let cache = LutPreparationCache::new(crate::LutPreparationCacheConfig::new(4, 1024 * 1024));
+        let ws = WorkingColorSpace::LinearRec709;
+        let prepare = |effect| {
+            PreparedEffectProgram::prepare_with_lut_cache(&[effect], &[], ws, &cache).unwrap()
+        };
+        let identity = prepare(EffectNode::with_defaults(EffectType::IntegratedColor));
+        assert!(!identity.has_external_dependencies());
+        let standalone = prepare(bound_lut_effect(&path));
+        let program = prepare(integrated_input(&path, "scene_linear"));
+        let frozen = prepared_lut_from_program(&standalone);
+        assert!(Arc::ptr_eq(&frozen, &prepared_lut_from_program(&program)));
+        assert!(program.has_external_dependencies());
+        assert!(program.dependencies_are_current().unwrap());
+        let graph = program.evaluate(TimelineTime::ZERO).unwrap();
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let [crate::EffectGpuStage::PointOps { operations, .. }, crate::EffectGpuStage::Spatial {
+            pass: crate::EffectGpuSpatialPass::IntegratedColor { .. },
+            ..
+        }] = pipeline.stages()
+        else {
+            panic!("expected input LUT before the spatial grade")
+        };
+        assert!(matches!(
+            operations.as_slice(),
+            [crate::EffectGpuPointOp::Lut3D { lut, intensity, options, .. }]
+                if Arc::ptr_eq(lut, &frozen)
+                    && *intensity == 1.0 && *options == crate::Lut3DOptions::default()
+        ));
+        std::fs::write(&path, IDENTITY_CUBE_2.replace("1 1 1", "0 1 1")).unwrap();
+        assert!(!program.dependencies_are_current().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        cache.clear();
+        assert!(program.dependencies_are_current().is_err());
+        assert!(Arc::ptr_eq(&frozen, &prepared_lut_from_program(&program)));
+        let missing =
+            PreparedEffectProgram::prepare(&[integrated_input(&path, "scene_linear")], &[], ws);
+        assert!(matches!(
+            missing,
+            Err(EffectGraphBuildError::ResourceUnavailable {
+                recovery: crate::EffectResourceRecovery::ExternalChange, parameter_id, ..
+            }) if parameter_id == EffectType::IntegratedColor.parameter_id("input_lut").unwrap()
+        ));
+    }
+
+    #[test]
+    fn integrated_color_input_lut_preserves_processing_domain_only_for_cube() {
+        let path = temporary_cube("integrated-domain");
+        let prepare = |space| {
+            PreparedEffectProgram::prepare(
+                &[integrated_input(&path, space)],
+                &[],
+                WorkingColorSpace::LinearRec709,
+            )
+        };
+        assert!(matches!(
+            prepare("unassigned"),
+            Err(EffectGraphBuildError::ResourceUnavailable {
+                recovery: crate::EffectResourceRecovery::AuthorEdit, parameter_id, ..
+            }) if parameter_id == EffectType::IntegratedColor.parameter_id("input_lut_space").unwrap()
+        ));
+        let program = prepare("srgb").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let compiled = program.evaluate(TimelineTime::ZERO).unwrap();
+        let nodes = &compiled.graph().nodes;
+        let domain = crate::EffectColorDomain::DisplayEncodedRgb {
+            color_space: mondrian_core::types::ColorSpace::Srgb,
+        };
+        let lut = nodes
+            .iter()
+            .position(|node| {
+                matches!(
+                    &node.kind,
+                    EffectGraphNodeKind::DomainEffect {
+                        op: EffectRenderOp::Lut3D { .. }, domain_contract, ..
+                    } if *domain_contract == EffectColorDomainContract::preserving(domain)
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            &nodes[lut + 1].kind,
+            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::IntegratedColor { .. }, .. }
+        ));
+    }
+
     fn cpu_linear_contract() -> EffectExecutionContract {
         EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,

@@ -167,6 +167,102 @@ pub(super) static WHITE_BALANCE: Builtin = Builtin {
     }),
 };
 
+/// Sampling and invalidation share the same frozen cube. Frame evaluators
+/// never consult the file system, including when the authored path changes.
+#[derive(Clone)]
+struct FrozenCube {
+    lut: Arc<PreparedLut3D>,
+    domain: EffectColorDomain,
+    path: std::path::PathBuf,
+}
+
+impl FrozenCube {
+    fn prepare(
+        effect: &EffectNode,
+        resources: EffectPreparationContext<'_>,
+        processing_space_id: &ParameterId,
+        path_id: &ParameterId,
+    ) -> Result<Self, EffectGraphBuildError> {
+        let processing_key = effect
+            .evaluate_enum_parameter(processing_space_id, TimelineTime::ZERO)
+            .ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: "LUT processing space must be an enumeration".to_owned(),
+            })?;
+        let Some(processing_domain) = lut_processing_domain(&processing_key) else {
+            return Err(EffectGraphBuildError::ResourceUnavailable {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                parameter_id: processing_space_id.clone(),
+                recovery: EffectResourceRecovery::AuthorEdit,
+                reason: "LUT processing color space is unassigned".to_owned(),
+            });
+        };
+        let Some(ParameterResourceReference::ExternalFile { path }) =
+            effect.evaluate_resource_parameter(path_id, TimelineTime::ZERO)
+        else {
+            return Err(EffectGraphBuildError::ResourceUnavailable {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                parameter_id: path_id.clone(),
+                recovery: EffectResourceRecovery::AuthorEdit,
+                reason: "resource is not bound to an external LUT file".to_string(),
+            });
+        };
+        let path = path.into_native_path().map_err(|error| {
+            EffectGraphBuildError::ResourceUnavailable {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                parameter_id: path_id.clone(),
+                recovery: EffectResourceRecovery::AuthorEdit,
+                reason: error.to_string(),
+            }
+        })?;
+        if !path.is_absolute() {
+            return Err(EffectGraphBuildError::ResourceUnavailable {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                parameter_id: path_id.clone(),
+                recovery: EffectResourceRecovery::AuthorEdit,
+                reason: "LUT resource has no absolute Project directory owner".into(),
+            });
+        }
+        let prepared_lut = resources.prepare_cube_lut(&path).map_err(|error| {
+            EffectGraphBuildError::ResourceUnavailable {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                parameter_id: path_id.clone(),
+                recovery: EffectResourceRecovery::ExternalChange,
+                reason: format!("{}: {error}", path.display()),
+            }
+        })?;
+
+        Ok(Self { lut: prepared_lut, domain: processing_domain, path })
+    }
+
+    fn append(
+        &self,
+        graph: &mut crate::EffectGraphBuilderState,
+        intensity: f32,
+        options: crate::Lut3DOptions,
+    ) {
+        graph.append_unary_in_domain(
+            EffectRenderOp::Lut3D { lut: Arc::clone(&self.lut), intensity, options },
+            EffectColorDomainContract::preserving(self.domain),
+        );
+    }
+
+    fn bind(self, evaluator: EffectGraphBuilder) -> PreparedEffectEvaluator {
+        PreparedEffectEvaluator::new(evaluator)
+            .with_retained_resource_bytes(self.lut.retained_bytes_estimate())
+            .with_dependency(EffectResourceDependency::CubeLut {
+                path: self.path,
+                semantic_fingerprint: *self.lut.semantic_fingerprint(),
+            })
+    }
+}
+
 pub(super) static LUT_3D: Builtin = Builtin {
     define: |properties, effect_type| {
         define_builtin_enum_property(
@@ -253,62 +349,8 @@ pub(super) static LUT_3D: Builtin = Builtin {
         let invert_id = builtin_parameter_id(effect_type, "invert");
         let input_range_id = builtin_parameter_id(effect_type, "input_range");
         Arc::new(move |effect, _working_color_space, resources| {
-            let processing_key = effect
-                .evaluate_enum_parameter(&processing_space_id, TimelineTime::ZERO)
-                .ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: "LUT processing space must be an enumeration".to_owned(),
-                })?;
-            let Some(processing_domain) = lut_processing_domain(&processing_key) else {
-                return Err(EffectGraphBuildError::ResourceUnavailable {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    parameter_id: processing_space_id.clone(),
-                    recovery: EffectResourceRecovery::AuthorEdit,
-                    reason: "LUT processing color space is unassigned".to_owned(),
-                });
-            };
-            let Some(ParameterResourceReference::ExternalFile { path }) =
-                effect.evaluate_resource_parameter(&path_id, TimelineTime::ZERO)
-            else {
-                return Err(EffectGraphBuildError::ResourceUnavailable {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    parameter_id: path_id.clone(),
-                    recovery: EffectResourceRecovery::AuthorEdit,
-                    reason: "resource is not bound to an external LUT file".to_string(),
-                });
-            };
-            let path = path.into_native_path().map_err(|error| {
-                EffectGraphBuildError::ResourceUnavailable {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    parameter_id: path_id.clone(),
-                    recovery: EffectResourceRecovery::AuthorEdit,
-                    reason: error.to_string(),
-                }
-            })?;
-            if !path.is_absolute() {
-                return Err(EffectGraphBuildError::ResourceUnavailable {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    parameter_id: path_id.clone(),
-                    recovery: EffectResourceRecovery::AuthorEdit,
-                    reason: "LUT resource has no absolute Project directory owner".into(),
-                });
-            }
-            let prepared_lut = resources.prepare_cube_lut(&path).map_err(|error| {
-                EffectGraphBuildError::ResourceUnavailable {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    parameter_id: path_id.clone(),
-                    recovery: EffectResourceRecovery::ExternalChange,
-                    reason: format!("{}: {error}", path.display()),
-                }
-            })?;
-            let fingerprint = *prepared_lut.semantic_fingerprint();
-            let evaluator_lut = Arc::clone(&prepared_lut);
+            let cube = FrozenCube::prepare(effect, resources, &processing_space_id, &path_id)?;
+            let evaluator_cube = cube.clone();
             let evaluator_intensity_id = intensity_id.clone();
             let evaluator_interpolation_id = interpolation_id.clone();
             let evaluator_invert_id = invert_id.clone();
@@ -352,23 +394,15 @@ pub(super) static LUT_3D: Builtin = Builtin {
                     return Err(invalid("LUT intensity must be numeric".to_owned()));
                 };
                 if intensity > 1.0e-4 {
-                    graph.append_unary_in_domain(
-                        EffectRenderOp::Lut3D {
-                            lut: Arc::clone(&evaluator_lut),
-                            intensity,
-                            options: crate::Lut3DOptions { interpolation, invert, input_range },
-                        },
-                        EffectColorDomainContract::preserving(processing_domain),
+                    evaluator_cube.append(
+                        graph,
+                        intensity,
+                        crate::Lut3DOptions { interpolation, invert, input_range },
                     );
                 }
                 Ok(())
             });
-            Ok(PreparedEffectEvaluator::new(evaluator)
-                .with_retained_resource_bytes(prepared_lut.retained_bytes_estimate())
-                .with_dependency(EffectResourceDependency::CubeLut {
-                    path,
-                    semantic_fingerprint: fingerprint,
-                }))
+            Ok(cube.bind(evaluator))
         })
     }),
 };
@@ -1405,15 +1439,27 @@ pub(super) static AUTO_CORRECT: Builtin = Builtin {
 
 pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
     define: |properties, effect_type| {
-        // COL-01 Stage A+B+C: a new effect with one current schema and no
-        // legacy, inert or placeholder rows. Thirty-six workbook controls in
-        // workbook order: thirteen Stage A Basic Correction/HDR rows under
-        // 基本校正, seven Stage B Creative rows under 创意 (one non-animatable
-        // Look Enum and six animatable Floats), twelve Stage C HSL Secondary
-        // rows under HSL 辅助 (three Color anchors, two non-animatable Bools
-        // and seven Floats) and four Vignette Floats under 晕影. The fourteen
-        // excluded workbook rows never enter this schema.
         const GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_BASIC;
+        define_builtin_property(
+            properties,
+            effect_type,
+            "input_lut",
+            GROUP,
+            "输入 LUT",
+            PropertyValue::Resource(ParameterResourceReference::Unbound),
+            None,
+            None,
+            None,
+        );
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "input_lut_space",
+            GROUP,
+            "输入 LUT 处理空间",
+            "scene_linear",
+            lut_processing_space_options(),
+        );
         let defaults = crate::IntegratedColorParameters::documented_defaults();
         define_builtin_property(
             properties,
@@ -1833,28 +1879,44 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
             );
         }
     },
-    factory: Factory::Frame(|_| {
-        Arc::new(move |effect, context, graph| {
-            let stages = crate::integrated_color::integrated_stages(
-                effect,
-                context.time,
-                context.working_color_space,
-            )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
-            if let Some(grade) = stages.before {
-                graph.append_unary(EffectRenderOp::IntegratedColor { grade });
-            }
-            if let Some(curves) = stages.curves {
-                graph.append_unary(EffectRenderOp::ColorCurves { curves: Arc::new(curves) });
-            }
-            if let Some(grade) = stages.after {
-                graph.append_unary(EffectRenderOp::IntegratedColor { grade });
-            }
-            Ok(())
+    factory: Factory::Prepared(|kind| {
+        let path_id = builtin_parameter_id(kind, "input_lut");
+        let space_id = builtin_parameter_id(kind, "input_lut_space");
+        Arc::new(move |effect, _, resources| {
+            let cube = match effect.evaluate_resource_parameter(&path_id, TimelineTime::ZERO) {
+                Some(ParameterResourceReference::Unbound) => None,
+                _ => Some(FrozenCube::prepare(effect, resources, &space_id, &path_id)?),
+            };
+            let input = cube.clone();
+            let evaluator: EffectGraphBuilder = Arc::new(move |effect, context, graph| {
+                if let Some(cube) = &input {
+                    cube.append(graph, 1.0, crate::Lut3DOptions::default());
+                }
+                let stages = crate::integrated_color::integrated_stages(
+                    effect,
+                    context.time,
+                    context.working_color_space,
+                )
+                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: error.to_string(),
+                })?;
+                if let Some(grade) = stages.before {
+                    graph.append_unary(EffectRenderOp::IntegratedColor { grade });
+                }
+                if let Some(curves) = stages.curves {
+                    graph.append_unary(EffectRenderOp::ColorCurves { curves: Arc::new(curves) });
+                }
+                if let Some(grade) = stages.after {
+                    graph.append_unary(EffectRenderOp::IntegratedColor { grade });
+                }
+                Ok(())
+            });
+            Ok(match cube {
+                Some(cube) => cube.bind(evaluator),
+                None => PreparedEffectEvaluator::new(evaluator),
+            })
         })
     }),
 };
