@@ -2326,14 +2326,21 @@ impl PreparedVisualProgram {
         }
         if let PreparedTimelineGrade::Ready(program) = &self.timeline_grade {
             program
-                .visit_authored_visual_sources(|reference| {
-                    dependencies.push(PreparedAuxiliaryRangeDependency {
-                        placement: None,
-                        reference,
-                        first,
-                        last,
-                    });
-                })
+                .visit_visual_source_windows_in_range(
+                    Some((first, last)),
+                    |reference, _, _, window, selected| {
+                        let (mut first, last) = selected.unwrap_or((first, last));
+                        if window == EffectVisualSourceWindow::ContinuousClip {
+                            first = first.min(TimelineTime::ZERO);
+                        }
+                        dependencies.push(PreparedAuxiliaryRangeDependency {
+                            placement: None,
+                            reference,
+                            first,
+                            last,
+                        });
+                    },
+                )
                 .map_err(|error| MondrianError::EffectGraphEvaluationFailed {
                     reason: error.to_string(),
                 })?;

@@ -7,11 +7,41 @@ use mondrian_core::{
     AssetId, ImageSampling, PropertyValue, TimelineTime, VisualSourceReference, VisualSourceRetime,
     WorkingRgbaF32Frame,
 };
+use mondrian_effects::simulation_history::{
+    SimulationHistoryBudget, SimulationHistoryReader, SimulationOccurrence, SimulationRevision,
+    SimulationSample, SimulationSource,
+};
 use mondrian_effects::{
     compile_clip_effect_graph, instantiate_effect_node, lower_effect_graph_to_gpu_pipeline,
     AuxiliaryFloatFrame, AuxiliaryFloatInput, EffectExecutionSession, EffectFrameExtent,
     EffectGpuStage, EffectProcessorControl, EffectType,
 };
+
+struct Terrain<'a> {
+    map: AuxiliaryFloatFrame<'a>,
+    reads: usize,
+}
+impl SimulationHistoryReader for Terrain<'_> {
+    type Error = std::convert::Infallible;
+    fn revision(&mut self, _: SimulationSource) -> Result<Option<SimulationRevision>, Self::Error> {
+        Ok(None)
+    }
+    fn check(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn read(&mut self, request: SimulationSample) -> Result<AuxiliaryFloatFrame<'_>, Self::Error> {
+        assert_eq!(
+            request.time,
+            TimelineTime::new(self.reads as i64, 120).unwrap()
+        );
+        self.reads += 1;
+        let mut map = self.map;
+        if request.time < TimelineTime::new(1, 2).unwrap() {
+            map.transform = [-1., 0., 1., 0., 1., 0.];
+        }
+        Ok(map)
+    }
+}
 
 fn compare(expected: &[[f32; 4]], actual: &[[f32; 4]]) {
     assert_eq!(expected.len(), actual.len());
@@ -100,7 +130,13 @@ fn spatial_chain_wave_world_replays_the_grid_and_samples_animated_terrain() {
         transform: bindings[i].2,
         sampling,
     });
-    for (bound, view) in [(false, "height"), (true, "height"), (true, "light")] {
+    for (bound, view, historical) in [
+        (false, "height", false),
+        (true, "height", false),
+        (true, "light", false),
+        (true, "height", true),
+        (true, "light", true),
+    ] {
         let kind = EffectType::WaveWorld;
         let mut node = instantiate_effect_node(kind.clone()).unwrap();
         let mut set = |name: &str, value| {
@@ -124,6 +160,32 @@ fn spatial_chain_wave_world_replays_the_grid_and_samples_animated_terrain() {
         let count = usize::from(bound);
         let graph = compile_clip_effect_graph(&[node], &[], TimelineTime::ONE, working_color_space)
             .unwrap();
+        let graph = if historical {
+            let mut reader = Terrain { map: inputs[0].raster, reads: 0 };
+            let replay = graph
+                .bind_simulation_history(
+                    SimulationOccurrence([7; 32]),
+                    &mut SimulationHistoryBudget::new(1 << 20),
+                    &mut reader,
+                )
+                .unwrap();
+            assert_eq!(reader.reads, 120);
+            let cpu = |g: &mondrian_effects::CompiledEffectGraph| {
+                EffectExecutionSession::default()
+                    .apply_compiled_rgba_f32_with_auxiliary(
+                        crate::timeline_auxiliary_frame_view(&primary),
+                        g,
+                        0,
+                        &inputs,
+                        &mut EffectProcessorControl::uncancelled(),
+                    )
+                    .unwrap()
+            };
+            assert!(max_spatial_float_error(cpu(&graph).pixels(), cpu(&replay).pixels()) > 1e-6);
+            replay
+        } else {
+            graph
+        };
         let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
         let [EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
             panic!("one spatial wave_world stage");

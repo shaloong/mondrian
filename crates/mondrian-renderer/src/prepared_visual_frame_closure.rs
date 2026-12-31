@@ -37,6 +37,9 @@ use std::sync::Arc;
 
 const MAX_CLIP_EFFECT_INPUT_SAMPLES: usize = 512;
 
+mod simulation;
+pub use simulation::{PreparedSimulationPicture, SimulationConsumer};
+
 /// Stable index of one exact Sequence instance in a prepared frame closure.
 ///
 /// A node identifies one execution instance, not merely one
@@ -1966,6 +1969,20 @@ where
         key: PreparedVisualAuxiliaryKey,
         depth: usize,
     ) -> Result<PreparedAuxiliaryVisualSource, PreparedVisualFrameClosureError> {
+        let node = &self.nodes[owner.index()];
+        let at = key.placement.map_or(node.time(), |p| p.clip_time);
+        let intent = node.evaluation().plan().intent;
+        self.prepare_auxiliary_clip_at(&node.source_context(), key, at, depth, intent)
+    }
+
+    fn prepare_auxiliary_clip_at(
+        &mut self,
+        node: &PreparedVisualFrameSourceContext,
+        key: PreparedVisualAuxiliaryKey,
+        at: TimelineTime,
+        depth: usize,
+        intent: crate::TimelineRenderIntent,
+    ) -> Result<PreparedAuxiliaryVisualSource, PreparedVisualFrameClosureError> {
         let PreparedVisualAuxiliaryAddress::Authored(VisualSourceReference::Clip {
             clip_id,
             retime,
@@ -1973,15 +1990,14 @@ where
         else {
             unreachable!("only Clip keys enter standalone Clip preparation");
         };
-        let node = &self.nodes[owner.index()];
         let schedule = node.program().schedule();
         let invalid = |reason| PreparedVisualFrameClosureError::AuxiliaryVisualSourcePreparation {
             key: Box::new(key),
             reason,
         };
         let sample = match key.placement {
-            Some(consumer) => schedule.evaluate_auxiliary_clip(consumer, clip_id, retime),
-            None => schedule.evaluate_auxiliary_clip_for_grade(node.time(), clip_id, retime),
+            Some(consumer) => schedule.evaluate_auxiliary_clip_at(consumer, clip_id, retime, at),
+            None => schedule.evaluate_auxiliary_clip_for_grade(at, clip_id, retime),
         };
         let sample = match sample {
             Ok(sample) => sample,
@@ -1998,11 +2014,7 @@ where
                     }
                     other => return Err(invalid(other.to_string())),
                 };
-                return unavailable_auxiliary_visual_source(
-                    key,
-                    node.evaluation().plan().intent,
-                    reason,
-                );
+                return unavailable_auxiliary_visual_source(key, intent, reason);
             }
         };
         let time = sample.time();
@@ -2010,7 +2022,7 @@ where
         if sample.source().is_none() {
             return Ok(PreparedAuxiliaryVisualSource::Transparent {
                 time,
-                revision: node.sequence_revision(),
+                revision: node.program().sequence_revision(),
                 resolution,
                 sampling: node
                     .materialization_contract()
@@ -2030,7 +2042,7 @@ where
         let mut path = node.instance_path().to_vec();
         path.push(PreparedVisualInstanceStep::Auxiliary(key));
         let child = self.prepare_node(
-            node.sequence_id(),
+            node.program().sequence_id(),
             position,
             resolution,
             node.color_context().clone(),
