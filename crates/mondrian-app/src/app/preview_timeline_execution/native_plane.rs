@@ -8,6 +8,9 @@ use mondrian_core::ImageSampling;
 use mondrian_effects::data_plane::PlaneKind;
 use mondrian_renderer::native_plane::NativePlaneSource;
 
+#[cfg(test)]
+mod tests;
+
 type Node = PreparedVisualFrameNode<PreparedTimelinePreviewEffectRoutes>;
 type Key = PreparedVisualAuxiliaryKey;
 

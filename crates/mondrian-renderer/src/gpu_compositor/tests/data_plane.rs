@@ -55,6 +55,29 @@ fn spatial_chain_depth_matte_matches_raw_and_visible_output() {
     );
 }
 
+#[test]
+fn spatial_chain_id_matte_matches_raw_and_visible_output() {
+    let obj = PlaneKind::ObjectId { coverage: false };
+    let mat = PlaneKind::MaterialId { coverage: true };
+    check_data_matte(
+        |i| match i % 7 {
+            0 => [0.; 4],
+            1 => [32000., 0., 0., 1.],
+            2 => [32000., 0., 0.125, 1.],
+            3 => [32000., 0., 1., 1.],
+            4 => [32000., 1., 1., 1.],
+            5 => [32000., 65535., 0.25, 1.],
+            _ => [91., 0., 1., 1.],
+        },
+        &[
+            DataMatteGrade::id(obj, 32000, 0., false).unwrap(),
+            DataMatteGrade::id(mat, 32000, 0., true).unwrap(),
+            DataMatteGrade::id(mat, 32000, 1.5, false).unwrap(),
+            DataMatteGrade::id(obj, 32000, 32000., true).unwrap(),
+        ],
+    );
+}
+
 fn check_data_matte(sample: impl Fn(u32) -> [f32; 4], grades: &[DataMatteGrade]) {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("hardware required for data matte");

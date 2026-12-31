@@ -1,0 +1,312 @@
+use std::path::Path;
+
+use super::*;
+use crate::app::preview_access_mode::{
+    MediaPreviewRequestIntent, PreviewMediaWorkPolicy, PreviewPictureSource,
+};
+use crate::app::preview_frame_store::{PreviewFrameStoreAdapter, PreviewFrameStoreAdapterConfig};
+use crate::app::preview_processor_feedback::PreviewProcessorFeedbackScope;
+use crate::app::preview_processor_sources::{
+    PreviewProcessorSourceClient, PreviewProcessorSourceRequest, PreviewProcessorSourceWork,
+};
+use mondrian_core::{ColorFrameAlpha, MediaFileFingerprint, PropertyValue, TimelineTime};
+use mondrian_effects::{instantiate_effect_node, EffectProcessorControl, EffectType};
+use mondrian_media::{
+    PreviewDecodeKey, PreviewDecodeRepresentation, PreviewDecodeSource, PreviewSourceColorContract,
+};
+use mondrian_renderer::GpuVisualAuxiliaryPicture;
+
+#[path = "../../../../../mondrian-media/tests/support/native_plane.rs"]
+mod fixture;
+
+const SIZE: Resolution = Resolution {
+    width: fixture::WIDTH as u32,
+    height: fixture::HEIGHT as u32,
+};
+const SAMPLES: usize = fixture::WIDTH * fixture::HEIGHT;
+
+fn sequence(kind: EffectType, temporal: bool) -> Sequence {
+    let mut sequence = Sequence::new("Native plane preview");
+    sequence.settings.resolution = SIZE;
+    let mut clip = mondrian_timeline::Clip::new(
+        AssetId::new(),
+        TimelineTime::ZERO,
+        TimelineTime::new(2, 1).unwrap(),
+    )
+    .unwrap();
+    let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+    let mut set = |key: &str, value: PropertyValue| {
+        effect
+            .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+            .unwrap();
+    };
+    if kind == EffectType::DepthMatte {
+        set("depth", PropertyValue::Float(5.0));
+    } else {
+        set("channel", PropertyValue::Enum("object".into()));
+        set("id", PropertyValue::Int(7));
+        set("use_coverage", PropertyValue::Bool(true));
+    }
+    clip.add_effect_node(effect);
+    if temporal {
+        clip.add_effect_node(super::super::tests::temporal_blend_effect(
+            TimelineTime::new(1, 24).unwrap(),
+        ));
+    }
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    sequence
+}
+
+fn original_frame(path: &Path, request: PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame {
+    let fingerprint = MediaFileFingerprint::capture(path);
+    let color = PreviewSourceColorContract::new(
+        ColorSpace::LinearRec709,
+        mondrian_media::DecodedVideoRangeContract::OverrideFull,
+    );
+    let mut key = MediaPreviewKey::test_cpu(
+        path.to_owned(),
+        fingerprint,
+        request.source_sample.time(),
+        SIZE,
+        color,
+    );
+    key.asset_id = request.asset_id;
+    key.original_picture = Some(PreviewPictureSource {
+        fingerprint,
+        video_stream_index: 0,
+        extent: Some(mondrian_timeline::PictureSourceExtent::Still),
+    });
+    key.decode = PreviewDecodeKey::new(
+        PreviewDecodeSource::from_frozen_cpu_stream(path.to_owned(), fingerprint, 0, SIZE)
+            .unwrap()
+            .with_still_image_source(),
+        request.source_sample,
+        PreviewDecodeRepresentation::NativeCpu,
+        color,
+    )
+    .unwrap();
+    PreviewTimelineMediaFrame::Ready(
+        MediaPreviewFrame::from_working(
+            CpuColorFrame::working(WorkingRgbaF32Frame {
+                width: SIZE.width,
+                height: SIZE.height,
+                data: vec![[0.8, 0.2, 0.1, 1.]; SAMPLES],
+                sampling: ImageSampling::UNIT_SQUARE,
+                alpha: ColorFrameAlpha::StraightCoverage,
+                color_space: request.input_color.working_color_space,
+            }),
+            SIZE,
+            PreviewSemanticIdentity::from_test_fingerprint([71; 32]),
+            FramePresentationQuality::Ready,
+            PreviewDecodeExecutionSummary::default(),
+        )
+        .with_source_key(key),
+    )
+}
+
+fn run(
+    path: &Path,
+    sequence: &Sequence,
+    store: &RefCell<PreviewFrameStoreAdapter>,
+) -> PreviewTimelineResolution {
+    let context = sequence.settings.root_program_color_context(&Default::default()).unwrap();
+    let mut dispatch = |work: Arc<PreparedPreviewTimelineWork>| {
+        assert!(
+            work.needs_visual_worker(),
+            "native I/O must never run in UI resolution"
+        );
+        if let Err(reason) = work.admit_auxiliary_working_set(&mut store.borrow_mut()) {
+            return PreviewTimelineWorkPoll::Finished(PreviewTimelineResolution::Unavailable {
+                reason,
+            });
+        }
+        work.validate_auxiliary_working_set().unwrap();
+        let policy = PreviewMediaWorkPolicy {
+            intent: MediaPreviewRequestIntent::Prefetch,
+            access_mode: mondrian_media::PreviewDecodeAccessMode::RandomAccessStillFrame,
+            deadline: None,
+            demand_identity: None,
+            direction: mondrian_media::PreviewPlaybackDirection::Forward,
+        };
+        let sources = PreviewProcessorSourceWork::from_node_bindings(policy, []);
+        let scope = PreviewProcessorFeedbackScope {
+            key: None,
+            generation: 42,
+            epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
+        };
+        let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
+            assert!(request.poll_with_store(
+                store,
+                |_, _| panic!("already admitted original"),
+                |_| panic!("no title"),
+                |_| panic!("no title metadata"),
+            ));
+            Ok(())
+        };
+        let mut client = PreviewProcessorSourceClient::new(scope, &sources, &mut publish);
+        let result = work.execute(
+            &RefCell::new(TimelineCompositeScratch::default()),
+            &mut EffectProcessorControl::uncancelled(),
+            Some(&mut client),
+            &mut None,
+        );
+        PreviewTimelineWorkPoll::Finished(result)
+    };
+    resolve_preview_timeline_with_graph(
+        PreviewTimelineFrameRequest::new(
+            sequence,
+            &[],
+            4,
+            SIZE,
+            PreviewResolutionScale::Full,
+            context,
+        ),
+        PreviewTimelineSourceAdapters::new(
+            &mut |request| original_frame(path, request),
+            &mut |_| panic!("no title"),
+        )
+        .with_execution(&mut dispatch),
+        PreviewTimelineGraph {
+            programs: &RefCell::new(PreparedVisualProgramCache::default()),
+            scratch: &RefCell::new(TimelineCompositeScratch::default()),
+            generation: 42,
+            cancellation: &ExecutionCancellationToken::new(),
+            author_snapshot: None,
+            dependency_observer: None,
+            heterogeneous_graph_budget: standalone_preview_heterogeneous_graph_budget(),
+        },
+        None,
+    )
+}
+
+fn store(bytes: usize) -> RefCell<PreviewFrameStoreAdapter> {
+    RefCell::new(PreviewFrameStoreAdapter::new(
+        PreviewFrameStoreAdapterConfig { viewer_byte_budget: bytes, ..Default::default() },
+    ))
+}
+
+#[test]
+fn native_plane_preview_registers_the_same_raw_values_for_cpu_and_gpu_and_pins_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("still.exr");
+    fixture::write_picture(&path, true);
+    for (effect, alpha, right) in [
+        (EffectType::DepthMatte, 1.0, [8.0, 0.0, 0.0, 1.0]),
+        (EffectType::IdMatte, 0.25, [7.0, 1.0, 0.25, 1.0]),
+    ] {
+        let seq = sequence(effect, false);
+        let store = store(1 << 20);
+        let result = run(&path, &seq, &store);
+        let PreviewTimelineResolution::Ready(output) = result else {
+            panic!("{result:?}");
+        };
+        let layers = &output.plan.elements;
+        assert_eq!(
+            store.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+            SAMPLES * 16
+        );
+        let mut scratch = TimelineCompositeScratch::default();
+        let converted = crate::app::preview_cpu_execution::composite_resolved_preview_working(
+            SIZE.width,
+            SIZE.height,
+            layers,
+            &output.plan.color_context,
+            output.plan.sampling,
+            &mut scratch,
+            &mut EffectProcessorControl::uncancelled(),
+        )
+        .unwrap();
+        let pixels = &converted.frame.rgba_f32().data;
+        assert!((pixels[0][3] - alpha).abs() < 1e-6);
+        assert_eq!(pixels[fixture::WIDTH - 1][3], 0.0);
+        let prepared =
+            crate::app::preview_auxiliary::prepare_viewer_auxiliary_rasters(layers, &mut scratch)
+                .unwrap();
+        let cpu = prepared[0].inputs();
+        let gpu = prepared[0].gpu_inputs();
+        let GpuVisualAuxiliaryPicture::Cpu(frame) = &gpu[0].picture else {
+            panic!("expected original data")
+        };
+        assert_eq!(frame.rgba_f32().data[fixture::WIDTH - 1], right);
+        assert!(std::ptr::eq(
+            frame.rgba_f32().data.as_slice(),
+            cpu[0].raster.frame.pixels()
+        ));
+        let guards = crate::app::preview_viewer_plan::resolved_preview_media_residency(layers);
+        drop(cpu);
+        drop(gpu);
+        drop(prepared);
+        drop(output);
+        assert_eq!(
+            store.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+            SAMPLES * 16
+        );
+        drop(guards);
+        assert_eq!(
+            store.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+            0
+        );
+    }
+}
+
+#[test]
+fn native_plane_preview_rejects_missing_channels_and_short_grants_and_invalidates_native_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("still.exr");
+    let seq = sequence(EffectType::DepthMatte, false);
+    fixture::write_picture(&path, false);
+    let ample = store(1 << 20);
+    assert!(matches!(
+        run(&path, &seq, &ample),
+        PreviewTimelineResolution::Unavailable { .. }
+    ));
+    fixture::write_picture(&path, true);
+    let plan = NativePlaneSource {
+        path: path.clone(),
+        revision: MediaFileFingerprint::capture(&path),
+        encoded: [SIZE.width, SIZE.height],
+        video_stream: 0,
+    }
+    .plan(PlaneKind::Depth)
+    .unwrap();
+    let tight = store(plan.working_set_bytes() - 1);
+    assert!(matches!(
+        run(&path, &seq, &tight),
+        PreviewTimelineResolution::Unavailable { .. }
+    ));
+    assert_eq!(
+        tight.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+        0
+    );
+    let exact = store(plan.working_set_bytes());
+    let first = run(&path, &seq, &exact);
+    let PreviewTimelineResolution::Ready(first) = first else {
+        panic!("{first:?}");
+    };
+    std::fs::rename(&path, dir.path().join("previous.exr")).unwrap();
+    fixture::write_picture(&path, true);
+    let second = run(&path, &seq, &ample);
+    let PreviewTimelineResolution::Ready(second) = second else {
+        panic!("{second:?}");
+    };
+    assert_ne!(first.plan.cache_key, second.plan.cache_key);
+}
+
+#[test]
+fn native_plane_preview_temporal_samples_keep_the_original_id_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("still.exr");
+    fixture::write_picture(&path, true);
+    let seq = sequence(EffectType::IdMatte, true);
+    let result = run(&path, &seq, &store(1 << 20));
+    let PreviewTimelineResolution::Ready(output) = result else {
+        panic!("{result:?}");
+    };
+    let [ResolvedPreviewElement::Media { frame, .. }] = output.plan.elements.as_slice() else {
+        panic!("temporal output was not materialized");
+    };
+    let working = frame.working_frame().unwrap();
+    let pixels = &working.frame.rgba_f32().data;
+    assert!((pixels[0][3] - 0.25).abs() < 1e-6);
+    assert_eq!(pixels[fixture::WIDTH - 1][3], 0.);
+}
