@@ -20,6 +20,7 @@ use mondrian_editor_state::AuthoringSessionId;
 use mondrian_effects::qualifier_keyer::sampling::{Band, HueRange, RangeEdit, Selection};
 use mondrian_renderer::effect_sampling::{EffectInputProbe, ProbeMedia};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Weak};
 
 pub(crate) const ACTION: &str = "viewer_qualifier_sample";
 
@@ -57,6 +58,7 @@ pub(super) struct SampleJob {
     pub(super) worker: JoinHandle<std::result::Result<Vec<[f32; 3]>, String>>,
     pick: Pick,
     publication: crate::app::StatusPublicationId,
+    library: Option<(Weak<mondrian_assets::AssetLibrary>, u64)>,
 }
 
 impl AppState {
@@ -119,6 +121,12 @@ impl AppState {
         }
         let sequence = self.active_sequence().ok_or_else(|| failure("missing sequence"))?;
         let clip = sequence.find_clip(pick.target.clip).ok_or_else(|| failure("missing clip"))?;
+        let library = self.asset_library_handle();
+        let library_revision = library
+            .as_ref()
+            .map(|db| db.database_revision().map(|revision| (Arc::downgrade(db), revision)))
+            .transpose()
+            .map_err(failure)?;
         let color = sequence
             .settings
             .root_program_color_context(self.project_color_environment())
@@ -141,6 +149,11 @@ impl AppState {
                 path: source.path,
             })
         };
+        let resources = self.execution_resource_decision();
+        let mut policy = resources.export.resource_policy;
+        policy.effect_working_bytes = policy
+            .effect_working_bytes
+            .min(resources.preview.effect_cache.max_working_bytes);
         let request = EffectInputProbe {
             clip: pick.target.clip,
             effect: pick.target.effect,
@@ -148,14 +161,47 @@ impl AppState {
             position: pick.position,
             media,
             color,
-            grant: self.execution_resource_decision().preview.cpu_composite_working_set,
+            grant: resources.preview.cpu_composite_working_set,
         };
-        let snapshot = sequence.clone();
+        // AuthoringList is copy-on-write. The background worker takes only
+        // the reachable immutable programs if the prefix needs other sources.
+        let sequences = self
+            .authoring
+            .as_ref()
+            .ok_or_else(|| failure("missing project"))?
+            .document()
+            .sequences
+            .sequences
+            .clone();
+        let environment = self.project_color_environment().clone();
         let cancellation = ExecutionCancellationToken::new();
         let token = cancellation.clone();
         let worker = std::thread::Builder::new()
             .name("mondrian-qualifier-sample".into())
-            .spawn(move || request.sample_segment(&snapshot, &token, pick.end))
+            .spawn(move || {
+                let owner = sequences
+                    .iter()
+                    .find(|s| s.id == pick.target.sequence)
+                    .ok_or("missing probe sequence")?;
+                request.sample_segment_with(owner, &token, pick.end, |input| {
+                    mondrian_export::queue::render_probe_input(
+                        input,
+                        sequences.as_slice(),
+                        &environment,
+                        policy,
+                        pick.target.generation,
+                        |ids, sound| {
+                            let demands =
+                                ids.iter().copied().map(|id| (id, Default::default())).collect();
+                            crate::app::exporting::resolve_offline_picture_sources(
+                                library.as_deref(),
+                                &demands,
+                                sound,
+                            )
+                        },
+                    )
+                })
+            })
             .map_err(failure)?;
         self.set_status_hint(AppMessage::new("viewer-qualifier-sampling"), false);
         self.clip_analysis.sample = Some(SampleJob {
@@ -163,6 +209,7 @@ impl AppState {
             worker,
             pick,
             publication: self.status_publication_id(),
+            library: library_revision,
         });
         Ok(())
     }
@@ -185,6 +232,22 @@ impl AppState {
         let result = job.worker.join().unwrap_or_else(|_| Err("sampling worker terminated".into()));
         if stale || job.cancellation.is_canceled() {
             return true;
+        }
+        // An Asset mutation can rotate physical bindings independently of
+        // author generation. Check the original connection once at publication.
+        if let Some((original, revision)) = job.library {
+            let current = self.asset_library_handle();
+            if !current.is_some_and(|db| {
+                original.ptr_eq(&Arc::downgrade(&db))
+                    && db.database_revision().ok() == Some(revision)
+            }) {
+                self.set_status_hint(
+                    AppMessage::new("viewer-qualifier-failed")
+                        .with_text("err", "asset library changed during sampling"),
+                    true,
+                );
+                return true;
+            }
         }
         if let Err(error) = result
             .and_then(|rgb| self.publish_qualifier_pick(job.pick, &rgb).map_err(|e| e.to_string()))
@@ -392,12 +455,73 @@ mod tests {
     }
 
     fn value(state: &AppState, pick: Pick, key: &str) -> PropertyValue {
-        state.active_sequence().unwrap().find_clip(pick.target.clip).unwrap().effects[0]
+        state
+            .active_sequence()
+            .unwrap()
+            .find_clip(pick.target.clip)
+            .unwrap()
+            .effects
+            .iter()
+            .find(|effect| effect.id == pick.target.effect)
+            .unwrap()
             .evaluate_parameter(
                 &EffectType::Qualifier.parameter_id(key).unwrap(),
                 TimelineTime::ZERO,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn qualifier_pick_worker_uses_a_clip_matte_before_the_key_and_ignores_later_effects() {
+        let mut state = AppState::new();
+        let mut sequence = Sequence::new("Auxiliary probe");
+        sequence.settings.resolution = mondrian_core::Resolution { width: 16, height: 16 };
+        let solid = |color| {
+            Clip::new_solid_color(AssetId::new(), color, TimelineTime::ZERO, TimelineTime::ONE)
+                .unwrap()
+        };
+        let source = solid(Color::WHITE);
+        let mut matte = mondrian_effects::instantiate_effect_node(EffectType::SetMatte).unwrap();
+        matte
+            .set_static_value_by_parameter(
+                &EffectType::SetMatte.parameter_id("matte_source").unwrap(),
+                PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Clip {
+                    clip_id: source.id,
+                    retime: Default::default(),
+                }),
+            )
+            .unwrap();
+        let mut clip = solid(Color { r: 0., g: 0., b: 1., a: 1. });
+        clip.add_effect_node(matte);
+        clip.add_effect_node(
+            mondrian_effects::instantiate_effect_node(EffectType::Invert).unwrap(),
+        );
+        let key = mondrian_effects::instantiate_effect_node(EffectType::Qualifier).unwrap();
+        let (clip_id, effect_id) = (clip.id, key.id);
+        clip.add_effect_node(key);
+        clip.add_effect_node(
+            mondrian_effects::instantiate_effect_node(EffectType::Invert).unwrap(),
+        );
+        sequence.video_tracks[0].add_clip(source).unwrap();
+        sequence.video_tracks[1].add_clip(clip).unwrap();
+        state.test_set_sequence(Some(sequence));
+        state.select_effect_by_id(clip_id, effect_id).unwrap();
+        let pick = Pick {
+            target: state.qualifier_pick_target().unwrap(),
+            position: [0.5; 2],
+            end: [0.5; 2],
+            operation: Operation::Replace,
+        };
+        let before = value(&state, pick, "hue_center");
+        state.start_qualifier_pick(pick).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !state.poll_clip_analysis() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(value(&state, pick, "hue_center"), PropertyValue::Float(60.));
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(value(&state, pick, "hue_center"), before);
     }
 
     #[test]

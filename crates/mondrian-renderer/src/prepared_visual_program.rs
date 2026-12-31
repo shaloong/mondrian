@@ -607,6 +607,15 @@ pub struct PreparedClipEffectInputSample {
 }
 
 impl PreparedClipEffectInputSample {
+    pub(crate) fn visit_stack_input_sources(
+        &self,
+        visit: impl FnMut(mondrian_core::VisualSourceReference),
+    ) -> Result<()> {
+        self.input.visit_stack_input_sources(visit).map_err(|error| {
+            MondrianError::EffectGraphEvaluationFailed { reason: error.to_string() }
+        })
+    }
+
     /// The original picture address, source time and boundary decision.
     pub const fn sample(&self) -> &PreparedAuxiliaryClipSample {
         &self.sample
@@ -2718,7 +2727,7 @@ impl PreparedVisualProgram {
     }
 }
 
-fn record_range_source(
+pub(crate) fn record_range_source(
     content: &ClipContent,
     reachability: &mut PreparedVisualRangeReachability,
 ) -> Result<()> {

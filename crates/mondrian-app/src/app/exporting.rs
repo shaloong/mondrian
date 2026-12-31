@@ -524,7 +524,11 @@ pub(crate) fn capture_timeline_export_snapshot_with_audio_selection(
     )
     .map_err(|error| error.to_string())?;
 
-    let media = resolve_export_media_dependencies(state, dependencies.media_components())?;
+    let sources = resolve_offline_picture_sources(
+        state.asset_library(),
+        dependencies.media_components(),
+        dependencies.execution_snapshot().visual().sound_timecode_components(),
+    )?;
     let nested_sequences = sequences
         .into_iter()
         .filter(|candidate| {
@@ -536,13 +540,30 @@ pub(crate) fn capture_timeline_export_snapshot_with_audio_selection(
         state.project_color_environment().clone(),
         sequence,
         nested_sequences,
-        media,
+        sources.media,
         range,
         dependencies.execution_snapshot().clone(),
     );
-    let requested = dependencies.execution_snapshot().visual().sound_timecode_components();
+    snapshot.sound_timecodes = sources.sound_timecodes;
+    Ok(snapshot)
+}
+
+/// Freeze only the original picture records and recording-clock metadata
+/// demanded by the caller's immutable visual programs.
+pub(super) fn resolve_offline_picture_sources(
+    library: Option<&AssetLibrary>,
+    media_demands: &std::collections::BTreeMap<
+        AssetId,
+        std::collections::BTreeSet<AudioSourceComponentId>,
+    >,
+    requested: &std::collections::BTreeSet<(AssetId, AudioSourceComponentId)>,
+) -> std::result::Result<mondrian_export::queue::OfflinePictureSources, String> {
+    let mut sources = mondrian_export::queue::OfflinePictureSources {
+        media: resolve_export_media_dependencies(library, media_demands)?,
+        sound_timecodes: HashMap::new(),
+    };
     if !requested.is_empty()
-        && let Some(library) = state.asset_library()
+        && let Some(library) = library
     {
         let mut assets = HashMap::new();
         for &(asset_id, component_id) in requested {
@@ -562,7 +583,7 @@ pub(crate) fn capture_timeline_export_snapshot_with_audio_selection(
                 .as_ref()
                 .and_then(|record| record.admitted_audio_source_timecode(component_id))
             {
-                snapshot
+                sources
                     .sound_timecodes
                     .entry(asset_id)
                     .or_default()
@@ -570,11 +591,11 @@ pub(crate) fn capture_timeline_export_snapshot_with_audio_selection(
             }
         }
     }
-    Ok(snapshot)
+    Ok(sources)
 }
 
 fn resolve_export_media_dependencies(
-    state: &AppState,
+    library: Option<&AssetLibrary>,
     media_demands: &std::collections::BTreeMap<
         AssetId,
         std::collections::BTreeSet<AudioSourceComponentId>,
@@ -583,7 +604,7 @@ fn resolve_export_media_dependencies(
     if media_demands.is_empty() {
         return Ok(HashMap::new());
     }
-    let library = state.asset_library().ok_or_else(|| "素材库未连接".to_string())?;
+    let library = library.ok_or_else(|| "素材库未连接".to_string())?;
 
     let mut media = HashMap::new();
     for (asset_id, component_ids) in media_demands {

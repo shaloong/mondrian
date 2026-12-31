@@ -47,6 +47,20 @@ pub struct PreparedTimelineVisualSnapshot {
 }
 
 impl PreparedTimelineVisualSnapshot {
+    pub(crate) fn from_closure(
+        closure: PreparedVisualRangeClosure,
+        range: ResolvedTimelineExportRange,
+    ) -> Self {
+        let retained_bytes = closure.programs().fold(0usize, |total, (_, program)| {
+            total.saturating_add(program.retained_bytes_estimate())
+        });
+        let title_fonts = closure
+            .basic_title_font_queries()
+            .is_empty()
+            .then(PreparedBasicTitleFontSet::default);
+        Self { closure, title_fonts, retained_bytes, range }
+    }
+
     /// Exact Effect-definition registry revision shared by every Program.
     pub const fn effect_registry_revision(&self) -> u64 {
         self.closure.effect_registry_revision()
@@ -549,13 +563,6 @@ pub fn prepare_timeline_export_dependencies_in_color_environment(
             last_registry_change = Some((closure.effect_registry_revision(), final_revision));
             continue;
         }
-        let retained_bytes = closure.programs().fold(0usize, |total, (_, program)| {
-            total.saturating_add(program.retained_bytes_estimate())
-        });
-        let title_fonts = closure
-            .basic_title_font_queries()
-            .is_empty()
-            .then(PreparedBasicTitleFontSet::default);
         let dependencies = PreparedTimelineExportDependencies {
             sequence_ids: closure.sequence_ids().clone(),
             media_components: closure
@@ -567,12 +574,7 @@ pub fn prepare_timeline_export_dependencies_in_color_environment(
             transition_ids: closure.transition_ids().clone(),
             range: resolved_range,
             execution_snapshot: PreparedTimelineExecutionSnapshot {
-                visual: PreparedTimelineVisualSnapshot {
-                    closure,
-                    title_fonts,
-                    retained_bytes,
-                    range: resolved_range,
-                },
+                visual: PreparedTimelineVisualSnapshot::from_closure(closure, resolved_range),
                 audio: None,
             },
         };

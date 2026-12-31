@@ -1,6 +1,8 @@
 //! Offline point probes on a certified Clip stage's input raster. No display
 //! transform, downstream effects, Clip matte or other composited layer enters
-//! the measurement. This owner admits one independent, single-frame prefix.
+//! the measurement. Independent frames use the direct source path. A host
+//! owning a complete frame adapter can resolve historical and multi-input
+//! prefixes from the same certified program.
 
 use crate::{
     clip_motion::AnalysisMediaInput,
@@ -17,6 +19,7 @@ use mondrian_effects::{EffectProcessorControl, EffectProcessorStopReason};
 use mondrian_media::PreviewDecodeSessionContext;
 use mondrian_timeline::{sequence::MediaInputColorContext, Sequence};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Immutable original source and interpretation for a file-backed Clip.
 pub struct ProbeMedia {
@@ -35,6 +38,54 @@ pub struct EffectInputProbe {
     pub media: Option<ProbeMedia>,
     pub color: MediaInputColorContext,
     pub grant: TimelineCpuWorkingSetGrant,
+}
+
+/// A certified prefix needing host-owned sources. The host receives the
+/// exact same prepared program, grid, media evidence and cancellation that
+/// passed the direct path's admission.
+pub struct PreparedProbeInput<'a> {
+    /// Unmodified owner sequence.
+    pub sequence: &'a Sequence,
+    /// Consumer, original media and working-set authority.
+    pub request: &'a EffectInputProbe,
+    /// Exact, source-local stage to materialize.
+    pub input: &'a crate::PreparedClipEffectInputSample,
+    /// Original encoded grid before display orientation.
+    pub raster: mondrian_core::Resolution,
+    /// Cancellation shared with the analysis owner.
+    pub cancellation: &'a ExecutionCancellationToken,
+    program: Arc<crate::PreparedVisualProgram>,
+}
+
+impl PreparedProbeInput<'_> {
+    /// Freeze the selected stage's dependencies without asking the selected
+    /// effect, any downstream effect or unrelated layers for pictures.
+    pub fn dependencies(
+        &self,
+        sequences: &[Sequence],
+    ) -> Result<crate::PreparedVisualRangeClosure, String> {
+        let mut cache = PreparedVisualProgramCache::new(sequences.len().max(1));
+        cache.bind_project_color_engine(&self.request.color.engine);
+        crate::prepared_visual_range_closure::prepare_stage_input_range(
+            self.sequence,
+            sequences,
+            self.request.sequence_time,
+            self.input,
+            |sequence| {
+                if self.cancellation.is_canceled() {
+                    return Err("sampling canceled".into());
+                }
+                let program = if sequence.id == self.sequence.id {
+                    Arc::clone(&self.program)
+                } else {
+                    cache.prepare(sequence).map_err(|e| e.to_string())?
+                };
+                crate::PreparedVisualProgramBinding::checked(sequence, program)
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
 }
 
 impl EffectInputProbe {
@@ -57,6 +108,20 @@ impl EffectInputProbe {
         sequence: &Sequence,
         token: &ExecutionCancellationToken,
         end: [f32; 2],
+    ) -> Result<Vec<[f32; 3]>, String> {
+        self.sample_segment_with(sequence, token, end, |_| {
+            Err("the effect input needs a frame source adapter".into())
+        })
+    }
+
+    /// Delegate only prefixes requiring additional picture sources. Both
+    /// routes share identity checks, pixel addressing and alpha handling.
+    pub fn sample_segment_with(
+        &self,
+        sequence: &Sequence,
+        token: &ExecutionCancellationToken,
+        end: [f32; 2],
+        render: impl FnOnce(PreparedProbeInput<'_>) -> Result<crate::CpuColorFrame, String>,
     ) -> Result<Vec<[f32; 3]>, String> {
         if token.is_canceled() || !self.position.iter().chain(&end).all(|v| (0.0..1.0).contains(v))
         {
@@ -87,12 +152,11 @@ impl EffectInputProbe {
             .map_err(|e| e.to_string())?
             .ok_or("missing source sample")?;
         let graph = input.graph();
-        if input.sample().placement().clip_time != clip_time
-            || graph.requires_primary_temporal_execution()
-            || graph.requires_processor_input_service()
-            || !graph.auxiliary_inputs().is_empty()
-        {
-            return Err("the effect input needs additional sources or history".into());
+        if input.sample().placement().clip_time != clip_time {
+            return Err("the effect input changed sample time".into());
+        }
+        if graph.requires_processor_input_service() {
+            return Err("the effect input requires a processor source service".into());
         }
         let (raster, par) = if let Some(media) = &self.media {
             (
@@ -118,12 +182,8 @@ impl EffectInputProbe {
         if required > self.grant.max_active_bytes || token.is_canceled() {
             return Err("source unavailable within sampling budget".into());
         }
-        let mut scratch = TimelineCompositeScratch::default();
-        scratch.reconfigure_cpu_working_set(self.grant);
-        let mut check = || token.is_canceled().then_some(EffectProcessorStopReason::Canceled);
-        let mut control = EffectProcessorControl::new(&mut check);
         let space = self.color.working_color_space;
-        let source = if let Some(media) = &self.media {
+        if let Some(media) = &self.media {
             let path = &media.path;
             let media = &media.input;
             if Some(media.source.asset) != clip.media_asset_id()
@@ -134,38 +194,63 @@ impl EffectInputProbe {
             {
                 return Err("media interpretation or revision changed".into());
             }
-            let sample = source_sample(clip, self.sequence_time).map_err(|e| e.to_string())?;
-            let request = analysis_request(path, media.source, sample, media.color, None);
-            let frame = media
-                .decode_working(
-                    request,
-                    clip_time,
-                    sampling,
-                    &mut PreviewDecodeSessionContext::new(),
-                    &mut RenderCpuColorExecutionSession::default(),
-                    token,
-                )
-                .map_err(|e| e.to_string())?;
-            if MediaFileFingerprint::capture(path) != media.source.media {
-                return Err("source changed during sampling".into());
-            }
-            frame
+        } else if !clip.is_solid_color() {
+            return Err("missing original source interpretation".into());
+        }
+        let frame = if graph.requires_primary_temporal_execution()
+            || graph.grain_calibration_requests().next().is_some()
+            || !graph.auxiliary_inputs().is_empty()
+        {
+            render(PreparedProbeInput {
+                sequence,
+                request: self,
+                input: &input,
+                raster,
+                cancellation: token,
+                program,
+            })?
         } else {
-            let color = clip.content.solid_color().ok_or("unsupported Clip source")?;
+            let mut scratch = TimelineCompositeScratch::default();
+            scratch.reconfigure_cpu_working_set(self.grant);
+            let mut check = || token.is_canceled().then_some(EffectProcessorStopReason::Canceled);
+            let mut control = EffectProcessorControl::new(&mut check);
+            let source = if let Some(media) = &self.media {
+                let path = &media.path;
+                let media = &media.input;
+                let sample = source_sample(clip, self.sequence_time).map_err(|e| e.to_string())?;
+                let request = analysis_request(path, media.source, sample, media.color, None);
+                media
+                    .decode_working(
+                        request,
+                        clip_time,
+                        sampling,
+                        &mut PreviewDecodeSessionContext::new(),
+                        &mut RenderCpuColorExecutionSession::default(),
+                        token,
+                    )
+                    .map_err(|e| e.to_string())?
+            } else {
+                let color = clip.content.solid_color().ok_or("unsupported Clip source")?;
+                scratch
+                    .materialize_effect_input_solid(raster, sampling, color, space, &mut control)
+                    .map_err(|e| e.to_string())?
+            };
             scratch
-                .materialize_effect_input_solid(raster, sampling, color, space, &mut control)
+                .execute_clip_effect_input(
+                    &source,
+                    graph,
+                    input.frame_seed(),
+                    clip.transform.evaluate_affine(clip_time),
+                    TimelineEffectColorRuntime::new(&self.color.engine, space, sampling),
+                    &mut control,
+                )
                 .map_err(|e| e.to_string())?
         };
-        let frame = scratch
-            .execute_clip_effect_input(
-                &source,
-                graph,
-                input.frame_seed(),
-                clip.transform.evaluate_affine(clip_time),
-                TimelineEffectColorRuntime::new(&self.color.engine, space, sampling),
-                &mut control,
-            )
-            .map_err(|e| e.to_string())?;
+        if self.media.as_ref().is_some_and(|media| {
+            MediaFileFingerprint::capture(&media.path) != media.input.source.media
+        }) {
+            return Err("source changed during sampling".into());
+        }
         let pixels = frame.rgba_f32();
         if pixels.width != raster.width
             || pixels.height != raster.height
@@ -336,7 +421,11 @@ mod tests {
             grant: TimelineCpuWorkingSetGrant::unbounded(),
         };
         let token = ExecutionCancellationToken::new();
-        let rgb = probe.sample(&sequence, &token).unwrap();
+        let rgb = probe
+            .sample_segment_with(&sequence, &token, probe.position, |_| {
+                panic!("an independent input must not open an offline session")
+            })
+            .unwrap()[0];
         assert!(rgb.iter().all(|v| (*v - 1.).abs() < 1e-5), "{rgb:?}");
         probe.position[0] = 1.;
         assert!(probe.sample(&sequence, &token).is_err());

@@ -23,7 +23,9 @@ mod clean_plate;
 mod data_planes;
 mod displacement;
 mod grain_calibration;
+mod probe;
 mod stage_input;
+pub use probe::{render_probe_input, OfflinePictureSources};
 
 mod audio_delivery;
 mod audio_pcm;
