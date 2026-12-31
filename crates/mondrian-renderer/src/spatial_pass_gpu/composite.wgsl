@@ -84,7 +84,14 @@ fn sample_auxiliary(primary_uv: vec2<f32>, associated: bool, wrap: bool) -> vec4
     } else {
         uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
     }
-    let texel = uv * extent;
+    return sample_auxiliary_texel(uv * extent, dims, associated, wrap);
+}
+
+// Already mapped into texels, with a half-pixel centre and a bounded border.
+fn sample_auxiliary_texel(
+    texel: vec2<f32>, dims: vec2<i32>, associated: bool, wrap: bool,
+) -> vec4<f32> {
+    let transparent = uniforms.size.z != 0.0;
     if (uniforms.params.w == 0.0) {
         return auxiliary_texel(vec2<i32>(floor(texel)), dims, transparent, associated, wrap);
     }

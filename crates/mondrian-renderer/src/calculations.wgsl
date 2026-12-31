@@ -30,8 +30,8 @@ fn calculations_mix(base: vec4<f32>, second: vec4<f32>, strength: f32, mode: u32
         if (mode == 34u || mode == 36u) {
             matte *= clamp(calculations_luma(second.rgb), 0.0, 1.0);
         }
-        let cut = select(matte, 1.0 - matte, mode <= 34u);
-        return vec4<f32>(base.rgb, base_alpha * (1.0 - cut * strength));
+        let retained = select(1.0 - matte, matte, mode <= 34u);
+        return vec4<f32>(base.rgb, base_alpha * ((1.0 - strength) + retained * strength));
     }
     if (mode == 28u) {
         let left = base_alpha * (1.0 - strength);
@@ -79,15 +79,26 @@ fn fs_calculations(input: VsOut) -> @location(0) vec4<f32> {
     }
 
     let centre = vec2<f32>(index) + vec2<f32>(AUX_PIXEL_CENTRE);
-    var uv = centre / uniforms.size.xy;
-    if ((flags & 2u) == 0u) {
-        let second_size = vec2<f32>(textureDimensions(auxiliary_texture));
-        uv = (centre - (uniforms.size.xy - second_size) * 0.5) / second_size;
-    }
+    let dims = vec2<i32>(textureDimensions(auxiliary_texture));
+    let second_size = vec2<f32>(dims);
+    let extent = select(second_size, uniforms.size.xy, (flags & 2u) != 0u);
+    let aligned = centre - (uniforms.size.xy - extent) * 0.5;
     var second = vec4<f32>(0.0);
-    if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
+    if (all(aligned >= vec2<f32>(0.0)) && all(aligned <= extent)) {
+        var raw: vec4<f32>;
+        if (uniforms.size.w != 0.0) {
+            raw = sample_auxiliary(aligned / extent, false, false);
+        } else {
+            let texel = select(aligned / extent * second_size, aligned, extent == second_size);
+            let pos = texel - vec2<f32>(AUX_PIXEL_CENTRE);
+            if (all(pos == floor(pos))) {
+                raw = auxiliary_texel(vec2<i32>(pos), dims, uniforms.size.z != 0.0, false, false);
+            } else {
+                raw = sample_auxiliary_texel(texel, dims, false, false);
+            }
+        }
         second = calculations_extract(
-            sample_auxiliary(uv, false, false),
+            raw,
             u32(uniforms.params.y),
             uniforms.extra.z != 0.0,
         );

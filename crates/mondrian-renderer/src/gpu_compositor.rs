@@ -19352,6 +19352,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spatial_chain_calculations_preserves_faint_and_empty_texels() {
+        use mondrian_effects::{
+            AuxiliaryRole, CalculationsGrade, CalculationsMode, CalculationsParameters,
+            EffectRenderOp,
+        };
+        let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
+            .await
+            .expect("actual GPU for Calculations");
+        assert!(matches!(
+            gpu.adapter.get_info().device_type,
+            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+        ));
+        // At width 11, normalizing texel 6 and converting back imports
+        // 2^-21 of its opaque neighbor. Both empty and faint cells must
+        // remain isolated after copy and on stencil edges.
+        let mut auxiliary = [[0.; 4]; 22];
+        auxiliary[5] = [8., -2., 0.25, 1.];
+        auxiliary[6] = [2., 1., -0.25, 1e-8];
+        auxiliary[16] = auxiliary[5];
+        auxiliary[17] = [-0.125, 1.5, 0., 0.];
+        for (width, stretch) in [(11, true), (13, false)] {
+            let primary = vec![[-0.25, 0.5, 2., 0.75]; width * 2];
+            let cases = [
+                CalculationsMode::Copy,
+                CalculationsMode::StencilAlpha,
+                CalculationsMode::StencilLuma,
+                CalculationsMode::LuminescentAdd,
+            ]
+            .map(|mode| {
+                let grade = CalculationsGrade::new(CalculationsParameters {
+                    mode,
+                    stretch,
+                    second_opacity: 1.,
+                    ..Default::default()
+                })
+                .unwrap();
+                (
+                    EffectRenderOp::Calculations { grade },
+                    CalculationsGrade::SAMPLING,
+                    mondrian_effects::IDENTITY_AFFINE,
+                )
+            });
+            assert_auxiliary_texture_rasters(
+                &gpu,
+                AuxiliaryRole::Layer,
+                AuxiliaryTestRaster { size: [width as u32, 2], pixels: &primary },
+                AuxiliaryTestRaster { size: [11, 2], pixels: &auxiliary },
+                cases,
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn gpu_calculations_primary_inversion_authors_coverage() {
         use mondrian_effects::{
             compile_reference_render_graph, lower_effect_graph_to_gpu_plan, CalculationsGrade,
@@ -21195,6 +21248,30 @@ colorspaces:
         matte: [[f32; 4]; 6],
         cases: impl IntoIterator<Item = AuxiliaryTextureCase>,
     ) {
+        let pixels = (0..35)
+            .map(|index| [index as f32 * 0.1 - 1.0, 0.4, 2.1, (index % 4) as f32 / 3.0])
+            .collect::<Vec<_>>();
+        assert_auxiliary_texture_rasters(
+            context,
+            role,
+            AuxiliaryTestRaster { size: [7, 5], pixels: &pixels },
+            AuxiliaryTestRaster { size: [3, 2], pixels: &matte },
+            cases,
+        );
+    }
+
+    struct AuxiliaryTestRaster<'a> {
+        size: [u32; 2],
+        pixels: &'a [[f32; 4]],
+    }
+
+    fn assert_auxiliary_texture_rasters(
+        context: &crate::GpuContext,
+        role: mondrian_effects::AuxiliaryRole,
+        primary: AuxiliaryTestRaster<'_>,
+        auxiliary: AuxiliaryTestRaster<'_>,
+        cases: impl IntoIterator<Item = AuxiliaryTextureCase>,
+    ) {
         use mondrian_core::{ImageSampling, WorkingRgbaF32Frame};
         use mondrian_effects::{
             compile_reference_render_graph, lower_effect_graph_to_gpu_pipeline,
@@ -21204,12 +21281,9 @@ colorspaces:
             EffectWorkingPrecision,
         };
 
-        let (width, height) = (7, 5);
-        let (matte_width, matte_height) = (3, 2);
+        let [width, height] = primary.size;
+        let [matte_width, matte_height] = auxiliary.size;
         let working_color_space = WorkingColorSpace::LinearRec709;
-        let pixels = (0..width * height)
-            .map(|index| [index as f32 * 0.1 - 1.0, 0.4, 2.1, (index % 4) as f32 / 3.0])
-            .collect::<Vec<_>>();
         let frame = |width, height, data| {
             CpuColorFrame::working(WorkingRgbaF32Frame {
                 width,
@@ -21220,8 +21294,8 @@ colorspaces:
                 data,
             })
         };
-        let primary_cpu = frame(width, height, pixels.clone());
-        let matte_cpu = frame(matte_width, matte_height, matte.to_vec());
+        let primary_cpu = frame(width, height, primary.pixels.to_vec());
+        let matte_cpu = frame(matte_width, matte_height, auxiliary.pixels.to_vec());
         let compositor = GpuFrameCompositor::new(&context.device).expect("GPU compositor");
         let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
         let mut table = GpuColorFrameResourceTable::new();
@@ -21294,7 +21368,7 @@ colorspaces:
                         EffectFrameExtent::new(matte_width, matte_height),
                         format,
                         ImageSampling::UNIT_SQUARE,
-                        &matte,
+                        auxiliary.pixels,
                     ),
                     policy,
                     transform,
@@ -21306,7 +21380,7 @@ colorspaces:
                         EffectFrameExtent::new(width, height),
                         format,
                         ImageSampling::UNIT_SQUARE,
-                        &pixels,
+                        primary.pixels,
                     ),
                     &graph,
                     0,
@@ -21317,7 +21391,7 @@ colorspaces:
             assert!(cpu
                 .pixels()
                 .iter()
-                .zip(&pixels)
+                .zip(primary.pixels)
                 .any(|(out, input)| out.iter().zip(input).any(|(a, b)| (a - b).abs() > 0.1)));
             let expected = cpu
                 .pixels()
