@@ -1,6 +1,7 @@
 //! Global camera analysis and exact-time stabilization paths.
 
 mod camera;
+mod framing;
 use crate::tracking::bounds;
 pub use crate::tracking::StabilizationMethod;
 use camera::Pose;
@@ -414,7 +415,16 @@ pub enum StabilizationFraming {
     /// Retain the full output extent and leave uncovered areas transparent.
     ExposeEdges,
     /// Apply a constant zoom per connected segment, limited to this scale.
-    AutoZoom { max_scale: f64 },
+    AutoZoom {
+        /// Maximum automatic magnification. Additional scale follows independently.
+        max_scale: f64,
+        /// Fraction of the width and height outside the centered action
+        /// rectangle, half on each side, from 0 to 1.
+        action_safe_margin: f64,
+        /// Fraction of the permitted field-of-view loss available for
+        /// smoothing. A locked shot keeps full correction at the zoom limit.
+        crop_balance: f64,
+    },
 }
 
 /// One extent-independent inverse mapping to the source raster.
@@ -640,12 +650,17 @@ impl StabilizationAnalysis {
         if !additional_scale.is_finite()
             || additional_scale < 0.0
             || matches!(motion, StabilizationMotion::Smooth { radius_seconds } if !radius_seconds.is_finite() || radius_seconds < 0.0)
-            || matches!(framing, StabilizationFraming::AutoZoom { max_scale } if !max_scale.is_finite() || max_scale < 1.0)
         {
             return Err(StabilizationError::InvalidControls);
         }
 
+        let plan = framing::Plan::new(framing, motion, self.method)?;
         let mut samples = Vec::with_capacity(self.samples.len());
+        let mut targets = if plan.needs_targets() {
+            Vec::with_capacity(self.samples.len())
+        } else {
+            Vec::new()
+        };
         let starts = self
             .samples
             .iter()
@@ -654,7 +669,7 @@ impl StabilizationAnalysis {
         let ends = starts.clone().skip(1).chain(std::iter::once(self.samples.len()));
         for (start, end) in starts.zip(ends) {
             let segment = &self.samples[start..end];
-            let mut required_zoom = 1.0_f64;
+            targets.clear();
             let aspect = f64::from(self.raster[0]) / f64::from(self.raster[1]);
             for (index, sample) in segment.iter().enumerate() {
                 if canceled() {
@@ -670,17 +685,20 @@ impl StabilizationAnalysis {
                     .pose
                     .correction(target, aspect, preserve_scale)
                     .ok_or(StabilizationError::InvalidAnalysis)?;
-                required_zoom = required_zoom.max(view.required_zoom());
+                if plan.needs_targets() {
+                    targets.push(target);
+                }
                 samples.push(PreparedSample {
                     time: sample.time,
                     view,
                     starts_segment: index == 0,
                 });
             }
-            let zoom = match framing {
-                StabilizationFraming::ExposeEdges => 1.0,
-                StabilizationFraming::AutoZoom { max_scale } => required_zoom.min(max_scale),
-            } * additional_scale;
+            let zoom = plan.fit(
+                &mut samples[start..end],
+                framing::Camera { segment, targets: &targets, aspect, preserve_scale },
+                &mut canceled,
+            )? * additional_scale;
             if !zoom.is_finite() || zoom < 0.0 || (zoom > 0.0 && !zoom.recip().is_finite()) {
                 return Err(StabilizationError::InvalidControls);
             }
@@ -828,6 +846,27 @@ mod tests {
                 .unwrap();
         };
         update(&mut effect, "preserve_scale", PropertyValue::Bool(true));
+        update(&mut effect, "result", PropertyValue::Enum("lock".into()));
+        let replay = |effect: &EffectNode| {
+            let evaluated =
+                PreparedEffectProgram::prepare(std::slice::from_ref(effect), &[], color)
+                    .unwrap()
+                    .evaluate(sample)
+                    .unwrap();
+            assert_eq!(
+                evaluated.stabilization_sources().collect::<Vec<_>>(),
+                [source]
+            );
+            evaluated.semantic_fingerprint()
+        };
+        let strict = replay(&effect);
+        update(&mut effect, "action_safe_margin", PropertyValue::Float(20.));
+        assert_ne!(strict, replay(&effect));
+        update(&mut effect, "crop_balance", PropertyValue::Float(0.));
+        update(&mut effect, "action_safe_margin", PropertyValue::Float(0.));
+        // A lock has no smoothing tradeoff. Undo restores exact pixel identity
+        // and all changes above leave the saved observations untouched.
+        assert_eq!(strict, replay(&effect));
         assert_eq!(
             StabilizationRecord::from_effect(&effect).unwrap().as_ref(),
             Some(&record)
@@ -1077,7 +1116,11 @@ mod tests {
         let path = analysis
             .prepare_path(
                 StabilizationMotion::Lock,
-                StabilizationFraming::AutoZoom { max_scale: 1.5 },
+                StabilizationFraming::AutoZoom {
+                    max_scale: 1.5,
+                    action_safe_margin: 0.,
+                    crop_balance: 0.5,
+                },
                 1.0,
                 || false,
             )
@@ -1109,7 +1152,11 @@ mod tests {
         let limited = analysis
             .prepare_path(
                 StabilizationMotion::Lock,
-                StabilizationFraming::AutoZoom { max_scale: 1.1 },
+                StabilizationFraming::AutoZoom {
+                    max_scale: 1.1,
+                    action_safe_margin: 0.,
+                    crop_balance: 0.5,
+                },
                 1.0,
                 || false,
             )
@@ -1118,7 +1165,11 @@ mod tests {
         let collapsed = analysis
             .prepare_path(
                 StabilizationMotion::Lock,
-                StabilizationFraming::AutoZoom { max_scale: 1.5 },
+                StabilizationFraming::AutoZoom {
+                    max_scale: 1.5,
+                    action_safe_margin: 0.,
+                    crop_balance: 0.5,
+                },
                 0.0,
                 || false,
             )
@@ -1134,6 +1185,116 @@ mod tests {
             StabilizationWarp::new(collapsed).unwrap()
         ));
         assert_eq!(pixels, [[0.0; 4]; 4]);
+    }
+
+    #[test]
+    fn stabilization_safe_aperture_and_crop_pressure_are_segment_constant() {
+        let analysis = freeze(
+            vec![
+                observed(time(0, 10), 0., 0.),
+                observed(time(1, 10), 0.2, -0.05),
+                observed(time(2, 10), 0., 0.),
+                StabilizationSample {
+                    time: time(3, 10),
+                    pose: Pose::IDENTITY,
+                    link: StabilizationLink::ShotBoundary,
+                },
+                observed(time(4, 10), 0., 0.),
+            ],
+            time(5, 10),
+        );
+        let replay = |motion, margin, balance, additional| {
+            analysis.prepare_path(
+                motion,
+                StabilizationFraming::AutoZoom {
+                    max_scale: 1.25,
+                    action_safe_margin: margin,
+                    crop_balance: balance,
+                },
+                additional,
+                || false,
+            )
+        };
+        let smooth = StabilizationMotion::Smooth { radius_seconds: 1. };
+        for (balance, expected_shift) in [(0., 0.), (0.5, 0.05), (1., 0.1)] {
+            let path = replay(smooth, 0., balance, 1.).unwrap();
+            let peak = path.view_at(time(1, 10)).unwrap();
+            assert!((peak.source_offset[0] - expected_shift).abs() < 1.0e-7);
+            assert!((peak.source_offset[1] + expected_shift * 0.25).abs() < 1.0e-7);
+            assert!(peak.zoom <= 1.25);
+            for t in 0..30 {
+                let v = path.view_at(time(t, 100)).unwrap();
+                assert_eq!(v.zoom, peak.zoom);
+                assert!(!v.exposes_edges());
+            }
+            assert_eq!(path.view_at(time(3, 10)).unwrap(), StabilizedView::IDENTITY);
+        }
+        let locked = |margin, additional| {
+            replay(StabilizationMotion::Lock, margin, 0., additional)
+                .unwrap()
+                .view_at(time(1, 10))
+                .unwrap()
+        };
+        assert!(locked(0., 1.).exposes_edges());
+        let safe = locked(0.3, 1.);
+        assert!((safe.zoom - 0.7 / 0.6).abs() < 1.0e-12);
+        assert!((safe.source_position([0.85, 0.5]).unwrap()[0] - 1.).abs() < 1.0e-12);
+        assert_eq!(locked(1., 1.).zoom, 1.);
+        assert_eq!(locked(0., 2.).zoom, 2.5);
+        assert_eq!(locked(0., 0.).source_position([0.5; 2]), None);
+        for (margin, balance) in [
+            (f64::NAN, 0.),
+            (0., 1.01),
+            (-0.01, 0.5),
+            (0., f64::INFINITY),
+        ] {
+            assert!(matches!(
+                replay(smooth, margin, balance, 1.),
+                Err(StabilizationError::InvalidControls)
+            ));
+        }
+    }
+
+    #[test]
+    fn stabilization_crop_reduces_roll_without_collapsing_wide_angle_frames() {
+        let mut first = observed(time(0, 10), 0., 0.);
+        first.link = StabilizationLink::FirstFrame;
+        let mut second = observed(time(1, 10), 0., 0.);
+        second.pose.0[2] = 0.6;
+        let third = observed(time(2, 10), 0., 0.);
+        let analysis = StabilizationAnalysis::from_samples(
+            StabilizationMethod::Similarity,
+            [240, 120],
+            Box::new([first, second, third]),
+            time(3, 10),
+        )
+        .unwrap();
+        let path = analysis
+            .prepare_path(
+                StabilizationMotion::Smooth { radius_seconds: 1. },
+                StabilizationFraming::AutoZoom {
+                    max_scale: 1.12,
+                    action_safe_margin: 0.05,
+                    crop_balance: 1.,
+                },
+                1.,
+                || false,
+            )
+            .unwrap();
+        let peak = path.view_at(time(1, 10)).unwrap();
+        assert!(peak.zoom > 1.11999 && peak.zoom <= 1.12);
+        let [a, b, c, d] = peak.linear;
+        assert!(b.abs() > 0.01 && (c + 4. * b).abs() < 1.0e-10);
+        assert!((a * d - b * c - 1.).abs() < 1.0e-10);
+        for t in 0..=20 {
+            let v = path.view_at(time(t, 100)).unwrap();
+            for x in [0.025, 0.975] {
+                for y in [0.025, 0.975] {
+                    let p = v.source_position([x, y]).unwrap();
+                    assert!(p.into_iter().all(|z| (-1.0e-12..=1. + 1.0e-12).contains(&z)));
+                }
+            }
+        }
     }
 
     fn texture(width: u32, height: u32, shift: [f64; 2]) -> TrackingFrame {
@@ -1241,7 +1402,11 @@ mod tests {
         let path = analysis
             .prepare_path(
                 StabilizationMotion::Lock,
-                StabilizationFraming::AutoZoom { max_scale: 2. },
+                StabilizationFraming::AutoZoom {
+                    max_scale: 2.,
+                    action_safe_margin: 0.,
+                    crop_balance: 0.5,
+                },
                 1.,
                 || false,
             )

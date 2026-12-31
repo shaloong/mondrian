@@ -18,6 +18,8 @@ use std::sync::Arc;
 const GROUP: &str = "画面稳定器";
 const DEFAULT_SMOOTHNESS: f32 = 50.0;
 const DEFAULT_MAX_ZOOM: f32 = 150.0;
+const DEFAULT_SAFE_MARGIN: f32 = 0.0;
+const DEFAULT_CROP_BALANCE: f32 = 50.0;
 const DEFAULT_ADDITIONAL_ZOOM: f32 = 100.0;
 
 impl StabilizationMethod {
@@ -90,6 +92,20 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
         ("smoothness", "平滑度", DEFAULT_SMOOTHNESS, 0.0, 1000.0),
         ("max_zoom", "最大缩放", DEFAULT_MAX_ZOOM, 100.0, 10_000.0),
         (
+            "action_safe_margin",
+            "动作安全边距",
+            DEFAULT_SAFE_MARGIN,
+            0.,
+            100.,
+        ),
+        (
+            "crop_balance",
+            "更少裁剪 ↔ 更多平滑",
+            DEFAULT_CROP_BALANCE,
+            0.,
+            100.,
+        ),
+        (
             "additional_zoom",
             "其他缩放",
             DEFAULT_ADDITIONAL_ZOOM,
@@ -155,9 +171,11 @@ pub(super) fn prepare(
     };
     let framing = match option("framing").as_deref() {
         Some("show_edges") => StabilizationFraming::ExposeEdges,
-        Some("auto_zoom") | None => {
-            StabilizationFraming::AutoZoom { max_scale: percent("max_zoom", DEFAULT_MAX_ZOOM) }
-        }
+        Some("auto_zoom") | None => StabilizationFraming::AutoZoom {
+            max_scale: percent("max_zoom", DEFAULT_MAX_ZOOM),
+            action_safe_margin: percent("action_safe_margin", DEFAULT_SAFE_MARGIN),
+            crop_balance: percent("crop_balance", DEFAULT_CROP_BALANCE),
+        },
         _ => return Err(invalid(effect, "invalid stabilization framing")),
     };
     let path = record

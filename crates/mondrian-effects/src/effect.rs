@@ -5814,9 +5814,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::PointTracker, "search_radius") => ParameterUnit::Pixels,
         (EffectType::CameraTracker, "point_size" | "target_size") => ParameterUnit::Percent,
         (EffectType::CameraTracker, "horizontal_fov") => ParameterUnit::Degrees,
-        (EffectType::Stabilizer, "smoothness" | "max_zoom" | "additional_zoom") => {
-            ParameterUnit::Percent
-        }
+        (
+            EffectType::Stabilizer,
+            "smoothness" | "max_zoom" | "additional_zoom" | "action_safe_margin" | "crop_balance",
+        ) => ParameterUnit::Percent,
         (EffectType::Scribble, "angle") => ParameterUnit::Degrees,
         (
             EffectType::Scribble,

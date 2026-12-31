@@ -136,7 +136,6 @@ fn normalized(m: DMat3) -> Option<[f64; 9]> {
 }
 
 impl StabilizedView {
-    #[cfg(test)]
     pub(super) const IDENTITY: Self = Self {
         linear: [1., 0., 0., 1.],
         perspective: [0.; 2],
@@ -161,17 +160,22 @@ impl StabilizedView {
 
     // Along every center-to-corner ray each bound is linear before division.
     // A common safe inverse zoom is the intersection of all half-spaces.
-    pub(super) fn required_zoom(self) -> f64 {
-        let mut zoom = 1.0f64;
+    pub(super) fn required_zoom(self, aperture: f64) -> f64 {
+        // The centered action rectangle spans [-aperture/2, aperture/2].
+        // Keep w strictly above the samplers' common horizon threshold.
+        let [p, q] = self.perspective;
+        let mut zoom = (aperture * (p.abs() + q.abs()) * 0.5 / (1. - 2.0e-6)).max(1.);
         for i in 0..2 {
             for side in [-1., 1.] {
                 let margin = 1. - 2. * side * self.source_offset[i];
-                if margin <= 0. {
+                if margin < 0. || (margin == 0. && aperture > 0.) {
                     return f64::INFINITY;
                 }
                 let dx = side * self.linear[2 * i] - 0.5 * self.perspective[0];
                 let dy = side * self.linear[2 * i + 1] - 0.5 * self.perspective[1];
-                zoom = zoom.max((dx.abs() + dy.abs()) / margin);
+                if aperture > 0. {
+                    zoom = zoom.max(aperture * (dx.abs() + dy.abs()) / margin);
+                }
             }
         }
         zoom
