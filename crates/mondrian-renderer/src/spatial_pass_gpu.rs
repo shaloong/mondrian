@@ -53,6 +53,8 @@ use wgpu::util::DeviceExt as _;
 pub(crate) enum EffectSpatialGpuError {
     #[error(transparent)]
     DataMatte(#[from] mondrian_effects::data_plane::DataMatteError),
+    #[error(transparent)]
+    FieldDepth(#[from] mondrian_effects::field_depth::FieldDepthError),
     /// The pass has no GPU mathematics yet.
     #[error("spatial pass `{0}` has no GPU implementation")]
     UnsupportedPass(&'static str),
@@ -101,6 +103,7 @@ pub(crate) struct EffectSpatialGpu {
     particle_system: std::sync::OnceLock<crate::particle_system_gpu::ParticleGpu>,
     point_trails: std::sync::OnceLock<crate::point_trails_gpu::PointTrailsGpu>,
     data_matte: std::sync::OnceLock<crate::data_plane_gpu::DataMatteGpu>,
+    field_depth: std::sync::OnceLock<crate::field_depth_gpu::FieldDepthGpu>,
     motion_warp: std::sync::OnceLock<crate::motion_warp_gpu::MotionWarpGpu>,
     detail_preserving_upscale:
         std::sync::OnceLock<crate::detail_preserving_upscale_gpu::DetailPreservingUpscaleGpu>,
@@ -172,6 +175,7 @@ impl EffectSpatialGpu {
             glass: std::sync::OnceLock::new(),
             light_rays: std::sync::OnceLock::new(),
             data_matte: std::sync::OnceLock::new(),
+            field_depth: std::sync::OnceLock::new(),
             camera_lens_blur: std::sync::OnceLock::new(),
             surfaces: Default::default(),
             histogram: Default::default(),
@@ -1855,6 +1859,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Sharpen { .. }
                 | EffectGpuSpatialPass::Equalize { .. }
                 | EffectGpuSpatialPass::DataMatte { .. }
+                | EffectGpuSpatialPass::FieldDepth { .. }
                 | EffectGpuSpatialPass::PointTrails { .. }
                 | EffectGpuSpatialPass::MotionWarp { .. }
                 | EffectGpuSpatialPass::AutoCorrect { .. }
@@ -2040,7 +2045,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::DetailPreservingUpscale { .. } => Ok(1),
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
-            EffectGpuSpatialPass::DataMatte { .. } => Ok(0),
+            EffectGpuSpatialPass::DataMatte { .. } | EffectGpuSpatialPass::FieldDepth { .. } => Ok(0),
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
             EffectGpuSpatialPass::CropZoom { .. } => Ok(0),
             EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
@@ -2583,6 +2588,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::Glass { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::VectorBlur { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::DataMatte { .. }
+            | EffectGpuSpatialPass::FieldDepth { .. }
             | EffectGpuSpatialPass::CameraLensBlur { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::SurfaceMap { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::LightingEffects { auxiliary: Some(_), .. } => {
@@ -3554,18 +3560,26 @@ impl EffectSpatialGpu {
             .record(device, encoder, source, destination, &plan)
     }
 
-    pub(crate) fn record_data_matte(
+    pub(crate) fn record_data_plane(
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
         source: &wgpu::Texture,
         auxiliary: &wgpu::Texture,
         destination: &wgpu::Texture,
-        grade: mondrian_effects::data_plane::DataMatteGrade,
+        grade: mondrian_effects::data_plane::DataPlaneOperation,
     ) -> Result<(), EffectSpatialGpuError> {
-        self.data_matte
-            .get_or_init(|| crate::data_plane_gpu::DataMatteGpu::new(device))
-            .record(device, encoder, source, auxiliary, destination, grade)
+        use mondrian_effects::data_plane::DataPlaneOperation;
+        match grade {
+            DataPlaneOperation::Matte(grade) => self
+                .data_matte
+                .get_or_init(|| crate::data_plane_gpu::DataMatteGpu::new(device))
+                .record(device, encoder, source, auxiliary, destination, grade),
+            DataPlaneOperation::FieldDepth(grade) => self
+                .field_depth
+                .get_or_init(|| crate::field_depth_gpu::FieldDepthGpu::new(device))
+                .record(device, encoder, source, auxiliary, destination, grade),
+        }
     }
 
     pub(crate) fn record_camera_lens_blur(

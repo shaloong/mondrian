@@ -466,6 +466,7 @@ fn estimate_ns(
                         | EffectGpuSpatialPass::VectorBlur { .. }
                         | EffectGpuSpatialPass::LightRays { .. }
                         | EffectGpuSpatialPass::DataMatte { .. }
+                        | EffectGpuSpatialPass::FieldDepth { .. }
                         | EffectGpuSpatialPass::CameraLensBlur { .. }
                         | EffectGpuSpatialPass::SurfaceMap { .. }
                         | EffectGpuSpatialPass::LightingEffects { .. }
@@ -519,6 +520,11 @@ fn three_way_color_taps(grade: &mondrian_effects::ThreeWayColorGrade) -> f64 {
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::FieldDepth { grade, .. } = pass {
+        // Input taps sample a depth and color pair. Coarse taps read two
+        // compact buffers. Count the bounded aperture footprint only once.
+        return 0.8 * f64::from(grade.estimated_cost()) / f64::from(1 + grade.coarse_levels());
+    }
     if let EffectGpuSpatialPass::MotionWarp { grade } = pass {
         // Geometry estimate includes a different inverse for each mode.
         return 0.9 + f64::from(grade.estimated_cost()) / 24.;
@@ -906,6 +912,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::FieldDepth { grade, .. } = pass {
+        return 10. * f64::from(grade.estimated_cost()) / f64::from(1 + grade.coarse_levels());
+    }
     if let EffectGpuSpatialPass::MotionWarp { grade } = pass {
         return f64::from(grade.estimated_cost());
     }

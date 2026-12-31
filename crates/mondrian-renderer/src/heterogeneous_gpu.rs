@@ -2597,13 +2597,13 @@ fn gpu_recording_device_demand(
             materializations = materializations.saturating_add(planes);
         }
         if let PreparedHeterogeneousGpuDispatch::DataPlane { pass, .. } = dispatch {
-            let mondrian_effects::EffectGpuSpatialPass::DataMatte { grade, .. } = pass else {
+            let Some((grade, _)) = pass.data_plane() else {
                 return Err(HeterogeneousGpuContinuationError::InvalidPlan {
                     reason: "gpu_data_plane_dispatch_pass_mismatch",
                 });
             };
             let budget =
-                crate::data_plane_gpu::plan(*grade, plan.frame_extent()).map_err(|error| {
+                crate::data_plane_gpu::plan(grade, plan.frame_extent()).map_err(|error| {
                     GpuCompositeError::SpatialChainFailed {
                         pass: pass.name(),
                         detail: error.to_string(),

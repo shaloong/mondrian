@@ -37,6 +37,7 @@ mod display_matte;
 mod drop_shadow_gpu;
 mod dual_texture_pass;
 mod equalize_gpu;
+mod field_depth_gpu;
 mod film_damage_gpu;
 mod glass_gpu;
 mod histogram_gpu;

@@ -2135,10 +2135,10 @@ impl GpuFrameCompositor {
                                 pass: spatial_failure_pass(&error),
                                 detail: error.to_string(),
                             })?;
-                    } else if let EffectGpuSpatialPass::DataMatte { grade, external_slot } = pass {
+                    } else if let Some((grade, external_slot)) = pass.data_plane() {
                         let binding = auxiliary_rasters
                             .iter()
-                            .find(|binding| Some(binding.slot) == *external_slot)
+                            .find(|binding| Some(binding.slot) == external_slot)
                             .filter(|binding| {
                                 binding.transform == mondrian_effects::IDENTITY_AFFINE
                             })
@@ -2151,13 +2151,13 @@ impl GpuFrameCompositor {
                         let map =
                             table.get(binding.frame).map_err(GpuCompositeError::ResourceTable)?;
                         self.spatial
-                            .record_data_matte(
+                            .record_data_plane(
                                 device,
                                 encoder,
                                 &current_texture,
                                 &map.resource().texture,
                                 &output.resource().texture,
-                                *grade,
+                                grade,
                             )
                             .map_err(|error| GpuCompositeError::SpatialChainFailed {
                                 pass: pass.name(),
@@ -2923,14 +2923,14 @@ impl GpuFrameCompositor {
                 alpha: crate::ColorFrameAlpha::StraightCoverage,
                 ..input.descriptor()
             };
-            let independent_map = matches!(
-                pass,
-                EffectGpuSpatialPass::VectorBlur { .. }
-                    | EffectGpuSpatialPass::CameraLensBlur { .. }
-                    | EffectGpuSpatialPass::DataMatte { .. }
-                    | EffectGpuSpatialPass::SurfaceMap { .. }
-                    | EffectGpuSpatialPass::LightingEffects { .. }
-            );
+            let independent_map = pass.data_plane().is_some()
+                || matches!(
+                    pass,
+                    EffectGpuSpatialPass::VectorBlur { .. }
+                        | EffectGpuSpatialPass::CameraLensBlur { .. }
+                        | EffectGpuSpatialPass::SurfaceMap { .. }
+                        | EffectGpuSpatialPass::LightingEffects { .. }
+                );
             for (frame, may_differ_in_extent) in
                 [(input, false), (auxiliary, output_matte || independent_map)]
             {
@@ -3017,9 +3017,8 @@ impl GpuFrameCompositor {
             .iter()
             .map(|resource| resource.resource().texture.clone())
             .collect();
-        let result = if let EffectGpuSpatialPass::DataMatte { grade, .. } = pass {
-            self.spatial
-                .record_data_matte(device, encoder, source, map, destination, *grade)
+        let result = if let Some((grade, _)) = pass.data_plane() {
+            self.spatial.record_data_plane(device, encoder, source, map, destination, grade)
         } else if let EffectGpuSpatialPass::CameraLensBlur { grade, auxiliary, .. } = pass {
             let bound = EffectGpuSpatialPass::CameraLensBlur {
                 grade: std::sync::Arc::clone(grade),
@@ -6206,6 +6205,7 @@ fn spatial_failure_pass(error: &crate::spatial_pass_gpu::EffectSpatialGpuError) 
         }
         crate::spatial_pass_gpu::EffectSpatialGpuError::Glass(_) => "glass",
         crate::spatial_pass_gpu::EffectSpatialGpuError::DataMatte(_) => "data_matte",
+        crate::spatial_pass_gpu::EffectSpatialGpuError::FieldDepth(_) => "field_depth",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Caustics(_) => "caustics",
         crate::spatial_pass_gpu::EffectSpatialGpuError::CardDance(_) => "card_dance",
         crate::spatial_pass_gpu::EffectSpatialGpuError::VideoCollage(_) => "video_collage",

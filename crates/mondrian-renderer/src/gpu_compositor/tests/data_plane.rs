@@ -1,10 +1,11 @@
 //! Actual compiled graph, raw compute output and final visible composition.
 use super::*;
-use crate::data_plane_gpu::{plan, DataMatteGpu};
+use crate::data_plane_gpu::plan;
 use mondrian_core::ImageSampling;
 use mondrian_effects::{
     compile_reference_render_graph,
-    data_plane::{DataMatteGrade, PlaneKind},
+    data_plane::{DataMatteGrade, DataPlaneOperation, PlaneKind},
+    field_depth::FieldDepthGrade,
     lower_effect_graph_to_gpu_pipeline, AuxiliaryFloatFrame, AuxiliaryFloatInput, AuxiliaryRole,
     EffectColorDomainContract, EffectExecutionSession, EffectFrameExtent, EffectGpuStage,
     EffectGraphBuilderState, EffectProcessorControl, EffectRenderOp, EffectValueFormat,
@@ -78,7 +79,41 @@ fn spatial_chain_id_matte_matches_raw_and_visible_output() {
     );
 }
 
+#[test]
+fn field_depth_4k_budget_includes_two_reduction_buffers() {
+    let grade = FieldDepthGrade::new(5., 1000., 2., 60.).unwrap();
+    let full = EffectFrameExtent::new(4096, 2160);
+    let operation = DataPlaneOperation::FieldDepth(grade);
+    let p = plan(operation, full).unwrap();
+    assert_eq!(p.draws, 2);
+    assert_eq!(p.scratch_bytes, 188_749_488);
+    assert_eq!(p.largest_storage_binding, 94_374_656);
+    assert_eq!(p.working_bytes(full), 471_865_008);
+    assert_eq!(p.private_textures, 0);
+    assert!(plan(operation, EffectFrameExtent::new(8192, 8192)).is_err());
+}
+
+#[test]
+fn spatial_chain_field_depth_blends_near_and_far_bands_on_the_original_grid() {
+    check_data_plane(
+        |i| match i % 11 {
+            0 => [0.; 4],
+            1 | 2 => [5., 0., 0., 1.],
+            3 => [0., 0., 0., 1.],
+            _ => [((i * 47) % 173) as f32 / 13., 0., 0., 1.],
+        },
+        &[1., 2.125, 5.5, 1000.].map(|radius| {
+            DataPlaneOperation::FieldDepth(FieldDepthGrade::new(5., radius, 0.25, 71.).unwrap())
+        }),
+    );
+}
+
 fn check_data_matte(sample: impl Fn(u32) -> [f32; 4], grades: &[DataMatteGrade]) {
+    let operations = grades.iter().copied().map(DataPlaneOperation::Matte).collect::<Vec<_>>();
+    check_data_plane(sample, &operations);
+}
+
+fn check_data_plane(sample: impl Fn(u32) -> [f32; 4], grades: &[DataPlaneOperation]) {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("hardware required for data matte");
     assert!(matches!(
@@ -105,9 +140,9 @@ fn check_data_matte(sample: impl Fn(u32) -> [f32; 4], grades: &[DataMatteGrade])
         (0..width * height)
             .map(|i| {
                 [
-                    0.15,
-                    -0.7,
-                    2.4,
+                    (i % 37) as f32 / 21.,
+                    (i % 13) as f32 / 17. - 0.7,
+                    if i % 5 == 0 { 2.4 } else { 0.3 },
                     [0., 1e-5, 0.4, 1., 1., 0.75][(i % 6) as usize],
                 ]
             })
@@ -134,7 +169,6 @@ fn check_data_matte(sample: impl Fn(u32) -> [f32; 4], grades: &[DataMatteGrade])
     let handle = resource.handle().clone();
     table.insert(resource).unwrap();
     let compositor = GpuFrameCompositor::new(device).unwrap();
-    let executor = DataMatteGpu::new(device);
     let source = key_cleaner_upload(&context, &primary.rgba_f32().data, width, height);
     let data = key_cleaner_upload(&context, &aux.rgba_f32().data, aw, ah);
     let output = device.create_texture(&wgpu::TextureDescriptor {
@@ -155,12 +189,16 @@ fn check_data_matte(sample: impl Fn(u32) -> [f32; 4], grades: &[DataMatteGrade])
         );
         let mut builder = EffectGraphBuilderState::new();
         let aux = builder.append_external_input(0, format, EffectColorDomainContract::SCENE_LINEAR);
+        let op = match grade {
+            DataPlaneOperation::Matte(grade) => EffectRenderOp::DataMatte { grade },
+            DataPlaneOperation::FieldDepth(grade) => EffectRenderOp::FieldDepth { grade },
+        };
         let selected = builder.add_auxiliary_effect(
             builder.source(),
             aux,
-            EffectRenderOp::DataMatte { grade },
+            op,
             AuxiliaryRole::Map,
-            grade.sampling(),
+            mondrian_effects::AuxiliarySampling::PRIMARY_GRID_NEAREST_CLAMP,
         );
         builder.set_current_output(selected);
         let graph = compile_reference_render_graph(builder.finish()).unwrap();
@@ -190,7 +228,10 @@ fn check_data_matte(sample: impl Fn(u32) -> [f32; 4], grades: &[DataMatteGrade])
         assert!(expected.iter().any(|p| p[3] > 0.1));
         assert!(max_spatial_float_error(expected, &primary.rgba_f32().data) > 0.1);
         let mut encoder = device.create_command_encoder(&Default::default());
-        executor.record(device, &mut encoder, &source, &data, &output, grade).unwrap();
+        compositor
+            .spatial
+            .record_data_plane(device, &mut encoder, &source, &data, &output, grade)
+            .unwrap();
         queue.submit(Some(encoder.finish()));
         let raw = key_cleaner_readback(&context, &output, width, height);
         assert_eq!(raw.len(), expected.len());

@@ -610,19 +610,19 @@ fn temporal_auxiliary_budget(
             detail,
         })
     };
+    if let Some((grade, _)) = pass.data_plane() {
+        let plan = crate::data_plane_gpu::plan(grade, extent)
+            .map_err(|error| failed(error.to_string()))?;
+        if !plan.fits(limits) {
+            return Err(failed("data plane exceeds storage limits".into()));
+        }
+        return Ok(Some((plan.scratch_bytes, u64::from(plan.private_textures))));
+    }
     match pass {
         EffectGpuSpatialPass::CameraLensBlur { .. } => {
             let plan = crate::camera_lens_blur_gpu::LensBlurGpuBudget::new(pass, extent, limits)
                 .map_err(|error| failed(error.to_string()))?;
             Ok(Some((plan.scratch_bytes, 1)))
-        }
-        EffectGpuSpatialPass::DataMatte { grade, .. } => {
-            let plan = crate::data_plane_gpu::plan(*grade, extent)
-                .map_err(|error| failed(error.to_string()))?;
-            if !plan.fits(limits) {
-                return Err(failed("data plane exceeds storage limits".into()));
-            }
-            Ok(Some((plan.scratch_bytes, u64::from(plan.private_textures))))
         }
         _ => Ok(None),
     }

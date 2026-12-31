@@ -686,9 +686,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     exact_draw_pixels = Some(plan.draw_pixels);
                     workspace.dedicated(output, plan.working_bytes, plan.scratch_bytes);
                     0
-                } else if pass.multi_source_slots().is_some()
-                    || matches!(pass, EffectGpuSpatialPass::DataMatte { .. })
-                {
+                } else if pass.multi_source_slots().is_some() || pass.data_plane().is_some() {
                     // The projection belongs to the original layer. Freeze the stage's
                     // true origin once, before both budget admission and recording.
                     if let EffectGpuSpatialPass::Caustics { grade, .. } = &mut resolved
@@ -697,8 +695,8 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     {
                         *grade = std::sync::Arc::new(grade.with_stage(output_bounds));
                     }
-                    let plan = if let EffectGpuSpatialPass::DataMatte { grade, .. } = &resolved {
-                        crate::data_plane_gpu::plan(*grade, output)
+                    let plan = if let Some((grade, _)) = resolved.data_plane() {
+                        crate::data_plane_gpu::plan(grade, output)
                     } else {
                         crate::multi_source_gpu::plan(&resolved, output)
                     }

@@ -4,7 +4,7 @@ use crate::multi_source_gpu::ResourcePlan;
 use crate::spatial_driver::GPU_SPATIAL_MAX_RASTER_DIMENSION;
 use crate::spatial_pass_gpu::{EffectSpatialGpuError, ImageStages};
 use mondrian_effects::{
-    data_plane::{DataMatteError, DataMatteGrade},
+    data_plane::{DataMatteError, DataMatteGrade, DataPlaneOperation},
     EffectFrameExtent,
 };
 
@@ -15,9 +15,15 @@ const UNIFORM_BYTES: u64 = size_of::<Controls>() as u64;
 /// Only pass-private bytes. Both resident source textures and the main
 /// output belong to the outer chain.
 pub(crate) fn plan(
-    grade: DataMatteGrade,
+    grade: impl Into<DataPlaneOperation>,
     extent: EffectFrameExtent,
 ) -> Result<ResourcePlan, EffectSpatialGpuError> {
+    let grade = match grade.into() {
+        DataPlaneOperation::FieldDepth(grade) => {
+            return crate::field_depth_gpu::plan(grade, extent)
+        }
+        DataPlaneOperation::Matte(grade) => grade,
+    };
     let (w, h) = (extent.width(), extent.height());
     if w == 0 || h == 0 || w.max(h) > GPU_SPATIAL_MAX_RASTER_DIMENSION {
         return Err(DataMatteError::InvalidGrid.into());
@@ -33,6 +39,27 @@ pub(crate) fn plan(
         largest_buffer: plane.max(UNIFORM_BYTES),
         largest_storage_binding: plane,
     })
+}
+
+/// Center-index products fit u32, including midpoint ties between
+/// different-sized native grids. The final output is always independent.
+pub(crate) fn valid_grids(
+    source: &wgpu::Texture,
+    auxiliary: &wgpu::Texture,
+    destination: &wgpu::Texture,
+) -> bool {
+    source.size() == destination.size()
+        && source.width().checked_mul(auxiliary.width()).is_some()
+        && source.height().checked_mul(auxiliary.height()).is_some()
+        && [source, auxiliary, destination].iter().all(|t| {
+            t.format() == wgpu::TextureFormat::Rgba32Float
+                && t.dimension() == wgpu::TextureDimension::D2
+                && t.depth_or_array_layers() == 1
+                && t.sample_count() == 1
+        })
+        && source.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        && auxiliary.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        && destination.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
 }
 
 pub(crate) struct DataMatteGpu(ImageStages<Controls, 3, 1>);
@@ -63,21 +90,7 @@ impl DataMatteGpu {
     ) -> Result<(), EffectSpatialGpuError> {
         let (width, height) = (source.width(), source.height());
         let resources = plan(grade, EffectFrameExtent::new(width, height))?;
-        // The source-center mapping uses integer products, including for
-        // exact midpoint ties. Guard them before accepting an external grid.
-        if source.size() != destination.size()
-            || width.checked_mul(auxiliary.width()).is_none()
-            || height.checked_mul(auxiliary.height()).is_none()
-            || [source, auxiliary, destination].iter().any(|t| {
-                t.format() != wgpu::TextureFormat::Rgba32Float
-                    || t.dimension() != wgpu::TextureDimension::D2
-                    || t.depth_or_array_layers() != 1
-                    || t.sample_count() != 1
-            })
-            || !source.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
-            || !auxiliary.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
-            || !destination.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
-        {
+        if !valid_grids(source, auxiliary, destination) {
             return Err(DataMatteError::InvalidGrid.into());
         }
         let limits = device.limits();
