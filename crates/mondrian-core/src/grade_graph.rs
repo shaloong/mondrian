@@ -191,6 +191,12 @@ impl GradeGraph {
             match &node.kind {
                 GradeGraphNodeKind::Input => input_count += 1,
                 GradeGraphNodeKind::Effect { effect, .. } => {
+                    if effect.effect_type.requires_title_geometry() {
+                        return Err(grade_graph_error(format!(
+                            "{} requires title geometry before rasterization",
+                            effect.effect_type.as_key()
+                        )));
+                    }
                     if effect.effect_type.requires_clip_media() {
                         return Err(grade_graph_error(format!(
                             "{} requires a media clip",

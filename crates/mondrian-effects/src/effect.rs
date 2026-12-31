@@ -28,6 +28,7 @@ mod stabilizer;
 mod surface_map;
 pub(crate) mod timewarp;
 mod vector_blur;
+pub mod vector_motion;
 mod write_on;
 
 use crate::execution::{CustomEffectFloatRenderProcessor, CustomEffectRenderProcessor};
@@ -3554,6 +3555,8 @@ enum EffectEvaluatorFactory {
         complete_image_processor: bool,
     },
     Prepared(EffectGraphPreparer),
+    /// Owned by the title source, before the pixel graph is built.
+    VectorGeometry,
     ImageInputs(Arc<image_input_preparation::ImageInputFactory>),
     Transition(transition_definition::TransitionFactory),
 }
@@ -4012,6 +4015,7 @@ impl EffectDefinition {
             Some(
                 EffectEvaluatorFactory::Frame { .. }
                     | EffectEvaluatorFactory::Prepared(_)
+                    | EffectEvaluatorFactory::VectorGeometry
                     | EffectEvaluatorFactory::ImageInputs(_)
             )
         )
@@ -4216,6 +4220,14 @@ impl EffectDefinition {
             });
         }
         match factory {
+            EffectEvaluatorFactory::VectorGeometry => {
+                Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: self.key.clone(),
+                    effect_id: effect.id,
+                    reason: "Vector Motion requires title geometry before the first raster effect"
+                        .into(),
+                })
+            }
             EffectEvaluatorFactory::Transition(_) => {
                 Err(EffectGraphBuildError::EvaluationUnsupported {
                     effect_key: self.key.clone(),
@@ -6274,6 +6286,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         ) => ParameterUnit::Unitless,
         (EffectType::TimeDisplacement, "max_displacement_time") => ParameterUnit::TimelineTime,
         (EffectType::TimeDisplacement, _) => ParameterUnit::Unitless,
+        (EffectType::VectorMotion, "position" | "anchor") => ParameterUnit::Normalized,
+        (EffectType::VectorMotion, "scale" | "scale_width") => ParameterUnit::Percent,
+        (EffectType::VectorMotion, "rotation") => ParameterUnit::Degrees,
+        (EffectType::VectorMotion, _) => ParameterUnit::Unitless,
         (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
         (EffectType::MotionBlur, "shutter_angle") => ParameterUnit::Degrees,
         (EffectType::MotionBlur, _) => ParameterUnit::Unitless,
@@ -7461,7 +7477,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_linear
         },
-        EffectType::Transform => EffectExecutionContract {
+        EffectType::VectorMotion | EffectType::Transform => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear

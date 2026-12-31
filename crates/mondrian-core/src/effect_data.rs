@@ -404,6 +404,8 @@ pub enum EffectType {
     MotionDeblur,
     /// Sample the entering clip stage at times selected by a visual map.
     TimeDisplacement,
+    /// Transform a title group in author space before the first raster exists.
+    VectorMotion,
 }
 
 mod catalog;

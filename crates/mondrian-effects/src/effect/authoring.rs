@@ -39,12 +39,18 @@ static SURFACE_MAP: Builtin = Builtin {
     factory: Factory::Frame(super::surface_map::graph_builder),
 };
 
+static VECTOR_MOTION: Builtin = Builtin {
+    define: super::vector_motion::define,
+    factory: Factory::VectorGeometry,
+};
+
 struct Builtin {
     define: fn(&mut PropertyBag, &EffectType),
     factory: Factory,
 }
 
 enum Factory {
+    VectorGeometry,
     Frame(fn(&EffectType) -> EffectGraphBuilder),
     Prepared(fn(&EffectType) -> EffectGraphPreparer),
 }
@@ -275,6 +281,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::Mirror => &transforms::MIRROR,
         EffectType::Flip => &transforms::FLIP,
         EffectType::Transform => &transforms::TRANSFORM,
+        EffectType::VectorMotion => &VECTOR_MOTION,
         EffectType::CornerPin => &transforms::CORNER_PIN,
         EffectType::VideoCollage => &transforms::VIDEO_COLLAGE,
         EffectType::Basic3D => &transforms::BASIC_3D,
@@ -512,6 +519,10 @@ pub(super) fn definition(kind: EffectType) -> EffectDefinition {
     if let Some(builtin) = lookup(&kind) {
         (builtin.define)(&mut definition.default_properties, &kind);
         definition = match builtin.factory {
+            Factory::VectorGeometry => {
+                definition.evaluator_factory = Some(EffectEvaluatorFactory::VectorGeometry);
+                definition
+            }
             Factory::Frame(build) => definition.with_graph_builder(build(&kind)),
             Factory::Prepared(prepare) => definition.with_prepared_graph_builder(prepare(&kind)),
         };
@@ -525,7 +536,7 @@ pub(super) fn definition(kind: EffectType) -> EffectDefinition {
 pub(super) fn frame_builder(kind: &EffectType) -> Option<EffectGraphBuilder> {
     match lookup(kind)?.factory {
         Factory::Frame(build) => Some(build(kind)),
-        Factory::Prepared(_) => None,
+        Factory::Prepared(_) | Factory::VectorGeometry => None,
     }
 }
 
@@ -551,6 +562,9 @@ mod tests {
                 matches!(
                     (&owner.factory, &definition.evaluator_factory),
                     (
+                        Factory::VectorGeometry,
+                        Some(EffectEvaluatorFactory::VectorGeometry)
+                    ) | (
                         Factory::Frame(_),
                         Some(EffectEvaluatorFactory::Frame { .. })
                     ) | (

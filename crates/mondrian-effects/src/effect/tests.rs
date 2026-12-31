@@ -1358,6 +1358,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::BrightnessContrast,
         EffectType::Levels,
         EffectType::Transform,
+        EffectType::VectorMotion,
         EffectType::CornerPin,
         EffectType::TurbulentDisplace,
         EffectType::Deband,

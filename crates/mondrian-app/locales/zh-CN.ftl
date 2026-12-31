@@ -1985,6 +1985,17 @@ parameter-mondrian-effect-wave-warp-wave-type-smooth-noise = 平滑噪声
 parameter-mondrian-effect-builtin-wave-warp-wave-width-label = 波长
 
 ## Transform 变换
+effect-vector-motion = 矢量运动
+parameter-group-vector-motion = 矢量运动
+parameter-mondrian-effect-builtin-vector-motion-position-label = 位置
+parameter-mondrian-effect-builtin-vector-motion-scale-label = 缩放
+parameter-mondrian-effect-builtin-vector-motion-scale-width-label = 缩放宽度
+parameter-mondrian-effect-builtin-vector-motion-uniform-scale-label = 等比缩放
+parameter-mondrian-effect-builtin-vector-motion-rotation-label = 旋转
+parameter-mondrian-effect-builtin-vector-motion-anchor-label = 锚点
+vector-motion-needs-title = 仅可用于可编辑的标题
+vector-motion-needs-prefix = 请将矢量运动放在像素效果之前并断开图像输入
+
 effect-transform = 变换
 parameter-group-transform = 变换
 parameter-mondrian-effect-builtin-transform-anchor-x-label = 定位点 X

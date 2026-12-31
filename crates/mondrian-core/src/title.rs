@@ -15,6 +15,7 @@ mod clip_info;
 mod metadata_burn_in;
 mod numbers;
 mod timecode;
+mod vector;
 pub use clip_info::{TitleAssetMetadata, TitleAssetNames, TitleClipInfo, TitleClipInfoField};
 pub use metadata_burn_in::{
     TitleMetadataField, TitleMetadataLine, TitleMetadataLinePaths, TitleSoundTimecodeSample,
@@ -24,6 +25,7 @@ pub use numbers::TitleNumbersFormat;
 pub use timecode::{
     TitleMediaTimecodeSample, TitleTimecode, TitleTimecodeFormat, TitleTimecodeSource,
 };
+pub use vector::{VectorGroupTransform, VectorMotionParameters};
 
 /// Maximum persisted UTF-8 bytes admitted for one Basic Title.
 pub const BASIC_TITLE_MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -105,6 +107,8 @@ impl Default for BasicTitleAppearance {
 /// Fully evaluated Basic Title semantics at one title-local author time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvaluatedBasicTitle {
+    /// Evaluated geometry of this title group, before raster effects and the Clip transform.
+    pub vector_transform: VectorGroupTransform,
     /// Explicit author-pixel layout anchor for generated captions.
     pub layout_anchor: Option<[f32; 2]>,
     /// Metadata lines with independent author-pixel anchors and sizes.
@@ -643,6 +647,7 @@ impl BasicTitle {
             };
 
         Ok(EvaluatedBasicTitle {
+            vector_transform: VectorGroupTransform::IDENTITY,
             layout_anchor: None,
             positioned_lines: Vec::new(),
             text,

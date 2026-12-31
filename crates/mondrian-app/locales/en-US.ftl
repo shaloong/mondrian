@@ -2057,6 +2057,17 @@ parameter-mondrian-effect-wave-warp-wave-type-smooth-noise = Smooth Noise
 parameter-mondrian-effect-builtin-wave-warp-wave-width-label = Wavelength
 
 ## Transform 变换
+effect-vector-motion = Vector Motion
+parameter-group-vector-motion = Vector Motion
+parameter-mondrian-effect-builtin-vector-motion-position-label = Position
+parameter-mondrian-effect-builtin-vector-motion-scale-label = Scale
+parameter-mondrian-effect-builtin-vector-motion-scale-width-label = Scale Width
+parameter-mondrian-effect-builtin-vector-motion-uniform-scale-label = Uniform Scale
+parameter-mondrian-effect-builtin-vector-motion-rotation-label = Rotation
+parameter-mondrian-effect-builtin-vector-motion-anchor-label = Anchor Point
+vector-motion-needs-title = Requires an editable title
+vector-motion-needs-prefix = Move Vector Motion before pixel effects and disconnect image inputs
+
 effect-transform = Transform
 parameter-group-transform = Transform
 parameter-mondrian-effect-builtin-transform-anchor-x-label = Anchor Point X

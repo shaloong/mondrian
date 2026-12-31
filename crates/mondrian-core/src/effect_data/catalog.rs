@@ -121,6 +121,7 @@ builtin_catalog! {
     BrightnessContrast => ("brightness_contrast", "亮度对比度", ["颜色", "调色"]),
     Levels => ("levels", "色阶", ["颜色", "调色"]),
     Transform => ("transform", "变换", ["变换"]),
+    VectorMotion => ("vector_motion", "矢量运动", ["变换"]),
     CornerPin => ("corner_pin", "边角定位", ["变换"]),
     TurbulentDisplace => ("turbulent_displace", "湍流置换", ["变形"]),
     Deband => ("deband", "去色带", ["修复"]),
@@ -291,6 +292,11 @@ impl EffectType {
                 | Self::MultiIdMatte
                 | Self::AmbientOcclusion
         )
+    }
+
+    /// Requires the editable contours of a title before pixel effects run.
+    pub const fn requires_title_geometry(&self) -> bool {
+        matches!(self, Self::VectorMotion)
     }
 
     /// Borrow the canonical definition key for lookup without allocating.
