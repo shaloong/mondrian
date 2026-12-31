@@ -281,6 +281,39 @@ fn preview_clean_plate_consumer_receives_the_frozen_window_in_normal_evaluation(
 }
 
 #[test]
+fn preview_clean_plate_routes_the_frozen_plate_to_one_spatial_media_chain() {
+    use mondrian_effects::{EffectGpuSpatialPass, EffectGpuStage};
+    use mondrian_renderer::{ViewerGpuExecutionLayer, ViewerGpuSourceLayer};
+
+    ensure_mondrian_default_ocio_loaded().unwrap();
+    let (_, raster, plan) = clean_plate_preview_plan();
+    let layers = ordinary_preview_gpu_layers(&plan, raster, "Clean Plate");
+    let [ViewerGpuExecutionLayer::Source(source)] = layers.as_slice() else {
+        panic!("expected one nested media source");
+    };
+    let ViewerGpuSourceLayer::Media { effect_plan, spatial_plan: Some(chain), .. } =
+        source.as_ref()
+    else {
+        panic!("the nested source must keep its spatial chain");
+    };
+    assert!(effect_plan.is_identity());
+    let [plate] = chain.auxiliary.as_slice() else {
+        panic!("expected exactly one frozen reference");
+    };
+    assert!(matches!(
+        chain.pipeline.stages(),
+        [EffectGpuStage::Spatial {
+            pass: EffectGpuSpatialPass::SetChannels {
+                external_slot: Some(slot),
+                require_same_extent: true,
+                ..
+            },
+            ..
+        }] if *slot == plate.slot
+    ));
+}
+
+#[test]
 #[ignore = "real GPU Clean Plate Viewer parity; run independently"]
 fn preview_clean_plate_matches_gpu_through_production_viewer() {
     ensure_mondrian_default_ocio_loaded().unwrap();
@@ -3818,42 +3851,15 @@ fn assert_title_matches_cpu_through_production_preview(title_kind: BasicTitleCon
     );
 }
 
-fn assert_preview_plan_matches_gpu(
-    plan: ResolvedPreviewPlan,
-    sequence_id: SequenceId,
+fn ordinary_preview_gpu_layers(
+    plan: &ResolvedPreviewPlan,
     raster: Resolution,
-    expected_layers: usize,
     label: &str,
-) {
-    use crate::app::preview_cpu_execution::output_boundary_from_color_context;
+) -> Vec<mondrian_renderer::ViewerGpuExecutionLayer> {
     use crate::app::preview_viewer_plan::{
         prepare_gpu_composite_layers_with_heterogeneous_effects, PreparedPreviewViewerGpuLayers,
     };
-    use mondrian_renderer::{
-        color::ProgramOutputModule, GpuColorFrameReadback, GpuColorFrameReadbackPlan, GpuContext,
-        HeterogeneousCpuPrefixBatchGrant, RenderCpuColorExecutionSession, RenderMonitorAdaptation,
-        ViewerGpuExecutionRequest, ViewerGpuExecutionRuntime, ViewerGpuOutputPrecision,
-        ViewerSourceRect,
-    };
-    let cpu = composite_resolved_preview_working(
-        raster.width,
-        raster.height,
-        &plan.elements,
-        &plan.color_context,
-        plan.sampling,
-        &mut TimelineCompositeScratch::default(),
-        &mut mondrian_effects::EffectProcessorControl::uncancelled(),
-    )
-    .unwrap();
-    let boundary = output_boundary_from_color_context(&plan.color_context).unwrap();
-    let expected = ProgramOutputModule::execute_cpu_rgba8(
-        &cpu.frame,
-        &boundary,
-        &mut RenderCpuColorExecutionSession::new(0),
-    )
-    .unwrap()
-    .rgba;
-    assert!(expected.chunks_exact(4).any(|pixel| pixel[0].abs_diff(pixel[1]) > 8));
+    use mondrian_renderer::HeterogeneousCpuPrefixBatchGrant;
     let working = plan.color_context.working_color_space();
     let mut bindings = Vec::new();
     for element in &plan.elements {
@@ -3888,6 +3894,43 @@ fn assert_preview_plan_matches_gpu(
     else {
         panic!("{label} must use ordinary GPU layers");
     };
+    layers
+}
+
+fn assert_preview_plan_matches_gpu(
+    plan: ResolvedPreviewPlan,
+    sequence_id: SequenceId,
+    raster: Resolution,
+    expected_layers: usize,
+    label: &str,
+) {
+    use crate::app::preview_cpu_execution::output_boundary_from_color_context;
+    use mondrian_renderer::{
+        color::ProgramOutputModule, GpuColorFrameReadback, GpuColorFrameReadbackPlan, GpuContext,
+        RenderCpuColorExecutionSession, RenderMonitorAdaptation, ViewerGpuExecutionRequest,
+        ViewerGpuExecutionRuntime, ViewerGpuOutputPrecision, ViewerSourceRect,
+    };
+    let cpu = composite_resolved_preview_working(
+        raster.width,
+        raster.height,
+        &plan.elements,
+        &plan.color_context,
+        plan.sampling,
+        &mut TimelineCompositeScratch::default(),
+        &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+    )
+    .unwrap();
+    let boundary = output_boundary_from_color_context(&plan.color_context).unwrap();
+    let expected = ProgramOutputModule::execute_cpu_rgba8(
+        &cpu.frame,
+        &boundary,
+        &mut RenderCpuColorExecutionSession::new(0),
+    )
+    .unwrap()
+    .rgba;
+    assert!(expected.chunks_exact(4).any(|pixel| pixel[0].abs_diff(pixel[1]) > 8));
+    let working = plan.color_context.working_color_space();
+    let layers = ordinary_preview_gpu_layers(&plan, raster, label);
     assert_eq!(layers.len(), expected_layers);
     let adaptation = RenderMonitorAdaptation::new(
         boundary.output_color_space(),
