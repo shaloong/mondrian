@@ -207,7 +207,30 @@ fn verify_production_preview_grain_calibration(verify_viewer_gpu: bool) {
             preparation,
         )
     };
-    let initial = resolve(0, 16, None);
+    // Admission can be deferred while the shared decoder is under pressure.
+    // No work has been scheduled on RetryAdmission. The first actual producer
+    // must still be the fixed observation, before any temporal preparation.
+    let admission_deadline = Instant::now() + Duration::from_secs(15);
+    let initial = loop {
+        match resolve(0, 16, None) {
+            PreviewTimelineResolution::Pending {
+                dependency:
+                    PreviewTimelinePendingDependency::Media {
+                        asset_id: pending,
+                        wait: PreviewTimelineMediaWait::RetryAdmission,
+                    },
+                preparation: None,
+            } if pending == asset_id => {
+                assert!(
+                    Instant::now() < admission_deadline,
+                    "fixed source was never admitted"
+                );
+                runtime.poll_playback_work(None, snapshot.transport().intent());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            admitted => break admitted,
+        }
+    };
     assert!(
         matches!(
             &initial,

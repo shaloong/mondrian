@@ -319,16 +319,18 @@ fn preview_worker_binds_simulation_assets_before_resolving_the_root_route() {
     let mut dispatch = |work: Arc<PreparedPreviewTimelineWork>| {
         assert!(work.needs_visual_worker());
         assert!(work.ordered_media_assets().is_none());
-        let sources = PreviewProcessorSourceWork::from_node_bindings(
-            PreviewMediaWorkPolicy {
-                intent: MediaPreviewRequestIntent::Prefetch,
-                access_mode: mondrian_media::PreviewDecodeAccessMode::RandomAccessStillFrame,
-                deadline: None,
-                demand_identity: None,
-                direction: mondrian_media::PreviewPlaybackDirection::Forward,
-            },
-            [],
-        );
+        let sources = work
+            .processor_sources(
+                PreviewMediaWorkPolicy {
+                    intent: MediaPreviewRequestIntent::Prefetch,
+                    access_mode: mondrian_media::PreviewDecodeAccessMode::RandomAccessStillFrame,
+                    deadline: None,
+                    demand_identity: None,
+                    direction: mondrian_media::PreviewPlaybackDirection::Forward,
+                },
+                |_| panic!("solid owner has no deferred media recipes"),
+            )
+            .unwrap();
         let scope = PreviewProcessorFeedbackScope {
             key: None,
             generation: 42,
@@ -404,7 +406,16 @@ fn ordered_worker_replays_simulation_assets_at_subframe_times_and_releases_trans
     let PreviewTimelineResolution::Ready(output) = result else {
         panic!("{result:?}")
     };
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // A settled seek finishes the full occupied sequential window, even
+    // when the selected display frame is #1. This Clip lasts two seconds
+    // at 24 fps. Only playback pauses the traversal at the selected frame.
+    assert_eq!(calls.load(Ordering::SeqCst), 48);
+    for frame in 0..48 {
+        assert!(
+            requested.contains(&TimelineTime::new(frame, 24).unwrap()),
+            "missing display sample {frame}"
+        );
+    }
     // Requests between output frames cannot come from ordinary current inputs.
     let ticks = requested
         .into_iter()

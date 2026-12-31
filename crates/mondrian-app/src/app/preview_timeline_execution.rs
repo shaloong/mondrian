@@ -1643,6 +1643,22 @@ impl PreparedPreviewTimelineWork {
             };
         }
         let work = self;
+        // Verify ownership against the original frozen job before any request
+        // reaches its media transport. Binding creates a private execution
+        // view with new node addresses, never a new source authority.
+        let original = self.closure.node(self.closure.root()).expect("prepared closure root");
+        let processor_sources =
+            match client.as_deref().map(|c| c.snapshot_for_node(original)).transpose() {
+                Ok(sources) => sources,
+                Err(reason) => {
+                    return PreviewTimelineResolution::Unavailable {
+                        reason: PreviewUnavailability::failed(
+                            PreviewOutputStage::TimelineEvaluation,
+                            reason,
+                        ),
+                    }
+                }
+            };
         let simulations = match ordered::bind_simulations(
             &self.closure,
             &self.sources,
@@ -1655,8 +1671,15 @@ impl PreparedPreviewTimelineWork {
             Ok(bound) => bound,
             Err(reason) => return PreviewTimelineResolution::Unavailable { reason },
         };
-        let (closure, held) =
-            simulations.as_ref().map_or((&*self.closure, 0), |(bound, held)| (bound, *held));
+        let (closure, held, processor_sources) = match simulations {
+            Some((bound, held)) => {
+                let closure = Arc::new(bound);
+                let sources = processor_sources
+                    .map(|sources| sources.with_visual_closure(Arc::clone(&closure)));
+                (closure, held, sources)
+            }
+            None => (Arc::clone(&self.closure), 0, processor_sources),
+        };
         let Some(materialization_bytes) = self.materialization_bytes.checked_add(held) else {
             return PreviewTimelineResolution::Unavailable {
                 reason: PreviewUnavailability::blocked(
@@ -1666,23 +1689,16 @@ impl PreparedPreviewTimelineWork {
             };
         };
         let root_node = closure.node(closure.root()).expect("prepared closure root");
-        let processor_sources =
-            match client.as_deref().map(|client| client.snapshot_for_node(root_node)).transpose() {
-                Ok(sources) => sources,
-                Err(reason) => {
-                    return PreviewTimelineResolution::Unavailable {
-                        reason: PreviewUnavailability::failed(
-                            PreviewOutputStage::TimelineEvaluation,
-                            reason,
-                        ),
-                    }
-                }
-            };
+        // The executing client and returned plan must share the exact same
+        // closure Arc, including for nested processor/transition requests.
+        let mut execution_client = client
+            .zip(processor_sources.as_ref())
+            .map(|(client, sources)| client.with_work(sources));
         let target_resolution = root_node.execution_resolution();
         let color_context = root_node.color_context().clone();
         let sampling = self.sampling;
         let (root, facts) = match execute_preview_closure(
-            closure,
+            &closure,
             PreviewFrameInputs {
                 simulation_bytes: held,
                 sources: &work.sources,
@@ -1692,7 +1708,7 @@ impl PreparedPreviewTimelineWork {
             },
             scratch,
             control,
-            client,
+            execution_client.as_mut(),
             blocked,
         ) {
             Ok(output) => output,
