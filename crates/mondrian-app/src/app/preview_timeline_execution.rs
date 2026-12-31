@@ -5456,23 +5456,17 @@ fn preview_timeline_media_request(
     root: PreparedVisualFrameNodeId,
 ) -> Result<PreviewTimelineMediaRequest, TimelinePreviewEffectRouteError> {
     let route = node.evaluation().payload().route_for(media.placement, &media.effect_graph)?;
-    // Non-root nodes use the CPU compositor even when their Clip graph has
-    // a complete GPU route. Freeze this fact with the original media demand.
+    // Nested compositions and detached effect-input roots both consume CPU
+    // working pixels. The flag is part of the request key, so freeze it here
+    // for source admission, domain budgeting and frame lookup alike.
     Ok(PreviewTimelineMediaRequest::from_plan(
         media,
         node.execution_resolution(),
         node.color_context().media_input(media.auto_tone_map),
-        node.id() != root || route.requires_cpu_working_frame(),
+        node.id() != root
+            || node.clip_effect_input().is_some()
+            || route.requires_cpu_working_frame(),
     ))
-}
-
-fn preview_node_media_request(
-    node: &PreparedVisualFrameNode<PreparedTimelinePreviewEffectRoutes>,
-    media: &TimelineMediaPlan,
-) -> Result<PreviewTimelineMediaRequest, TimelinePreviewEffectRouteError> {
-    let mut request = preview_timeline_media_request(media, node, node.id())?;
-    request.cpu_working_required |= node.clip_effect_input().is_some();
-    Ok(request)
 }
 
 fn preview_route_unavailability(error: TimelinePreviewEffectRouteError) -> PreviewUnavailability {

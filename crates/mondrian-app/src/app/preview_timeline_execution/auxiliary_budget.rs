@@ -143,7 +143,7 @@ pub(super) fn estimate_prepared_auxiliary_working_set(
                 TimelineRenderPlanElement::Media(value) => observe(
                     Some(value.placement),
                     &value.effect_graph,
-                    media_domain(node, value, sources, canvas)?,
+                    media_domain(closure.root(), node, value, sources, canvas)?,
                 )?,
                 TimelineRenderPlanElement::SolidColor(value) => {
                     observe(Some(value.placement), &value.effect_graph, canvas)?
@@ -172,7 +172,7 @@ pub(super) fn estimate_prepared_auxiliary_working_set(
                             TimelineTransitionInputPlan::Media(value) => observe(
                                 Some(value.placement),
                                 &value.effect_graph,
-                                media_domain(node, value, sources, canvas)?,
+                                media_domain(closure.root(), node, value, sources, canvas)?,
                             )?,
                             TimelineTransitionInputPlan::SolidColor(value) => {
                                 observe(Some(value.placement), &value.effect_graph, canvas)?
@@ -330,8 +330,8 @@ fn effect_input_domain(
     }
     let (graph, (extent, sampling)) = match element {
         TimelineRenderPlanElement::Media(media) => {
-            let request =
-                preview_node_media_request(node, media).map_err(preview_route_unavailability)?;
+            let request = preview_timeline_media_request(media, node, closure.root())
+                .map_err(preview_route_unavailability)?;
             let Some(PreviewTimelineMediaFrame::Ready(frame)) = sources.media.get(&request) else {
                 return Err(refused(
                     "historical input budget lost its original Ready media",
@@ -393,6 +393,7 @@ fn effect_input_domain(
 }
 
 fn media_domain(
+    root: PreparedVisualFrameNodeId,
     node: &PreparedVisualFrameNode<PreparedTimelinePreviewEffectRoutes>,
     media: &TimelineMediaPlan,
     sources: &PreviewSourcePreparation,
@@ -401,7 +402,8 @@ fn media_domain(
     if media.effect_graph.auxiliary_inputs().is_empty() {
         return Ok(canvas);
     }
-    let request = preview_node_media_request(node, media).map_err(preview_route_unavailability)?;
+    let request =
+        preview_timeline_media_request(media, node, root).map_err(preview_route_unavailability)?;
     match sources.media.get(&request) {
         Some(PreviewTimelineMediaFrame::Ready(frame)) => frame
             .spatial_image_domain()
