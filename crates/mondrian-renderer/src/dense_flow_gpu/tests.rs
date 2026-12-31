@@ -147,96 +147,102 @@ fn hardware_dense_flow_obeys_visibility_and_both_warp_directions() {
     let pipeline = verification_pipeline(device);
     let gpu = DenseFlowGpu::default();
     let [w, h] = [97u32, 71u32];
-    let plan = FlowPlan::new([w, h], 75).unwrap();
-    let layout = DevicePlan::new(&plan, &device.limits()).unwrap();
-    let mut ws = layout.workspace(device, LUMA).unwrap();
-    let make = |f: f32| {
-        (0..w * h)
-            .map(|i| {
-                if f < 0. {
-                    return [0.; 4];
-                }
-                let x = (i % w) as f32 - 2.375 * f;
-                let y = (i / w) as f32 + 1.5 * f;
-                let value = 0.5
-                    + 0.15 * (x * 0.67 + y * 0.15).sin()
-                    + 0.15 * (x * 0.19 - y * 0.47).sin()
-                    + 0.1 * (x * 0.32 + y * 0.29).cos()
-                    + 0.08 * (x * 0.89 - y * 0.76).cos();
-                [
-                    value,
-                    2. * value - 0.25,
-                    value * 3.,
-                    if x < 8. {
-                        0.
-                    } else if x < 32. {
-                        0.25
-                    } else {
-                        1.
-                    },
-                ]
-            })
-            .collect::<Vec<[f32; 4]>>()
-    };
-    let upload = |data: &[[f32; 4]]| {
-        device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::default(),
-            bytemuck::cast_slice(data),
-        )
-    };
-    let first = make(0.);
-    let second = make(1.);
-    let blank = make(-1.);
-    let pair = plan.estimate(&first, &second, LUMA, plan.peak_bytes(), || false).unwrap();
-    let available = (0..w * h)
-        .filter(|&i| pair.motion(Direction::Forward, [i % w, i / w]).is_ok())
-        .count();
-    assert!(available > first.len() / 2);
-    assert!(plan
-        .estimate(&first, &blank, LUMA, plan.peak_bytes(), || false)
-        .unwrap()
-        .is_cut());
-    let frames = [upload(&first), upload(&second), upload(&blank)];
-    let mut encoder = device.create_command_encoder(&Default::default());
-    let cut = gpu
-        .record(
-            device,
-            &mut encoder,
-            &mut ws,
-            [&frames[0], &frames[2]],
-            None,
-        )
-        .unwrap();
-    let valid = gpu
-        .record(
-            device,
-            &mut encoder,
-            &mut ws,
-            [&frames[0], &frames[1]],
-            None,
-        )
-        .unwrap();
-    queue.submit(Some(encoder.finish()));
-    for (other, field, image) in [(2, cut, &blank), (1, valid, &second)] {
-        verify_warp(
-            device,
-            queue,
-            &pipeline,
-            [&frames[0], &frames[other]],
-            &field,
-            [&first, image],
-            &plan,
-        );
+    use mondrian_effects::dense_flow::FlowAlgorithm;
+    for algorithm in [
+        FlowAlgorithm::PyramidalBlock,
+        FlowAlgorithm::TranslationLucasKanade,
+    ] {
+        let plan = FlowPlan::with_algorithm([w, h], 75, algorithm).unwrap();
+        let layout = DevicePlan::new(&plan, &device.limits()).unwrap();
+        let mut ws = layout.workspace(device, LUMA).unwrap();
+        let make = |f: f32| {
+            (0..w * h)
+                .map(|i| {
+                    if f < 0. {
+                        return [0.; 4];
+                    }
+                    let x = (i % w) as f32 - 2.375 * f;
+                    let y = (i / w) as f32 + 1.5 * f;
+                    let value = 0.5
+                        + 0.15 * (x * 0.67 + y * 0.15).sin()
+                        + 0.15 * (x * 0.19 - y * 0.47).sin()
+                        + 0.1 * (x * 0.32 + y * 0.29).cos()
+                        + 0.08 * (x * 0.89 - y * 0.76).cos();
+                    [
+                        value,
+                        2. * value - 0.25,
+                        value * 3.,
+                        if x < 8. {
+                            0.
+                        } else if x < 32. {
+                            0.25
+                        } else {
+                            1.
+                        },
+                    ]
+                })
+                .collect::<Vec<[f32; 4]>>()
+        };
+        let upload = |data: &[[f32; 4]]| {
+            device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba32Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::default(),
+                bytemuck::cast_slice(data),
+            )
+        };
+        let first = make(0.);
+        let second = make(1.);
+        let blank = make(-1.);
+        let pair = plan.estimate(&first, &second, LUMA, plan.peak_bytes(), || false).unwrap();
+        let available = (0..w * h)
+            .filter(|&i| pair.motion(Direction::Forward, [i % w, i / w]).is_ok())
+            .count();
+        assert!(available > first.len() / 2);
+        assert!(plan
+            .estimate(&first, &blank, LUMA, plan.peak_bytes(), || false)
+            .unwrap()
+            .is_cut());
+        let frames = [upload(&first), upload(&second), upload(&blank)];
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let cut = gpu
+            .record(
+                device,
+                &mut encoder,
+                &mut ws,
+                [&frames[0], &frames[2]],
+                None,
+            )
+            .unwrap();
+        let valid = gpu
+            .record(
+                device,
+                &mut encoder,
+                &mut ws,
+                [&frames[0], &frames[1]],
+                None,
+            )
+            .unwrap();
+        queue.submit(Some(encoder.finish()));
+        for (other, field, image) in [(2, cut, &blank), (1, valid, &second)] {
+            verify_warp(
+                device,
+                queue,
+                &pipeline,
+                [&frames[0], &frames[other]],
+                &field,
+                [&first, image],
+                &plan,
+            );
+        }
     }
 }

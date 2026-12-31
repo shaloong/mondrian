@@ -4,9 +4,7 @@ use crate::{
     dense_flow_gpu::{DenseFlowGpu, DevicePlan},
     gpu_command::GpuCommandEncoder,
 };
-use mondrian_effects::{
-    dense_flow::FlowPlan, motion_blur::SAMPLES_PER_PASS, motion_window::MotionFilter,
-};
+use mondrian_effects::{motion_blur::SAMPLES_PER_PASS, motion_window::MotionFilter};
 use std::sync::OnceLock;
 use wgpu::util::DeviceExt;
 
@@ -26,7 +24,7 @@ impl Plan {
         grade: MotionFilter<'_>,
         limits: &wgpu::Limits,
     ) -> Option<Self> {
-        let flow = DevicePlan::new(&FlowPlan::new(extent, grade.detail()).ok()?, limits)?;
+        let flow = DevicePlan::new(&grade.flow_plan(extent).ok()?, limits)?;
         if limits.max_bindings_per_bind_group < 8
             || limits.max_sampled_textures_per_shader_stage < 4
             || limits.max_storage_textures_per_shader_stage < 1
@@ -110,7 +108,7 @@ impl MotionGpu {
         let size = output.size();
         let plan = Plan::new([size.width, size.height], grade, &device.limits())?;
         let pipe = match grade {
-            MotionFilter::Blur(_) => {
+            MotionFilter::Blur(_) | MotionFilter::Interpolate(_) => {
                 self.blur.get_or_init(|| pipeline(device, "integrate_shutter"))
             }
             MotionFilter::Deblur(_) => {
@@ -175,6 +173,13 @@ impl MotionGpu {
                         for (i, t) in batch.iter().enumerate() {
                             data[2 + i / 4][i % 4] = t.to_bits();
                         }
+                    }
+                    MotionFilter::Interpolate(interpolation) => {
+                        // 1/2 select shutter direction barriers. Retiming
+                        // uses a single pair, with its own cut behavior.
+                        data[0][1] = 4;
+                        data[1] = [r, g, b, 1f32.to_bits()];
+                        data[2][0] = interpolation.phase().to_bits();
                     }
                     MotionFilter::Deblur(d) => {
                         data[0][0] = d.axes();

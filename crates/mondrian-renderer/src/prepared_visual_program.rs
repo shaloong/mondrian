@@ -2200,22 +2200,42 @@ impl PreparedVisualProgram {
             else {
                 continue;
             };
+            // A schedule overlap can end at the exclusive Clip boundary.
+            // Such an endpoint is a valid audit bound but never a pixel
+            // sample. Mixed subframe phases also lack a common shutter grid.
+            // Retain the conservative history in both cases.
+            let selected = if let Some(frame) = program.frame_context() {
+                let range = frame.available_range();
+                let (a, b) = (clip.first_clip_time, clip.last_clip_time);
+                let span = b.checked_sub(a)?;
+                let rate = frame.frame_rate();
+                (range.contains(a)?
+                    && range.contains(b)?
+                    && (a == b
+                        || span.to_frame_position(rate, FrameRounding::Floor)?.frame
+                            == span.to_frame_position(rate, FrameRounding::Ceil)?.frame))
+                    .then_some((a, b))
+            } else {
+                None
+            };
             let mut references = Vec::new();
             program
-                .visit_visual_source_windows(|reference, offset, temporal, window| {
-                    if !references.contains(&(reference, offset, temporal, window)) {
-                        references.push((reference, offset, temporal, window));
-                    }
-                })
+                .visit_visual_source_windows_in_range(
+                    selected,
+                    |reference, offset, temporal, window, selected| {
+                        let dependency = (reference, offset, temporal, window, selected);
+                        if !references.contains(&dependency) {
+                            references.push(dependency);
+                        }
+                    },
+                )
                 .map_err(|error| MondrianError::EffectGraphEvaluationFailed {
                     reason: error.to_string(),
                 })?;
             if references.is_empty() {
                 continue;
             }
-            let a = self.schedule.clip_to_sequence_time(clip.placement, clip.first_clip_time)?;
-            let b = self.schedule.clip_to_sequence_time(clip.placement, clip.last_clip_time)?;
-            let lower = if references.iter().any(|(_, offset, _, _)| offset.is_negative()) {
+            let lower = if references.iter().any(|(_, offset, _, _, _)| offset.is_negative()) {
                 Some(
                     self.schedule
                         .admit_clip_effect_input(clip.placement)
@@ -2228,7 +2248,10 @@ impl PreparedVisualProgram {
             } else {
                 None
             };
-            for (reference, offset, temporal, window) in references {
+            for (reference, offset, temporal, window, selected) in references {
+                let (first, last) = selected.unwrap_or((clip.first_clip_time, clip.last_clip_time));
+                let a = self.schedule.clip_to_sequence_time(clip.placement, first)?;
+                let b = self.schedule.clip_to_sequence_time(clip.placement, last)?;
                 let (mut earliest, mut latest) = (a.min(b), a.max(b));
                 let maximum_samples = match window {
                     EffectVisualSourceWindow::Selected => None,
@@ -2250,7 +2273,14 @@ impl PreparedVisualProgram {
                     }
                 };
                 if let Some(maximum_samples) = maximum_samples {
-                    let range = self.schedule.clip_effect_input_author_range(clip.placement)?;
+                    // An unconstrained absolute retime may read a transition
+                    // handle. Prefix windows still start at the visible trim.
+                    let range = match (window, selected, program.frame_context()) {
+                        (EffectVisualSourceWindow::WholeClip, None, Some(frame)) => {
+                            frame.available_range()
+                        }
+                        _ => self.schedule.clip_effect_input_author_range(clip.placement)?,
+                    };
                     let base = self.evaluation_time_base();
                     let rate = Rational::new(base.den, base.num);
                     let count = range
@@ -4776,6 +4806,88 @@ pub(crate) mod tests {
                 (selected, selected)
             };
             assert_eq!((d.first, d.last), expected);
+        }
+    }
+
+    #[test]
+    fn timewarp_motion_history_audits_only_upstream_dependencies_with_exact_trim() {
+        use mondrian_core::VisualSourceReference;
+        for (selected, speed, angle, strength, expected) in [
+            (11, 100., 0., 0., (11, 11)),
+            (11, 100., 180., 100., (10, 14)),
+            (21, 100., 180., 100., (18, 21)),
+            (11, -100., 180., 100., (17, 21)),
+        ] {
+            let mut sequence = Sequence::new("Motion history");
+            let base = sequence.time_base();
+            let mut clip = Clip::new(AssetId::new(), tt(10, base), tt(12, base)).unwrap();
+            clip.clip_time_in = tt(5, base);
+            let matte = || {
+                let source = VisualSourceReference::Sequence {
+                    sequence_id: SequenceId::new(),
+                    retime: Default::default(),
+                };
+                let mut node = EffectNode::with_defaults(EffectType::SetMatte);
+                node.set_static_value_by_parameter(
+                    &EffectType::SetMatte.parameter_id("matte_source").unwrap(),
+                    PropertyValue::VisualSource(source),
+                )
+                .unwrap();
+                (node, source)
+            };
+            let (prefix, before) = matte();
+            let (suffix, after) = matte();
+            clip.add_effect_node(prefix);
+            for (kind, values) in [
+                (
+                    EffectType::MotionDeblur,
+                    vec![
+                        ("duration", PropertyValue::Int(2)),
+                        ("strength", PropertyValue::Float(strength)),
+                    ],
+                ),
+                (
+                    EffectType::MotionBlur,
+                    vec![("shutter_angle", PropertyValue::Float(angle))],
+                ),
+                (
+                    EffectType::Timewarp,
+                    vec![("speed", PropertyValue::Float(speed))],
+                ),
+            ] {
+                let mut node = EffectNode::with_defaults(kind.clone());
+                for (key, value) in values {
+                    node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                        .unwrap();
+                }
+                clip.add_effect_node(node);
+            }
+            clip.add_effect_node(suffix);
+            sequence.video_tracks[0].add_clip(clip).unwrap();
+            let selected = tt(selected, base);
+            let dependencies = prepare_stable(&sequence)
+                .auxiliary_range_dependencies(selected, selected)
+                .unwrap();
+            assert_eq!(dependencies.len(), 2);
+            let bounds = |reference| {
+                let dependency =
+                    dependencies.iter().find(|entry| entry.reference == reference).unwrap();
+                (dependency.first, dependency.last)
+            };
+            assert_eq!(bounds(before), (tt(expected.0, base), tt(expected.1, base)));
+            assert_eq!(bounds(after), (selected, selected));
+
+            // A multi-clip export may include a half-open edit point in
+            // its audit range. It must not be submitted to a pixel sampler.
+            let full = prepare_stable(&sequence)
+                .auxiliary_range_dependencies(TimelineTime::ZERO, tt(30, base))
+                .unwrap();
+            assert_eq!(full.len(), 2);
+            for reference in [before, after] {
+                let dependency = full.iter().find(|entry| entry.reference == reference).unwrap();
+                assert!(dependency.first <= tt(10, base));
+                assert!(dependency.last >= tt(21, base));
+            }
         }
     }
 

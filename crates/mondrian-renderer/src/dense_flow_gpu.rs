@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::gpu_command::GpuCommandEncoder;
-use mondrian_effects::dense_flow::{FlowLevel, FlowPlan};
+use mondrian_effects::dense_flow::{FlowLevel, FlowPlan, FlowSearch};
 use std::sync::OnceLock;
 use wgpu::util::DeviceExt;
 
@@ -62,6 +62,7 @@ impl DevicePlan {
             .sum::<u64>();
         let coarse = levels[1..]
             .iter()
+            .filter(|level| level.search.produces_grid())
             .map(|level| u64::from(level.grid[0] * level.grid[1]) * 16)
             .sum::<u64>()
             .max(8);
@@ -81,7 +82,9 @@ impl DevicePlan {
                 + STATS_BYTES
                 + levels.len() as u64 * size_of::<Controls>() as u64,
             field_bytes,
-            dispatches: 2 + 4 * levels.len() as u32,
+            dispatches: 2
+                + 3 * levels.len() as u32
+                + levels.iter().filter(|level| level.search.produces_grid()).count() as u32,
         };
         Some(Self { levels, guides, coarse, budget })
     }
@@ -101,13 +104,26 @@ impl DevicePlan {
             let [w, h] = level.extent;
             let [cols, rows] = level.grid;
             let area = (w + 6) * (h + 6);
-            let next = coarse + if i == 0 { 0 } else { 2 * cols * rows };
+            let next = coarse
+                + if i == 0 || !level.search.produces_grid() {
+                    0
+                } else {
+                    2 * cols * rows
+                };
             let controls: Controls = [
                 [w, h, guides, area],
                 [cols, rows, level.step, coarse],
                 [previous[0], previous[1], next, level.consensus_radius],
                 parent.map_or([0; 4], |p| [p.grid[0], p.grid[1], p.step, 1]),
-                [u32::from(i == 0), 0, 0, 0],
+                [
+                    u32::from(i == 0),
+                    match level.search {
+                        FlowSearch::TranslationRefinement => 1,
+                        FlowSearch::Block | FlowSearch::ConsensusOnly => 0,
+                    },
+                    0,
+                    0,
+                ],
                 [luma[0].to_bits(), luma[1].to_bits(), luma[2].to_bits(), 0],
             ];
             uniforms.push(
@@ -316,6 +332,9 @@ impl DenseFlowGpu {
             let side = 2 * level.consensus_radius + 1;
             dispatch(i, &kernels.consensus, side * side + 25, 1, 2);
             dispatch(i, &kernels.select, 1, 1, 2);
+            if !level.search.produces_grid() {
+                continue;
+            }
             dispatch(
                 i,
                 &kernels.solve,

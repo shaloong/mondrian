@@ -15,7 +15,13 @@ fn integrate_shutter(@builtin(global_invocation_id) id:vec3u){
     var delta=vec4f(0.);
     if exposure.flags.z==0u {delta=textureLoad(accumulation,vec2i(p),0);}
     let branch=exposure.flags.y;
+    let interpolate=branch==4u;
     if dense.header.w!=0u {
+        if interpolate {
+            let far=textureLoad(endpoint_frame,vec2i(p),0);
+            textureStore(output_frame,vec2i(p),select(center,far,exposure.phases[0].x>=0.5));
+            return;
+        }
         if all(p==vec2u(0u)){atomicOr(&stopped,branch);}
     }else if (atomicLoad(&stopped)&branch)==0u && exposure.flags.x!=0u {
         let near=textureLoad(origin_frame,vec2i(p),0);
@@ -42,6 +48,10 @@ fn integrate_shutter(@builtin(global_invocation_id) id:vec3u){
                 let factor=rounded((1.-offset)*motion.z);
                 weighted=rounded4(weighted+rounded4((associate_pixel(pixel)-base)*factor));
                 weight=rounded(weight+factor);
+            }
+            if interpolate && weight<0.25 {
+                let factor=rounded((0.25-weight)*t);
+                weighted=rounded4(weighted+rounded4((associate_pixel(far)-base)*factor));
             }
             delta=rounded4(delta+fraction_color(weighted,max(weight,0.25)));
         }

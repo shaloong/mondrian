@@ -34,6 +34,10 @@ fn consider(old:SearchState, d:vec2i, origin:vec2u, center:u32, opposite:u32) ->
 
 fn match_point(k:u32,p:vec2u,center:u32,opposite:u32) -> SearchState {
     var state=SearchState(vec2i(0),2913,0,2913);
+    if ctrl.flags.y!=0u {
+        state=consider(state,flow_delta(stats.prior[k]),p,center,opposite);
+        return consider(state,vec2i(0),p,center,opposite);
+    }
     if ctrl.parent.w==0u {
         for(var y=-4;y<=4;y++){
             for(var x=-4;x<=4;x++){

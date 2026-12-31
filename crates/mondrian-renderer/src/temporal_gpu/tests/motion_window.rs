@@ -203,6 +203,93 @@ fn device_motion_deblur_reconstructs_detail_and_preserves_coverage() {
     }
 }
 
+#[test]
+fn device_translation_refinement_reaches_both_motion_consumers() {
+    let mut runtime = hardware();
+    for (kind, name, source) in [
+        (
+            EffectType::MotionBlur,
+            "motion_blur",
+            image as fn(i64, bool) -> Vec<[f32; 4]>,
+        ),
+        (
+            EffectType::MotionDeblur,
+            "motion_deblur",
+            reconstruction_frame,
+        ),
+    ] {
+        let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        effect
+            .set_static_value_by_parameter(
+                &kind.parameter_id("flow_algorithm").unwrap(),
+                PropertyValue::Enum("translation_lk".into()),
+            )
+            .unwrap();
+        Case {
+            name,
+            case: 0,
+            n: 20,
+            count: 3,
+            cut: false,
+            image: source,
+            program: prepare(effect),
+        }
+        .compare(&mut runtime);
+    }
+}
+
+#[test]
+fn device_timewarp_interpolates_the_selected_pair_for_both_solvers() {
+    let mut runtime = hardware();
+    for (case, (algorithm, position, cut)) in [
+        ("pyramidal", 3.5, false),
+        ("translation_lk", 20.25, false),
+        ("pyramidal", 20.25, true),
+        ("translation_lk", 31.75, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let kind = EffectType::Timewarp;
+        let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        for (key, value) in [
+            ("adjust_by", PropertyValue::Enum("source_frame".into())),
+            ("source_frame", PropertyValue::Float(position)),
+            ("method", PropertyValue::Enum("pixel_motion".into())),
+            ("flow_algorithm", PropertyValue::Enum(algorithm.into())),
+        ] {
+            effect
+                .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        if case == 1 || case == 3 {
+            for key in ["red_weight", "green_weight", "blue_weight"] {
+                let value = if case == 1 && key == "green_weight" {
+                    100.
+                } else {
+                    0.
+                };
+                effect
+                    .set_static_value_by_parameter(
+                        &kind.parameter_id(key).unwrap(),
+                        PropertyValue::Float(value),
+                    )
+                    .unwrap();
+            }
+        }
+        Case {
+            name: "motion_interpolate",
+            case,
+            n: 20,
+            count: 2,
+            cut,
+            image,
+            program: prepare(effect),
+        }
+        .compare(&mut runtime);
+    }
+}
+
 struct Case {
     name: &'static str,
     case: usize,
@@ -306,6 +393,10 @@ impl Case {
         }
         let actual = gpu.output().tile().pixels();
         assert_eq!(expected.len(), actual.len());
+        eprintln!(
+            "{name} case {case} maximum absolute RGBA error {:.9e}",
+            max_channel_difference(expected, actual)
+        );
         for (index, (a, b)) in expected.iter().zip(actual).enumerate() {
             assert!(
                 (0..4).all(|i| (a[i] - b[i]).abs() <= PARITY_TOLERANCE),

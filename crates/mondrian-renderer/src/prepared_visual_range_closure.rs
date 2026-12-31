@@ -1132,6 +1132,133 @@ mod tests {
         assert!(range.occupied_frame_windows(FramePosition::new(50_001, rate)).is_err());
     }
 
+    fn prepare_export_frame(
+        closure: &PreparedVisualRangeClosure,
+        root: &Sequence,
+        selected: FramePosition,
+    ) -> PreparedVisualFrameClosure<()> {
+        let mut scratch = crate::TimelineCompositeScratch::default();
+        let resolution = root.settings.resolution;
+        let color = root
+            .settings
+            .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
+            .unwrap();
+        closure
+            .prepare_frame(
+                selected,
+                resolution,
+                color,
+                PreparedVisualChildCanvasPolicy::Authored,
+                |program, position, resolution, _, _| {
+                    assert!(Arc::ptr_eq(
+                        program,
+                        closure.program(program.sequence_id()).unwrap()
+                    ));
+                    let extent = mondrian_effects::EffectFrameExtent::new(
+                        resolution.width,
+                        resolution.height,
+                    );
+                    scratch
+                        .prepare_timeline_frame_execution(
+                            program,
+                            crate::TimelineFrameExecutionRequest::new(
+                                crate::TimelineEvaluationRequest::export(position),
+                                1,
+                                mondrian_effects::EffectExecutionContinuity::Discontinuous,
+                                extent,
+                                extent.full_frame_roi(),
+                                mondrian_core::ExecutionCancellationToken::new(),
+                            ),
+                        )
+                        .map(|frame| PreparedVisualFrameEvaluation::new(frame, ()))
+                        .map_err(|error| error.to_string())
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn timewarp_range_closure_keeps_exact_upstream_and_downstream_assets_for_export() {
+        use mondrian_core::{PropertyValue, VisualSourceReference};
+        use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
+        let mut child = Sequence::new("Maps");
+        let base = child.time_base();
+        let assets = [AssetId::new(), AssetId::new(), AssetId::new()];
+        for (frame, id) in [3, 4, 20].into_iter().zip(assets) {
+            child.video_tracks[0]
+                .add_clip(Clip::new(id, tt(frame, base), tt(1, base)).unwrap())
+                .unwrap();
+        }
+        let mut root = Sequence::new("Selected export");
+        let main = AssetId::new();
+        let mut clip = Clip::new(main, tt(0, base), tt(24, base)).unwrap();
+        let mut overlay = Sequence::new("Post-warp map");
+        let current = AssetId::new();
+        overlay.video_tracks[0]
+            .add_clip(Clip::new(current, tt(20, base), tt(1, base)).unwrap())
+            .unwrap();
+        let add_matte = |clip: &mut Clip, sequence_id| {
+            let mut matte = EffectNode::with_defaults(EffectType::SetMatte);
+            matte
+                .set_static_value_by_parameter(
+                    &EffectType::SetMatte.parameter_id("matte_source").unwrap(),
+                    PropertyValue::VisualSource(VisualSourceReference::Sequence {
+                        sequence_id,
+                        retime: Default::default(),
+                    }),
+                )
+                .unwrap();
+            clip.add_effect_node(matte);
+        };
+        add_matte(&mut clip, child.id);
+        let mut warp = EffectNode::with_defaults(EffectType::Timewarp);
+        for (key, value) in [
+            ("method", PropertyValue::Enum("pixel_motion".into())),
+            ("adjust_by", PropertyValue::Enum("source_frame".into())),
+            ("source_frame", PropertyValue::Float(3.5)),
+        ] {
+            warp.set_static_value_by_parameter(
+                &EffectType::Timewarp.parameter_id(key).unwrap(),
+                value,
+            )
+            .unwrap();
+        }
+        clip.add_effect_node(warp);
+        add_matte(&mut clip, overlay.id);
+        root.video_tracks[0].add_clip(clip).unwrap();
+        let selected = tt(20, base);
+        let (upstream, downstream) = (child.id, overlay.id);
+        let closure = stable_range_closure(
+            &root,
+            &[child, overlay],
+            PreparedVisualNestedRange::Bounded { first: selected, last: selected },
+        );
+        assert_eq!(
+            closure.media_asset_ids(),
+            &BTreeSet::from([main, assets[0], assets[1], current])
+        );
+
+        // This is the Export frame plan before the decoder provides a
+        // raster. Neither source nor pre-warp map may request frame 20.
+        let frame = prepare_export_frame(&closure, &root, FramePosition::new(20, base));
+        let owner = frame.node(frame.root()).unwrap();
+        let [media] = owner.evaluation().temporal_media_inputs() else {
+            panic!("expected exactly one temporal media producer");
+        };
+        let mut source_times = media.source_samples().map(|(time, _)| time).collect::<Vec<_>>();
+        source_times.sort();
+        assert_eq!(source_times, [tt(3, base), tt(4, base)]);
+        assert_eq!(owner.auxiliary_visual_sources().len(), 3);
+        let mut children = frame
+            .nodes()
+            .iter()
+            .filter(|node| node.sequence_id() != root.id)
+            .map(|node| (node.sequence_id(), node.frame()))
+            .collect::<Vec<_>>();
+        children.sort_by_key(|(_, frame)| *frame);
+        assert_eq!(children, [(upstream, 3), (upstream, 4), (downstream, 20)]);
+    }
+
     #[test]
     fn range_closure_collects_only_selected_nested_media_and_programs() {
         let mut child = Sequence::new("child");
@@ -1197,44 +1324,7 @@ mod tests {
             }])
         );
 
-        let mut scratch = crate::TimelineCompositeScratch::default();
-        let resolution = root.settings.resolution;
-        let color = root
-            .settings
-            .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
-            .unwrap();
-        let prepared = closure
-            .prepare_frame(
-                FramePosition::new(6, rate),
-                resolution,
-                color,
-                PreparedVisualChildCanvasPolicy::Authored,
-                |program, position, resolution, _, _| {
-                    assert!(Arc::ptr_eq(
-                        program,
-                        closure.program(program.sequence_id()).unwrap()
-                    ));
-                    let extent = mondrian_effects::EffectFrameExtent::new(
-                        resolution.width,
-                        resolution.height,
-                    );
-                    scratch
-                        .prepare_timeline_frame_execution(
-                            program,
-                            crate::TimelineFrameExecutionRequest::new(
-                                crate::TimelineEvaluationRequest::export(position),
-                                1,
-                                mondrian_effects::EffectExecutionContinuity::Discontinuous,
-                                extent,
-                                extent.full_frame_roi(),
-                                mondrian_core::ExecutionCancellationToken::new(),
-                            ),
-                        )
-                        .map(|frame| PreparedVisualFrameEvaluation::new(frame, ()))
-                        .map_err(|error| error.to_string())
-                },
-            )
-            .unwrap();
+        let prepared = prepare_export_frame(&closure, &root, FramePosition::new(6, rate));
         let [root_node, child_node] = prepared.nodes() else {
             panic!("expected the root and its selected child");
         };
@@ -1251,7 +1341,7 @@ mod tests {
         let error = closure
             .prepare_frame::<()>(
                 FramePosition::new(40, rate),
-                resolution,
+                root.settings.resolution,
                 root_node.color_context().clone(),
                 PreparedVisualChildCanvasPolicy::Authored,
                 |_, _, _, _, _| panic!("outside-range sample entered the evaluator"),
