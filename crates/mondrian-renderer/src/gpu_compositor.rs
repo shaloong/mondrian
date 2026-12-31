@@ -27340,15 +27340,102 @@ colorspaces:
         title.appearance.stroke_width = 3.0;
         title.appearance.stroke_color = Color::from_rgba8(240, 15, 50, 160);
         title.appearance.shadow_distance = 10.0;
+        title.appearance.shadow_angle = angle;
         title.appearance.shadow_softness = 5.0;
         title.appearance.shadow_color = Color::from_rgba8(15, 40, 200, 180);
         title.appearance.background_color = Color::from_rgba8(20, 150, 80, 170);
         title.appearance.background_opacity = 0.45;
         title.appearance.opacity = 0.73;
         title.vector_transform = motion.project(canvas, SampleAspectRatio::SQUARE).unwrap();
+        composite_evaluated_title(&title, canvas).await
+    }
+
+    #[tokio::test]
+    async fn metadata_burn_in_video_stream_fields_reach_gpu_from_the_prepared_timeline() {
+        use crate::{PreparedVisualProgram, TimelineEvaluationRequest, TimelineRenderPlanElement};
+        use mondrian_core::{
+            AssetId, FramePosition, PropertyHost, PropertyMutation, PropertyValue, Resolution,
+            TimelineTime, TitleAssetNames, TITLE_METADATA_LINE_PATHS,
+        };
+        use mondrian_timeline::{Clip, Sequence};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/small/h264-bframes.mp4");
+        let probe = mondrian_media::probe_media_info(&path).unwrap();
+        let video = probe.primary_video().unwrap();
+        let mut names = TitleAssetNames::from_source(None, &path);
+        names.set_video_stream(video);
+        let asset = AssetId::new();
+        let labels = std::collections::HashMap::from([(asset, names)]);
+        let mut sequence = Sequence::new("Metadata");
+        let canvas = Resolution { width: 192, height: 108 };
+        sequence.settings.resolution = canvas;
+        sequence.video_tracks[0]
+            .add_clip(Clip::new(asset, TimelineTime::ZERO, TimelineTime::ONE).unwrap())
+            .unwrap();
+        let mut title = Clip::new_metadata_burn_in_title(
+            mondrian_core::default_basic_title_font_family(),
+            TimelineTime::ZERO,
+            TimelineTime::ONE,
+        )
+        .unwrap();
+        for (paths, (key, y)) in TITLE_METADATA_LINE_PATHS
+            .into_iter()
+            .zip([("video_codec", 0.2), ("encoded_resolution", 0.55)])
+        {
+            for (path, value) in [
+                (paths.enabled, PropertyValue::Bool(true)),
+                (paths.field, PropertyValue::Enum(key.to_owned())),
+                (paths.position, PropertyValue::Vec2([0.35, y].into())),
+            ] {
+                title
+                    .apply_property_mutation(PropertyMutation::SetStaticValue {
+                        path: path.into(),
+                        value,
+                    })
+                    .unwrap();
+            }
+        }
+        sequence.video_tracks[1].add_clip(title).unwrap();
+        let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let plan = crate::timeline_render_plan::evaluate_prepared_visual_program_with_title_assets(
+            &program,
+            TimelineEvaluationRequest::export(FramePosition::new(0, sequence.time_base())),
+            &mut mondrian_effects::EffectExecutionSession::default(),
+            Some(&labels),
+        )
+        .unwrap();
+        let Some(TimelineRenderPlanElement::BasicTitle(layer)) = plan.elements.last() else {
+            panic!("missing prepared metadata title");
+        };
+        let lines = &layer.title.positioned_lines;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "H.264");
+        assert_eq!(lines[1].text, format!("{} x {}", video.width, video.height));
+        let (pixels, error) = composite_evaluated_title(&layer.title, canvas).await;
+        assert!(error <= 1.0e-4, "metadata composite error {error}");
+        for half in pixels.chunks_exact((canvas.width * canvas.height / 2) as usize) {
+            assert!(
+                half.iter().any(|pixel| pixel[3] > 0.85),
+                "missing metadata line"
+            );
+        }
+    }
+
+    async fn composite_evaluated_title(
+        title: &mondrian_core::EvaluatedBasicTitle,
+        canvas: mondrian_core::Resolution,
+    ) -> (Vec<[f32; 4]>, f32) {
+        use crate::{
+            composite_timeline_elements_color_frame, project_basic_title_transform,
+            BasicTitleRasterizer, TimelineCompositeElement, TimelineCompositeOptions,
+            TimelineCompositeScratch, TimelineEffectColorRuntime, TimelineMediaLayer,
+        };
+        use mondrian_core::{ColorEngine, ImageSampling, SampleAspectRatio};
+
+        let working = WorkingColorSpace::LinearRec709;
         let title = BasicTitleRasterizer::new()
             .rasterize(
-                &title,
+                title,
                 canvas,
                 0.2,
                 canvas,

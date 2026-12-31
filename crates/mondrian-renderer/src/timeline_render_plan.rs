@@ -2692,6 +2692,89 @@ mod tests {
     }
 
     #[test]
+    fn metadata_burn_in_stream_fields_observe_track_cuts_and_skip_absent_evidence() {
+        use mondrian_core::{TitleAssetNames, TITLE_METADATA_LINE_PATHS};
+        let mut sequence = Sequence::new("Metadata track cuts");
+        let grid = sequence.time_base();
+        let track = sequence.video_tracks[0].id;
+        let mut assets = HashMap::new();
+        for (start, codec, grid_label) in [
+            (0, Some("AV1"), Some("1080 x 1920")),
+            (2, None, Some("720 x 480")),
+            (4, None, None),
+        ] {
+            let id = AssetId::new();
+            let mut names = TitleAssetNames::from_source(None, std::path::Path::new("source.mov"));
+            names.video_codec = codec.map(str::to_owned);
+            names.encoded_resolution = grid_label.map(str::to_owned);
+            assets.insert(id, names);
+            sequence.video_tracks[0]
+                .add_clip(Clip::new(id, tt(start, grid), tt(2, grid)).unwrap())
+                .unwrap();
+        }
+        let decoy = AssetId::new();
+        let mut names = TitleAssetNames::from_source(None, std::path::Path::new("other.mov"));
+        names.video_codec = Some("VP9".to_owned());
+        assets.insert(decoy, names);
+        sequence.video_tracks[1]
+            .add_clip(Clip::new(decoy, tt(0, grid), tt(6, grid)).unwrap())
+            .unwrap();
+
+        let mut title = Clip::new_metadata_burn_in_title(
+            mondrian_core::default_basic_title_font_family(),
+            tt(0, grid),
+            tt(6, grid),
+        )
+        .unwrap();
+        for (paths, field) in
+            TITLE_METADATA_LINE_PATHS.into_iter().zip(["video_codec", "encoded_resolution"])
+        {
+            for (path, value) in [
+                (paths.enabled, PropertyValue::Bool(true)),
+                (paths.field, PropertyValue::Enum(field.into())),
+                (paths.track, PropertyValue::Text(track.to_string())),
+            ] {
+                title
+                    .apply_property_mutation(PropertyMutation::SetStaticValue {
+                        path: path.into(),
+                        value,
+                    })
+                    .unwrap();
+            }
+        }
+        sequence.video_tracks[2].add_clip(title).unwrap();
+        let prepared = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let mut session = EffectExecutionSession::default();
+        for (frame, expected) in [
+            (1, vec!["AV1", "1080 x 1920"]),
+            (2, vec!["720 x 480"]),
+            (4, vec![]),
+            (0, vec!["AV1", "1080 x 1920"]),
+        ] {
+            let plan = evaluate_prepared_visual_program_with_title_assets(
+                &prepared,
+                TimelineEvaluationRequest::export(fp(frame, grid)),
+                &mut session,
+                Some(&assets),
+            )
+            .unwrap();
+            let actual: Vec<_> = plan
+                .elements
+                .iter()
+                .filter_map(|item| {
+                    let TimelineRenderPlanElement::BasicTitle(layer) = item else {
+                        return None;
+                    };
+                    Some(&layer.title.positioned_lines)
+                })
+                .flatten()
+                .map(|line| line.text.as_str())
+                .collect();
+            assert_eq!(actual, expected, "frame {frame}");
+        }
+    }
+
+    #[test]
     fn sound_timecode_follows_the_selected_audio_track_and_half_open_component_cut() {
         use mondrian_core::{
             AudioSourceComponentId, AudioSourceTimecode, TitleAssetNames, TITLE_METADATA_LINE_PATHS,
