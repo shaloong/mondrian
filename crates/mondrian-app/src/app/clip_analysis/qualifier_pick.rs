@@ -17,6 +17,7 @@ use mondrian_core::{
     PropertyValue, TimelineTime,
 };
 use mondrian_editor_state::AuthoringSessionId;
+use mondrian_effects::qualifier_keyer::sampling::{Band, HueRange, RangeEdit, Selection};
 use mondrian_renderer::effect_sampling::{EffectInputProbe, ProbeMedia};
 use serde::{Deserialize, Serialize};
 
@@ -47,12 +48,13 @@ pub(crate) enum Operation {
 pub(crate) struct Pick {
     pub(crate) target: Target,
     pub(crate) position: [f32; 2],
+    pub(crate) end: [f32; 2],
     pub(crate) operation: Operation,
 }
 
 pub(super) struct SampleJob {
     pub(super) cancellation: ExecutionCancellationToken,
-    pub(super) worker: JoinHandle<std::result::Result<[f32; 3], String>>,
+    pub(super) worker: JoinHandle<std::result::Result<Vec<[f32; 3]>, String>>,
     pick: Pick,
     publication: crate::app::StatusPublicationId,
 }
@@ -87,8 +89,10 @@ impl AppState {
         let three_d = match effect.evaluate_enum_parameter(&parameter("mode")?, author)?.as_str() {
             "three_dimensional" => true,
             "hsl"
-                if effect.evaluate_parameter(&parameter("use_hue")?, author)?
-                    == PropertyValue::Bool(true) =>
+                if ["use_hue", "use_saturation", "use_luminance"].into_iter().any(|key| {
+                    parameter(key).and_then(|id| effect.evaluate_parameter(&id, author))
+                        == Some(PropertyValue::Bool(true))
+                }) =>
             {
                 false
             }
@@ -108,8 +112,8 @@ impl AppState {
     pub(crate) fn start_qualifier_pick(&mut self, pick: Pick) -> Result<()> {
         if !self.can_start_clip_analysis()
             || self.qualifier_pick_target() != Some(pick.target)
-            || (!pick.target.three_d && pick.operation != Operation::Replace)
-            || !pick.position.iter().all(|v| (0.0..1.0).contains(v))
+            || (pick.target.three_d && pick.position != pick.end)
+            || !pick.position.iter().chain(&pick.end).all(|v| (0.0..1.0).contains(v))
         {
             return Err(failure("unavailable qualifier target"));
         }
@@ -151,7 +155,7 @@ impl AppState {
         let token = cancellation.clone();
         let worker = std::thread::Builder::new()
             .name("mondrian-qualifier-sample".into())
-            .spawn(move || request.sample(&snapshot, &token))
+            .spawn(move || request.sample_segment(&snapshot, &token, pick.end))
             .map_err(failure)?;
         self.set_status_hint(AppMessage::new("viewer-qualifier-sampling"), false);
         self.clip_analysis.sample = Some(SampleJob {
@@ -183,7 +187,7 @@ impl AppState {
             return true;
         }
         if let Err(error) = result
-            .and_then(|rgb| self.publish_qualifier_pick(job.pick, rgb).map_err(|e| e.to_string()))
+            .and_then(|rgb| self.publish_qualifier_pick(job.pick, &rgb).map_err(|e| e.to_string()))
         {
             self.set_status_hint(
                 AppMessage::new("viewer-qualifier-failed").with_text("err", error),
@@ -193,7 +197,7 @@ impl AppState {
         true
     }
 
-    fn publish_qualifier_pick(&mut self, pick: Pick, rgb: [f32; 3]) -> Result<()> {
+    fn publish_qualifier_pick(&mut self, pick: Pick, colors: &[[f32; 3]]) -> Result<()> {
         if self.qualifier_pick_target() != Some(pick.target) {
             return Err(failure("stale sample"));
         }
@@ -206,37 +210,48 @@ impl AppState {
             .iter()
             .find(|effect| effect.id == pick.target.effect)
             .ok_or_else(|| failure("missing effect"))?;
-        let (id, value) = if pick.target.three_d {
-            let id = EffectType::Qualifier.parameter_id("samples").map_err(failure)?;
-            let author = clip.timeline_to_clip_time(pick.target.time)?;
-            let Some(PropertyValue::QualifierSamples(existing)) =
-                effect.evaluate_parameter(&id, author)
-            else {
-                return Err(failure("invalid sample list"));
-            };
-            let mut samples = if pick.operation == Operation::Replace {
-                Vec::new()
-            } else {
-                existing.samples().to_vec()
-            };
-            let op = if pick.operation == Operation::Exclude {
-                QualifierSampleOperation::Exclude
-            } else {
-                QualifierSampleOperation::Include
-            };
-            samples.push(QualifierSample::new(rgb, op));
-            (
-                id,
-                PropertyValue::QualifierSamples(QualifierSampleSet::new(samples).map_err(failure)?),
-            )
-        } else {
-            let hue = mondrian_effects::qualifier_keyer::sampled_hue_degrees(rgb)
-                .ok_or_else(|| failure("neutral pixel has no hue"))?;
-            (
-                EffectType::Qualifier.parameter_id("hue_center").map_err(failure)?,
-                PropertyValue::Float(hue),
-            )
+        let author = clip.timeline_to_clip_time(pick.target.time)?;
+        if !pick.target.three_d {
+            let space = self
+                .active_sequence()
+                .ok_or_else(|| failure("missing sequence"))?
+                .settings
+                .root_program_color_context(self.project_color_environment())
+                .map_err(failure)?
+                .working_color_space();
+            let writes = hsl_writes(effect, author, colors, space, pick.operation)?;
+            if !writes.is_empty() {
+                self.set_effect_parameter_values_described(
+                    clip.id,
+                    effect.id,
+                    &writes,
+                    "采样键控范围",
+                )?;
+            }
+            return Ok(());
+        }
+        let [rgb] = colors else {
+            return Err(failure("3D selection requires a single sample"));
         };
+        let id = EffectType::Qualifier.parameter_id("samples").map_err(failure)?;
+        let Some(PropertyValue::QualifierSamples(existing)) =
+            effect.evaluate_parameter(&id, author)
+        else {
+            return Err(failure("invalid sample list"));
+        };
+        let mut samples = if pick.operation == Operation::Replace {
+            Vec::new()
+        } else {
+            existing.samples().to_vec()
+        };
+        let op = if pick.operation == Operation::Exclude {
+            QualifierSampleOperation::Exclude
+        } else {
+            QualifierSampleOperation::Include
+        };
+        samples.push(QualifierSample::new(*rgb, op));
+        let value =
+            PropertyValue::QualifierSamples(QualifierSampleSet::new(samples).map_err(failure)?);
         let parameter = effect
             .properties
             .unique_address_for_parameter_id(&id)
@@ -250,6 +265,91 @@ impl AppState {
         ))?;
         Ok(())
     }
+}
+
+fn hsl_writes(
+    effect: &mondrian_effects::EffectNode,
+    author: TimelineTime,
+    colors: &[[f32; 3]],
+    space: mondrian_core::WorkingColorSpace,
+    operation: Operation,
+) -> Result<Vec<ParameterValueWrite>> {
+    let read = |key: &str| {
+        EffectType::Qualifier
+            .parameter_id(key)
+            .ok()
+            .and_then(|id| effect.evaluate_parameter(&id, author))
+    };
+    let enabled = |key: &str| read(key) == Some(PropertyValue::Bool(true));
+    let number = |key: &str| match read(key) {
+        Some(PropertyValue::Float(value)) if value.is_finite() => Ok(value),
+        _ => Err(failure(format!("invalid selection parameter {key}"))),
+    };
+    let band = |key: &str, low: &str, high: &str, softness: &str| -> Result<Option<Band>> {
+        if !enabled(key) {
+            return Ok(None);
+        }
+        Ok(Some(Band {
+            low: number(low)?,
+            high: number(high)?,
+            softness: number(softness)?,
+        }))
+    };
+    let selection = Selection {
+        hue: if enabled("use_hue") {
+            Some(HueRange {
+                center: number("hue_center")?,
+                width: number("hue_width")?,
+                softness: number("hue_softness")?,
+            })
+        } else {
+            None
+        },
+        saturation: band(
+            "use_saturation",
+            "saturation_low",
+            "saturation_high",
+            "saturation_softness",
+        )?,
+        luminance: band(
+            "use_luminance",
+            "luminance_low",
+            "luminance_high",
+            "luminance_softness",
+        )?,
+    };
+    let mode = match operation {
+        Operation::Replace => RangeEdit::Replace,
+        Operation::Include => RangeEdit::Include,
+        Operation::Exclude => RangeEdit::Exclude,
+    };
+    let updated = selection.edited(mode, colors, space).map_err(failure)?;
+    let mut writes = Vec::new();
+    let mut write = |key: &str, value: f32| -> Result<()> {
+        if number(key)? == value {
+            return Ok(());
+        }
+        let id = EffectType::Qualifier.parameter_id(key).map_err(failure)?;
+        let parameter = effect
+            .properties
+            .unique_address_for_parameter_id(&id)
+            .ok_or_else(|| failure("missing selection property"))?;
+        writes.push(ParameterValueWrite::Value { parameter, value: PropertyValue::Float(value) });
+        Ok(())
+    };
+    if let Some(hue) = updated.hue {
+        write("hue_center", hue.center)?;
+        write("hue_width", hue.width)?;
+    }
+    if let Some(s) = updated.saturation {
+        write("saturation_low", s.low)?;
+        write("saturation_high", s.high)?;
+    }
+    if let Some(l) = updated.luminance {
+        write("luminance_low", l.low)?;
+        write("luminance_high", l.high)?;
+    }
+    Ok(writes)
 }
 
 #[cfg(test)]
@@ -285,6 +385,7 @@ mod tests {
         let pick = Pick {
             target: state.qualifier_pick_target().unwrap(),
             position: [0.5; 2],
+            end: [0.5; 2],
             operation: Operation::Replace,
         };
         (state, pick)
@@ -313,19 +414,48 @@ mod tests {
             value(&state, pick, "hue_center"),
             PropertyValue::Float(240.)
         );
-        assert!(state.publish_qualifier_pick(pick, [1., 0., 0.]).is_err());
+        assert!(state.publish_qualifier_pick(pick, &[[1., 0., 0.]]).is_err());
         assert!(state.undo_timeline().unwrap());
         assert_eq!(value(&state, pick, "hue_center"), initial);
     }
 
     #[test]
+    fn qualifier_pick_segment_commits_one_range_edit_and_preserves_softness() {
+        let (mut state, mut pick) = fixture(false);
+        let keys = [
+            "hue_center",
+            "hue_width",
+            "saturation_low",
+            "saturation_high",
+            "luminance_low",
+            "luminance_high",
+        ];
+        let initial = keys.map(|key| value(&state, pick, key));
+        let feather = value(&state, pick, "hue_softness");
+        state.publish_qualifier_pick(pick, &[[1., 0.1, 0.], [1., 0., 0.1]]).unwrap();
+        let red = keys.map(|key| value(&state, pick, key));
+        assert!(matches!(red[1], PropertyValue::Float(width) if width<40.));
+        assert_ne!(red[2], initial[2]);
+        assert_ne!(red[5], initial[5]);
+        assert_eq!(value(&state, pick, "hue_softness"), feather);
+        pick.target = state.qualifier_pick_target().unwrap();
+        pick.operation = Operation::Include;
+        state.publish_qualifier_pick(pick, &[[0., 1., 0.]]).unwrap();
+        assert!(matches!(value(&state,pick,"hue_width"),PropertyValue::Float(width) if width>120.));
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(keys.map(|key| value(&state, pick, key)), red);
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(keys.map(|key| value(&state, pick, key)), initial);
+    }
+
+    #[test]
     fn qualifier_pick_replaces_and_excludes_without_clamping_unrepresentable_samples() {
         let (mut state, mut pick) = fixture(true);
-        assert!(state.publish_qualifier_pick(pick, [2., 1., 1.]).is_err());
-        state.publish_qualifier_pick(pick, [0., 0., 1.]).unwrap();
+        assert!(state.publish_qualifier_pick(pick, &[[2., 1., 1.]]).is_err());
+        state.publish_qualifier_pick(pick, &[[0., 0., 1.]]).unwrap();
         pick.target = state.qualifier_pick_target().unwrap();
         pick.operation = Operation::Exclude;
-        state.publish_qualifier_pick(pick, [0., 1., 0.]).unwrap();
+        state.publish_qualifier_pick(pick, &[[0., 1., 0.]]).unwrap();
         let PropertyValue::QualifierSamples(set) = value(&state, pick, "samples") else {
             panic!("missing samples")
         };

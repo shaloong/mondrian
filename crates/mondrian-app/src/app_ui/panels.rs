@@ -1616,7 +1616,7 @@ impl ViewerPanelModel {
                     viewer_text(
                         localizer,
                         "viewer-qualifier-hsl-hint",
-                        "按住 Alt 单击，从效果输入取样并设置色相中心。",
+                        "Alt 单击或拖线取样设置已启用的范围，另按 Shift 扩大或 Ctrl 收窄。",
                     )
                 }
             })
@@ -2109,13 +2109,13 @@ pub(super) fn configure_qualifier_picker(
     picker: Option<ViewerQualifierPicker>,
 ) {
     use crate::app::clip_analysis::qualifier_pick::{Operation, Pick, ACTION};
-    use mondrian_ui_widgets::viewer_surface::ViewerSampleAction;
+    use mondrian_ui_widgets::viewer_surface::{ViewerSampleAction, ViewerSamplePicker};
     surface.replace_sample_picker(picker.map(|picker| {
         let target = picker.target;
-        let action: Box<ViewerSampleAction> = Box::new(move |position, modifiers| {
-            let operation = if target.three_d && modifiers.ctrl {
+        let action: Box<ViewerSampleAction> = Box::new(move |position, end, modifiers| {
+            let operation = if modifiers.ctrl {
                 Operation::Exclude
-            } else if target.three_d && modifiers.shift {
+            } else if modifiers.shift {
                 Operation::Include
             } else {
                 Operation::Replace
@@ -2123,11 +2123,15 @@ pub(super) fn configure_qualifier_picker(
             Action::Custom {
                 namespace: crate::app::ui_actions::APP_SHELL_NAMESPACE.into(),
                 name: ACTION.into(),
-                payload: serde_json::to_value(Pick { target, position, operation })
+                payload: serde_json::to_value(Pick { target, position, end, operation })
                     .expect("finite source coordinates"),
             }
         });
-        (picker.sequence_from_source, action)
+        ViewerSamplePicker {
+            sequence_from_source: picker.sequence_from_source,
+            allow_segment: !target.three_d,
+            action,
+        }
     }));
 }
 

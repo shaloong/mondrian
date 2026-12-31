@@ -44,7 +44,22 @@ impl EffectInputProbe {
         sequence: &Sequence,
         token: &ExecutionCancellationToken,
     ) -> Result<[f32; 3], String> {
-        if token.is_canceled() || !self.position.iter().all(|v| (0.0..1.0).contains(v)) {
+        self.sample_segment(sequence, token, self.position)?
+            .into_iter()
+            .next()
+            .ok_or("empty probe".into())
+    }
+
+    /// Sample both endpoints and up to 254 regularly spaced interior pixels
+    /// from a single prefix evaluation, independent of pointer event cadence.
+    pub fn sample_segment(
+        &self,
+        sequence: &Sequence,
+        token: &ExecutionCancellationToken,
+        end: [f32; 2],
+    ) -> Result<Vec<[f32; 3]>, String> {
+        if token.is_canceled() || !self.position.iter().chain(&end).all(|v| (0.0..1.0).contains(v))
+        {
             return Err("unavailable sample position".into());
         }
         let clip = sequence.find_clip(self.clip).ok_or("missing Clip")?;
@@ -158,23 +173,53 @@ impl EffectInputProbe {
         {
             return Err("effect input changed raster geometry or working space".into());
         }
-        let [x, y] = self.position;
-        let x = (f64::from(x) * f64::from(pixels.width)) as usize;
-        let y = (f64::from(y) * f64::from(pixels.height)) as usize;
-        let &[r, g, b, a] =
-            pixels.data.get(y * pixels.width as usize + x).ok_or("missing sample")?;
-        if !a.is_finite() || a <= 0. {
+        let grid = |[x, y]: [f32; 2]| {
+            [
+                (f64::from(x) * f64::from(pixels.width)) as usize,
+                (f64::from(y) * f64::from(pixels.height)) as usize,
+            ]
+        };
+        let [x0, y0] = grid(self.position);
+        let [x1, y1] = grid(end);
+        let steps = x0.abs_diff(x1).max(y0.abs_diff(y1)).min(255);
+        let mut colors = Vec::with_capacity(steps + 1);
+        for index in 0..=steps {
+            if token.is_canceled() {
+                return Err("sampling canceled".into());
+            }
+            let interpolate = |a: usize, b: usize| {
+                if steps == 0 {
+                    a
+                } else {
+                    ((a as u64 * (steps - index) as u64
+                        + b as u64 * index as u64
+                        + steps as u64 / 2)
+                        / steps as u64) as usize
+                }
+            };
+            let (x, y) = (interpolate(x0, x1), interpolate(y0, y1));
+            let &[r, g, b, a] =
+                pixels.data.get(y * pixels.width as usize + x).ok_or("missing sample")?;
+            if !a.is_finite() {
+                return Err("invalid source coverage".into());
+            }
+            if a <= 0. {
+                continue;
+            }
+            let color = if pixels.alpha.is_premultiplied() {
+                [r / a, g / a, b / a]
+            } else {
+                [r, g, b]
+            };
+            if !color.into_iter().all(f32::is_finite) {
+                return Err("nonfinite input pixel".into());
+            }
+            colors.push(color);
+        }
+        if colors.is_empty() {
             return Err("transparent input pixel".into());
         }
-        let color = if pixels.alpha.is_premultiplied() {
-            [r / a, g / a, b / a]
-        } else {
-            [r, g, b]
-        };
-        if !color.into_iter().all(f32::is_finite) {
-            return Err("nonfinite input pixel".into());
-        }
-        Ok(color)
+        Ok(colors)
     }
 }
 
@@ -244,6 +289,10 @@ mod tests {
         sequence.video_tracks[0].add_clip(clip).unwrap();
         let token = ExecutionCancellationToken::new();
         let after = probe.sample(&sequence, &token).unwrap();
+        let segment = probe.sample_segment(&sequence, &token, [0.75, 0.25]).unwrap();
+        assert!(segment.len() > 1 && segment.len() <= 256);
+        assert_eq!(segment[0], after);
+        assert!(probe.sample_segment(&sequence, &token, [1., 0.25]).is_err());
         sequence.video_tracks[0].clips[0].set_effect_enabled(original, false).unwrap();
         let before = probe.sample(&sequence, &token).unwrap();
         for (inverted, plain) in after.into_iter().zip(before) {
