@@ -1308,7 +1308,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6939;
+    const EXPECTED_MESSAGE_COUNT: usize = 6945;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -5650,8 +5650,8 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
         .expect("Integrated Color definition");
     assert_eq!(
         effect.properties.iter().count(),
-        44,
-        "fresh Integrated Color carries exactly the forty-four Stage A+B+C workbook controls"
+        50,
+        "fresh Integrated Color carries exactly the fifty Stage A+B+C workbook controls"
     );
     assert_eq!(effect_type.key(), "builtin.integrated_color");
     assert_eq!(effect_type.display_name(), "综合调色");
@@ -5776,7 +5776,14 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
         &str,
         mondrian_core::automation::PropertyValue,
         bool,
-    ); 44] = [
+    ); 50] = [
+        (
+            "basic_enabled",
+            "启用基本校正",
+            "Enable Basic Correction",
+            mondrian_core::automation::PropertyValue::Bool(true),
+            false,
+        ),
         (
             "input_lut",
             "输入 LUT",
@@ -5897,6 +5904,20 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             false,
         ),
         (
+            "auto_balance_strength",
+            "自动色阶强度",
+            "Auto Levels Strength",
+            mondrian_core::automation::PropertyValue::Float(50.0),
+            true,
+        ),
+        (
+            "creative_enabled",
+            "启用创意调色",
+            "Enable Creative Adjustments",
+            mondrian_core::automation::PropertyValue::Bool(true),
+            false,
+        ),
+        (
             "look",
             "Look",
             "Look",
@@ -5946,6 +5967,13 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             true,
         ),
         (
+            "curves_enabled",
+            "启用曲线",
+            "Enable Curves",
+            mondrian_core::automation::PropertyValue::Bool(true),
+            false,
+        ),
+        (
             "hue_vs_saturation",
             "色相对饱和度",
             "Hue vs Saturation",
@@ -5978,6 +6006,13 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             "饱和度对饱和度",
             "Saturation vs Saturation",
             mondrian_core::PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.5).unwrap()),
+            false,
+        ),
+        (
+            "hsl_enabled",
+            "启用 HSL 辅助",
+            "Enable HSL Secondary",
+            mondrian_core::automation::PropertyValue::Bool(true),
             false,
         ),
         (
@@ -6080,6 +6115,13 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             true,
         ),
         (
+            "vignette_enabled",
+            "启用晕影",
+            "Enable Vignette",
+            mondrian_core::automation::PropertyValue::Bool(true),
+            false,
+        ),
+        (
             "vignette_amount",
             "数量",
             "Amount",
@@ -6108,7 +6150,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             true,
         ),
     ];
-    assert_eq!(labels.len(), 44);
+    assert_eq!(labels.len(), 50);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _, _)| *parameter).collect::<Vec<_>>(),
         mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS.to_vec()
@@ -6117,13 +6159,13 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
     for (index, (parameter, zh_label, en_label, default, animatable)) in
         labels.into_iter().enumerate()
     {
-        let expected_group = if index < 16 {
+        let expected_group = if index < 18 {
             "基本校正"
-        } else if index < 23 {
+        } else if index < 26 {
             "创意"
-        } else if index < 28 {
+        } else if index < 32 {
             "曲线"
-        } else if index < 40 {
+        } else if index < 45 {
             "HSL 辅助"
         } else {
             "晕影"
@@ -6175,7 +6217,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             "{parameter} animation flag"
         );
     }
-    assert_eq!(label_keys.len(), 44, "forty-four label ids");
+    assert_eq!(label_keys.len(), 50, "fifty label ids");
 
     // The eight clean-room Look options: stable key order, message ids, FTL
     // copy and Pseudo coverage in both locales.
@@ -6319,8 +6361,8 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
     }
     assert_eq!(
         new_keys.len(),
-        58,
-        "title + 5 groups + 44 labels + 8 Look options"
+        64,
+        "title + 5 groups + 50 labels + 8 Look options"
     );
     let mut catalog_key_sets = Vec::new();
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {

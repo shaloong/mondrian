@@ -108,6 +108,12 @@ fn spatial_chain_integrated_color_allocates_only_the_active_stages() {
             PropertyValue::Bool(true),
         )
         .unwrap();
+    balanced
+        .set_static_value_by_parameter(
+            &EffectType::IntegratedColor.parameter_id("auto_balance_strength").unwrap(),
+            PropertyValue::Float(36.25),
+        )
+        .unwrap();
     let graph = compile_clip_effect_graph(
         &[balanced],
         &[],
