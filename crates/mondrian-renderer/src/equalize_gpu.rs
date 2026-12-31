@@ -25,7 +25,7 @@ impl EqualizePlan {
         let width = extent.width();
         let height = extent.height();
         // One shared channel can receive all three votes from every pixel.
-        let votes = if grade.mode() == EqualizeMode::POOLED_RGB {
+        let votes = if grade.mode() == EqualizeMode::PooledRgb {
             3
         } else {
             1
@@ -239,7 +239,7 @@ mod tests {
             assert!(EqualizePlan::new(grade, EffectFrameExtent::new(65_536, 65_536)).is_none());
             assert_eq!(
                 EqualizePlan::new(grade, EffectFrameExtent::new(40_000, 40_000)).is_none(),
-                mode == EqualizeMode::POOLED_RGB
+                mode == EqualizeMode::PooledRgb
             );
         }
     }

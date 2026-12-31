@@ -83,7 +83,7 @@ fn gpu_equalize_uses_one_global_histogram_and_preserves_hidden_samples() {
                     max = max.max(error);
                 }
             }
-            eprintln!("equalize raw {} {elapsed:?}: {max:e}", mode.message_key());
+            eprintln!("equalize raw {} {elapsed:?}: {max:e}", mode.as_key());
         }
     }
 }
