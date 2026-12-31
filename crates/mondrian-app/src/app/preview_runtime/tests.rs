@@ -3760,6 +3760,10 @@ fn rec709_video_media_info(file_size: u64) -> MediaInfo {
             frame_rate: Rational::new(25, 1),
             frame_rate_proven: true,
             source_timecode: None,
+            production: mondrian_core::VideoProductionMetadata {
+                scene: Some("S11".to_owned().try_into().unwrap()),
+                ..Default::default()
+            },
             pixel_format: PixelFormat::Yuv420p10le,
             pixel_format_proven: true,
             color_range: DecodedVideoRange::Limited,
@@ -4055,6 +4059,9 @@ fn metadata_burn_in_preview_freezes_video_facts_without_a_frame_rate_line() {
     for (key, has_video) in [
         ("video_codec", true),
         ("file_name", false),
+        ("scene", true),
+        ("asset_name", false),
+        ("reel_name", true),
         ("encoded_resolution", true),
     ] {
         state
@@ -4074,6 +4081,10 @@ fn metadata_burn_in_preview_freezes_video_facts_without_a_frame_rate_line() {
         assert_eq!(
             frozen[&asset].video_codec.as_deref(),
             has_video.then_some("H.265")
+        );
+        assert_eq!(
+            frozen[&asset].production.scene.as_ref().map(|s| s.as_str()),
+            has_video.then_some("S11")
         );
         assert_eq!(
             frozen[&asset].encoded_resolution.as_deref(),

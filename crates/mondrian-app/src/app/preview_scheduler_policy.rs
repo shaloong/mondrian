@@ -507,6 +507,7 @@ mod tests {
             frame_rate: Rational::new(60_000, 1_001),
             frame_rate_proven: true,
             source_timecode: None,
+            production: Default::default(),
             pixel_format,
             pixel_format_proven: true,
             color_range: mondrian_media::DecodedVideoRange::Limited,

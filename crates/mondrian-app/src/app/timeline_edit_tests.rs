@@ -79,6 +79,7 @@ fn install_drag_video_asset_in(state: &mut AppState, root: &std::path::Path) -> 
                 frame_rate: Rational::FPS_30,
                 frame_rate_proven: true,
                 source_timecode: None,
+                production: Default::default(),
                 pixel_format: mondrian_core::PixelFormat::Yuv420p,
                 pixel_format_proven: true,
                 color_range: mondrian_media::DecodedVideoRange::Unknown,

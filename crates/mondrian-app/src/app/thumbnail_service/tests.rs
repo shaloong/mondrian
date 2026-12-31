@@ -379,6 +379,7 @@ fn video_media_info(file_size: u64) -> MediaInfo {
         frame_rate: Rational::FPS_24,
         frame_rate_proven: true,
         source_timecode: None,
+        production: Default::default(),
         pixel_format: PixelFormat::Yuv420p,
         pixel_format_proven: true,
         color_range: DecodedVideoRange::Limited,

@@ -4048,6 +4048,7 @@ impl InspectorPanelModel {
                             (line.enabled && line.field != TitleMetadataField::SequenceTimecode)
                                 .then_some(paths.track),
                             timecode.then_some(paths.format),
+                            timecode.then_some(paths.display_rate),
                             timecode.then_some(paths.time_origin),
                             timecode.then_some(paths.offset),
                             (timecode && line.custom_start_frame.is_some())

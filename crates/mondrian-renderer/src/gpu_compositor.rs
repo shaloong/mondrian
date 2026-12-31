@@ -27444,6 +27444,33 @@ colorspaces:
     }
 
     #[tokio::test]
+    async fn basic_title_reveal_matches_associated_cpu_coverage() {
+        use mondrian_core::{
+            default_basic_title_font_family, BasicTitle, Resolution, TimelineTime,
+        };
+        let canvas = Resolution { width: 320, height: 180 };
+        let mut title = BasicTitle::new("MMMM", default_basic_title_font_family())
+            .unwrap()
+            .evaluate(TimelineTime::ZERO)
+            .unwrap();
+        title.font_size = 36.;
+        title.appearance.stroke_width = 1.;
+        let mut last_ink = 0;
+        for reveal in [0.25, 0.5, 1.] {
+            title.reveal = reveal;
+            let (pixels, error) = composite_evaluated_title(&title, canvas).await;
+            assert!(error <= 1e-4, "reveal {reveal} error {error}");
+            // The fixture composites over an alpha 0.8 backdrop.
+            let ink = pixels.iter().filter(|p| p[3] > 0.85).count();
+            assert!(
+                ink > last_ink,
+                "reveal {reveal}: {ink} pixels after {last_ink}"
+            );
+            last_ink = ink;
+        }
+    }
+
+    #[tokio::test]
     async fn metadata_burn_in_video_stream_fields_reach_gpu_from_the_prepared_timeline() {
         use crate::{PreparedVisualProgram, TimelineEvaluationRequest, TimelineRenderPlanElement};
         use mondrian_core::{
@@ -27454,9 +27481,10 @@ colorspaces:
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/small/h264-bframes.mp4");
         let probe = mondrian_media::probe_media_info(&path).unwrap();
-        let video = probe.primary_video().unwrap();
+        let mut video = probe.primary_video().unwrap().clone();
+        video.production.take = Some("T09".to_owned().try_into().unwrap());
         let mut names = TitleAssetNames::from_source(None, &path);
-        names.set_video_stream(video);
+        names.set_video_stream(&video);
         let asset = AssetId::new();
         let labels = std::collections::HashMap::from([(asset, names)]);
         let mut sequence = Sequence::new("Metadata");
@@ -27471,10 +27499,11 @@ colorspaces:
             TimelineTime::ONE,
         )
         .unwrap();
-        for (paths, (key, y)) in TITLE_METADATA_LINE_PATHS
-            .into_iter()
-            .zip([("video_codec", 0.2), ("encoded_resolution", 0.55)])
-        {
+        for (paths, (key, y)) in TITLE_METADATA_LINE_PATHS.into_iter().zip([
+            ("video_codec", 0.12),
+            ("encoded_resolution", 0.45),
+            ("take", 0.75),
+        ]) {
             for (path, value) in [
                 (paths.enabled, PropertyValue::Bool(true)),
                 (paths.field, PropertyValue::Enum(key.to_owned())),
@@ -27501,14 +27530,15 @@ colorspaces:
             panic!("missing prepared metadata title");
         };
         let lines = &layer.title.positioned_lines;
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].text, "H.264");
         assert_eq!(lines[1].text, format!("{} x {}", video.width, video.height));
+        assert_eq!(lines[2].text, "T09");
         let (pixels, error) = composite_evaluated_title(&layer.title, canvas).await;
         assert!(error <= 1.0e-4, "metadata composite error {error}");
-        for half in pixels.chunks_exact((canvas.width * canvas.height / 2) as usize) {
+        for band in pixels.chunks_exact((canvas.width * canvas.height / 3) as usize) {
             assert!(
-                half.iter().any(|pixel| pixel[3] > 0.85),
+                band.iter().any(|pixel| pixel[3] > 0.85),
                 "missing metadata line"
             );
         }

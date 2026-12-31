@@ -34,11 +34,10 @@ impl PreviewTitleAssets {
                 .flat_map(|track| &track.clips)
                 .filter_map(|clip| clip.content.basic_title())
             {
-                needs_metadata |= title
-                    .clip_info()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|info| info.field.uses_asset_metadata());
+                if let Ok(Some(info)) = title.clip_info() {
+                    needs_metadata |= info.field.uses_asset_metadata();
+                    include_video_streams |= info.field.uses_video_stream();
+                }
                 if let Ok(Some(lines)) = title.metadata_lines() {
                     for line in lines.into_iter().filter(|line| line.enabled) {
                         needs_metadata |= line.field.uses_asset_metadata();

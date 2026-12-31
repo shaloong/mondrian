@@ -1977,8 +1977,7 @@ fn metadata_line_label(
                 TimelineDisplayFormat::Timecode(mode) => mode,
                 TimelineDisplayFormat::Frames => SmpteCountingMode::NonDropFrame,
             };
-            let count = frame.time.to_frame_position(rate, FrameRounding::Floor)?.frame;
-            line.format_timecode(rate, mode, display.timecode_start_frame, count)
+            line.format_timeline_time(rate, mode, display.timecode_start_frame, frame.time)
         }
         TitleMetadataField::SourceTimecode => {
             let Some(sample) = source.metadata_source_timecode_at(frame.time, line.track_id)?
@@ -2707,6 +2706,10 @@ mod tests {
             let mut names = TitleAssetNames::from_source(None, std::path::Path::new("source.mov"));
             names.video_codec = codec.map(str::to_owned);
             names.encoded_resolution = grid_label.map(str::to_owned);
+            if start == 2 {
+                names.production.scene = Some("12B".to_owned().try_into().unwrap());
+                names.production.reel = Some("A007".to_owned().try_into().unwrap());
+            }
             assets.insert(id, names);
             sequence.video_tracks[0]
                 .add_clip(Clip::new(id, tt(start, grid), tt(2, grid)).unwrap())
@@ -2726,9 +2729,12 @@ mod tests {
             tt(6, grid),
         )
         .unwrap();
-        for (paths, field) in
-            TITLE_METADATA_LINE_PATHS.into_iter().zip(["video_codec", "encoded_resolution"])
-        {
+        for (paths, field) in TITLE_METADATA_LINE_PATHS.into_iter().zip([
+            "video_codec",
+            "encoded_resolution",
+            "scene",
+            "reel_name",
+        ]) {
             for (path, value) in [
                 (paths.enabled, PropertyValue::Bool(true)),
                 (paths.field, PropertyValue::Enum(field.into())),
@@ -2747,7 +2753,7 @@ mod tests {
         let mut session = EffectExecutionSession::default();
         for (frame, expected) in [
             (1, vec!["AV1", "1080 x 1920"]),
-            (2, vec!["720 x 480"]),
+            (2, vec!["720 x 480", "12B", "A007"]),
             (4, vec![]),
             (0, vec!["AV1", "1080 x 1920"]),
         ] {

@@ -71,7 +71,7 @@ impl ResolvedCanvas {
 }
 
 struct ShapedText {
-    buffer: Buffer,
+    buffer: ShapedRuns,
     offset: [i32; 2],
     decoration: Option<title_decoration::Plan>,
     bilinear: bool,
@@ -126,12 +126,80 @@ impl TitleLayout {
 
 /// Plain text uses sampled glyph metrics. Vector groups transform the
 /// shaped author-grid outlines at their final density.
+struct ShapedRuns {
+    buffer: Buffer,
+    // The first hidden cluster, in logical order. A byte offset alone is
+    // ambiguous because shaping restarts its offsets on each paragraph.
+    cutoff: Option<(usize, usize)>,
+}
+
+impl ShapedRuns {
+    fn new(buffer: Buffer, reveal: f32) -> Self {
+        let cutoff = if reveal == 1.0 {
+            None
+        } else if reveal == 0.0 {
+            Some((0, 0))
+        } else {
+            let mut clusters: Vec<_> = buffer
+                .layout_runs()
+                .flat_map(|run| run.glyphs.iter().map(move |glyph| (run.line_i, glyph.start)))
+                .collect();
+            cluster_cutoff(&mut clusters, reveal)
+        };
+        Self { buffer, cutoff }
+    }
+
+    fn visible(&self, line: usize, start: usize) -> bool {
+        self.cutoff.is_none_or(|cut| (line, start) < cut)
+    }
+
+    fn draw(
+        &self,
+        font_system: &mut FontSystem,
+        cache: &mut cosmic_text::SwashCache,
+        color: cosmic_text::Color,
+        callback: impl FnMut(i32, i32, u32, u32, cosmic_text::Color),
+    ) {
+        use cosmic_text::Renderer;
+        let mut renderer = cosmic_text::LegacyRenderer { font_system, cache, callback };
+        for run in self.buffer.layout_runs() {
+            for glyph in run.glyphs {
+                if self.visible(run.line_i, glyph.start) {
+                    renderer.glyph(
+                        glyph.physical((0., run.line_y), 1.),
+                        glyph.color_opt.unwrap_or(color),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn cluster_cutoff(clusters: &mut Vec<(usize, usize)>, reveal: f32) -> Option<(usize, usize)> {
+    // Visual order can be reversed or mixed. Combining marks and ligatures
+    // share one source cluster and must not advance the counter twice.
+    clusters.sort_unstable();
+    clusters.dedup();
+    clusters
+        .get((f64::from(reveal) * clusters.len() as f64).floor() as usize)
+        .copied()
+}
+
+#[test]
+fn reveal_counts_clusters_in_logical_order_across_lines_and_direction_changes() {
+    let mut clusters = vec![(0, 0), (0, 0), (0, 6), (0, 2), (1, 0)];
+    assert_eq!(cluster_cutoff(&mut clusters, 0.), Some((0, 0)));
+    assert_eq!(cluster_cutoff(&mut clusters, 0.5), Some((0, 6)));
+    assert_eq!(cluster_cutoff(&mut clusters, 0.75), Some((1, 0)));
+    assert_eq!(cluster_cutoff(&mut clusters, 1.), None);
+}
+
 fn shape_runs(
     font_system: &mut FontSystem,
     title: &EvaluatedBasicTitle,
     resolved: &ResolvedCanvas,
     uniform_scale: f32,
-) -> Result<(Buffer, [f32; 2], u32), BasicTitleRasterError> {
+) -> Result<(ShapedRuns, [f32; 2], u32), BasicTitleRasterError> {
     let primary_id = resolved.face.id;
     let requested_style = cosmic_style(title.font_style);
     let requested_weight = Weight(title.font_weight);
@@ -142,7 +210,8 @@ fn shape_runs(
         && sampled_font_size > 0.
         && sampled_line_height.is_finite()
         && sampled_line_height > 0.
-        && title.tracking_em.is_finite())
+        && title.tracking_em.is_finite()
+        && (0.0..=1.0).contains(&title.reveal))
     {
         return Err(BasicTitleRasterError::InvalidImageDomain {
             reason: "invalid title layout metrics",
@@ -208,7 +277,7 @@ fn shape_runs(
             position[1] * uniform_scale,
         ]
     });
-    Ok((buffer, [left, top], glyphs))
+    Ok((ShapedRuns::new(buffer, title.reveal), [left, top], glyphs))
 }
 
 fn decoration_style(title: &EvaluatedBasicTitle) -> title_decoration::Style {
@@ -334,7 +403,7 @@ impl BasicTitleRasterizer {
     ) -> Result<(BasicTitleRasterMetadata, ShapedText), BasicTitleRasterError> {
         let font_system = self.font_system.get_or_insert_with(FontSystem::new);
         let uniform_scale = resolved.uniform_scale;
-        let (mut buffer, [left, top], glyphs) =
+        let (buffer, [left, top], glyphs) =
             shape_runs(font_system, title, resolved, uniform_scale)?;
         let offset_x = left.round() as i32;
         let offset_y = top.round() as i32;
@@ -493,7 +562,7 @@ impl BasicTitleRasterizer {
         text: ShapedText,
     ) -> Result<BasicTitleRasterFrame, BasicTitleRasterError> {
         let ShapedText {
-            mut buffer,
+            buffer,
             offset: [offset_x, offset_y],
             decoration: decoration_plan,
             bilinear,

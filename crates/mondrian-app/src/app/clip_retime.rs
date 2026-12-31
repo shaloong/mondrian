@@ -649,6 +649,7 @@ mod tests {
                     frame_rate: Rational::FPS_25,
                     frame_rate_proven: true,
                     source_timecode: None,
+                    production: Default::default(),
                     pixel_format: PixelFormat::Yuv420p,
                     pixel_format_proven: true,
                     color_range: DecodedVideoRange::Limited,

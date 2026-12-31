@@ -95,6 +95,7 @@ fn push_typography_rows(
             Some(BasicTitle::VERTICAL_ALIGN_PATH),
         ),
         (BasicTitle::FILL_PATH, None),
+        (BasicTitle::REVEAL_PATH, None),
     ];
     for (first, second) in fields {
         let children = std::iter::once(first)

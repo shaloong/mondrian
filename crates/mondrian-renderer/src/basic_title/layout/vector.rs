@@ -117,8 +117,11 @@ impl Group {
             let (buffer, offset, glyphs) = shape_runs(font_system, text, canvas, 1.)?;
             work.glyphs = work.glyphs.checked_add(glyphs).ok_or(Error::RasterSizeOverflow)?;
             let mut ink = path::Path::new(transform, style, &mut work);
-            for run in buffer.layout_runs() {
+            for run in buffer.buffer.layout_runs() {
                 for glyph in run.glyphs {
+                    if !buffer.visible(run.line_i, glyph.start) {
+                        continue;
+                    }
                     let cluster =
                         run.text.get(glyph.start..glyph.end).ok_or(Error::InvalidImageDomain {
                             reason: "invalid shaped glyph cluster",

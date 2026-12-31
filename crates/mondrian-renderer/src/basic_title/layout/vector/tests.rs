@@ -20,6 +20,34 @@ fn draw(
 }
 
 #[test]
+fn basic_title_reveal_keeps_the_complete_layout_for_raster_and_vector_text() {
+    let mut owner = BasicTitleRasterizer::new();
+    let mut title = evaluated("MMMM");
+    title.font_size = 36.;
+    title.horizontal_align = mondrian_core::BasicTitleHorizontalAlign::Center;
+    for rotation in [0., 15.] {
+        title.vector_transform = VectorMotionParameters { rotation, ..Default::default() }
+            .project(AUTHOR, RATIO)
+            .unwrap();
+        let mut last_ink = 0;
+        let mut left = None;
+        for step in 0..=4 {
+            title.reveal = step as f32 / 4.;
+            let frame = draw(&mut owner, &title, AUTHOR);
+            let ink = frame.frame().rgba_f32().data.iter().filter(|p| p[3] > 0.).count();
+            if step == 0 {
+                assert_eq!(ink, 0);
+            } else {
+                assert!(ink > last_ink);
+                let x = frame.sampled_origin()[0];
+                assert_eq!(x, *left.get_or_insert(x));
+            }
+            last_ink = ink;
+        }
+    }
+}
+
+#[test]
 fn basic_title_shadow_angle_discriminates_plain_and_projected_raster_requests() {
     let mut owner = BasicTitleRasterizer::new();
     let mut title = evaluated("Ink");

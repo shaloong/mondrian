@@ -1799,15 +1799,45 @@ fn inspector_metadata_burn_in_video_choices_resolve_in_both_catalogs_for_all_lin
                 "Encoded resolution",
                 "Media frame rate",
                 "Sound timecode",
+                "Scene",
+                "Shot",
+                "Take",
+                "Camera",
+                "Keywords",
+                "External source ID",
             ],
         ),
         (
             AppUiLocale::ZhCn,
-            ["视频编码", "编码分辨率", "媒体帧率", "声音时码"],
+            [
+                "视频编码",
+                "编码分辨率",
+                "媒体帧率",
+                "声音时码",
+                "场次",
+                "镜号",
+                "拍次",
+                "机位",
+                "关键词",
+                "外部素材标识",
+            ],
         ),
     ] {
         let localizer = Localizer::new(locale).unwrap();
         for paths in TITLE_METADATA_LINE_PATHS {
+            let grid = inspector_property_model(
+                paths.display_rate,
+                properties.property(paths.display_rate).unwrap(),
+                TimelineTime::ZERO,
+                &localizer,
+            );
+            assert_eq!(grid.enum_labels.len(), 11);
+            for (key, label) in &grid.enum_labels {
+                assert_eq!(
+                    localizer.parameter_text(&format!("mondrian.title.option.{key}"), "missing"),
+                    *label
+                );
+            }
             let field = properties.property(paths.field).unwrap();
             let model =
                 inspector_property_model(paths.field, field, TimelineTime::ZERO, &localizer);
@@ -1816,6 +1846,12 @@ fn inspector_metadata_burn_in_video_choices_resolve_in_both_catalogs_for_all_lin
                 "encoded_resolution",
                 "media_frame_rate",
                 "sound_timecode",
+                "scene",
+                "shot",
+                "take",
+                "camera",
+                "keywords",
+                "external_source_id",
             ]
             .into_iter()
             .zip(labels)
@@ -1902,10 +1938,14 @@ fn inspector_title_sections_group_visible_native_fields_and_keep_compact_typogra
                 None => {}
             }
             let typography_rows = match group {
-                None => 7,
-                Some("inspector-title-timecode") => 5,
-                _ => 6,
+                None => 8,
+                Some("inspector-title-timecode") => 6,
+                _ => 7,
             };
+            assert!(model
+                .clip_properties
+                .iter()
+                .any(|property| property.path == mondrian_core::BasicTitle::REVEAL_PATH));
             expected.extend([
                 (localizer.text("inspector-basic-title"), typography_rows),
                 (localizer.text("inspector-title-outline"), 2),
@@ -15659,6 +15699,7 @@ fn test_video_media_info(path: &Path) -> mondrian_media::MediaInfo {
             frame_rate: Rational::FPS_24,
             frame_rate_proven: true,
             source_timecode: None,
+            production: Default::default(),
             pixel_format: mondrian_media::info::PixelFormat::Yuv420p,
             pixel_format_proven: true,
             color_range: mondrian_media::DecodedVideoRange::Limited,

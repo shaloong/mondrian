@@ -85,6 +85,14 @@ fn metadata_burn_in_export_reads_names_frame_rate_and_sound_timecode_from_the_qu
             TITLE_METADATA_LINE_PATHS[3].field,
             PropertyValue::Enum("encoded_resolution".into()),
         ),
+        (
+            TITLE_METADATA_LINE_PATHS[4].enabled,
+            PropertyValue::Bool(true),
+        ),
+        (
+            TITLE_METADATA_LINE_PATHS[4].field,
+            PropertyValue::Enum("scene".into()),
+        ),
     ] {
         metadata
             .apply_property_mutation(PropertyMutation::SetStaticValue { path: path.into(), value })
@@ -94,7 +102,9 @@ fn metadata_burn_in_export_reads_names_frame_rate_and_sound_timecode_from_the_qu
 
     let mut source = test_media_dependency(path, None, Default::default(), None);
     source.source_asset_name = Some("Library name at submission".to_owned());
-    source.source_video_stream = Some(video.clone());
+    let mut captured = video.clone();
+    captured.production.scene = Some("Scene 32".to_owned().try_into().unwrap());
+    source.source_video_stream = Some(captured);
     source.source_container = probe.container.clone();
     source.source_resolution = Some(Resolution { width: video.width, height: video.height });
     source.video_stream_index = Some(video.index);
@@ -165,7 +175,8 @@ fn metadata_burn_in_export_reads_names_frame_rate_and_sound_timecode_from_the_qu
             &rate,
             "01:00:00;01",
             "H.264",
-            &encoded
+            &encoded,
+            "Scene 32"
         ]
     );
 }

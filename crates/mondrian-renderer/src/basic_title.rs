@@ -1118,6 +1118,7 @@ fn hash_title_raster_request(
         value.to_bits().hash(hasher);
     }
     title.tracking_em.to_bits().hash(hasher);
+    title.reveal.to_bits().hash(hasher);
     title.line_height.to_bits().hash(hasher);
     title.horizontal_align.hash(hasher);
     title.vertical_align.hash(hasher);
@@ -2197,6 +2198,9 @@ mod tests {
         let mut changed = title.clone();
         changed.tracking_em += 0.01;
         variants.push(("tracking", changed));
+        let mut changed = title.clone();
+        changed.reveal = 0.5;
+        variants.push(("reveal", changed));
         let mut changed = title.clone();
         changed.line_height += 0.1;
         variants.push(("line_height", changed));
