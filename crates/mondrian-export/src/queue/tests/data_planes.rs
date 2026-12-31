@@ -40,10 +40,17 @@ struct Original {
 
 impl Original {
     fn new(effects: impl IntoIterator<Item = EffectNode>, include_depth: bool) -> Self {
+        Self::from_picture(effects, |path| fixture::write_picture(path, include_depth))
+    }
+
+    fn from_picture(
+        effects: impl IntoIterator<Item = EffectNode>,
+        write: impl FnOnce(&std::path::Path),
+    ) -> Self {
         mondrian_core::ensure_mondrian_default_ocio_loaded().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("picture.exr");
-        fixture::write_picture(&path, include_depth);
+        write(&path);
         let stream = mondrian_media::probe_media_info(&path)
             .unwrap()
             .primary_video()
@@ -148,6 +155,37 @@ impl Original {
 
 fn planes(closure: &PreparedExportVisualClosure) -> &super::super::data_planes::Plan {
     &closure.node(closure.root()).unwrap().evaluation().payload().planes
+}
+
+#[test]
+fn export_native_multi_id_matte_freezes_distinct_selections_and_deduplicates_equivalent_lists() {
+    let effect = |text: &str| {
+        let mut op = instantiate_effect_node(EffectType::MultiIdMatte).unwrap();
+        op.set_static_value_by_parameter(
+            &EffectType::MultiIdMatte.parameter_id("id_list").unwrap(),
+            PropertyValue::Text(text.into()),
+        )
+        .unwrap();
+        op
+    };
+    let mut original = Original::from_picture(
+        [
+            effect("wall,0x3f800002"),
+            effect("3F800002, wall, wall"),
+            effect("tile"),
+        ],
+        fixture::write_weighted_picture,
+    );
+    let closure = original.prepare(0).unwrap();
+    assert_eq!(
+        planes(&closure).retained_bytes,
+        (2 * fixture::WIDTH * fixture::HEIGHT * 16) as u64
+    );
+    let output = original.working(&closure);
+    assert_eq!(output.rgba_f32().data[5][3], 0.25);
+    assert_eq!(output.rgba_f32().data[24][3], 0.125);
+    let mut missing = Original::from_picture([effect("missing")], fixture::write_weighted_picture);
+    assert!(missing.prepare(0).is_err());
 }
 
 #[test]

@@ -6,6 +6,7 @@ type Names = &'static [&'static str];
 
 fn layouts(kind: PlaneKind) -> &'static [Names] {
     match kind {
+        PlaneKind::MultiId { .. } => &[],
         PlaneKind::Depth | PlaneKind::FogDepth => &[&["Z"]],
         PlaneKind::Coverage => &[&["Coverage"]],
         PlaneKind::TextureUv => &[&["U", "V"], &["UV.X", "UV.Y"]],
@@ -51,6 +52,9 @@ pub(super) fn select(
     encoded: [u32; 2],
 ) -> Result<Vec<usize>, NativePlaneError> {
     let groups = layouts(kind);
+    if groups.is_empty() {
+        return Err(PlaneError::Selection.into());
+    }
     let integer = matches!(
         kind,
         PlaneKind::ObjectId { .. } | PlaneKind::MaterialId { .. }

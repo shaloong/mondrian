@@ -10,9 +10,13 @@ mod tests;
 use std::path::PathBuf;
 
 use mondrian_core::MediaFileFingerprint;
-use mondrian_effects::data_plane::PlaneKind;
+use mondrian_effects::data_plane::{
+    multi_id::{IdEntry, IdMode, MultiIdList},
+    PlaneKind,
+};
 use mondrian_media::named_plane::{
-    PlaneCatalog, PlaneChannel, PlaneError, PlaneKind as SampleKind, PlaneSamples, PlaneWindow,
+    IdSelection, IdSelector, PlaneCatalog, PlaneChannel, PlaneError, PlaneKind as SampleKind,
+    PlaneSamples, PlaneWindow,
 };
 use thiserror::Error;
 
@@ -51,11 +55,19 @@ pub enum NativePlaneError {
 }
 
 #[derive(Debug, Clone)]
+enum PlaneInput {
+    Channels {
+        catalog: PlaneCatalog,
+        indices: Vec<usize>,
+    },
+    Weighted(IdSelection),
+}
+
+#[derive(Debug, Clone)]
 pub struct NativePlanePlan {
     source: NativePlaneSource,
     kind: PlaneKind,
-    catalog: PlaneCatalog,
-    indices: Vec<usize>,
+    input: PlaneInput,
     decode_bytes: usize,
     working_set_bytes: usize,
 }
@@ -65,19 +77,60 @@ impl NativePlaneSource {
     /// alpha channel. Select names before testing precision to avoid choosing
     /// a different layer when a file's sample type changes.
     pub fn plan(&self, kind: PlaneKind) -> Result<NativePlanePlan, NativePlaneError> {
+        self.plan_with_selection(kind, None)
+    }
+
+    /// Match a canonical graph selection to its frozen key before interpreting
+    /// stream names. Plain channels never consume an unrelated list.
+    pub fn plan_with_selection(
+        &self,
+        kind: PlaneKind,
+        list: Option<&MultiIdList>,
+    ) -> Result<NativePlanePlan, NativePlaneError> {
         if self.video_stream != 0 {
             return Err(NativePlaneError::Stream);
         }
         let catalog = PlaneCatalog::probe(&self.path, self.revision)?;
-        let indices = layout::select(catalog.channels(), kind, self.encoded)?;
-
-        let decode_bytes = catalog.working_set_bytes(&indices)?;
+        let (input, decode_bytes) = if let PlaneKind::MultiId { mode, selection } = kind {
+            let list = list
+                .filter(|value| value.fingerprint() == selection)
+                .ok_or(PlaneError::Selection)?;
+            let name = match mode {
+                IdMode::Object => "CryptoObject",
+                IdMode::Material => "CryptoMaterial",
+            };
+            let layers = catalog.id_layers()?;
+            let mut matching =
+                layers.iter().filter(|layer| layer.name().rsplit('.').next() == Some(name));
+            let layer = matching.next().ok_or(NativePlaneError::Missing(name))?;
+            if matching.next().is_some() {
+                return Err(NativePlaneError::Ambiguous(name));
+            }
+            let selectors = list
+                .entries()
+                .iter()
+                .map(|entry| match entry {
+                    IdEntry::Name(name) => IdSelector::Name(name),
+                    IdEntry::Hash(value) => IdSelector::Hash(*value),
+                })
+                .collect::<Vec<_>>();
+            let selected = layer.resolve(&selectors)?;
+            selected.validate_primary_grid(self.encoded)?;
+            let bytes = selected.working_set_bytes();
+            (PlaneInput::Weighted(selected), bytes)
+        } else {
+            if list.is_some() {
+                return Err(PlaneError::Selection.into());
+            }
+            let indices = layout::select(catalog.channels(), kind, self.encoded)?;
+            let bytes = catalog.working_set_bytes(&indices)?;
+            (PlaneInput::Channels { catalog, indices }, bytes)
+        };
         let working_set_bytes = conversion_budget(self.encoded, decode_bytes)?;
         Ok(NativePlanePlan {
             source: self.clone(),
             kind,
-            catalog,
-            indices,
+            input,
             decode_bytes,
             working_set_bytes,
         })
@@ -135,13 +188,20 @@ impl NativePlanePlan {
         &self,
         mut canceled: impl FnMut() -> bool,
     ) -> Result<Vec<[f32; 4]>, NativePlaneError> {
-        let samples = self.catalog.decode(
-            &self.source.path,
-            &self.indices,
-            self.decode_bytes,
-            &mut canceled,
-        )?;
-        let data = self.catalog.channels()[self.indices[0]].data_window;
+        let (data, samples) = match &self.input {
+            PlaneInput::Channels { catalog, indices } => (
+                catalog.channels()[indices[0]].data_window,
+                catalog.decode(&self.source.path, indices, self.decode_bytes, &mut canceled)?,
+            ),
+            PlaneInput::Weighted(selected) => (
+                selected.data_window(),
+                vec![PlaneSamples::Float(selected.decode(
+                    &self.source.path,
+                    self.decode_bytes,
+                    &mut canceled,
+                )?)],
+            ),
+        };
         let output = project(
             data,
             self.kind,
@@ -186,7 +246,9 @@ fn project(
             output.resize(row + left as usize, [0.0; 4]);
             let range = start..start + length;
             match samples {
-                [PlaneSamples::Float(values)] if kind == PlaneKind::Coverage => {
+                [PlaneSamples::Float(values)]
+                    if matches!(kind, PlaneKind::Coverage | PlaneKind::MultiId { .. }) =>
+                {
                     for &v in &values[range] {
                         if !(0.0..=1.0).contains(&v) {
                             return Err(NativePlaneError::InvalidCoverage);

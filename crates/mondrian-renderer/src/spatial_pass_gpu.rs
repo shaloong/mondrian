@@ -1860,6 +1860,7 @@ impl EffectSpatialGpu {
             pass,
             EffectGpuSpatialPass::Sharpen { .. }
                 | EffectGpuSpatialPass::Equalize { .. }
+                | EffectGpuSpatialPass::MultiIdMatte { .. }
                 | EffectGpuSpatialPass::DataMatte { .. }
                 | EffectGpuSpatialPass::ChannelExtract { .. }
                 | EffectGpuSpatialPass::FieldDepth { .. }
@@ -2049,7 +2050,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::DetailPreservingUpscale { .. } => Ok(1),
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
-            EffectGpuSpatialPass::DataMatte { .. } | EffectGpuSpatialPass::ChannelExtract { .. } | EffectGpuSpatialPass::FieldDepth { .. } => Ok(0),
+            EffectGpuSpatialPass::MultiIdMatte { .. } | EffectGpuSpatialPass::DataMatte { .. } | EffectGpuSpatialPass::ChannelExtract { .. } | EffectGpuSpatialPass::FieldDepth { .. } => Ok(0),
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
             EffectGpuSpatialPass::CropZoom { .. } => Ok(0),
             EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
@@ -2592,6 +2593,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::Texturize { .. }
             | EffectGpuSpatialPass::Glass { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::VectorBlur { auxiliary: Some(_), .. }
+            | EffectGpuSpatialPass::MultiIdMatte { .. }
             | EffectGpuSpatialPass::DataMatte { .. }
             | EffectGpuSpatialPass::ChannelExtract { .. }
             | EffectGpuSpatialPass::FieldDepth { .. }
@@ -3577,7 +3579,9 @@ impl EffectSpatialGpu {
     ) -> Result<(), EffectSpatialGpuError> {
         use mondrian_effects::data_plane::DataPlaneOperation;
         match grade {
-            DataPlaneOperation::Matte(_) | DataPlaneOperation::Extract(_) => self
+            DataPlaneOperation::MultiId(_)
+            | DataPlaneOperation::Matte(_)
+            | DataPlaneOperation::Extract(_) => self
                 .data_plane
                 .get_or_init(|| crate::data_plane_gpu::DataPlaneGpu::new(device))
                 .record(device, encoder, source, auxiliary, destination, grade),

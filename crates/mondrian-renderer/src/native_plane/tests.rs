@@ -19,7 +19,14 @@ fn floats(name: &str, values: [f32; 8]) -> Channel<'_> {
     (name, 2, values.map(f32::to_bits))
 }
 
-fn original(mut channels: Vec<Channel<'_>>) -> (TempDir, NativePlaneSource) {
+fn original(channels: Vec<Channel<'_>>) -> (TempDir, NativePlaneSource) {
+    with_attributes(channels, &[])
+}
+
+fn with_attributes(
+    mut channels: Vec<Channel<'_>>,
+    metadata: &[(&str, &str)],
+) -> (TempDir, NativePlaneSource) {
     for name in ["A", "B", "G", "R"] {
         channels.push(floats(name, [1.0; 8]));
     }
@@ -35,6 +42,9 @@ fn original(mut channels: Vec<Channel<'_>>) -> (TempDir, NativePlaneSource) {
     list.push(0);
 
     let mut file = vec![0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0];
+    for &(key, value) in metadata {
+        attribute(&mut file, key, "string", value.as_bytes());
+    }
     attribute(&mut file, "channels", "chlist", &list);
     attribute(&mut file, "compression", "compression", &[0]);
     let bounds =
@@ -79,6 +89,61 @@ fn original(mut channels: Vec<Channel<'_>>) -> (TempDir, NativePlaneSource) {
         dir,
         NativePlaneSource { path, revision, encoded: [4, 3], video_stream: 0 },
     )
+}
+
+#[test]
+fn multi_id_matte_native_plan_binds_selection_to_source_and_clips_the_data_window() {
+    use mondrian_effects::data_plane::multi_id::{IdChannel, MultiIdMatteGrade};
+    let (_dir, source) = with_attributes(
+        vec![
+            ("scene.CryptoObject00.R", 2, [0x3f80_0000; 8]),
+            floats("scene.CryptoObject00.G", [0.125; 8]),
+            ("scene.CryptoObject00.B", 2, [0x3f80_0001; 8]),
+            floats("scene.CryptoObject00.A", [0.25; 8]),
+            ("scene.CryptoObject01.R", 2, [0x3f80_0002; 8]),
+            floats(
+                "scene.CryptoObject01.G",
+                [0., 0.25, 0.5, 0.375, 0.5, 0.125, 0., 0.125],
+            ),
+            ("scene.CryptoObject01.B", 2, [0; 8]),
+            floats("scene.CryptoObject01.A", [0.; 8]),
+        ],
+        &[
+            ("cryptomatte/391adbe/name", "scene.CryptoObject"),
+            ("cryptomatte/391adbe/conversion", "uint32_to_float32"),
+            ("cryptomatte/391adbe/hash", "MurmurHash3_32"),
+            (
+                "cryptomatte/391adbe/manifest",
+                r#"{"wall":"3f800000","floor":"3f800001","tile":"3f800002"}"#,
+            ),
+        ],
+    );
+    let selection = MultiIdList::parse("floor,3f800002").unwrap().unwrap();
+    let wrong = MultiIdList::parse("wall").unwrap().unwrap();
+    let kind = |mode| {
+        MultiIdMatteGrade::new(mode, &selection, IdChannel::Rgba, true, false, 0.)
+            .unwrap()
+            .plane()
+    };
+    assert!(source.plan(kind(IdMode::Object)).is_err());
+    assert!(source.plan_with_selection(kind(IdMode::Object), Some(&wrong)).is_err());
+    assert!(source.plan_with_selection(kind(IdMode::Material), Some(&selection)).is_err());
+    let plan = source.plan_with_selection(kind(IdMode::Object), Some(&selection)).unwrap();
+    let pixels = plan.decode(|| false).unwrap();
+    assert_eq!(pixels.len(), 12);
+    for (i, expected) in [0., 0., 0., 0., 0.5, 0.75, 0.625, 0., 0.375, 0.25, 0.375, 0.]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            pixels[i],
+            if expected == 0. {
+                [0.; 4]
+            } else {
+                [expected, 0., 0., 1.]
+            }
+        );
+    }
 }
 
 #[test]

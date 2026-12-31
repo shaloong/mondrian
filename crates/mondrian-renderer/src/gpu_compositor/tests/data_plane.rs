@@ -166,6 +166,56 @@ fn check_data_matte(sample: impl Fn(u32) -> [f32; 4], grades: &[DataMatteGrade])
     check_data_plane(sample, &operations);
 }
 
+fn multi_id_selection() -> mondrian_effects::data_plane::multi_id::MultiIdList {
+    mondrian_effects::data_plane::multi_id::MultiIdList::parse("floor,0x01020304")
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn spatial_chain_multi_id_matte_combines_weighted_selection_without_hidden_fallback() {
+    use mondrian_effects::data_plane::multi_id::{IdChannel, IdMode, MultiIdMatteGrade};
+    let mut grades = Vec::new();
+    for (i, (channel, preserve, show, radius)) in [
+        (IdChannel::Rgba, true, false, 0.),
+        (IdChannel::Rgba, false, false, 0.),
+        (IdChannel::Red, true, false, 1.75),
+        (IdChannel::Green, true, false, -20.),
+        (IdChannel::Blue, false, false, 20.),
+        (IdChannel::Rgba, true, true, -0.25),
+        (IdChannel::Rgba, false, true, 3.5),
+        (IdChannel::Rgba, true, true, 0.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mode = if i % 2 == 0 {
+            IdMode::Object
+        } else {
+            IdMode::Material
+        };
+        let op = DataPlaneOperation::MultiId(
+            MultiIdMatteGrade::new(mode, &multi_id_selection(), channel, preserve, show, radius)
+                .unwrap(),
+        );
+        let extent = EffectFrameExtent::new(4096, 2160);
+        let p = plan(op, extent).unwrap();
+        assert_eq!(p.draws, if radius == 0. { 1 } else { 2 });
+        assert_eq!(p.private_textures, 0);
+        assert_eq!(p.scratch_bytes, if radius == 0. { 36 } else { 35_389_472 });
+        assert_eq!(p.working_bytes(extent), 283_115_520 + p.scratch_bytes);
+        grades.push(op);
+    }
+    check_data_plane(
+        |i| match i % 11 {
+            0 => [0.; 4],
+            1 => [0.5, 0., 0., 1.],
+            _ => [((i * 37) % 101) as f32 / 100., 0., 0., 1.],
+        },
+        &grades,
+    );
+}
+
 fn check_data_plane(sample: impl Fn(u32) -> [f32; 4], grades: &[DataPlaneOperation]) {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("hardware required for data matte");
@@ -244,6 +294,10 @@ fn check_data_plane(sample: impl Fn(u32) -> [f32; 4], grades: &[DataPlaneOperati
         let aux = builder.append_external_input(0, format, EffectColorDomainContract::SCENE_LINEAR);
         let op = match grade {
             DataPlaneOperation::Extract(grade) => EffectRenderOp::ChannelExtract { grade },
+            DataPlaneOperation::MultiId(grade) => EffectRenderOp::MultiIdMatte {
+                grade,
+                selection: std::sync::Arc::new(multi_id_selection()),
+            },
             DataPlaneOperation::Matte(grade) => EffectRenderOp::DataMatte { grade },
             DataPlaneOperation::FieldDepth(grade) => EffectRenderOp::FieldDepth { grade },
         };

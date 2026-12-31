@@ -465,6 +465,7 @@ fn estimate_ns(
                         | EffectGpuSpatialPass::Glass { .. }
                         | EffectGpuSpatialPass::VectorBlur { .. }
                         | EffectGpuSpatialPass::LightRays { .. }
+                        | EffectGpuSpatialPass::MultiIdMatte { .. }
                         | EffectGpuSpatialPass::DataMatte { .. }
                         | EffectGpuSpatialPass::ChannelExtract { .. }
                         | EffectGpuSpatialPass::FieldDepth { .. }
@@ -873,6 +874,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "detail_preserving_upscale" => 28.0,
         "glass" => 18.0,
         "vector_blur" => 28.0,
+        "multi_id_matte" => 6.0,
         "data_matte" => 4.0,
         "channel_extract" => 6.0,
         "fog_3d" => 8.0,
@@ -1122,6 +1124,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "detail_preserving_upscale" => 110.0,
         "glass" => 75.0,
         "vector_blur" => 115.0,
+        "multi_id_matte" => 34.0,
         "data_matte" => 25.0,
         "channel_extract" => 32.0,
         "fog_3d" => 48.0,

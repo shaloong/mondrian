@@ -42,6 +42,8 @@ fn sequence(kind: EffectType, temporal: bool) -> Sequence {
     };
     if kind == EffectType::DepthMatte {
         set("depth", PropertyValue::Float(5.0));
+    } else if kind == EffectType::MultiIdMatte {
+        set("id_list", PropertyValue::Text("wall,0x3f800002".into()));
     } else if kind == EffectType::Fog3D {
         set("start_depth", PropertyValue::Float(2.0));
         set("end_depth", PropertyValue::Float(8.0));
@@ -293,6 +295,25 @@ fn native_plane_preview_rejects_missing_channels_and_short_grants_and_invalidate
         panic!("{second:?}");
     };
     assert_ne!(first.plan.cache_key, second.plan.cache_key);
+}
+
+#[test]
+fn native_plane_preview_temporal_multi_id_matte_binds_the_selected_names_and_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("weights.exr");
+    fixture::write_weighted_picture(&path);
+    let seq = sequence(EffectType::MultiIdMatte, true);
+    let result = run(&path, &seq, &store(1 << 20));
+    let PreviewTimelineResolution::Ready(output) = result else {
+        panic!("{result:?}");
+    };
+    let [ResolvedPreviewElement::Media { frame, .. }] = output.plan.elements.as_slice() else {
+        panic!("expected a temporal output");
+    };
+    let working = frame.working_frame().unwrap();
+    let pixels = &working.frame.rgba_f32().data;
+    assert!((pixels[0][3] - 0.625).abs() < 1e-6);
+    assert!((pixels[fixture::WIDTH - 1][3] - 0.125).abs() < 1e-6);
 }
 
 #[test]

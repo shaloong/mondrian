@@ -18,12 +18,20 @@ fn refused(detail: impl std::fmt::Display) -> PreviewUnavailability {
     PreviewUnavailability::blocked(PreviewOutputStage::InputAdaptation, detail.to_string())
 }
 
-fn slots(node: &Node) -> Result<Vec<Key>, PreviewUnavailability> {
+struct Slot {
+    key: Key,
+    selection: Option<std::sync::Arc<mondrian_effects::data_plane::multi_id::MultiIdList>>,
+}
+
+fn slots(node: &Node) -> Result<Vec<Slot>, PreviewUnavailability> {
     let mut keys = Vec::new();
     let mut seen = HashSet::new();
-    let mut add = |key: Key| {
+    let mut add = |key: Key, graph: &mondrian_effects::CompiledEffectGraph| {
         if matches!(key.address, PreparedVisualAuxiliaryAddress::DataPlane(_)) && seen.insert(key) {
-            keys.push(key);
+            keys.push(Slot {
+                key,
+                selection: graph.multi_id_selection(key.slot).cloned(),
+            });
         }
     };
     for element in &node.evaluation().plan().elements {
@@ -31,14 +39,14 @@ fn slots(node: &Node) -> Result<Vec<Key>, PreviewUnavailability> {
             for spec in graph.auxiliary_inputs() {
                 let key = Key::for_slot(graph, placement, spec.slot())
                     .ok_or_else(|| refused("native plane lost its frozen source binding"))?;
-                add(key);
+                add(key, graph);
             }
             Ok::<_, PreviewUnavailability>(())
         })?;
     }
     node.evaluation().visit_temporal_auxiliary_demands(
-        |key, _, _| {
-            add(key);
+        |key, graph, _| {
+            add(key, graph);
             Ok(())
         },
         |_| refused("temporal plane lost its frozen binding"),
@@ -70,7 +78,7 @@ pub(super) fn collect_demands(
     demands: &mut Vec<PreparedPreviewSourceDemand>,
 ) -> Result<(), PreviewUnavailability> {
     let mut seen = HashSet::new();
-    for key in slots(node)? {
+    for Slot { key, .. } in slots(node)? {
         let request = request(node, key)?;
         if seen.insert(request.clone()) {
             demands.push(PreparedPreviewSourceDemand::Media {
@@ -174,7 +182,7 @@ pub(super) fn materialize<M, T>(
         .processor_client
         .as_deref_mut()
         .ok_or_else(|| refused("native plane requires a visual worker residency transport"))?;
-    for key in keys {
+    for Slot { key, selection } in keys {
         let PreparedVisualAuxiliaryAddress::DataPlane(kind) = key.address else {
             return Err(refused("native plane slot changed its binding").into());
         };
@@ -194,7 +202,10 @@ pub(super) fn materialize<M, T>(
                         format!("native plane decode stopped: {reason:?}"),
                     )
                 })?;
-                let plan = original.source.plan(kind).map_err(refused)?;
+                let plan = original
+                    .source
+                    .plan_with_selection(kind, selection.as_deref())
+                    .map_err(refused)?;
                 let required = plan.working_set_bytes();
                 let active = retained
                     .checked_add(required as u64)

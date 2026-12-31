@@ -22,6 +22,7 @@ pub(crate) fn plan(
         DataPlaneOperation::FieldDepth(grade) => {
             return crate::field_depth_gpu::plan(grade, extent)
         }
+        DataPlaneOperation::MultiId(grade) => grade.required_input_halo_pixels() != 0,
         DataPlaneOperation::Matte(grade) => grade.required_input_halo_pixels() != 0,
         DataPlaneOperation::Extract(_) => false,
     };
@@ -62,7 +63,7 @@ pub(crate) fn valid_grids(
         && destination.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
 }
 
-pub(crate) struct DataPlaneGpu(ImageStages<Controls, 4, 1>);
+pub(crate) struct DataPlaneGpu(ImageStages<Controls, 7, 1>);
 
 impl DataPlaneGpu {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
@@ -76,9 +77,19 @@ impl DataPlaneGpu {
                 "\n",
                 include_str!("data_plane.wgsl"),
                 "\n",
-                include_str!("channel_extract.wgsl")
+                include_str!("channel_extract.wgsl"),
+                "\n",
+                include_str!("multi_id.wgsl")
             ),
-            ["direct", "horizontal", "vertical", "extract_channel"],
+            [
+                "direct",
+                "horizontal",
+                "vertical",
+                "extract_channel",
+                "weighted_direct",
+                "weighted_horizontal",
+                "weighted_vertical",
+            ],
             1,
         ))
     }
@@ -94,6 +105,7 @@ impl DataPlaneGpu {
     ) -> Result<(), EffectSpatialGpuError> {
         let grade = grade.into();
         let (controls, direct) = match grade {
+            DataPlaneOperation::MultiId(g) => (g.gpu_controls(), 4),
             DataPlaneOperation::Matte(g) => (g.gpu_controls(), 0),
             DataPlaneOperation::Extract(g) => (g.gpu_controls(), 3),
             DataPlaneOperation::FieldDepth(_) => return Err(DataMatteError::InvalidGrid.into()),
@@ -141,6 +153,16 @@ impl DataPlaneGpu {
                 width.div_ceil(8),
                 height.div_ceil(8),
             );
+        } else if matches!(grade, DataPlaneOperation::MultiId(_)) {
+            for step in [5, 6] {
+                self.0.dispatch(
+                    encoder,
+                    &group,
+                    step,
+                    width.div_ceil(16),
+                    height.div_ceil(16),
+                );
+            }
         } else {
             let span = controls[1][2];
             self.0.dispatch(

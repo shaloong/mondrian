@@ -78,7 +78,9 @@ impl Source {
         digest.update((path.len() as u64).to_le_bytes());
         digest.update(path);
         digest.update(self.file.video_stream.to_le_bytes());
-        digest.update(self.kind.identity_bytes());
+        for byte in self.kind.identity_bytes() {
+            digest.update([byte]);
+        }
         digest.update(
             serde_json::to_vec(&(self.file.revision, self.file.encoded, self.sampling))
                 .map_err(|error| error.to_string())?,
@@ -166,12 +168,18 @@ impl Plan {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let source = entry.key();
-                    let decoder = source.file.plan(source.kind).map_err(|error| {
-                        format!(
-                            "asset={} native {:?} plane: {error}",
-                            source.asset, source.kind
+                    let decoder = source
+                        .file
+                        .plan_with_selection(
+                            source.kind,
+                            graph.multi_id_selection(key.slot).map(AsRef::as_ref),
                         )
-                    })?;
+                        .map_err(|error| {
+                            format!(
+                                "asset={} native {:?} plane: {error}",
+                                source.asset, source.kind
+                            )
+                        })?;
                     let working =
                         u64::try_from(decoder.working_set_bytes()).map_err(|e| e.to_string())?;
                     result.peak_bytes = result.peak_bytes.max(
