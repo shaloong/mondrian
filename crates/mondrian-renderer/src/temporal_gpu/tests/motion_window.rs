@@ -293,6 +293,12 @@ fn device_timewarp_interpolates_the_selected_pair_for_both_solvers() {
         ("translation_lk", 31.75, false),
         ("pyramidal", 3.5, false),
         ("translation_lk", 20.25, false),
+        ("pyramidal", 20.25, false),
+        ("translation_lk", 20.25, false),
+        ("pyramidal", 3.5, false),
+        ("pyramidal", 20., false),
+        ("translation_lk", 39., false),
+        ("pyramidal", 20.25, false),
     ]
     .into_iter()
     .enumerate()
@@ -309,7 +315,25 @@ fn device_timewarp_interpolates_the_selected_pair_for_both_solvers() {
                 .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
                 .unwrap();
         }
-        if case >= 4 {
+        if case >= 9 {
+            effect
+                .set_static_value_by_parameter(
+                    &kind.parameter_id("flow_view").unwrap(),
+                    PropertyValue::Enum(["forward", "backward", "confidence"][case - 9].into()),
+                )
+                .unwrap();
+        }
+        if (6..9).contains(&case) {
+            for (key, value) in [
+                ("block_size", PropertyValue::Int([17, 4, 1000][case - 6])),
+                ("adapt_brightness", PropertyValue::Bool(case != 8)),
+            ] {
+                effect
+                    .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                    .unwrap();
+            }
+        }
+        if matches!(case, 4 | 5) {
             for (key, value) in [
                 ("one_sided", PropertyValue::Bool(case == 4)),
                 ("warp_left", PropertyValue::Float(23.)),

@@ -4,7 +4,8 @@ struct FlowControls {
     nearby:vec4u, // finer base and pitch, parent nodes, search radius
     parent:vec4u,
     flags:vec4u,
-    luma:vec4f,
+    luma:vec3f,
+    probes:u32, // two 10-bit tap distances, then a brightness compensation bit
 }
 struct FlowStats {
     counts: array<atomic<u32>,144>,

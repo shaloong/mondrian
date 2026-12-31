@@ -1,3 +1,14 @@
+fn cross_luma(i:u32) -> i32 {
+    let pitch=ctrl.image.x+6u;
+    return lookup(i).x+lookup(i-1u).x+lookup(i+1u).x+lookup(i-pitch).x+lookup(i+pitch).x;
+}
+fn guide_bias(i:u32,j:u32) -> i32 {
+    if (ctrl.probes & (1u<<20u))==0u {return 0;}
+    return clamp((cross_luma(i)-cross_luma(j))/5,-48,48);
+}
+fn probe_index(p:vec2i) -> u32 {
+    return guide_index(vec2u(clamp(p,vec2i(0),vec2i(ctrl.image.xy)-vec2i(1))));
+}
 struct SearchState {
     best:vec2i,
     cost:i32,
@@ -9,13 +20,26 @@ fn consider(old:SearchState, d:vec2i, origin:vec2u, center:u32, opposite:u32) ->
     let q=vec2i(origin)+d;
     if !contains_point(q) {return old;}
     let pitch=ctrl.image.x+6u;
+    let inner=i32(ctrl.probes & 1023u);
+    let outer=i32((ctrl.probes >> 10u) & 1023u);
+    let taps=array<i32,5>(-outer,-inner,0,inner,outer);
+    let contiguous=inner==1 && outer==2;
+    let base=center-guide_index(origin);
+    let bias=guide_bias(center,opposite+guide_index(vec2u(q)));
     let a=center-2u*pitch-2u;
     let b=opposite+guide_index(vec2u(q))-2u*pitch-2u;
     var residual=0;
     for(var row=0u;row<5u;row++){
         for(var col=0u;col<5u;col++){
             let n=row*pitch+col;
-            residual+=flow_residual(lookup(a+n),lookup(b+n));
+            var i=a+n;
+            var j=b+n;
+            if !contiguous {
+                let offset=vec2i(taps[col],taps[row]);
+                i=base+probe_index(vec2i(origin)+offset);
+                j=opposite+probe_index(q+offset);
+            }
+            residual+=flow_residual(lookup(i)-vec4i(bias,0,0,0),lookup(j));
         }
         if residual>=old.alternate {return old;}
     }
@@ -73,6 +97,7 @@ fn gradient(a:u32,b:u32,e:u32) -> vec4i {
     return lookup(a+e)-lookup(a-e)+lookup(b+e)-lookup(b-e);
 }
 fn refine_point(i:u32,j:u32) -> vec3i {
+    let bias=vec4i(guide_bias(i,j),0,0,0);
     var xx=0;
     var yy=0;
     var xy=0;
@@ -85,7 +110,7 @@ fn refine_point(i:u32,j:u32) -> vec3i {
             let n=j-2u*pitch-2u+row*pitch+col;
             let gx=gradient(m,n,1u);
             let gy=gradient(m,n,pitch);
-            let gt=4*(lookup(m)-lookup(n));
+            let gt=4*(lookup(m)-lookup(n)-bias);
             let strength=abs(gx)+abs(gy);
             let mag=max(max(strength.x,strength.y),max(strength.z,strength.w));
             let c=select(select(select(3u,2u,mag==strength.z),1u,mag==strength.y),0u,mag==strength.x);

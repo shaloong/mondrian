@@ -18,6 +18,24 @@ fn integrate_shutter(@builtin(global_invocation_id) id:vec3u){
     let interpolate=branch==4u;
     let unwarped=branch==8u;
     let cut=!unwarped && dense.header.w!=0u;
+    let view=exposure.warp.w;
+    if view!=0u {
+        var field=vec3f(0.);
+        if !unwarped && !cut && all(p>=exposure.bounds.xy) && all(p<exposure.bounds.zw) {
+            let limit=bitcast<f32>(exposure.warp.x);
+            if view==2u {
+                let far=textureLoad(endpoint_frame,vec2i(p),0);
+                field=checked_warp(0u,1u,p,far,origin_frame,exposure.color.xyz,limit).motion.xyz;
+            } else {
+                let near=textureLoad(origin_frame,vec2i(p),0);
+                field=checked_warp(0u,0u,p,near,endpoint_frame,exposure.color.xyz,limit).motion.xyz;
+            }
+        }
+        let vector=clamp(vec2f(0.5)+field.xy/64.,vec2f(0.),vec2f(1.));
+        let rgb=select(vec3f(vector,field.z),field.zzz,view==3u);
+        textureStore(output_frame,vec2i(p),vec4f(rgb,1.));
+        return;
+    }
     if unwarped || (cut && interpolate) {
         let near=textureLoad(origin_frame,vec2i(p),0);
         let far=textureLoad(endpoint_frame,vec2i(p),0);

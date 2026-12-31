@@ -120,6 +120,9 @@ impl DevicePlan {
                 } else {
                     2 * cols * rows
                 };
+            let [inner, outer] = level.support.radii();
+            let probes =
+                inner | (outer << 10) | (u32::from(level.support.compensates_brightness()) << 20);
             let controls: Controls = [
                 [w, h, guides, area],
                 [cols, rows, level.step, coarse],
@@ -134,7 +137,12 @@ impl DevicePlan {
                     self.smoothing.strengths()[0],
                     self.smoothing.strengths()[1],
                 ],
-                [luma[0].to_bits(), luma[1].to_bits(), luma[2].to_bits(), 0],
+                [
+                    luma[0].to_bits(),
+                    luma[1].to_bits(),
+                    luma[2].to_bits(),
+                    probes,
+                ],
             ];
             uniforms.push(
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

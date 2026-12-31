@@ -3,7 +3,7 @@ struct Exposure {
     color:vec4f, // luminance and sample count or gain
     phases:array<vec4f,4>, // shutter times or inverse-model thresholds
     bounds:vec4u, // pixel-center window [left,top,right,bottom)
-    warp:vec4u, // tolerance squared (f32), one-sided, nearest, reserved
+    warp:vec4u, // tolerance squared (f32), one-sided, nearest, flow display
 }
 @group(0) @binding(0) var center_frame:texture_2d<f32>;
 @group(0) @binding(1) var origin_frame:texture_2d<f32>;
