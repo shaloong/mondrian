@@ -488,7 +488,15 @@ pub(in crate::app_ui::panels) fn inspector_property_value_widget_with_masks(
             for mask in masks {
                 *occurrences.entry(mask.mask_id).or_insert(0) += 1;
             }
-            let unbound = localizer.text("mask-reference-unbound");
+            let unbound = localizer.text(
+                if property.schema.parameter_id.as_str()
+                    == "mondrian.effect.builtin.object_removal.target_mask"
+                {
+                    "object-removal-all-enabled-masks"
+                } else {
+                    "mask-reference-unbound"
+                },
+            );
             let action =
                 |id| inspector_property_action(target.clone(), PropertyValue::MaskReference(id));
             let mut items =
