@@ -4,11 +4,6 @@ use super::*;
 
 pub(super) static GAMUT_COMPRESSION: Builtin = Builtin {
     define: |properties, effect_type| {
-        // CMT-08 additive v2: the legacy amount row stays first and inert;
-        // three non-animatable menu rows follow in workbook order. The old
-        // amount-only bag is never backfilled and keeps the frozen schema
-        // built by `legacy_gamut_compression_properties`.
-        *properties = legacy_gamut_compression_properties();
         define_builtin_enum_property(
             properties,
             effect_type,
@@ -67,43 +62,20 @@ pub(super) static GAMUT_COMPRESSION: Builtin = Builtin {
                 .collect(),
         );
     },
-    factory: Factory::Frame(|effect_type| {
-        let amount_id = builtin_parameter_id(effect_type, "amount");
-        Arc::new(move |effect, context, graph| {
-            match crate::gamut_limiter::gamut_limiter_grade_from_node(
+    factory: Factory::Frame(|_| {
+        Arc::new(|effect, context, graph| {
+            let grade = crate::gamut_limiter_grade_from_node(
                 effect,
                 context.time,
                 context.working_color_space,
-            ) {
-                Ok(Some(grade)) => {
-                    // Fresh additive v2: a complete, validated bag always
-                    // emits the new op. No default menu selection is
-                    // treated as identity and the inert legacy amount is
-                    // never consulted.
-                    graph.append_unary(EffectRenderOp::GamutLimiter { grade });
-                    Ok(())
-                }
-                Ok(None) => {
-                    // Frozen legacy amount-only dialect: unchanged path.
-                    let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 1.0);
-                    let grade =
-                        crate::GamutCompressionGrade::new(amount, context.working_color_space)
-                            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                                effect_key: effect.effect_type.key(),
-                                effect_id: effect.id,
-                                reason: error.to_string(),
-                            })?;
-                    if !grade.is_identity() {
-                        graph.append_unary(EffectRenderOp::GamutCompression { grade });
-                    }
-                    Ok(())
-                }
-                Err(error) => Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                }),
-            }
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            graph.append_unary(EffectRenderOp::GamutLimiter { grade });
+            Ok(())
         })
     }),
 };
@@ -2176,11 +2148,8 @@ pub(super) static COLOR_PROFILE_CONVERTER: Builtin = Builtin {
 
 pub(super) static GAMUT_MAPPING: Builtin = Builtin {
     define: |properties, effect_type| {
-        // CMT-07: a new effect with one current schema and no legacy or
-        // inert rows. The fourteen workbook controls are defined in exact
-        // workbook order under the new 色域映射 group: four non-animatable
-        // menus (7/6/2/3 options) and ten animatable Float values. All
-        // units stay Unitless like CMT-02; only the labels carry nits.
+        // Four static menus and ten animated values. The seven original
+        // gamma choices remain a frozen prefix of the extended menu.
         const GROUP: &str = "色域映射";
         let defaults = crate::GamutMappingParameters::documented_defaults();
         define_builtin_enum_property(

@@ -1451,26 +1451,19 @@ fn cpu_graph_kernel_parity_honours_alpha_and_cancellation_checkpoints() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn legacy_gamut_compression_and_cmt08_keep_their_own_bags_ops_and_tags() {
-    // Fresh CMT-08 still has exactly its four-property bag and emits the
-    // GamutLimiter op (hash/shape 196), never a Color Compressor op.
+fn color_compressor_and_gamut_limiter_have_distinct_controls_and_operations() {
     let gamut = EffectNode::with_defaults(EffectType::GamutCompression);
     let names = gamut
         .properties
         .iter()
         .map(|(_, property)| property.descriptor.schema.parameter_id.as_str().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(
-        names.len(),
-        4,
-        "CMT-08 fresh bag stays exactly four properties"
-    );
+    assert_eq!(names.len(), 3);
     let mut sorted = names.clone();
     sorted.sort();
     assert_eq!(
         sorted,
         [
-            "mondrian.effect.builtin.gamut_compression.amount",
             "mondrian.effect.builtin.gamut_compression.current_gamma",
             "mondrian.effect.builtin.gamut_compression.current_gamut",
             "mondrian.effect.builtin.gamut_compression.limiting_gamut",
@@ -1478,9 +1471,6 @@ fn legacy_gamut_compression_and_cmt08_keep_their_own_bags_ops_and_tags() {
     );
     let gamut_graph = build_effect_render_graph(std::slice::from_ref(&gamut), tt(0), WS)
         .expect("fresh CMT-08 builds");
-    // The fresh CMT-08 default is a non-identity Limiter; no Color Compressor
-    // op may appear and the old four-property dialect is not classified as a
-    // Color Compressor bag.
     assert_eq!(
         gamut_graph
             .nodes
@@ -1506,51 +1496,6 @@ fn legacy_gamut_compression_and_cmt08_keep_their_own_bags_ops_and_tags() {
             .expect("Gamut Compression definition")
             .key(),
         "builtin.gamut_compression"
-    );
-
-    // The frozen legacy amount-only bag still builds the legacy
-    // GamutCompression op (hash 16 / shape 17) and never migrates to the new
-    // effect or to the CMT-08 Limiter op.
-    let mut legacy = EffectNode::with_defaults(EffectType::GamutCompression);
-    legacy.properties = crate::effect::legacy_gamut_compression_properties();
-    legacy
-        .set_static_value_by_parameter(
-            &EffectType::GamutCompression.parameter_id("amount").expect("amount id"),
-            PropertyValue::Float(0.5),
-        )
-        .expect("legacy amount");
-    let legacy_graph = build_effect_render_graph(std::slice::from_ref(&legacy), tt(0), WS)
-        .expect("legacy gamut builds");
-    let mut saw_legacy = false;
-    for node in &legacy_graph.nodes {
-        match &node.kind {
-            EffectGraphNodeKind::UnaryEffect {
-                op: EffectRenderOp::GamutCompression { .. },
-                ..
-            }
-            | EffectGraphNodeKind::DomainEffect {
-                op: EffectRenderOp::GamutCompression { .. },
-                ..
-            } => saw_legacy = true,
-            EffectGraphNodeKind::UnaryEffect {
-                op: EffectRenderOp::GamutLimiter { .. }, ..
-            }
-            | EffectGraphNodeKind::DomainEffect {
-                op: EffectRenderOp::GamutLimiter { .. }, ..
-            }
-            | EffectGraphNodeKind::UnaryEffect {
-                op: EffectRenderOp::ColorCompressor { .. }, ..
-            }
-            | EffectGraphNodeKind::DomainEffect {
-                op: EffectRenderOp::ColorCompressor { .. },
-                ..
-            } => panic!("legacy amount-only bag must not migrate to a Limiter/Compressor op"),
-            _ => {}
-        }
-    }
-    assert!(
-        saw_legacy,
-        "legacy amount-only bag keeps the legacy GamutCompression op"
     );
 
     // The new key does not share or alias any Gamut Compression property id,

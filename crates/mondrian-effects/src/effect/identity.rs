@@ -46,7 +46,6 @@ operation_tags! {
     ColorCurves => (13, 14),
     Qualifier => (14, 15),
     MattePreview => (15, 16),
-    GamutCompression => (16, 17),
     HighlightRecovery => (17, 18),
     HdrGrading => (18, 19),
     HueSaturationLightness => (19, 20),
@@ -339,16 +338,7 @@ impl EffectRenderOp {
                     value.to_bits().hash(state);
                 }
             }
-            EffectRenderOp::GamutCompression { grade } => {
-                grade.amount().to_bits().hash(state);
-                grade.working_color_space().hash(state);
-            }
             EffectRenderOp::GamutLimiter { grade } => {
-                // CMT-08 additive v2 tag 196, the next free pair after STY-17's
-                // 195. Only the three effective menu selections and the working
-                // space are hashed; the inert legacy `amount` is deliberately
-                // absent, and the resolved matrices are a deterministic function
-                // of those choices.
                 grade.hash_state(state);
             }
             EffectRenderOp::HighlightRecovery { grade } => {

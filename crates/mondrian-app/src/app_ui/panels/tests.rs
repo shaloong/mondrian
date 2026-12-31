@@ -7606,8 +7606,6 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
     assert_eq!(models.inspector.effects.len(), 2);
     let gamut = &models.inspector.effects[0];
     assert_eq!(gamut.label, "色域压缩");
-    // CMT-08 fresh additive v2: the inert legacy amount row is hidden and the
-    // three non-animatable menus replace it under the new 色域限制器 group.
     assert_eq!(
         gamut
             .properties
@@ -19610,7 +19608,7 @@ fn inspector_exposes_gamut_mapping_fourteen_rows_and_add_node_action() {
 
     // Four localized menus with their exact 7/6/2/3 option tables.
     let gamma = &effect.properties[0];
-    assert_eq!(gamma.enum_labels.len(), 7);
+    assert_eq!(gamma.enum_labels.len(), 11);
     assert_eq!(gamma.enum_labels["timeline"], "使用时间线");
     assert_eq!(gamma.enum_labels["linear"], "线性");
     assert_eq!(gamma.enum_labels["srgb"], "sRGB");
@@ -19618,13 +19616,17 @@ fn inspector_exposes_gamut_mapping_fourteen_rows_and_add_node_action() {
     assert_eq!(gamma.enum_labels["gamma_2_2"], "Gamma 2.2");
     assert_eq!(gamma.enum_labels["gamma_2_4"], "Gamma 2.4");
     assert_eq!(gamma.enum_labels["gamma_2_6"], "Gamma 2.6");
+    assert_eq!(gamma.enum_labels["gamma_2_5"], "Gamma 2.5");
+    assert_eq!(gamma.enum_labels["acescct"], "ACEScct");
+    assert_eq!(gamma.enum_labels["st2084"], "ST2084");
+    assert_eq!(gamma.enum_labels["rec2100_hlg"], "Rec.2100 HLG");
     let tone = &effect.properties[1];
     assert_eq!(tone.enum_labels.len(), 6);
     assert_eq!(tone.enum_labels["none"], "无");
     assert_eq!(tone.enum_labels["clip"], "裁切");
     assert_eq!(tone.enum_labels["simple"], "简单");
     assert_eq!(tone.enum_labels["luminance_mapping"], "亮度映射");
-    assert_eq!(tone.enum_labels["davinci"], "DaVinci");
+    assert_eq!(tone.enum_labels["davinci"], "自适应色度");
     assert_eq!(tone.enum_labels["saturation_preserving"], "保留饱和度");
     let dynamic_range = &effect.properties[5];
     assert_eq!(dynamic_range.enum_labels.len(), 2);

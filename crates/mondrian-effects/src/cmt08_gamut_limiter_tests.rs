@@ -1,12 +1,4 @@
-//! CMT-08 Gamut Limiter v2 additive dialect: schema, frozen legacy, structural
-//! dialect selection, validation, numeric reference, CPU graph execution,
-//! placement, hashing and routing.
-//!
-//! This is the disclosed Mondrian clean-room contract: decode the chosen
-//! transfer function, rotate current primaries -> working linear -> limiting
-//! primaries, hard clip the target, rotate back and re-encode. The Stage A
-//! and B1 menus retain their stored prefixes. Device admission covers the
-//! same validated options, with a dedicated pass for the ordered matrices.
+//! Gamut Limiter authoring, validation, color references and graph execution.
 
 use std::hash::Hasher;
 
@@ -14,17 +6,15 @@ use crate::color_space_transform::matrix3_mul;
 use crate::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_rgba_f32, build_effect_render_graph,
     compile_clip_effect_graph, compile_reference_effect_graph,
-    compiled_effect_graph_supports_rgba_f32, effect_definition,
-    gamut_compression_uses_limiter_dialect, gamut_limiter_dialect, gamut_limiter_frame_f32,
+    compiled_effect_graph_supports_rgba_f32, effect_definition, gamut_limiter_frame_f32,
     gamut_limiter_grade_from_node, instantiate_effect_node, lower_effect_graph_to_gpu_plan,
     EffectColorDomain, EffectDeterminism, EffectExecutionModes, EffectFloatFrameView,
     EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeId, EffectGraphNodeKind, EffectNode,
     EffectNodeExt, EffectProcessingBackend, EffectRenderGraph, EffectRenderOp, EffectRenderPlan,
     EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
-    EffectWorkingPrecision, GamutCompressionGrade, GamutLimiterDialect, GamutLimiterError,
-    GamutLimiterGamma, GamutLimiterGamut, GamutLimiterGrade, GamutLimiterParameters,
-    GamutLimiterResolvedGamma, GamutLimiterResolvedGamut,
-    GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER, GAMUT_LIMITER_V2_PARAMETER_IDS,
+    EffectWorkingPrecision, GamutLimiterError, GamutLimiterGamma, GamutLimiterGamut,
+    GamutLimiterGrade, GamutLimiterParameters, GamutLimiterResolvedGamma,
+    GamutLimiterResolvedGamut, GAMUT_LIMITER_PARAMETER_IDS,
 };
 use mondrian_core::{
     ColorFrameAlpha, ImageSampling, ParameterUnit, PropertyValue, PropertyValueType, TimelineTime,
@@ -45,10 +35,6 @@ fn id(p: &str) -> mondrian_core::ParameterId {
     EffectType::GamutCompression.parameter_id(p).expect("param id")
 }
 
-fn float(value: f32) -> PropertyValue {
-    PropertyValue::Float(value)
-}
-
 fn menu(key: &str) -> PropertyValue {
     PropertyValue::Enum(key.to_owned())
 }
@@ -58,7 +44,7 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
     for (parameter, value) in params {
         effect
             .set_static_value_by_parameter(&id(parameter), value.clone())
-            .expect("set fresh v2 param");
+            .expect("set current param");
     }
     effect
 }
@@ -69,17 +55,6 @@ fn fresh_limiter(current_gamut: &str, current_gamma: &str, limiting_gamut: &str)
         ("current_gamma", menu(current_gamma)),
         ("limiting_gamut", menu(limiting_gamut)),
     ])
-}
-
-fn legacy_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::GamutCompression);
-    effect.properties = crate::effect::legacy_gamut_compression_properties();
-    for (parameter, value) in params {
-        effect
-            .set_static_value_by_parameter(&id(parameter), value.clone())
-            .expect("set legacy param");
-    }
-    effect
 }
 
 fn remove(effect: &EffectNode, parameter: &str) -> EffectNode {
@@ -117,11 +92,11 @@ fn replace(effect: &EffectNode, parameter: &str, value: serde_json::Value) -> Ef
 /// descriptor itself is left unchanged so only the bag-key set is non-canonical.
 fn with_extra_key(effect: &EffectNode) -> EffectNode {
     let mut value = serde_json::to_value(effect).expect("serialize effect");
-    let amount = value["properties"]["properties"][path("amount")].clone();
+    let extra = value["properties"]["properties"][path("current_gamut")].clone();
     value["properties"]["properties"]
         .as_object_mut()
         .expect("property object")
-        .insert(path("bogus"), amount);
+        .insert(path("bogus"), extra);
     serde_json::from_value(value).expect("deserialize extra-key effect")
 }
 
@@ -163,25 +138,12 @@ fn limiter_op_count(graph: &EffectRenderGraph) -> usize {
         .count()
 }
 
-fn legacy_op(graph: &EffectRenderGraph) -> Option<GamutCompressionGrade> {
-    graph.nodes.iter().find_map(|node| match &node.kind {
-        EffectGraphNodeKind::UnaryEffect {
-            op: EffectRenderOp::GamutCompression { grade }, ..
-        }
-        | EffectGraphNodeKind::DomainEffect {
-            op: EffectRenderOp::GamutCompression { grade },
-            ..
-        } => Some(*grade),
-        _ => None,
-    })
-}
-
 fn node_grade(effect: &EffectNode) -> GamutLimiterGrade {
-    limiter_op(&build(effect).expect("fresh v2 node compiles")).expect("Gamut Limiter op")
+    limiter_op(&build(effect).expect("current node compiles")).expect("Gamut Limiter op")
 }
 
 fn node_grade_in(effect: &EffectNode, working: WorkingColorSpace) -> GamutLimiterGrade {
-    limiter_op(&build_in(effect, working).expect("fresh v2 node compiles"))
+    limiter_op(&build_in(effect, working).expect("current node compiles"))
         .expect("Gamut Limiter op")
 }
 
@@ -266,11 +228,8 @@ fn matrix_vec(matrix: [[f32; 3]; 3], rgb: [f32; 3]) -> [f32; 3] {
     })
 }
 
-/// Rewrites one fresh Stage B1 node's three menu schemas to the requested enum
-/// option counts. `[8, 7, 8]` is the frozen v2.0 fingerprint, `[9, 12, 9]` the
-/// frozen Stage A fingerprint; any other mix models a mixed-generation bag.
 fn truncate_menu_options(effect: &EffectNode, option_counts: [usize; 3]) -> EffectNode {
-    let mut value = serde_json::to_value(effect).expect("serialize fresh v2 node");
+    let mut value = serde_json::to_value(effect).expect("serialize current node");
     for ((parameter, full_count), retained) in [
         ("current_gamut", 11_usize),
         ("current_gamma", 14),
@@ -286,19 +245,7 @@ fn truncate_menu_options(effect: &EffectNode, option_counts: [usize; 3]) -> Effe
         assert_eq!(options.len(), full_count, "{parameter} fresh option count");
         options.truncate(retained);
     }
-    serde_json::from_value(value).expect("deserialize truncated v2 menu schemas")
-}
-
-/// The frozen v2.0 schema generation: the fresh 9/12/9 menus truncated to
-/// their old 8/7/8 option prefixes.
-fn frozen_v20_menus(effect: &EffectNode) -> EffectNode {
-    truncate_menu_options(effect, [8, 7, 8])
-}
-
-/// The frozen Stage A schema generation: the fresh 11/14/11 menus truncated to
-/// their old 9/12/9 option prefixes.
-fn frozen_stage_a_menus(effect: &EffectNode) -> EffectNode {
-    truncate_menu_options(effect, [9, 12, 9])
+    serde_json::from_value(value).expect("deserialize truncated menu schemas")
 }
 
 fn run_frame_in(
@@ -422,21 +369,12 @@ fn option_pairs(parameter: &str) -> Vec<(String, String, String)> {
 }
 
 #[test]
-fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_frozen_legacy() {
+fn gamut_limiter_requires_three_non_animatable_menus() {
     let fresh = EffectNode::with_defaults(EffectType::GamutCompression);
-    assert_eq!(
-        fresh.properties.iter().count(),
-        4,
-        "one legacy amount + three v2 menus"
-    );
+    assert_eq!(fresh.properties.iter().count(), 3);
     assert_eq!(
         default_grouped_schema(),
         vec![
-            (
-                "amount".to_owned(),
-                "强度".to_owned(),
-                "色域压缩".to_owned()
-            ),
             (
                 "current_gamut".to_owned(),
                 "当前色域".to_owned(),
@@ -455,8 +393,8 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
         ]
     );
 
-    // Only the three workbook controls beyond the inert legacy amount exist.
     for absent in [
+        "amount",
         "mode",
         "enabled",
         "strength",
@@ -480,11 +418,6 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
             .descriptor
             .clone()
     };
-    assert_eq!(
-        property("amount").schema.value_type,
-        PropertyValueType::Float
-    );
-    assert_eq!(property("amount").schema.default_value, float(1.0));
     for name in ["current_gamut", "current_gamma", "limiting_gamut"] {
         let schema = &property(name).schema;
         assert_eq!(schema.value_type, PropertyValueType::Enum, "{name}");
@@ -501,12 +434,6 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
             "{name} label address"
         );
     }
-    assert!(property("amount").schema.is_animatable);
-    let amount_contract = property("amount").schema.numeric.as_ref().expect("amount contract")[0];
-    assert_eq!(amount_contract.hard_range.min, 0.0);
-    assert_eq!(amount_contract.hard_range.max, 1.0);
-    assert_eq!(amount_contract.step, Some(0.01));
-
     // The bounded Stage A/B1 menu vocabulary: timeline + 7 gamuts + DWG +
     // ARRI Wide Gamut 3/4, timeline + 6 SDR gammas + five Stage A transfer
     // functions + ARRI LogC3/LogC4.
@@ -580,28 +507,10 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
         assert_eq!(gamma.as_key(), key);
     }
 
-    // Frozen legacy schema: exactly the old amount descriptor, identical to the
-    // amount row kept in the fresh bag; no v2 key is ever backfilled.
-    let legacy = crate::effect::legacy_gamut_compression_properties();
-    assert_eq!(legacy.iter().count(), 1);
-    let legacy_amount = legacy.property(&path("amount")).expect("legacy amount");
-    assert_eq!(legacy_amount.descriptor, property("amount"));
-    assert_eq!(legacy_amount.descriptor.display_name, "强度");
-    assert_eq!(
-        legacy_amount.descriptor.ui_metadata.group_name.as_deref(),
-        Some("色域压缩")
-    );
-    for parameter in GAMUT_LIMITER_V2_PARAMETER_IDS {
-        assert!(
-            legacy.property(&path(parameter)).is_none(),
-            "legacy must not carry {parameter}"
-        );
-    }
-
     // The definition identity, title and categories are unchanged.
     let definition_effect =
         instantiate_effect_node(EffectType::GamutCompression).expect("instantiate");
-    assert_eq!(definition_effect.properties.iter().count(), 4);
+    assert_eq!(definition_effect.properties.iter().count(), 3);
     assert_eq!(EffectType::GamutCompression.display_name(), "色域压缩");
     assert_eq!(
         EffectType::GamutCompression.key(),
@@ -611,181 +520,54 @@ fn fresh_gamut_limiter_schema_has_amount_plus_three_non_animatable_menus_and_fro
     assert_eq!(
         definition.execution_contract().execution_modes,
         EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-        "the shared definition contract keeps legacy GPU admission"
+        "the limiter supports CPU and GPU Float32"
     );
 }
 
 #[test]
-fn legacy_amount_only_bag_is_frozen_across_schema_serialization_op_hash_route_and_pixels() {
-    let legacy = legacy_node(&[("amount", float(0.25))]);
-    assert_eq!(legacy.properties.iter().count(), 1);
-    assert!(!gamut_compression_uses_limiter_dialect(&legacy));
-    assert_eq!(
-        gamut_limiter_dialect(&legacy),
-        Ok(GamutLimiterDialect::Legacy)
-    );
-    assert_eq!(gamut_limiter_grade_from_node(&legacy, tt(0), WS), Ok(None));
-
-    let graph = build(&legacy).expect("frozen legacy bag compiles");
-    let legacy_grade = legacy_op(&graph).expect("legacy GamutCompression op");
-    assert_eq!(legacy_grade.amount(), 0.25);
-    assert_eq!(legacy_grade.working_color_space(), WS);
-    assert_eq!(limiter_op(&graph), None);
-    assert_eq!(limiter_op_count(&graph), 0);
-
-    // Frozen tags/cost/scratch/requirements are untouched by the additive op.
-    let op = EffectRenderOp::GamutCompression { grade: legacy_grade };
-    assert_eq!(hash_tag(&op), 16, "legacy hash tag stays 16");
-    assert_eq!(shape_tag(&op), 17, "legacy shape tag stays 17");
-    assert_eq!(op.estimated_cost(), 1);
-    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
-    assert_eq!(
-        crate::adjustment::render_op_f32_scratch_frame_upper_bound(&op),
-        0
-    );
-    let requirements = crate::graph::render_op_requirements(&op);
-    assert_eq!(
-        requirements.execution_modes,
-        EffectExecutionModes::CPU_U8
-            .union(EffectExecutionModes::CPU_F32)
-            .union(EffectExecutionModes::GPU_F32),
-        "legacy Gamut Compression keeps its raw CPU U8 path plus CPU/GPU Float32"
-    );
-    assert_eq!(
-        requirements.roi_from_effect_input,
-        EffectRoiPropagation::PixelLocal
-    );
-    assert_eq!(
-        requirements.temporal_input,
-        EffectTemporalInputExtent::CURRENT_FRAME
-    );
-    assert_eq!(requirements.determinism, EffectDeterminism::Deterministic);
-    assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
-
-    // Legacy CPU Float pixels are exactly the frozen reference op, and the raw
-    // RGBA8 op arm still transforms pixels.
-    let width = 13u32;
-    let height = 11u32;
-    let pixels = test_frame(width as usize, height as usize);
-    let actual = run_frame(&legacy, &pixels, width, height, tt(0));
-    let reference = run_ops(vec![op.clone()], &pixels, width, height);
-    assert_close(&actual, &reference, 1.0e-6, "legacy float pixels");
-    assert_eq!(actual[0][0].to_bits(), reference[0][0].to_bits());
-    let mut u8_input = Vec::with_capacity(5 * 5 * 4);
-    for index in 0..25u8 {
-        u8_input.extend_from_slice(&[index * 10, 255 - index * 8, index * 3, 255]);
-    }
-    // The untouched RGBA8 arm still calls the old ACES gamut compressor. Pure
-    // red/blue at full amount move by a few UNORM codes (the stream gradient
-    // above is already close to in-gamut and may round identically).
-    let strong_grade = GamutCompressionGrade::new(1.0, WS).expect("strong legacy grade");
-    let strong_op = EffectRenderOp::GamutCompression { grade: strong_grade };
-    let strong_input = vec![
-        255u8, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 255, 255, 255, 255,
-    ];
-    let mut raw_u8 = strong_input.clone();
-    crate::adjustment::apply_render_op(&mut raw_u8, 2, 2, &strong_op, 0).expect("legacy raw u8");
-    assert_ne!(
-        raw_u8, strong_input,
-        "legacy raw RGBA8 path still transforms pixels"
-    );
-
-    // The old amount-only graph still lowers to the fused GPU GamutCompression
-    // point; the compiled legacy envelope keeps CPU+GPU admission. The raw
-    // RGBA8 compiled route is refused at HEAD because the definition is
-    // Float32 only.
-    let compiled = compile_clip_effect_graph(std::slice::from_ref(&legacy), &[], tt(0), WS)
-        .expect("legacy compile");
-    assert!(compiled
-        .execution_envelope()
-        .admit_single_frame_backend(
-            EffectProcessingBackend::Gpu,
-            EffectWorkingPrecision::Float32
-        )
-        .is_ok());
-    let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("legacy GPU plan");
-    assert!(matches!(
-        plan.operations(),
-        [crate::EffectGpuPointOp::GamutCompression { .. }]
-    ));
-    assert!(apply_compiled_effect_graph(&u8_input, 5, 5, &compiled, 0).is_err());
-
-    // The legacy bag serializes only its one amount property and is never
-    // backfilled with v2 keys; reopening keeps the same old op and signature.
-    let json = serde_json::to_value(&legacy).expect("serialize legacy");
-    let bag = json["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 1);
-    assert!(bag.contains_key(&path("amount")));
-    for parameter in GAMUT_LIMITER_V2_PARAMETER_IDS {
-        assert!(
-            !bag.contains_key(&path(parameter)),
-            "legacy JSON grew {parameter}"
+fn gamut_limiter_rejects_amount_alone_or_with_any_current_menu_subset() {
+    let fresh = fresh_node(&[]);
+    let definition = effect_definition(&EffectType::GamutCompression).unwrap();
+    for mask in 0..8 {
+        let mut mixed = fresh.clone();
+        mixed.properties = Default::default();
+        mixed.properties.define(
+            mondrian_core::automation::PropertyDescriptor::new(
+                path("amount"),
+                "强度",
+                PropertyValue::Float(1.0),
+            )
+            .with_parameter_id(id("amount")),
         );
+        for (i, (_, property)) in fresh.properties.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                mixed.properties.upsert(property.clone());
+            }
+        }
+        let restored: EffectNode =
+            serde_json::from_slice(&serde_json::to_vec(&mixed).unwrap()).unwrap();
+        assert!(
+            crate::prepared::validate_effect_schema_in_project(&restored, &definition, None)
+                .is_err()
+        );
+        assert!(gamut_limiter_grade_from_node(&restored, tt(0), WS).is_err());
+        assert!(build(&restored).is_err());
     }
-    let reopened: EffectNode = serde_json::from_value(json).expect("deserialize legacy");
-    assert_eq!(reopened.properties.iter().count(), 1);
-    for parameter in GAMUT_LIMITER_V2_PARAMETER_IDS {
-        assert!(reopened.properties.property(&path(parameter)).is_none());
-    }
-    let reopened_graph = build(&reopened).expect("reopened legacy compiles");
-    assert_eq!(
-        legacy_op(&reopened_graph).map(GamutCompressionGrade::amount),
-        Some(0.25)
-    );
-    assert_eq!(limiter_op(&reopened_graph), None);
-    assert_eq!(signature(&legacy), signature(&reopened));
-
-    // Old bounds still use the old op, and zero amount emits nothing.
-    assert!(legacy_op(&build(&legacy_node(&[("amount", float(0.0))])).expect("zero")).is_none());
-    assert_eq!(
-        legacy_op(&build(&legacy_node(&[("amount", float(1.0))])).expect("one"))
-            .map(GamutCompressionGrade::amount),
-        Some(1.0)
-    );
-
-    // The frozen schema validates legacy and fresh bags; a tampered legacy
-    // descriptor fails against the frozen contract, not the fresh v2 schema.
-    let definition = effect_definition(&EffectType::GamutCompression).expect("definition");
-    crate::prepared::validate_effect_schema_in_project(&legacy, &definition, None)
-        .expect("frozen legacy validates");
-    crate::prepared::validate_effect_schema_in_project(&fresh_node(&[]), &definition, None)
-        .expect("fresh v2 validates");
-    let mut tampered_legacy = serde_json::to_value(&legacy).expect("serialize legacy");
-    tampered_legacy["properties"]["properties"][path("amount")]["descriptor"]["schema"]
-        ["default_value"] = serde_json::json!({"Float": 0.5});
-    let tampered_legacy: EffectNode =
-        serde_json::from_value(tampered_legacy).expect("deserialize tampered legacy");
-    let error =
-        crate::prepared::validate_effect_schema_in_project(&tampered_legacy, &definition, None)
-            .expect_err("tampered legacy schema must fail");
-    invalid(&error, "frozen contract");
-    invalid(&error, "amount");
 }
 
 #[test]
 fn fresh_default_node_emits_one_gamut_limiter_op_and_cpu_pixels_match_frame_kernel() {
     let fresh = fresh_node(&[]);
-    assert!(gamut_compression_uses_limiter_dialect(&fresh));
-    assert_eq!(
-        gamut_limiter_dialect(&fresh),
-        Ok(GamutLimiterDialect::Limiter)
-    );
     let default_grade = GamutLimiterGrade::new(GamutLimiterParameters::default(), WS);
     assert_eq!(node_grade(&fresh), default_grade);
     assert_eq!(
         gamut_limiter_grade_from_node(&fresh, tt(0), WS),
-        Ok(Some(default_grade))
+        Ok(default_grade)
     );
 
     let graph = build(&fresh).expect("default fresh node compiles");
     assert_eq!(limiter_op(&graph), Some(default_grade));
     assert_eq!(limiter_op_count(&graph), 1);
-    assert_eq!(
-        legacy_op(&graph),
-        None,
-        "fresh default must not emit the legacy op"
-    );
-
     // Default timeline clamp: out-of-range channels land on 0/1, in-range
     // channels and alpha are bit-preserved; zero coverage keeps hidden RGB.
     let width = 19u32;
@@ -840,31 +622,18 @@ fn fresh_default_node_emits_one_gamut_limiter_op_and_cpu_pixels_match_frame_kern
     );
     assert_eq!(actual, reference);
 
-    // It is not silently the old amount op, and default fresh differs from the
-    // frozen legacy default (amount 1 is active there).
-    let legacy_default = legacy_node(&[]);
-    assert!(legacy_op(&build(&legacy_default).expect("legacy default compiles")).is_some());
-    assert_eq!(
-        limiter_op(&build(&legacy_default).expect("legacy default compiles")),
-        None
-    );
-    assert_ne!(signature(&fresh), signature(&legacy_default));
-
-    // A fresh v2 bag serializes all four properties, reopens with the same
-    // menus and keeps the exact same op, signature and pixels. The legacy
-    // amount is carried but remains inert after the round trip.
     let mut serialized = serde_json::to_value(&fresh).expect("serialize fresh");
     let bag = serialized["properties"]["properties"].as_object_mut().expect("property map");
-    assert_eq!(bag.len(), 4, "fresh JSON carries amount + three menus");
-    for parameter in std::iter::once("amount").chain(GAMUT_LIMITER_V2_PARAMETER_IDS) {
+    assert_eq!(bag.len(), 3);
+    for parameter in GAMUT_LIMITER_PARAMETER_IDS {
         assert!(
             bag.contains_key(&path(parameter)),
             "fresh JSON missing {parameter}"
         );
     }
     let reopened: EffectNode =
-        serde_json::from_value(serialized).expect("deserialize fresh v2 node");
-    assert_eq!(reopened.properties.iter().count(), 4);
+        serde_json::from_value(serialized).expect("deserialize current node");
+    assert_eq!(reopened.properties.iter().count(), 3);
     for (parameter, key) in [
         ("current_gamut", "timeline"),
         ("current_gamma", "timeline"),
@@ -886,110 +655,26 @@ fn fresh_default_node_emits_one_gamut_limiter_op_and_cpu_pixels_match_frame_kern
 }
 
 #[test]
-fn dialect_selection_is_structural_and_requires_complete_fresh_bag() {
+fn gamut_limiter_rejects_missing_and_extra_controls() {
     let fresh = fresh_node(&[]);
-    let legacy = legacy_node(&[]);
-
-    // Legacy with any amount stays legacy; any v2 key selects v2.
-    for amount in [0.0, 0.9, 1.0] {
-        let legacy_strong = legacy_node(&[("amount", float(amount))]);
-        assert!(!gamut_compression_uses_limiter_dialect(&legacy_strong));
-        assert_eq!(
-            gamut_limiter_dialect(&legacy_strong),
-            Ok(GamutLimiterDialect::Legacy)
-        );
-        assert_eq!(
-            gamut_limiter_grade_from_node(&legacy_strong, tt(0), WS),
-            Ok(None)
-        );
-        let graph = build(&legacy_strong).expect("legacy compiles");
-        assert_eq!(limiter_op(&graph), None);
-    }
-
-    // All three v2 keys are present in the fresh bag; the legacy amount is
-    // inert even at 0 or 1 and never suppresses the limiter op.
-    for amount in [0.0, 1.0] {
-        let with_amount = fresh_node(&[("amount", float(amount))]);
-        assert!(gamut_compression_uses_limiter_dialect(&with_amount));
-        assert_eq!(
-            gamut_limiter_dialect(&with_amount),
-            Ok(GamutLimiterDialect::Limiter)
-        );
-        assert_eq!(node_grade(&with_amount), node_grade(&fresh));
-        assert_eq!(limiter_op_count(&build(&with_amount).expect("compiles")), 1);
-    }
-
-    // Partial fresh bag: each missing v2 key is a structural error.
-    for parameter in GAMUT_LIMITER_V2_PARAMETER_IDS {
+    for parameter in GAMUT_LIMITER_PARAMETER_IDS {
         let partial = remove(&fresh, parameter);
-        assert!(gamut_compression_uses_limiter_dialect(&partial));
-        assert_eq!(
-            gamut_limiter_dialect(&partial),
-            Err(GamutLimiterError::MissingParameter { parameter })
-        );
         assert_eq!(
             gamut_limiter_grade_from_node(&partial, tt(0), WS),
             Err(GamutLimiterError::MissingParameter { parameter })
         );
         let error = build(&partial).expect_err("partial bag must fail");
-        invalid(&error, "missing parameter");
+        invalid(&error, "missing");
         invalid(&error, parameter);
     }
 
-    // The legacy amount is still required in the fresh bag.
-    let missing_amount = remove(&fresh, "amount");
-    assert!(gamut_compression_uses_limiter_dialect(&missing_amount));
+    let extra = with_extra_key(&fresh);
     assert_eq!(
-        gamut_limiter_dialect(&missing_amount),
-        Err(GamutLimiterError::MissingParameter {
-            parameter: GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER
-        })
+        gamut_limiter_grade_from_node(&extra, tt(0), WS),
+        Err(GamutLimiterError::UnexpectedParameters)
     );
-    invalid(
-        &build(&missing_amount).expect_err("missing amount fails"),
-        "amount",
-    );
-
-    // Extra keys fail closed on both dialects; a legacy bag with no amount is
-    // incomplete rather than implicitly zero.
-    for (effect, label) in [
-        (with_extra_key(&fresh), "fresh extra"),
-        (with_extra_key(&legacy), "legacy extra"),
-    ] {
-        assert_eq!(
-            gamut_limiter_dialect(&effect),
-            Err(GamutLimiterError::MixedDialect),
-            "{label}"
-        );
-        let error = build(&effect).expect_err("extra key must fail");
-        invalid(&error, "legacy amount-only");
-        invalid(&error, "complete fresh v2");
-    }
-    let empty_legacy = remove(&legacy, "amount");
-    assert_eq!(
-        gamut_limiter_dialect(&empty_legacy),
-        Err(GamutLimiterError::MissingParameter {
-            parameter: GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER
-        })
-    );
-
-    // Legacy + a single v2 key is still a mixed/partial v2 bag, never an
-    // editable legacy row and never auto-upgraded.
-    let mixed = fresh_node(&[("amount", float(0.5))]);
-    let mixed_partial = remove(&mixed, "current_gamma");
-    assert_eq!(
-        gamut_limiter_dialect(&mixed_partial),
-        Err(GamutLimiterError::MissingParameter { parameter: "current_gamma" })
-    );
-
-    // Wrong effect type is rejected explicitly.
-    // (Use another builtin node; its parameter ids cannot satisfy this dialect.)
+    assert!(build(&extra).is_err());
     let other = EffectNode::with_defaults(EffectType::HighlightRecovery);
-    assert!(!gamut_compression_uses_limiter_dialect(&other));
-    assert_eq!(
-        gamut_limiter_dialect(&other),
-        Err(GamutLimiterError::WrongEffectType)
-    );
     assert_eq!(
         gamut_limiter_grade_from_node(&other, tt(0), WS),
         Err(GamutLimiterError::WrongEffectType)
@@ -997,7 +682,7 @@ fn dialect_selection_is_structural_and_requires_complete_fresh_bag() {
 }
 
 #[test]
-fn v2_validation_names_failed_parameter_and_fails_closed() {
+fn validation_names_failed_parameter_and_fails_closed() {
     let fresh = fresh_node(&[]);
     let definition = effect_definition(&EffectType::GamutCompression).expect("definition");
 
@@ -1070,12 +755,12 @@ fn v2_validation_names_failed_parameter_and_fails_closed() {
             error.to_string().contains(needle),
             "{error} should mention {needle}"
         );
-        let build_error = build(&tampered).expect_err("malformed v2 menu must fail closed");
+        let build_error = build(&tampered).expect_err("malformed menu must fail closed");
         invalid(&build_error, parameter);
         invalid(&build_error, needle);
         let prepared_error =
             crate::prepared::validate_effect_schema_in_project(&tampered, &definition, None)
-                .expect_err("prepared validation must reject malformed v2 menu");
+                .expect_err("prepared validation must reject malformed menu");
         invalid(&prepared_error, parameter);
     }
 
@@ -1323,18 +1008,6 @@ fn gamut_limiter_tags_cost_scratch_requirements_names_and_device_admission() {
         0
     );
 
-    // The legacy pair keeps its old tags/cost/scratch; the new pair is distinct.
-    let legacy_grade = GamutCompressionGrade::new(0.25, WS).expect("legacy grade");
-    let legacy_op = EffectRenderOp::GamutCompression { grade: legacy_grade };
-    assert_eq!(hash_tag(&legacy_op), 16);
-    assert_eq!(shape_tag(&legacy_op), 17);
-    assert_eq!(legacy_op.estimated_cost(), 1);
-    assert_eq!(
-        crate::adjustment::render_op_f32_scratch_frames(&legacy_op),
-        0
-    );
-    assert_ne!(hash_tag(&op), hash_tag(&legacy_op));
-    assert_ne!(shape_tag(&op), shape_tag(&legacy_op));
     for consumed in [16u8, 17, 194, 195] {
         assert_ne!(hash_tag(&op), consumed);
         assert_ne!(shape_tag(&op), consumed);
@@ -1373,11 +1046,6 @@ fn gamut_limiter_tags_cost_scratch_requirements_names_and_device_admission() {
         crate::temporal_execution::render_op_name(&op),
         "gamut_limiter"
     );
-    assert_eq!(
-        crate::execution::effect_render_op_name(&legacy_op),
-        "gamut_compression"
-    );
-
     // A single fused point cannot hold all four row-major transforms.
     let lowered = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
         .expect_err("Gamut Limiter must not lower to a GPU point op");
@@ -1481,7 +1149,7 @@ fn gamut_limiter_authored_pipeline_retains_transfer_and_working_space() {
 }
 
 #[test]
-fn hash_includes_three_menus_and_working_space_and_ignores_legacy_amount() {
+fn hash_includes_three_menus_and_working_space() {
     let default = fresh_node(&[]);
     let default_grade = node_grade(&default);
     let default_signature = signature(&default);
@@ -1546,7 +1214,7 @@ fn hash_includes_three_menus_and_working_space_and_ignores_legacy_amount() {
     assert_ne!(changed_bytes, default_bytes);
 
     // Stage A appends tags 8 and 8..11 inside the existing menu state only:
-    // the op tag stays 196 and the legacy tag bytes above are unchanged.
+    // the op tag stays 196 and the SDR tag bytes above are unchanged.
     let new_tags = fresh_node(&[
         ("current_gamut", menu("davinci_wide_gamut")),
         ("current_gamma", menu("rec2100_hlg")),
@@ -1591,36 +1259,19 @@ fn hash_includes_three_menus_and_working_space_and_ignores_legacy_amount() {
     }
 
     // Legacy tag bytes stay pinned exactly as before Stage A.
-    let legacy_tags = fresh_node(&[
+    let sdr_tags = fresh_node(&[
         ("current_gamut", menu("aces_ap0")),
         ("current_gamma", menu("gamma_2_6")),
         ("limiting_gamut", menu("aces_ap1")),
     ]);
     assert_eq!(
-        &op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&legacy_tags) })[..4],
+        &op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&sdr_tags) })[..4],
         &[196, 7, 6, 6]
-    );
-
-    // The legacy amount is inert in v2: editing it changes neither pixels nor
-    // the grade, op hash or cache signature.
-    let amount_zero = fresh_node(&[("amount", float(0.0))]);
-    let amount_one = fresh_node(&[("amount", float(1.0))]);
-    for effect in [&amount_zero, &amount_one] {
-        assert_eq!(
-            limiter_op(&build(effect).expect("compiles")),
-            Some(default_grade)
-        );
-        assert_eq!(signature(effect), default_signature);
-    }
-    let pixels = test_frame(19, 13);
-    assert_eq!(
-        run_frame(&default, &pixels, 19, 13, tt(0)),
-        run_frame(&amount_one, &pixels, 19, 13, tt(0))
     );
 }
 
 #[test]
-fn placement_namespacing_keeps_dialect_selection_and_inert_amount_handling() {
+fn placement_namespacing_preserves_the_resolved_grade() {
     let mut fresh = fresh_node(&[]);
     fresh.instantiate_for_clip("色域限制器".to_owned());
     assert!(
@@ -1631,17 +1282,12 @@ fn placement_namespacing_keeps_dialect_selection_and_inert_amount_handling() {
                 && !stored_path.starts_with("effect.gamut_compression.")),
         "clip placement must namespace authoring paths"
     );
-    assert!(gamut_compression_uses_limiter_dialect(&fresh));
-    assert_eq!(
-        gamut_limiter_dialect(&fresh),
-        Ok(GamutLimiterDialect::Limiter)
-    );
     assert_eq!(
         gamut_limiter_grade_from_node(&fresh, tt(0), WS),
-        Ok(Some(GamutLimiterGrade::new(
+        Ok(GamutLimiterGrade::new(
             GamutLimiterParameters::default(),
             WS
-        )))
+        ))
     );
     let graph = build(&fresh).expect("placed fresh node compiles");
     assert_eq!(
@@ -1652,7 +1298,6 @@ fn placement_namespacing_keeps_dialect_selection_and_inert_amount_handling() {
         ))
     );
     assert_eq!(limiter_op_count(&graph), 1);
-    assert_eq!(legacy_op(&graph), None);
 
     let width = 19usize;
     let height = 13usize;
@@ -1671,42 +1316,6 @@ fn placement_namespacing_keeps_dialect_selection_and_inert_amount_handling() {
         1.0e-6,
         "placed fresh graph vs kernel",
     );
-
-    // Editing the inert legacy amount through its stable identity on a placed
-    // fresh bag still changes neither grade, op hash nor pixels.
-    let mut edited = fresh.clone();
-    edited
-        .set_static_value_by_parameter(&id("amount"), float(1.0))
-        .expect("set namespaced amount");
-    assert_eq!(
-        limiter_op(&build(&edited).expect("edited compiles")),
-        Some(grade)
-    );
-    assert_eq!(signature(&edited), signature(&fresh));
-    assert_eq!(
-        run_frame(&edited, &pixels, width as u32, height as u32, tt(0)),
-        run_frame(&fresh, &pixels, width as u32, height as u32, tt(0))
-    );
-
-    // A placed legacy amount-only bag stays legacy and emits the old op.
-    let mut legacy = legacy_node(&[("amount", float(0.25))]);
-    legacy.instantiate_for_clip("色域压缩".to_owned());
-    assert!(!gamut_compression_uses_limiter_dialect(&legacy));
-    assert_eq!(
-        gamut_limiter_dialect(&legacy),
-        Ok(GamutLimiterDialect::Legacy)
-    );
-    assert_eq!(gamut_limiter_grade_from_node(&legacy, tt(0), WS), Ok(None));
-    let graph = build(&legacy).expect("placed legacy compiles");
-    assert_eq!(
-        legacy_op(&graph).map(GamutCompressionGrade::amount),
-        Some(0.25)
-    );
-    assert_eq!(limiter_op(&graph), None);
-    assert!(legacy
-        .properties
-        .iter()
-        .all(|(_, property)| property.descriptor.parameter_id() == &id("amount")));
 }
 
 #[test]
@@ -2737,403 +2346,50 @@ fn stage_b1_arri_logc4_curve_bounds_and_reference_vectors_match_the_contract() {
 }
 
 #[test]
-fn frozen_v20_gamut_limiter_schemas_stay_accepted_without_rewriting() {
-    let definition = effect_definition(&EffectType::GamutCompression).expect("definition");
-    let fresh_default = fresh_node(&[]);
-    let default_grade = node_grade(&fresh_default);
-
-    // The default v2.0 node keeps its old 8/7/8 option lists, validates, and
-    // produces exactly the fresh Stage B1 default grade, op hash and pixels.
-    let old_default = frozen_v20_menus(&fresh_default);
-    assert_eq!(old_default.properties.iter().count(), 4);
-    assert!(gamut_compression_uses_limiter_dialect(&old_default));
-    assert_eq!(
-        gamut_limiter_dialect(&old_default),
-        Ok(GamutLimiterDialect::Limiter)
-    );
-    crate::prepared::validate_effect_schema_in_project(&old_default, &definition, None)
-        .expect("frozen v2.0 default schema validates");
-    assert_eq!(node_grade(&old_default), default_grade);
-    assert_eq!(signature(&old_default), signature(&fresh_default));
-    let old_default_bytes =
-        op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&old_default) });
-    assert_eq!(&old_default_bytes[..4], &[196, 0, 0, 0]);
-    let pixels = test_frame(9, 7);
-    assert_eq!(
-        run_frame(&old_default, &pixels, 9, 7, tt(0)),
-        run_frame(&fresh_default, &pixels, 9, 7, tt(0))
-    );
-
-    // Old nodes with old menu keys still compile and hash exactly like the
-    // fresh schema carrying those same old keys.
-    let fresh_old_keys = fresh_limiter("rec709", "gamma_2_4", "aces_ap0");
-    let old_old_keys = frozen_v20_menus(&fresh_old_keys);
-    crate::prepared::validate_effect_schema_in_project(&old_old_keys, &definition, None)
-        .expect("frozen v2.0 old-key schema validates");
-    assert_eq!(node_grade(&old_old_keys), node_grade(&fresh_old_keys));
-    assert_eq!(signature(&old_old_keys), signature(&fresh_old_keys));
-    assert_eq!(
-        op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&old_old_keys) })[..4],
-        [196, 1, 5, 7]
-    );
-    assert_eq!(
-        run_frame(&old_old_keys, &pixels, 9, 7, tt(0)),
-        run_frame(&fresh_old_keys, &pixels, 9, 7, tt(0))
-    );
-
-    // Validation and graph building never rewrite the stored bag: the three
-    // menu schemas stay 8/7/8 and there is no backfill of new options.
-    let old_json = serde_json::to_value(&old_old_keys).expect("serialize v2.0 node");
-    let _graph = build(&old_old_keys).expect("frozen v2.0 node builds");
-    assert_eq!(
-        serde_json::to_value(&old_old_keys).expect("serialize v2.0 node after build"),
-        old_json
-    );
-    assert_eq!(
-        old_json["properties"]["properties"].as_object().expect("property map").len(),
-        4,
-        "v2.0 bag keeps amount + three menus"
-    );
-    for (parameter, old_count) in [
-        ("current_gamut", 8_usize),
-        ("current_gamma", 7),
-        ("limiting_gamut", 8),
-    ] {
-        assert_eq!(
-            old_json["properties"]["properties"][path(parameter)]["descriptor"]["schema"]
-                ["enum_options"]
-                .as_array()
-                .expect("old enum options")
-                .len(),
-            old_count,
-            "v2.0 {parameter} keeps its old option list"
-        );
+fn gamut_limiter_rejects_short_and_mixed_menus_after_serialization() {
+    let definition = effect_definition(&EffectType::GamutCompression).unwrap();
+    let fresh = fresh_node(&[]);
+    for a in [8, 9, 11] {
+        for b in [7, 12, 14] {
+            for c in [8, 9, 11] {
+                let counts = [a, b, c];
+                if counts == [11, 14, 11] {
+                    continue;
+                }
+                let malformed = truncate_menu_options(&fresh, counts);
+                let error = crate::prepared::validate_effect_schema_in_project(
+                    &malformed,
+                    &definition,
+                    None,
+                )
+                .unwrap_err();
+                invalid(&error, "differs from the bound definition");
+                assert!(matches!(
+                    gamut_limiter_grade_from_node(&malformed, tt(0), WS),
+                    Err(GamutLimiterError::InvalidMenu { .. })
+                ));
+                assert!(build(&malformed).is_err());
+            }
+        }
     }
-
-    // Fresh Stage B1 accepts old, Stage A and Stage B1 keys.
-    for node in [
-        fresh_limiter("rec709", "gamma_2_4", "aces_ap0"),
-        fresh_limiter("davinci_wide_gamut", "acescct", "davinci_wide_gamut"),
-        fresh_limiter("rec2020", "rec2100_hlg", "p3d65"),
-        fresh_limiter("arri_wide_gamut3", "arri_logc3", "arri_wide_gamut4"),
-        fresh_limiter("arri_wide_gamut4", "arri_logc4", "p3d65"),
-    ] {
-        crate::prepared::validate_effect_schema_in_project(&node, &definition, None)
-            .expect("fresh Stage B1 schema validates");
-        build(&node).expect("fresh Stage B1 node builds");
-    }
-
-    // A new key paired with the old schema is rejected by the prepared schema
-    // gate even though `from_key` knows it.
-    for (parameter, new_key, node) in [
-        (
-            "current_gamut",
-            "davinci_wide_gamut",
-            fresh_limiter("davinci_wide_gamut", "linear", "p3d65"),
-        ),
-        (
-            "current_gamma",
-            "gamma_2_5",
-            fresh_limiter("rec709", "gamma_2_5", "rec709"),
-        ),
-        (
-            "current_gamma",
-            "acescct",
-            fresh_limiter("rec709", "acescct", "rec709"),
-        ),
-        (
-            "current_gamma",
-            "davinci_intermediate",
-            fresh_limiter("rec709", "davinci_intermediate", "rec709"),
-        ),
-        (
-            "current_gamma",
-            "st2084",
-            fresh_limiter("rec709", "st2084", "rec709"),
-        ),
-        (
-            "current_gamma",
-            "rec2100_hlg",
-            fresh_limiter("rec709", "rec2100_hlg", "rec709"),
-        ),
-        (
-            "limiting_gamut",
-            "davinci_wide_gamut",
-            fresh_limiter("rec709", "linear", "davinci_wide_gamut"),
-        ),
-        (
-            "current_gamut",
-            "arri_wide_gamut3",
-            fresh_limiter("arri_wide_gamut3", "linear", "p3d65"),
-        ),
-        (
-            "current_gamut",
-            "arri_wide_gamut4",
-            fresh_limiter("arri_wide_gamut4", "linear", "p3d65"),
-        ),
-        (
-            "current_gamma",
-            "arri_logc3",
-            fresh_limiter("rec709", "arri_logc3", "rec709"),
-        ),
-        (
-            "current_gamma",
-            "arri_logc4",
-            fresh_limiter("rec709", "arri_logc4", "rec709"),
-        ),
-        (
-            "limiting_gamut",
-            "arri_wide_gamut3",
-            fresh_limiter("rec709", "linear", "arri_wide_gamut3"),
-        ),
-        (
-            "limiting_gamut",
-            "arri_wide_gamut4",
-            fresh_limiter("rec709", "linear", "arri_wide_gamut4"),
-        ),
-    ] {
-        let old_schema_new_key = frozen_v20_menus(&node);
-        let error = crate::prepared::validate_effect_schema_in_project(
-            &old_schema_new_key,
-            &definition,
-            None,
-        )
-        .expect_err("new key with frozen v2.0 schema must be rejected");
-        invalid(&error, parameter);
-        invalid(&error, new_key);
-        invalid(&error, "frozen v2.0");
-        let build_error =
-            build(&old_schema_new_key).expect_err("new key with old schema fails graph");
-        invalid(&build_error, parameter);
-        invalid(&build_error, new_key);
-    }
-
-    // Mixed menu-schema generations fail closed as one unit, including mixes
-    // between v2.0, Stage A and the fresh Stage B1 11/14/11 schema.
-    for counts in [
-        [8, 12, 8],
-        [9, 7, 9],
-        [8, 7, 9],
-        [9, 12, 8],
-        [9, 14, 9],
-        [11, 12, 11],
-        [11, 14, 9],
-        [9, 14, 11],
-        [8, 14, 11],
-        [11, 7, 11],
-    ] {
-        let mixed = truncate_menu_options(&fresh_default, counts);
-        let error = crate::prepared::validate_effect_schema_in_project(&mixed, &definition, None)
-            .expect_err("mixed menu schema generations must fail");
-        invalid(&error, "mixed");
-        invalid(&error, "schema generation");
-        let build_error = build(&mixed).expect_err("mixed menu schema generations fail graph");
-        invalid(&build_error, "mixed");
-    }
-
-    // Old-schema bags still fail closed for wrong types, unknown options and
-    // missing menu descriptors.
-    let old_float = replace(
-        &old_default,
-        "current_gamma",
-        serde_json::json!({"Float": 0.5}),
-    );
-    let error = crate::prepared::validate_effect_schema_in_project(&old_float, &definition, None)
-        .expect_err("wrong type with old schema fails");
-    invalid(&error, "current_gamma");
-    invalid(&error, "unsupported value type");
-    let old_unknown = replace(
-        &old_default,
-        "current_gamma",
-        serde_json::json!({"Enum": "gamma_2_3"}),
-    );
-    let error = crate::prepared::validate_effect_schema_in_project(&old_unknown, &definition, None)
-        .expect_err("unknown option with old schema fails");
-    invalid(&error, "current_gamma");
-    invalid(&error, "unknown menu option");
-    let old_partial = remove(&old_default, "limiting_gamut");
-    let error = crate::prepared::validate_effect_schema_in_project(&old_partial, &definition, None)
-        .expect_err("partial old-schema bag fails");
-    invalid(&error, "missing parameter");
-    invalid(&error, "limiting_gamut");
 }
 
 #[test]
-fn frozen_stage_a_gamut_limiter_schemas_stay_accepted_without_rewriting() {
-    let definition = effect_definition(&EffectType::GamutCompression).expect("definition");
-    let fresh_default = fresh_node(&[]);
-    let default_grade = node_grade(&fresh_default);
-
-    // The default Stage A node keeps its 9/12/9 option lists, validates, and
-    // produces exactly the fresh Stage B1 default grade, op hash and pixels.
-    let old_default = frozen_stage_a_menus(&fresh_default);
-    assert_eq!(old_default.properties.iter().count(), 4);
-    assert!(gamut_compression_uses_limiter_dialect(&old_default));
-    assert_eq!(
-        gamut_limiter_dialect(&old_default),
-        Ok(GamutLimiterDialect::Limiter)
-    );
-    crate::prepared::validate_effect_schema_in_project(&old_default, &definition, None)
-        .expect("frozen Stage A default schema validates");
-    assert_eq!(node_grade(&old_default), default_grade);
-    assert_eq!(signature(&old_default), signature(&fresh_default));
-    assert_eq!(
-        &op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&old_default) })[..4],
-        &[196, 0, 0, 0]
-    );
-    let pixels = test_frame(9, 7);
-    assert_eq!(
-        run_frame(&old_default, &pixels, 9, 7, tt(0)),
-        run_frame(&fresh_default, &pixels, 9, 7, tt(0))
-    );
-
-    // A Stage A node with Stage A menu keys validates, compiles and hashes /
-    // renders exactly like the fresh schema carrying those same keys.
-    let fresh_stage_a_keys = fresh_limiter("davinci_wide_gamut", "rec2100_hlg", "aces_ap0");
-    let old_stage_a_keys = frozen_stage_a_menus(&fresh_stage_a_keys);
-    crate::prepared::validate_effect_schema_in_project(&old_stage_a_keys, &definition, None)
-        .expect("frozen Stage A old-key schema validates");
-    assert_eq!(
-        node_grade(&old_stage_a_keys),
-        node_grade(&fresh_stage_a_keys)
-    );
-    assert_eq!(signature(&old_stage_a_keys), signature(&fresh_stage_a_keys));
-    assert_eq!(
-        op_hash_bytes(&EffectRenderOp::GamutLimiter { grade: node_grade(&old_stage_a_keys) })[..4],
-        [196, 8, 11, 7]
-    );
-    assert_eq!(
-        run_frame(&old_stage_a_keys, &pixels, 9, 7, tt(0)),
-        run_frame(&fresh_stage_a_keys, &pixels, 9, 7, tt(0))
-    );
-
-    // Validation and graph building never rewrite the stored bag: the three
-    // menu schemas stay 9/12/9 and there is no backfill of Stage B1 options.
-    let old_json = serde_json::to_value(&old_stage_a_keys).expect("serialize Stage A node");
-    let _graph = build(&old_stage_a_keys).expect("frozen Stage A node builds");
-    assert_eq!(
-        serde_json::to_value(&old_stage_a_keys).expect("serialize Stage A node after build"),
-        old_json
-    );
-    assert_eq!(
-        old_json["properties"]["properties"].as_object().expect("property map").len(),
-        4,
-        "Stage A bag keeps amount + three menus"
-    );
-    for (parameter, old_count) in [
-        ("current_gamut", 9_usize),
-        ("current_gamma", 12),
-        ("limiting_gamut", 9),
-    ] {
-        assert_eq!(
-            old_json["properties"]["properties"][path(parameter)]["descriptor"]["schema"]
-                ["enum_options"]
-                .as_array()
-                .expect("old enum options")
-                .len(),
-            old_count,
-            "Stage A {parameter} keeps its old option list"
-        );
-        let schema = &old_stage_a_keys
-            .properties
-            .property(&path(parameter))
-            .expect("stored Stage A menu")
-            .descriptor
-            .schema;
-        assert!(
-            schema.enum_options.iter().all(|option| !option.key.starts_with("arri_")),
-            "Stage A {parameter} must not backfill ARRI options"
-        );
+fn gamut_limiter_rejects_options_removed_from_their_declared_menus() {
+    let definition = effect_definition(&EffectType::GamutCompression).unwrap();
+    for name in GAMUT_LIMITER_PARAMETER_IDS {
+        let mut current = fresh_node(&[]);
+        let mut property = current.properties.property(&path(name)).unwrap().clone();
+        let last = property.descriptor.schema.enum_options.pop().unwrap();
+        current.set_static_value_by_parameter(&id(name), menu(&last.key)).unwrap();
+        property = current.properties.property(&path(name)).unwrap().clone();
+        property.descriptor.schema.enum_options.pop();
+        current.properties.upsert(property);
+        assert!(matches!(gamut_limiter_grade_from_node(&current,tt(0),WS),
+            Err(GamutLimiterError::InvalidMenu{parameter}) if parameter==name));
+        let error = crate::prepared::validate_effect_schema_in_project(&current, &definition, None)
+            .unwrap_err();
+        invalid(&error, name);
+        assert!(build(&current).is_err());
     }
-
-    // Fresh Stage B1 accepts Stage A keys and the new ARRI keys.
-    for node in [
-        fresh_limiter("davinci_wide_gamut", "acescct", "p3d65"),
-        fresh_limiter("arri_wide_gamut3", "arri_logc3", "arri_wide_gamut4"),
-        fresh_limiter("arri_wide_gamut4", "arri_logc4", "p3d65"),
-    ] {
-        crate::prepared::validate_effect_schema_in_project(&node, &definition, None)
-            .expect("fresh Stage B1 schema validates");
-        build(&node).expect("fresh Stage B1 node builds");
-    }
-
-    // A Stage B1 key paired with the Stage A schema is rejected by the prepared
-    // schema gate even though `from_key` knows it.
-    for (parameter, new_key, node) in [
-        (
-            "current_gamut",
-            "arri_wide_gamut3",
-            fresh_limiter("arri_wide_gamut3", "linear", "p3d65"),
-        ),
-        (
-            "current_gamut",
-            "arri_wide_gamut4",
-            fresh_limiter("arri_wide_gamut4", "linear", "p3d65"),
-        ),
-        (
-            "current_gamma",
-            "arri_logc3",
-            fresh_limiter("rec709", "arri_logc3", "rec709"),
-        ),
-        (
-            "current_gamma",
-            "arri_logc4",
-            fresh_limiter("rec709", "arri_logc4", "rec709"),
-        ),
-        (
-            "limiting_gamut",
-            "arri_wide_gamut3",
-            fresh_limiter("rec709", "linear", "arri_wide_gamut3"),
-        ),
-        (
-            "limiting_gamut",
-            "arri_wide_gamut4",
-            fresh_limiter("rec709", "linear", "arri_wide_gamut4"),
-        ),
-    ] {
-        let stage_a_schema_new_key = frozen_stage_a_menus(&node);
-        let error = crate::prepared::validate_effect_schema_in_project(
-            &stage_a_schema_new_key,
-            &definition,
-            None,
-        )
-        .expect_err("new key with frozen Stage A schema must be rejected");
-        invalid(&error, parameter);
-        invalid(&error, new_key);
-        invalid(&error, "Stage A");
-        invalid(&error, "frozen Stage A");
-        let build_error =
-            build(&stage_a_schema_new_key).expect_err("new key with Stage A schema fails graph");
-        invalid(&build_error, parameter);
-        invalid(&build_error, new_key);
-    }
-
-    // Stage A bags fail closed for wrong types, unknown options and missing
-    // menu descriptors.
-    let stage_a_float = replace(
-        &old_default,
-        "current_gamma",
-        serde_json::json!({"Float": 0.5}),
-    );
-    let error =
-        crate::prepared::validate_effect_schema_in_project(&stage_a_float, &definition, None)
-            .expect_err("wrong type with Stage A schema fails");
-    invalid(&error, "current_gamma");
-    invalid(&error, "unsupported value type");
-    let stage_a_unknown = replace(
-        &old_default,
-        "current_gamma",
-        serde_json::json!({"Enum": "gamma_2_3"}),
-    );
-    let error =
-        crate::prepared::validate_effect_schema_in_project(&stage_a_unknown, &definition, None)
-            .expect_err("unknown option with Stage A schema fails");
-    invalid(&error, "current_gamma");
-    invalid(&error, "unknown menu option");
-    let stage_a_partial = remove(&old_default, "limiting_gamut");
-    let error =
-        crate::prepared::validate_effect_schema_in_project(&stage_a_partial, &definition, None)
-            .expect_err("partial Stage A bag fails");
-    invalid(&error, "missing parameter");
-    invalid(&error, "limiting_gamut");
 }

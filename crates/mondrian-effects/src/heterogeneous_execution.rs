@@ -6329,7 +6329,6 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Primaries { .. }
             | crate::EffectRenderOp::HdrGrading { .. }
             | crate::EffectRenderOp::AscCdl { .. }
-            | crate::EffectRenderOp::GamutCompression { .. }
             | crate::EffectRenderOp::GamutLimiter { .. }
             | crate::EffectRenderOp::HighlightRecovery { .. }
             | crate::EffectRenderOp::ColorCurves { .. }

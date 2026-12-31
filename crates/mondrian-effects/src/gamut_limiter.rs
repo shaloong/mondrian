@@ -1,31 +1,7 @@
-//! Gamut Limiter v2 additive dialect on `builtin.gamut_compression` (CMT-08).
-//!
-//! Fresh `builtin.gamut_compression` nodes carry the legacy, inert `amount`
-//! row plus three new menu properties: `current_gamut`, `current_gamma` and
-//! `limiting_gamut`. The fresh default (`timeline` for all three) resolves to
-//! the working color space primaries and a linear transfer function, so a
-//! fresh default node hard-clips the working linear RGB cube. This is **three
-//! effective workbook controls**: no hidden mode, strength, warning colour or
-//! soft-knee parameter exists, and the legacy `amount` is never read, hashed
-//! or applied in the fresh dialect.
-//!
-//! Additive-v2 landing rule (STY-17 structure): any of the three v2-exclusive
-//! keys selects the fresh dialect, and that bag must be the **complete fresh
-//! bag** (`amount` plus the three v2 keys). The preserved legacy dialect is
-//! exactly the frozen amount-only bag and keeps the old `GamutCompression` op
-//! (hash tag 16). Partial, mixed or missing bags fail closed as
-//! `InvalidAuthorState`; nothing is defaulted, inferred or auto-upgraded.
-//!
-//! This is a **Mondrian clean-room product contract**, not a Resolve pixel
-//! parity claim. Stage A expands the bounded menu subset to nine gamuts
-//! (`Use timeline` + seven existing primaries + DaVinci Wide Gamut) and twelve
-//! transfer functions (`Use timeline` + six existing SDR curves + Gamma 2.5,
-//! ACEScct, DaVinci Intermediate, ST2084 and Rec.2100 HLG). Stage B1 adds the
-//! ARRI camera package: ARRI Wide Gamut 3 and ARRI Wide Gamut 4 (eleven
-//! gamuts) plus ARRI LogC3 (EI 800) and ARRI LogC4 (fourteen transfer
-//! functions). The remaining host menus (other camera gamuts/logs, PQ nit
-//! variants, HLG variants, ACEScc, non-RGB models) are still not
-//! provided.
+//! The Gamut Limiter decodes the input transfer, changes primaries, clips
+//! in the limiting gamut and returns to the input encoding. The three
+//! timeline selections default to the working primaries and linear transfer.
+//! With these defaults the operator clips scene RGB to the unit cube.
 //!
 //! CPU Float32 pipeline, per pixel:
 //! decode `current_gamma` -> current gamut primaries -> working linear RGB ->
@@ -60,11 +36,8 @@ use crate::color_space_transform::{
 use crate::coverage::has_positive_coverage;
 use crate::{EffectNode, EffectType};
 
-/// Stored key of the preserved legacy amount-only Gamut Compression dialect.
-pub const GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER: &str = "amount";
-
-/// The three v2-exclusive stored property IDs, in schema and hash order.
-pub const GAMUT_LIMITER_V2_PARAMETER_IDS: [&str; 3] =
+/// The stored control names in display and hash order.
+pub const GAMUT_LIMITER_PARAMETER_IDS: [&str; 3] =
     ["current_gamut", "current_gamma", "limiting_gamut"];
 
 /// Current-gamut menu: `Use timeline`, the seven existing primaries, the
@@ -763,30 +736,27 @@ impl Default for GamutLimiterParameters {
     }
 }
 
-/// Legacy/v2 structural classification of a `builtin.gamut_compression` bag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GamutLimiterDialect {
-    /// The frozen amount-only bag: old `GamutCompression { grade }` op.
-    Legacy,
-    /// The complete fresh four-property bag: the additive `GamutLimiter` op.
-    Limiter,
-}
-
-/// Why Gamut Limiter v2 controls could not be accepted.
+/// Why the three Gamut Limiter controls could not be accepted.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum GamutLimiterError {
     /// Gamut Limiter controls were requested for a different effect type.
     #[error("Gamut Limiter controls may only be evaluated on builtin.gamut_compression")]
     WrongEffectType,
-    /// A complete fresh or frozen legacy bag is missing a key.
+    /// A required menu is absent.
     #[error("Gamut Limiter bag is missing parameter `{parameter}`")]
     MissingParameter {
         /// Parameter identifier.
         parameter: &'static str,
     },
-    /// The stored bag is not exactly the legacy bag or the complete fresh bag.
-    #[error("Gamut Limiter bag must be the legacy amount-only bag or the complete fresh v2 bag")]
-    MixedDialect,
+    /// Additional properties would be invisible to the grade.
+    #[error("Gamut Limiter requires exactly three menu parameters")]
+    UnexpectedParameters,
+    /// A stored menu must describe the complete current set of options.
+    #[error("Gamut Limiter parameter `{parameter}` has an invalid option list")]
+    InvalidMenu {
+        /// Parameter identifier.
+        parameter: &'static str,
+    },
     /// The parameter carries a value type other than its declared menu value.
     #[error("Gamut Limiter parameter `{parameter}` has an unsupported value type")]
     WrongType {
@@ -808,76 +778,6 @@ fn gamut_compression_parameter_id(parameter: &str) -> mondrian_core::ParameterId
     EffectType::GamutCompression
         .parameter_id(parameter)
         .expect("builtin Gamut Compression parameter identity")
-}
-
-/// Structural presentation predicate: true when the bag stores at least one
-/// v2-exclusive key, even when the rest of the bag is malformed. A legacy bag
-/// stores none of them. Selection uses the definition-stable parameter
-/// identity, so clip placement namespacing the authoring path changes nothing.
-#[must_use]
-pub fn gamut_compression_uses_limiter_dialect(effect: &EffectNode) -> bool {
-    if effect.effect_type != EffectType::GamutCompression {
-        return false;
-    }
-    GAMUT_LIMITER_V2_PARAMETER_IDS.iter().any(|parameter| {
-        let expected = gamut_compression_parameter_id(parameter);
-        effect
-            .properties
-            .iter()
-            .any(|(_, property)| property.descriptor.parameter_id() == &expected)
-    })
-}
-
-/// Classifies a Gamut Compression bag and enforces the complete-bag rule.
-///
-/// The legacy dialect is exactly the frozen `amount`-only bag. Any of the
-/// three v2-exclusive keys selects the fresh dialect, which must carry exactly
-/// the complete four descriptors (`amount` plus the three v2 keys). Partial or
-/// mixed bags fail closed; nothing is defaulted, inferred or migrated here.
-///
-/// # Errors
-///
-/// Returns [`GamutLimiterError::WrongEffectType`] for another effect,
-/// [`GamutLimiterError::MissingParameter`] for an incomplete bag and
-/// [`GamutLimiterError::MixedDialect`] for extra or non-canonical keys.
-pub fn gamut_limiter_dialect(
-    effect: &EffectNode,
-) -> Result<GamutLimiterDialect, GamutLimiterError> {
-    if effect.effect_type != EffectType::GamutCompression {
-        return Err(GamutLimiterError::WrongEffectType);
-    }
-    let stored = effect
-        .properties
-        .iter()
-        .map(|(_, property)| property.descriptor.parameter_id().clone())
-        .collect::<Vec<_>>();
-    let has = |parameter: &str| stored.contains(&gamut_compression_parameter_id(parameter));
-    let has_v2 = GAMUT_LIMITER_V2_PARAMETER_IDS.iter().any(|parameter| has(parameter));
-    if !has_v2 {
-        if !has(GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER) {
-            return Err(GamutLimiterError::MissingParameter {
-                parameter: GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER,
-            });
-        }
-        if stored.len() != 1 {
-            return Err(GamutLimiterError::MixedDialect);
-        }
-        return Ok(GamutLimiterDialect::Legacy);
-    }
-    for parameter in GAMUT_LIMITER_V2_PARAMETER_IDS {
-        if !has(parameter) {
-            return Err(GamutLimiterError::MissingParameter { parameter });
-        }
-    }
-    if !has(GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER) {
-        return Err(GamutLimiterError::MissingParameter {
-            parameter: GAMUT_COMPRESSION_LEGACY_AMOUNT_PARAMETER,
-        });
-    }
-    if stored.len() != GAMUT_LIMITER_V2_PARAMETER_IDS.len() + 1 {
-        return Err(GamutLimiterError::MixedDialect);
-    }
-    Ok(GamutLimiterDialect::Limiter)
 }
 
 /// The compiled, immutable CPU point operator for one working color space.
@@ -1096,8 +996,7 @@ impl GamutLimiterGrade {
     }
 
     /// Hashes the canonical effective state: the three menu tags followed by
-    /// the working space. The inert legacy `amount` and the derived matrices
-    /// are absent.
+    /// the working space. Matrices are derived from these choices.
     pub fn hash_state(&self, state: &mut impl Hasher) {
         self.parameters.current_gamut.as_u8().hash(state);
         self.parameters.current_gamma.as_u8().hash(state);
@@ -1272,32 +1171,44 @@ fn mul3(matrix: Matrix3, value: [f32; 3]) -> [f32; 3] {
     })
 }
 
-/// Evaluates a Gamut Compression node at `time`.
-///
-/// Returns `Ok(None)` for the frozen legacy amount-only dialect (the caller
-/// keeps the old amount path). A v2 node returns the compiled grade; the
-/// legacy `amount` is never read in that dialect. Every menu is evaluated at
-/// the exact authored time and must be a supported enum option; a missing,
-/// mistyped or unknown value is a typed error and never falls back to defaults.
+/// Resolve and validate the three required menus at the given time.
 ///
 /// # Errors
 ///
-/// Propagates structural/dialect errors from [`gamut_limiter_dialect`] and
-/// per-menu [`GamutLimiterError::WrongType`] / [`GamutLimiterError::UnknownOption`].
+/// Returns a typed error for missing, additional or malformed controls.
 pub fn gamut_limiter_grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
     working_color_space: WorkingColorSpace,
-) -> Result<Option<GamutLimiterGrade>, GamutLimiterError> {
-    if gamut_limiter_dialect(effect)? == GamutLimiterDialect::Legacy {
-        return Ok(None);
+) -> Result<GamutLimiterGrade, GamutLimiterError> {
+    if effect.effect_type != EffectType::GamutCompression {
+        return Err(GamutLimiterError::WrongEffectType);
     }
-    let menu_key = |parameter: &'static str| match effect
-        .evaluate_parameter(&gamut_compression_parameter_id(parameter), time)
-    {
-        Some(PropertyValue::Enum(key)) => Ok(key),
-        Some(_) => Err(GamutLimiterError::WrongType { parameter }),
-        None => Err(GamutLimiterError::MissingParameter { parameter }),
+    if effect.properties.iter().count() > GAMUT_LIMITER_PARAMETER_IDS.len() {
+        return Err(GamutLimiterError::UnexpectedParameters);
+    }
+    let menu_key = |parameter: &'static str| {
+        let id = gamut_compression_parameter_id(parameter);
+        let property = effect
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &id)
+            .map(|(_, property)| property)
+            .ok_or(GamutLimiterError::MissingParameter { parameter })?;
+        let options =
+            property.descriptor.schema.enum_options.iter().map(|option| option.key.as_str());
+        let valid = if parameter == "current_gamma" {
+            options.eq(GamutLimiterGamma::ALL.map(GamutLimiterGamma::as_key))
+        } else {
+            options.eq(GamutLimiterGamut::ALL.map(GamutLimiterGamut::as_key))
+        };
+        if !valid {
+            return Err(GamutLimiterError::InvalidMenu { parameter });
+        }
+        match property.evaluate(time) {
+            PropertyValue::Enum(key) => Ok(key),
+            _ => Err(GamutLimiterError::WrongType { parameter }),
+        }
     };
     let current_gamut_key = menu_key("current_gamut")?;
     let current_gamut = GamutLimiterGamut::from_key(&current_gamut_key).ok_or(
@@ -1314,85 +1225,20 @@ pub fn gamut_limiter_grade_from_node(
             key: limiting_gamut_key,
         },
     )?;
-    Ok(Some(GamutLimiterGrade::new(
+    Ok(GamutLimiterGrade::new(
         GamutLimiterParameters::new(current_gamut, current_gamma, limiting_gamut),
         working_color_space,
-    )))
+    ))
 }
 
-/// Keeps Gamut Limiter v2 authoring errors parameter-named when the generic
-/// property-schema gate rejects a tampered or reopened node first. Legacy bags
-/// return `None` here and keep the generic legacy validation message.
+/// Keep validation failures parameter-specific when a stored value is invalid.
 pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> {
     if effect.effect_type != EffectType::GamutCompression {
         return None;
     }
-    if let Some(reason) = frozen_menu_option_violation(effect) {
-        return Some(reason);
-    }
     gamut_limiter_grade_from_node(effect, TimelineTime::ZERO, WorkingColorSpace::LinearRec709)
         .err()
         .map(|error| error.to_string())
-}
-
-/// The accepted frozen CMT-08 menu schema generations, in menu order
-/// (`current_gamut`, `current_gamma`, `limiting_gamut`). Each newer fresh menu
-/// only appends options, so an older generation is the current enum option
-/// list truncated to these counts. `prepared.rs` accepts a complete all-old
-/// generation or the complete fresh generation; mixed generations fail closed.
-pub(crate) const GAMUT_LIMITER_FROZEN_MENU_GENERATIONS: [(&str, [usize; 3]); 2] =
-    [("v2.0", [8, 7, 8]), ("Stage A", [9, 12, 9])];
-
-/// Checks the CMT-08 frozen-schema membership rule for both accepted frozen
-/// generations: a bag whose three menu schemas are the v2.0 8/7/8 prefix or
-/// the Stage A 9/12/9 prefix may only store option keys from that generation.
-/// The generic property-value validation already rejects a new key against its
-/// stored old option list; this helper gives the prepared gate a
-/// parameter-named frozen-schema reason and keeps the membership rule explicit
-/// before the schema-generation checks in `prepared.rs`.
-pub(crate) fn frozen_menu_option_violation(effect: &EffectNode) -> Option<String> {
-    if effect.effect_type != EffectType::GamutCompression {
-        return None;
-    }
-    let gamut_keys = GamutLimiterGamut::ALL.map(GamutLimiterGamut::as_key);
-    let gamma_keys = GamutLimiterGamma::ALL.map(GamutLimiterGamma::as_key);
-    let menus = ["current_gamut", "current_gamma", "limiting_gamut"];
-    let fresh_keys: [&[&str]; 3] = [&gamut_keys, &gamma_keys, &gamut_keys];
-    for (generation, old_counts) in GAMUT_LIMITER_FROZEN_MENU_GENERATIONS {
-        for menu_index in 0..menus.len() {
-            let parameter = menus[menu_index];
-            let old_count = old_counts[menu_index];
-            let parameter_id = gamut_compression_parameter_id(parameter);
-            let Some((_, property)) = effect
-                .properties
-                .iter()
-                .find(|(_, property)| property.descriptor.parameter_id() == &parameter_id)
-            else {
-                continue;
-            };
-            let schema = &property.descriptor.schema;
-            if schema.enum_options.len() != old_count
-                || !schema
-                    .enum_options
-                    .iter()
-                    .zip(fresh_keys[menu_index])
-                    .all(|(option, key)| option.key == *key)
-            {
-                continue;
-            }
-            let Some(PropertyValue::Enum(key)) =
-                effect.evaluate_parameter(&parameter_id, TimelineTime::ZERO)
-            else {
-                continue;
-            };
-            if !schema.enum_options.iter().any(|option| option.key == key) {
-                return Some(format!(
-                    "Gamut Limiter {generation} menu `{parameter_id}` stores `{key}`, which is an unknown menu option not available in the frozen {generation} menu schema"
-                ));
-            }
-        }
-    }
-    None
 }
 
 /// Independent CPU reference frame entry: applies one compiled grade in place.

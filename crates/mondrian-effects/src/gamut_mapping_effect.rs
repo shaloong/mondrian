@@ -16,16 +16,11 @@
 //! Every row is a genuine stored control under the new 色域映射 group; there
 //! is no legacy row, inert placeholder, hidden mode, preset or analysis.
 //!
-//! **Clean-room disclosure.** Every formula and constant below is a Mondrian
-//! product contract, not a Blackmagic Design/Resolve pixel-parity claim. The
-//! workbook has the fourteen rows and their defaults; the host tone curves,
-//! gamma option tables, gamut context and saturation algorithms are not
-//! public. This module therefore implements a bounded CPU Float32 luminance
-//! pipeline on straight working-space RGB, in this order:
+//! Transfers follow the same scene and display conventions as the limiter.
+//! The domain of tone mapping is straight working-space RGB.
 //!
-//! 1. decode `gamma` (the existing CMT-02/CMT-08 SDR transfer functions;
-//!    `timeline` resolves to Linear because the Mondrian working buffer is
-//!    scene-linear);
+//! 1. Decode the selected transfer into its reference light domain.
+//!    Timeline resolves to linear.
 //! 2. tone mapping (`none`, `clip` or one of the four clean-room shoulder
 //!    methods `simple`, `luminance_mapping`, `davinci`, `saturation_preserving`);
 //! 3. gamut mapping against the **working-space RGB cube** (`none`, `clip`,
@@ -36,18 +31,17 @@
 //!
 //! The target gamut is the working RGB cube only: there are no source/output
 //! gamut menus in these fourteen rows and no RCM context. CMT-08 remains the
-//! explicit cross-gamut limiter. There is no PQ/HLG/Log/camera gamma menu,
-//! no LUT, histogram, temporal read, frame analysis or spatial pass.
-//! The CPU and fused GPU paths preserve straight alpha and skip non-finite
-//! RGB. Both use the same resolved transfer, luma weights and OOTF direction.
-//! The grade is deterministic, stateless, current-frame and pixel-local,
-//! with a fixed cost estimate of four and no frame-owned scratch.
+//! explicit cross-gamut limiter. A selected transfer changes the coding,
+//! never the primaries. PQ uses a 10000 nit reference and HLG uses the
+//! nominal 1000 nit display. Peak controls scale the decoded signal.
+//! The CPU and fused GPU preserve alpha and skip non-finite RGB.
 
 use std::hash::{Hash, Hasher};
 
 use mondrian_core::{PropertyValue, TimelineTime, WorkingColorSpace};
 
-use crate::color_space_transform::{decode_transfer, encode_transfer, ColorSpaceTransformGamma};
+use crate::color_space_transform::ColorSpaceTransformGamma;
+use crate::gamut_limiter::{GamutLimiterGamma, GamutLimiterResolvedGamma};
 use crate::{EffectNode, EffectType};
 
 /// The fourteen authored property IDs in schema, workbook and hash order.
@@ -117,10 +111,8 @@ const OOTF_EXPONENT: f32 = 0.2;
 const SHADOW_DESATURATION_END: f32 = 0.02;
 const HIGHLIGHT_RAMP_MIN: f32 = 1.0;
 
-/// Gamma menu: `Use timeline` plus the six bounded CMT-02 SDR transfer
-/// functions. `Use timeline` resolves to Linear because the Mondrian working
-/// buffer carries no encoded timeline gamma; no PQ/HLG/Log/camera family is
-/// exposed.
+/// Authored transfer with stable SDR keys followed by extended curves.
+/// The working buffer is scene-linear, so Timeline resolves to Linear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GamutMappingGamma {
     /// Resolve to Linear (see module docs).
@@ -137,14 +129,22 @@ pub enum GamutMappingGamma {
     Gamma24,
     /// A pure 2.6 power curve.
     Gamma26,
+    /// Signed 2.5 power curve.
+    Gamma25,
+    /// Logarithmic transfer with a linear toe.
+    Acescct,
+    /// Absolute PQ with unit light at 10000 nits.
+    St2084,
+    /// HLG with the reference display's luminance coupling.
+    Rec2100Hlg,
 }
 
 impl GamutMappingGamma {
     /// The documented workbook default: `Use timeline`.
     pub const DEFAULT: Self = Self::Timeline;
 
-    /// Every gamma menu entry, in workbook order.
-    pub const ALL: [Self; 7] = [
+    /// Stored order for the transfer menu.
+    pub const ALL: [Self; 11] = [
         Self::Timeline,
         Self::Linear,
         Self::Srgb,
@@ -152,35 +152,39 @@ impl GamutMappingGamma {
         Self::Gamma22,
         Self::Gamma24,
         Self::Gamma26,
+        Self::Gamma25,
+        Self::Acescct,
+        Self::St2084,
+        Self::Rec2100Hlg,
     ];
 
-    /// The stable menu key stored by the schema.
+    const fn transfer(self) -> GamutLimiterGamma {
+        match self {
+            Self::Timeline => GamutLimiterGamma::Timeline,
+            Self::Linear => GamutLimiterGamma::Linear,
+            Self::Srgb => GamutLimiterGamma::Srgb,
+            Self::Rec709 => GamutLimiterGamma::Rec709,
+            Self::Gamma22 => GamutLimiterGamma::Gamma22,
+            Self::Gamma24 => GamutLimiterGamma::Gamma24,
+            Self::Gamma26 => GamutLimiterGamma::Gamma26,
+            Self::Gamma25 => GamutLimiterGamma::Gamma25,
+            Self::Acescct => GamutLimiterGamma::Acescct,
+            Self::St2084 => GamutLimiterGamma::St2084,
+            Self::Rec2100Hlg => GamutLimiterGamma::Rec2100Hlg,
+        }
+    }
+
+    /// Stable project key, shared with the limiter.
     pub const fn as_key(self) -> &'static str {
-        match self {
-            Self::Timeline => "timeline",
-            Self::Linear => "linear",
-            Self::Srgb => "srgb",
-            Self::Rec709 => "rec709",
-            Self::Gamma22 => "gamma_2_2",
-            Self::Gamma24 => "gamma_2_4",
-            Self::Gamma26 => "gamma_2_6",
-        }
+        self.transfer().as_key()
     }
 
-    /// The schema-owned fallback caption (localized copy lives in FTL).
+    /// Schema caption for projects without an active translation.
     pub const fn caption(self) -> &'static str {
-        match self {
-            Self::Timeline => "Use timeline",
-            Self::Linear => "Linear",
-            Self::Srgb => "sRGB",
-            Self::Rec709 => "Rec.709",
-            Self::Gamma22 => "Gamma 2.2",
-            Self::Gamma24 => "Gamma 2.4",
-            Self::Gamma26 => "Gamma 2.6",
-        }
+        self.transfer().caption()
     }
 
-    /// The compact tag used by the hash state.
+    /// Stable authored tag, independent of GPU dispatch.
     pub const fn as_u8(self) -> u8 {
         match self {
             Self::Timeline => 0,
@@ -190,25 +194,29 @@ impl GamutMappingGamma {
             Self::Gamma22 => 4,
             Self::Gamma24 => 5,
             Self::Gamma26 => 6,
+            Self::Gamma25 => 7,
+            Self::Acescct => 8,
+            Self::St2084 => 9,
+            Self::Rec2100Hlg => 10,
         }
     }
 
-    /// Resolves a stored menu key.
+    /// Resolve one menu key without accepting limiter-only options.
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|gamma| gamma.as_key() == key)
     }
 
-    /// Resolves the stored selection to an existing CMT-02 transfer function;
-    /// `Use timeline` maps to Linear.
-    pub const fn resolve(self) -> ColorSpaceTransformGamma {
-        match self {
-            Self::Timeline | Self::Linear => ColorSpaceTransformGamma::Linear,
-            Self::Srgb => ColorSpaceTransformGamma::Srgb,
-            Self::Rec709 => ColorSpaceTransformGamma::Rec709,
-            Self::Gamma22 => ColorSpaceTransformGamma::Gamma22,
-            Self::Gamma24 => ColorSpaceTransformGamma::Gamma24,
-            Self::Gamma26 => ColorSpaceTransformGamma::Gamma26,
+    /// SDR codes retain tags 0..5. Extended curves share limiter tags 7, 8, 10, 11.
+    const fn gpu_tag(self) -> u8 {
+        match self.resolve() {
+            GamutLimiterResolvedGamma::Cmt02(gamma) => gamma.as_u8(),
+            _ => self.transfer().as_u8(),
         }
+    }
+
+    /// Resolve to the shared RGB transfer, including non-separable HLG.
+    pub const fn resolve(self) -> GamutLimiterResolvedGamma {
+        self.transfer().resolve()
     }
 }
 
@@ -574,7 +582,7 @@ fn luminance(rgb: [f32; 3], coefficients: [f32; 3]) -> f32 {
 pub struct GamutMappingGrade {
     parameters: GamutMappingParameters,
     working_color_space: WorkingColorSpace,
-    resolved_gamma: ColorSpaceTransformGamma,
+    resolved_gamma: GamutLimiterResolvedGamma,
     luminance_coefficients: [f32; 3],
     effective_ootf: GamutMappingOotf,
 }
@@ -701,10 +709,9 @@ impl GamutMappingGrade {
         self.working_color_space
     }
 
-    /// The stored gamma selection resolved to the shared CMT-02 transfer
-    /// function (`timeline`/`linear` -> Linear).
+    /// Shared RGB transfer, with Timeline resolved to linear light.
     #[must_use]
-    pub const fn resolved_gamma(&self) -> ColorSpaceTransformGamma {
+    pub const fn resolved_gamma(&self) -> GamutLimiterResolvedGamma {
         self.resolved_gamma
     }
 
@@ -727,7 +734,7 @@ impl GamutMappingGrade {
     /// builder emits no op.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.resolved_gamma == ColorSpaceTransformGamma::Linear
+        self.resolved_gamma == GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
             && self.parameters.tone_mapping_method == GamutMappingToneMapping::None
             && self.parameters.gamut_mapping_method == GamutMappingMethod::None
             && self.effective_ootf == GamutMappingOotf::None
@@ -746,7 +753,7 @@ impl GamutMappingGrade {
         };
         [
             [
-                f32::from(self.resolved_gamma.as_u8()),
+                f32::from(p.gamma.gpu_tag()),
                 f32::from(p.tone_mapping_method.as_u8()),
                 f32::from(p.gamut_mapping_method.as_u8()),
                 f32::from(p.dynamic_range.as_u8()),
@@ -773,10 +780,15 @@ impl GamutMappingGrade {
         ]
     }
 
-    /// Fixed estimate of the incremental per-pixel scalar work.
+    /// Include the extra transfer stages for high dynamic range encodings.
     #[must_use]
     pub const fn estimated_cost(&self) -> u32 {
         GAMUT_MAPPING_ESTIMATED_COST
+            + match self.parameters.gamma {
+                GamutMappingGamma::St2084 | GamutMappingGamma::Rec2100Hlg => 4,
+                GamutMappingGamma::Acescct => 1,
+                _ => 0,
+            }
     }
 
     /// Hashes the fourteen canonical control values in schema order, then the
@@ -818,19 +830,25 @@ impl GamutMappingGrade {
             return rgb;
         }
         let gamma = self.resolved_gamma;
-        let linear = [
-            decode_transfer(rgb[0], gamma),
-            decode_transfer(rgb[1], gamma),
-            decode_transfer(rgb[2], gamma),
-        ];
+        let linear = gamma.decode_rgb(rgb);
+        // Out-of-range log codes and power curves can overflow the working
+        // representation. Keep such samples out of the tone pipeline.
+        if !matches!(gamma, GamutLimiterResolvedGamma::Cmt02(_))
+            && linear.iter().any(|v| !v.is_finite())
+        {
+            return rgb;
+        }
         let mapped = self.apply_tone_mapping(linear);
         let mapped = self.apply_gamut_mapping(mapped);
         let mapped = self.apply_ootf(mapped);
-        [
-            encode_transfer(mapped[0], gamma),
-            encode_transfer(mapped[1], gamma),
-            encode_transfer(mapped[2], gamma),
-        ]
+        let encoded = gamma.encode_rgb(mapped);
+        if matches!(gamma, GamutLimiterResolvedGamma::Cmt02(_))
+            || encoded.iter().all(|v| v.is_finite())
+        {
+            encoded
+        } else {
+            rgb
+        }
     }
 
     /// Decode -> tone mapping stage on linear RGB.
@@ -1043,6 +1061,19 @@ pub fn gamut_mapping_grade_from_node(
     };
     let gamma_key = menu("gamma")?;
     let gamma = GamutMappingGamma::from_key(&gamma_key)
+        .filter(|_| {
+            let id = gamut_mapping_parameter_id("gamma");
+            effect.properties.iter().any(|(_, property)| {
+                property.descriptor.parameter_id() == &id
+                    && property
+                        .descriptor
+                        .schema
+                        .enum_options
+                        .iter()
+                        .map(|entry| entry.key.as_str())
+                        .eq(GamutMappingGamma::ALL.map(GamutMappingGamma::as_key))
+            })
+        })
         .ok_or(GamutMappingEffectError::UnknownOption { parameter: "gamma", key: gamma_key })?;
     let tone_mapping_key = menu("tone_mapping_method")?;
     let tone_mapping_method = GamutMappingToneMapping::from_key(&tone_mapping_key).ok_or(
@@ -1402,6 +1433,29 @@ mod tests {
     }
 
     #[test]
+    fn extended_transfers_decouple_display_luminance_from_tone_controls() {
+        let hlg_half = (1.0f32 / 12.0).powf(1.2);
+        for (gamma, code, linear) in [
+            (GamutMappingGamma::Gamma25, 0.5, 0.5f32.powf(2.5)),
+            (GamutMappingGamma::Acescct, 0.155_251_15, 0.007_812_5),
+            (GamutMappingGamma::Acescct, 0.413_588_4, 0.18),
+            (GamutMappingGamma::St2084, 0.508_078_4, 0.01),
+            (GamutMappingGamma::St2084, 0.751_827_1, 0.1),
+            (GamutMappingGamma::Rec2100Hlg, 0.5, hlg_half),
+        ] {
+            let transfer = gamma.resolve();
+            for actual in transfer.decode_rgb([code; 3]) {
+                assert!((linear - actual).abs() < 1e-6, "{gamma:?}: {actual}");
+            }
+            for actual in transfer.encode_rgb([linear; 3]) {
+                assert!((code - actual).abs() < 1e-6, "{gamma:?}: {actual}");
+            }
+        }
+        let hlg = GamutMappingGamma::Rec2100Hlg.resolve();
+        assert!(hlg.decode_rgb([0.5; 3])[0] > hlg.decode_rgb([0.5, 0., 0.])[0]);
+    }
+
+    #[test]
     fn menus_restore_their_documented_keys_defaults_order_and_captions() {
         assert_eq!(GamutMappingGamma::DEFAULT, GamutMappingGamma::Timeline);
         assert_eq!(
@@ -1413,7 +1467,11 @@ mod tests {
                 "rec709",
                 "gamma_2_2",
                 "gamma_2_4",
-                "gamma_2_6"
+                "gamma_2_6",
+                "gamma_2_5",
+                "acescct",
+                "st2084",
+                "rec2100_hlg",
             ]
         );
         assert_eq!(
@@ -1425,7 +1483,11 @@ mod tests {
                 "Rec.709",
                 "Gamma 2.2",
                 "Gamma 2.4",
-                "Gamma 2.6"
+                "Gamma 2.6",
+                "Gamma 2.5",
+                "ACEScct",
+                "ST2084",
+                "Rec.2100 HLG",
             ]
         );
         for (index, gamma) in GamutMappingGamma::ALL.into_iter().enumerate() {
@@ -1435,31 +1497,31 @@ mod tests {
         assert_eq!(GamutMappingGamma::from_key("pq"), None);
         assert_eq!(
             GamutMappingGamma::Timeline.resolve(),
-            ColorSpaceTransformGamma::Linear
+            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
         );
         assert_eq!(
             GamutMappingGamma::Linear.resolve(),
-            ColorSpaceTransformGamma::Linear
+            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
         );
         assert_eq!(
             GamutMappingGamma::Srgb.resolve(),
-            ColorSpaceTransformGamma::Srgb
+            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Srgb)
         );
         assert_eq!(
             GamutMappingGamma::Rec709.resolve(),
-            ColorSpaceTransformGamma::Rec709
+            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Rec709)
         );
         assert_eq!(
             GamutMappingGamma::Gamma22.resolve(),
-            ColorSpaceTransformGamma::Gamma22
+            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma22)
         );
         assert_eq!(
             GamutMappingGamma::Gamma24.resolve(),
-            ColorSpaceTransformGamma::Gamma24
+            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma24)
         );
         assert_eq!(
             GamutMappingGamma::Gamma26.resolve(),
-            ColorSpaceTransformGamma::Gamma26
+            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Gamma26)
         );
 
         assert_eq!(
@@ -1759,7 +1821,10 @@ mod tests {
         assert_eq!(default, grade_in(params(), WS));
         assert!(!default.is_identity());
         assert_eq!(default.estimated_cost(), 4);
-        assert_eq!(default.resolved_gamma(), ColorSpaceTransformGamma::Linear);
+        assert_eq!(
+            default.resolved_gamma(),
+            GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
+        );
         assert_eq!(default.effective_ootf(), GamutMappingOotf::None);
         assert_eq!(default.luminance_coefficients(), [0.2126, 0.7152, 0.0722]);
         assert_eq!(default.working_color_space(), WS);
@@ -1802,14 +1867,20 @@ mod tests {
     fn gamma_resolution_roundtrips_sdr_curves_and_keeps_extended_values() {
         // The CMT-02 sRGB decode sanity value the workbook contract relies on.
         assert!(
-            (decode_transfer(0.5, ColorSpaceTransformGamma::Srgb) - 0.214_041_14).abs() <= 1.0e-6
+            (crate::color_space_transform::decode_transfer(0.5, ColorSpaceTransformGamma::Srgb)
+                - 0.214_041_14)
+                .abs()
+                <= 1.0e-6
         );
 
         for gamma in [GamutMappingGamma::Timeline, GamutMappingGamma::Linear] {
             let mut parameters = identity_params();
             parameters.gamma = gamma;
             let resolved = grade_in(parameters, WS);
-            assert_eq!(resolved.resolved_gamma(), ColorSpaceTransformGamma::Linear);
+            assert_eq!(
+                resolved.resolved_gamma(),
+                GamutLimiterResolvedGamma::Cmt02(ColorSpaceTransformGamma::Linear)
+            );
             assert!(resolved.is_identity(), "{gamma:?} resolves to Linear");
         }
 

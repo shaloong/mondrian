@@ -444,7 +444,7 @@ fn fresh_schema_has_exactly_fourteen_workbook_controls_in_order() {
             .map(|(_, property)| property.descriptor.schema.enum_options.len())
             .filter(|count| *count > 0)
             .collect::<Vec<_>>(),
-        [7, 6, 2, 3],
+        [11, 6, 2, 3],
         "menu option counts in workbook order"
     );
 
@@ -461,6 +461,10 @@ fn fresh_schema_has_exactly_fourteen_workbook_controls_in_order() {
                 ("gamma_2_2", "Gamma 2.2"),
                 ("gamma_2_4", "Gamma 2.4"),
                 ("gamma_2_6", "Gamma 2.6"),
+                ("gamma_2_5", "Gamma 2.5"),
+                ("acescct", "ACEScct"),
+                ("st2084", "ST2084"),
+                ("rec2100_hlg", "Rec.2100 HLG"),
             ],
         ),
         (
@@ -871,6 +875,100 @@ fn default_node_emits_one_op_and_identity_bag_emits_none() {
 // ---------------------------------------------------------------------------
 // Authored graph: direct oracle, animation, placement and serialization
 // ---------------------------------------------------------------------------
+
+#[test]
+fn gamut_mapping_requires_the_full_gamma_menu_across_animated_round_trips() {
+    let mut fresh = active_node();
+    for (frame, value) in [(0, 100.), (10, 800.)] {
+        fresh
+            .properties
+            .set_keyframe(
+                &path("max_input_luminance"),
+                Keyframe::linear(tt(frame), float(value)),
+            )
+            .unwrap();
+    }
+    let restored: EffectNode =
+        serde_json::from_slice(&serde_json::to_vec(&fresh).unwrap()).unwrap();
+    assert_eq!(fresh, restored);
+    validate_prepared(&restored).unwrap();
+    for time in [tt(0), tt(5), tt(10)] {
+        let compile = |effect: &EffectNode| {
+            compile_clip_effect_graph(std::slice::from_ref(effect), &[], time, WS).unwrap()
+        };
+        assert_eq!(
+            compile(&fresh).signature_hash(),
+            compile(&restored).signature_hash()
+        );
+        assert_eq!(
+            run_frame(&fresh, &test_frame(5, 3), 5, 3, time),
+            run_frame(&restored, &test_frame(5, 3), 5, 3, time)
+        );
+    }
+    let mut gamma = fresh.properties.property(&path("gamma")).unwrap().clone();
+    gamma.descriptor.schema.enum_options.truncate(7);
+    let mut old = fresh.clone();
+    old.properties.upsert(gamma.clone());
+    let old: EffectNode = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(validate_prepared(&old).is_err());
+    assert!(gamut_mapping_grade_from_node(&old, tt(0), WS).is_err());
+    assert!(build(&old).is_err());
+    let invalid = replace(&old, "gamma", serde_json::json!({"Enum":"st2084"}));
+    assert!(validate_prepared(&invalid).is_err());
+    assert!(gamut_mapping_grade_from_node(&invalid, tt(0), WS).is_err());
+    for mutation in [0, 1, 2] {
+        let mut changed = gamma.clone();
+        let options = &mut changed.descriptor.schema.enum_options;
+        match mutation {
+            0 => options.truncate(6),
+            1 => options.swap(1, 2),
+            _ => options[0].message_id.push_str(".forged"),
+        }
+        let mut bad = old.clone();
+        bad.properties.upsert(changed);
+        assert!(validate_prepared(&bad).is_err());
+    }
+}
+
+#[test]
+fn gamut_mapping_extended_curves_are_distinct_fused_point_programs() {
+    let samples = [
+        [0.5, 0.25, 0.8, 1.],
+        [0.25, 0.75, 0., 0.0001],
+        [-0.1, 1.5, 0.8, 0.],
+    ];
+    let mut signatures = std::collections::HashSet::new();
+    for (key, code) in [
+        ("gamma_2_5", 7.),
+        ("acescct", 8.),
+        ("st2084", 10.),
+        ("rec2100_hlg", 11.),
+    ] {
+        let node = fresh_node(&[
+            ("gamma", menu(key)),
+            ("tone_mapping_method", menu("clip")),
+            ("max_input_luminance", float(200.)),
+            ("max_output_luminance", float(100.)),
+        ]);
+        let compiled =
+            compile_clip_effect_graph(std::slice::from_ref(&node), &[], tt(0), WS).unwrap();
+        assert!(signatures.insert(compiled.signature_hash()));
+        let plan = lower_effect_graph_to_gpu_plan(&compiled).unwrap();
+        let [crate::EffectGpuPointOp::GamutMapping { grade }] = plan.operations() else {
+            panic!("expected one point op")
+        };
+        assert_eq!(grade.gpu_controls()[0][0], code);
+        let output = run_frame(&node, &samples, 3, 1, tt(0));
+        assert_eq!(output[2], samples[2]);
+        assert_eq!(output[1][3], samples[1][3]);
+        assert_ne!(output[0], samples[0]);
+        let transfer = grade.resolved_gamma();
+        let reference = transfer.encode_rgb(
+            transfer.decode_rgb([0.5, 0.25, 0.8]).map(|v| ((v * 200.) / 100.).clamp(0., 1.)),
+        );
+        assert_eq!(output[0][..3], reference);
+    }
+}
 
 #[test]
 fn authored_graph_matches_grade_and_frame_oracle_and_animated_controls_change_pixels() {
@@ -1621,26 +1719,19 @@ fn cpu_graph_kernel_parity_honours_alpha_cancellation_and_nonfinite_edges() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn legacy_gamut_compression_cmt08_col23_and_cmt02_stay_isolated_and_unchanged() {
-    // Fresh CMT-08 still has exactly its four-property bag and emits the
-    // GamutLimiter op (hash/shape 196), never a Gamut Mapping op.
+fn gamut_limiter_color_compressor_and_color_transform_remain_distinct() {
     let gamut = EffectNode::with_defaults(EffectType::GamutCompression);
     let names = gamut
         .properties
         .iter()
         .map(|(_, property)| property.descriptor.schema.parameter_id.as_str().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(
-        names.len(),
-        4,
-        "CMT-08 fresh bag stays exactly four properties"
-    );
+    assert_eq!(names.len(), 3);
     let mut sorted = names.clone();
     sorted.sort();
     assert_eq!(
         sorted,
         [
-            "mondrian.effect.builtin.gamut_compression.amount",
             "mondrian.effect.builtin.gamut_compression.current_gamma",
             "mondrian.effect.builtin.gamut_compression.current_gamut",
             "mondrian.effect.builtin.gamut_compression.limiting_gamut",
@@ -1672,69 +1763,6 @@ fn legacy_gamut_compression_cmt08_col23_and_cmt02_stay_isolated_and_unchanged() 
         Err(GamutMappingEffectError::WrongEffectType),
         "the new key does not accept a CMT-08 bag"
     );
-
-    // The frozen legacy amount-only bag still builds the legacy
-    // GamutCompression op (hash 16 / shape 17) and never migrates to the new
-    // effect, the CMT-08 Limiter or any Gamut Mapping op.
-    let mut legacy = EffectNode::with_defaults(EffectType::GamutCompression);
-    legacy.properties = crate::effect::legacy_gamut_compression_properties();
-    legacy
-        .set_static_value_by_parameter(
-            &EffectType::GamutCompression.parameter_id("amount").expect("amount id"),
-            PropertyValue::Float(0.5),
-        )
-        .expect("legacy amount");
-    let legacy_graph = build_effect_render_graph(std::slice::from_ref(&legacy), tt(0), WS)
-        .expect("legacy gamut builds");
-    let mut saw_legacy = false;
-    for node in &legacy_graph.nodes {
-        match &node.kind {
-            EffectGraphNodeKind::UnaryEffect {
-                op: EffectRenderOp::GamutCompression { .. },
-                ..
-            }
-            | EffectGraphNodeKind::DomainEffect {
-                op: EffectRenderOp::GamutCompression { .. },
-                ..
-            } => {
-                saw_legacy = true;
-            }
-            EffectGraphNodeKind::UnaryEffect {
-                op: EffectRenderOp::GamutLimiter { .. }, ..
-            }
-            | EffectGraphNodeKind::DomainEffect {
-                op: EffectRenderOp::GamutLimiter { .. }, ..
-            }
-            | EffectGraphNodeKind::UnaryEffect {
-                op: EffectRenderOp::GamutMapping { .. }, ..
-            }
-            | EffectGraphNodeKind::DomainEffect {
-                op: EffectRenderOp::GamutMapping { .. }, ..
-            } => {
-                panic!("legacy amount-only bag must not migrate to a Limiter/Mapping op")
-            }
-            _ => {}
-        }
-    }
-    assert!(
-        saw_legacy,
-        "legacy amount-only bag keeps the legacy GamutCompression op"
-    );
-    let legacy_op = legacy_graph
-        .nodes
-        .iter()
-        .find_map(|node| match &node.kind {
-            EffectGraphNodeKind::UnaryEffect { op, .. }
-            | EffectGraphNodeKind::DomainEffect { op, .. }
-                if matches!(op, EffectRenderOp::GamutCompression { .. }) =>
-            {
-                Some(op)
-            }
-            _ => None,
-        })
-        .expect("legacy GamutCompression op");
-    assert_eq!(hash_tag(legacy_op), 16, "legacy amount hash tag stays 16");
-    assert_eq!(shape_tag(legacy_op), 17, "legacy amount shape tag stays 17");
 
     // COL-23 Color Compressor is untouched: six rows, tag 199/199, no mapping op.
     let compressor = EffectNode::with_defaults(EffectType::ColorCompressor);

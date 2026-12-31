@@ -4009,7 +4009,6 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::Primaries { .. }
         | EffectRenderOp::HdrGrading { .. }
         | EffectRenderOp::AscCdl { .. }
-        | EffectRenderOp::GamutCompression { .. }
         | EffectRenderOp::HighlightRecovery { .. }
         | EffectRenderOp::ColorCurves { .. }
         | EffectRenderOp::MattePreview { .. }

@@ -2156,27 +2156,8 @@ fn primary_grade_effects_animate_serialize_and_rebuild_identically() {
 }
 
 #[test]
-fn gamut_and_highlight_effects_animate_serialize_and_execute_float32() {
-    let mut gamut =
-        instantiate_effect_node(EffectType::GamutCompression).expect("gamut definition");
-    // CMT-08 makes the fresh Gamut Compression definition the additive v2
-    // limiter, where `amount` is inert. This test retains the frozen legacy
-    // amount-only dialect by binding its original one-property bag.
-    gamut.properties = crate::effect::legacy_gamut_compression_properties();
-    let amount_path = EffectType::GamutCompression.property_path("amount");
-    gamut
-        .apply_property_mutation(PropertyMutation::SetKeyframe {
-            path: amount_path.clone(),
-            keyframe: Keyframe::linear(tt(0), PropertyValue::Float(0.0)),
-        })
-        .expect("gamut start");
-    gamut
-        .apply_property_mutation(PropertyMutation::SetKeyframe {
-            path: amount_path,
-            keyframe: Keyframe::linear(tt(10), PropertyValue::Float(1.0)),
-        })
-        .expect("gamut end");
-
+fn gamut_and_highlight_effects_serialize_and_execute_float32() {
+    let gamut = instantiate_effect_node(EffectType::GamutCompression).expect("gamut definition");
     let mut highlight =
         instantiate_effect_node(EffectType::HighlightRecovery).expect("highlight definition");
     // COL-14 makes the fresh Highlight Recovery node the additive v2

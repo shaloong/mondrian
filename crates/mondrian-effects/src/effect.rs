@@ -872,17 +872,7 @@ pub enum EffectRenderOp {
     AscCdl {
         grade: crate::AscCdlGrade,
     },
-    /// ACES 1.3 Reference Gamut Compression in the Sequence working space.
-    GamutCompression {
-        grade: crate::GamutCompressionGrade,
-    },
-    /// CMT-08 Gamut Limiter v2 additive dialect for `builtin.gamut_compression`:
-    /// a validated Float32 grade with scalar and dedicated device execution.
-    ///
-    /// The legacy `GamutCompression { grade }` op above keeps its hash tag 16,
-    /// shape tag 17, old kernel and old pixels. This op takes hash/shape tag
-    /// 196. Its three effective menu selections are exactly the validated
-    /// grade; the legacy `amount` is inert and never part of the payload.
+    /// Limit the input colors in the selected gamut on CPU or GPU.
     GamutLimiter {
         /// Validated resolved menus: current gamut/gamma and limiting gamut.
         grade: crate::GamutLimiterGrade,
@@ -2067,9 +2057,6 @@ impl std::fmt::Debug for EffectRenderOp {
                 .finish(),
             Self::AscCdl { grade } => {
                 formatter.debug_struct("AscCdl").field("grade", grade).finish()
-            }
-            Self::GamutCompression { grade } => {
-                formatter.debug_struct("GamutCompression").field("grade", grade).finish()
             }
             Self::GamutLimiter { grade } => {
                 formatter.debug_struct("GamutLimiter").field("grade", grade).finish()
@@ -3307,7 +3294,6 @@ impl EffectRenderOp {
             | EffectRenderOp::WhiteBalanceWorkbook { .. }
             | EffectRenderOp::Primaries { .. }
             | EffectRenderOp::AscCdl { .. }
-            | EffectRenderOp::GamutCompression { .. }
             | EffectRenderOp::HighlightRecovery { .. } => 1,
             EffectRenderOp::GamutLimiter { grade } => grade.estimated_cost(),
             EffectRenderOp::ShadowHighlight { .. } => crate::SHADOW_HIGHLIGHT_ESTIMATED_COST,
@@ -5975,33 +5961,6 @@ pub(crate) fn legacy_chromatic_aberration_properties() -> PropertyBag {
     properties
 }
 
-/// Frozen legacy Gamut Compression schema: the preserved amount-only dialect
-/// keeps exactly its original descriptor (group `色域压缩`, label `强度`, Float
-/// `0..=1`, default `1`, step `.01`, unitless). Old stored bags validate
-/// against this contract and are never backfilled with the three v2-exclusive
-/// IDs; a fresh bag exposes the additive v2 schema instead.
-pub(crate) fn legacy_gamut_compression_properties() -> PropertyBag {
-    let effect_type = EffectType::GamutCompression;
-    let mut properties = PropertyBag::default();
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "amount",
-        "色域压缩",
-        "强度",
-        PropertyValue::Float(1.0),
-        Some(0.0),
-        Some(1.0),
-        Some(0.01),
-    );
-    properties
-}
-
-/// Frozen legacy Grain schema: the preserved dialect keeps exactly the two
-/// original descriptors (`amount`: Float `0..=1`, default `0`, label `颗粒强度`;
-/// `size`: Float `0.1..=4`, default `1`, label `颗粒尺寸`) under group `颗粒`.
-/// A legacy bag may store either or both of them (any saved subset) and is
-/// never backfilled with any of the 42 v2-exclusive IDs. This helper is public so
 /// Frozen legacy Qualifier schema (19 keys), copied verbatim from the pre-KEY-14
 /// definition. Old stored nodes keep these descriptors, the legacy
 /// `PreparedQualifier` op, hash tag 14, shape tag 15 and the legacy GPU lane.

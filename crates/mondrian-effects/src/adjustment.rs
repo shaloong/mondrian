@@ -183,9 +183,6 @@ pub(crate) fn apply_render_op(
         EffectRenderOp::AscCdl { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
         }
-        EffectRenderOp::GamutCompression { grade } => {
-            apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
-        }
         EffectRenderOp::GamutLimiter { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "gamut_limiter",
@@ -2189,7 +2186,6 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::Primaries { .. }
         | EffectRenderOp::HdrGrading { .. }
         | EffectRenderOp::AscCdl { .. }
-        | EffectRenderOp::GamutCompression { .. }
         | EffectRenderOp::HighlightRecovery { .. }
         | EffectRenderOp::ColorCurves { .. }
         | EffectRenderOp::HueSaturationLightness { .. }
@@ -2994,10 +2990,6 @@ fn apply_render_op_f32_region_impl<E>(
             Ok(true)
         }
         EffectRenderOp::AscCdl { grade } => {
-            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
-            Ok(true)
-        }
-        EffectRenderOp::GamutCompression { grade } => {
             apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
             Ok(true)
         }

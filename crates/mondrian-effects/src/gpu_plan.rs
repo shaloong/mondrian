@@ -50,10 +50,6 @@ pub enum EffectGpuPointOp {
     AscCdl {
         grade: crate::AscCdlGrade,
     },
-    /// ACES 1.3 Reference Gamut Compression.
-    GamutCompression {
-        grade: crate::GamutCompressionGrade,
-    },
     /// Independent HSL compression toward a target color.
     ColorCompressor {
         grade: crate::ColorCompressorGrade,
@@ -998,9 +994,6 @@ pub(crate) fn lower_point_op(
             Ok(EffectGpuPointOp::HdrGrading { grade: Arc::clone(grade) })
         }
         EffectRenderOp::AscCdl { grade } => Ok(EffectGpuPointOp::AscCdl { grade: *grade }),
-        EffectRenderOp::GamutCompression { grade } => {
-            Ok(EffectGpuPointOp::GamutCompression { grade: *grade })
-        }
         EffectRenderOp::ColorCompressor { grade } => {
             Ok(EffectGpuPointOp::ColorCompressor { grade: *grade })
         }
