@@ -11,12 +11,48 @@ fn vector_blur_channel(pixel: vec4<f32>) -> f32 {
     return pixel.a * clamp(channel_combiner_sample(straight, channel, controls.normal_map.xyz), 0.0, 1.0);
 }
 
+fn vector_blur_map(fragment: vec4<f32>) -> vec4<f32> {
+    if (controls.auxiliary_x.w != 0.0) {
+        return auxiliary_at(fragment.xy);
+    }
+    return associated(textureLoad(original, vec2<i32>(fragment.xy), 0));
+}
+
 @fragment
 fn fs_vector_blur_height(@builtin(position) fragment: vec4<f32>) -> @location(0) f32 {
-    if (controls.auxiliary_x.w != 0.0) {
-        return vector_blur_channel(auxiliary_at(fragment.xy));
-    }
-    return vector_blur_channel(associated(textureLoad(original, vec2<i32>(fragment.xy), 0)));
+    return vector_blur_channel(vector_blur_map(fragment));
+}
+
+@fragment
+fn fs_vector_blur_chroma(@builtin(position) fragment: vec4<f32>) -> @location(0) vec2<f32> {
+    let pixel = vector_blur_map(fragment);
+    let rgb = clamp(pixel.rgb, vec3<f32>(0.0), vec3<f32>(max(pixel.a, 0.0)));
+    return rgb.rb - rgb.gg;
+}
+
+// Hue lies in [-1/6, 5/6], keeping small red offsets near zero.
+// The sentinel -1 is outside both chromatic and scalar ranges.
+fn field_value(point: vec2<f32>) -> f32 {
+    let sample = plane_field(point);
+    if (controls.surface.x != 7.0) { return sample.x; }
+    let high = max(max(sample.x, sample.y), 0.0);
+    let low = min(min(sample.x, sample.y), 0.0);
+    if (high - low <= 1.0e-6) { return -1.0; }
+    return hue_sextant_of(vec3<f32>(sample.x, 0.0, sample.y), high, high - low) / 6.0;
+}
+
+fn field_difference(point: vec2<f32>, offset: vec2<f32>) -> f32 {
+    let a = field_value(point + offset);
+    let b = field_value(point - offset);
+    let delta = a - b;
+    if (controls.surface.x != 7.0) { return delta; }
+    if (min(a, b) == -1.0 || abs(abs(delta) - 0.5) <= 1.0e-6) { return 0.0; }
+    return delta - round(delta);
+}
+
+fn field_direction(value: f32, cycles: f32) -> vec2<f32> {
+    let angle = controls.material.x + 6.283185307179586 * (value * cycles);
+    return vec2<f32>(cos(angle), sin(angle));
 }
 
 fn vector_blur_at(index: vec2<f32>, kind: u32) -> vec2<f32> {
@@ -26,14 +62,20 @@ fn vector_blur_at(index: vec2<f32>, kind: u32) -> vec2<f32> {
     let amount = controls.surface.y;
     let ridge = controls.surface.z;
     if (kind >= 3u) {
-        let angle = controls.material.x + 6.283185307179586 * (plane_height(point) * ridge);
-        return amount * vec2<f32>(cos(angle), sin(angle)) * pixels_per_unit;
+        let value = field_value(point);
+        if (value == -1.0) { return vec2<f32>(0.0); }
+        if (controls.surface.x == 7.0 && fract(ridge) > 0.0) {
+            let a = field_direction(value, floor(ridge));
+            let b = field_direction(value, floor(ridge) + 1.0);
+            return amount * (a + (b - a) * fract(ridge)) * pixels_per_unit;
+        }
+        return amount * field_direction(value, ridge) * pixels_per_unit;
     }
     let x = vec2<f32>(1.0, 0.0);
     let y = vec2<f32>(0.0, 1.0);
     let difference = vec2<f32>(
-        plane_height(point + x) - plane_height(point - x),
-        plane_height(point + y) - plane_height(point - y),
+        field_difference(point, x),
+        field_difference(point, y),
     );
     if (max(abs(difference.x), abs(difference.y)) <= 1.0e-6) {
         return vec2<f32>(0.0);

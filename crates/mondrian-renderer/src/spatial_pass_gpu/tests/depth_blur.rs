@@ -92,7 +92,7 @@ fn depth_blur_non_square_grid_preserves_tiny_coverage_before_compositing() {
                 LensBlurInputs {
                     source: &source,
                     destination: &destination[0],
-                    primary_extent: extent,
+                    raster_stage: extent.into(),
                     auxiliary: Some((
                         &map_texture,
                         ImageSampling::UNIT_SQUARE,

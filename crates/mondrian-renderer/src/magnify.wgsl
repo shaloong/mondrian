@@ -97,9 +97,14 @@ fn lens_opacity(p: vec2u, column: Record, row: Record) -> f32 {
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let p = vec2u(position.xy);
-    let base = textureLoad(image,p,0);
+    let layout_info = projection[1].edge.yzw;
+    let source_p = vec2i(p) - vec2i(layout_info.yz);
+    var base = vec4f(0.);
+    if all(source_p >= vec2i(0)) && all(source_p < vec2i(textureDimensions(image))) {
+        base = textureLoad(image,source_p,0);
+    }
     let column = projection[1u+p.x];
-    let row = projection[1u+textureDimensions(image).x+p.y];
+    let row = projection[1u+layout_info.x+p.y];
     let blend_opacity = lens_opacity(p,column,row);
     if blend_opacity <= 0. { return base; }
     var sum = vec4f(0.);

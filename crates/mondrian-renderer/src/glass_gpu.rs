@@ -9,7 +9,35 @@ use mondrian_effects::{
 use wgpu::util::DeviceExt as _;
 
 const LABEL: &str = "mondrian.glass";
-const HEIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+#[derive(Clone, Copy)]
+enum FieldFormat {
+    Scalar,
+    Chroma,
+}
+
+impl FieldFormat {
+    fn for_vector(grade: mondrian_effects::VectorBlurGrade) -> Self {
+        if grade.uses_chroma_field() {
+            Self::Chroma
+        } else {
+            Self::Scalar
+        }
+    }
+
+    fn texture(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Scalar => wgpu::TextureFormat::R32Float,
+            Self::Chroma => wgpu::TextureFormat::Rg32Float,
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        match self {
+            Self::Scalar => 4,
+            Self::Chroma => 8,
+        }
+    }
+}
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const CONTROL_BYTES: u64 = 176;
 
@@ -37,8 +65,12 @@ impl GlassGpuPlan {
             grade.gpu_controls(sampling, primary, stage, lighting.as_deref(), *projection)?;
         let extent = stage.extent();
         let light_bytes = light_buffer_bytes(controls.packed_lights().len());
-        let (draws, draw_pixels, working_bytes, scratch_bytes) =
-            scalar_chain_cost(controls.height_plan(), extent, light_bytes);
+        let (draws, draw_pixels, working_bytes, scratch_bytes) = field_chain_cost(
+            controls.height_plan(),
+            extent,
+            light_bytes,
+            FieldFormat::Scalar,
+        );
         Ok(Self {
             extent,
             controls,
@@ -59,33 +91,42 @@ impl GlassGpuPlan {
 
     /// Before source sampling is available, bound all retained scalar layouts.
     pub(crate) fn recording_bound(extent: EffectFrameExtent, light_count: usize) -> (u64, u64) {
-        let mut size = [extent.width(), extent.height()];
-        let area = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
-        let mut height_pixels = area(size);
-        let mut peak = height_pixels.saturating_mul(3);
-        for _ in 3..GlassHeightPlan::MAX_PLANES {
-            size = size.map(|axis| axis.div_ceil(2));
-            let reduced = area(size);
-            height_pixels = height_pixels.saturating_add(reduced);
-            peak = peak.max(height_pixels.saturating_add(reduced.saturating_mul(2)));
-        }
-        let planes = u64::from(GlassHeightPlan::MAX_PLANES);
-        let bytes = peak
-            .saturating_mul(4)
-            .saturating_add(CONTROL_BYTES * (planes + 1))
-            .saturating_add(light_buffer_bytes(light_count));
-        (bytes, planes)
+        field_recording_bound(extent, light_count, FieldFormat::Scalar)
     }
+}
+
+fn field_recording_bound(
+    extent: EffectFrameExtent,
+    light_count: usize,
+    format: FieldFormat,
+) -> (u64, u64) {
+    let mut size = [extent.width(), extent.height()];
+    let area = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+    let mut height_pixels = area(size);
+    let mut peak = height_pixels.saturating_mul(3);
+    for _ in 3..GlassHeightPlan::MAX_PLANES {
+        size = size.map(|axis| axis.div_ceil(2));
+        let reduced = area(size);
+        height_pixels = height_pixels.saturating_add(reduced);
+        peak = peak.max(height_pixels.saturating_add(reduced.saturating_mul(2)));
+    }
+    let planes = u64::from(GlassHeightPlan::MAX_PLANES);
+    let bytes = peak
+        .saturating_mul(format.bytes())
+        .saturating_add(CONTROL_BYTES * (planes + 1))
+        .saturating_add(light_buffer_bytes(light_count));
+    (bytes, planes)
 }
 
 fn light_buffer_bytes(count: usize) -> u64 {
     (count.max(1) as u64).saturating_mul(64)
 }
 
-fn scalar_chain_cost(
+fn field_chain_cost(
     height: GlassHeightPlan,
     extent: EffectFrameExtent,
     storage_bytes: u64,
+    format: FieldFormat,
 ) -> (u32, u64, u64, u64) {
     let area = |width, height| u64::from(width) * u64::from(height);
     let mut size = [extent.width(), extent.height()];
@@ -111,7 +152,7 @@ fn scalar_chain_cost(
         }
     }
     let scratch_bytes = height_pixels
-        .saturating_mul(4)
+        .saturating_mul(format.bytes())
         .saturating_add(CONTROL_BYTES * u64::from(draws))
         .saturating_add(storage_bytes);
     let working_bytes = pixels.saturating_mul(32).saturating_add(scratch_bytes);
@@ -120,6 +161,7 @@ fn scalar_chain_cost(
 
 pub(crate) struct VectorBlurGpuPlan {
     extent: EffectFrameExtent,
+    format: FieldFormat,
     height: GlassHeightPlan,
     words: [[f32; 4]; 8],
     pub(crate) draws: u32,
@@ -129,6 +171,13 @@ pub(crate) struct VectorBlurGpuPlan {
 }
 
 impl VectorBlurGpuPlan {
+    pub(crate) fn recording_bound(
+        extent: EffectFrameExtent,
+        grade: mondrian_effects::VectorBlurGrade,
+    ) -> (u64, u64) {
+        field_recording_bound(extent, 0, FieldFormat::for_vector(grade))
+    }
+
     pub(crate) fn new(
         pass: &EffectGpuSpatialPass,
         primary: EffectFrameExtent,
@@ -145,10 +194,12 @@ impl VectorBlurGpuPlan {
         let controls = grade.gpu_controls(sampling, extent);
         let height = controls.height;
         let words = grade.uniform_words(controls, primary, stage);
+        let format = FieldFormat::for_vector(*grade);
         let (draws, draw_pixels, working_bytes, scratch_bytes) =
-            scalar_chain_cost(height, extent, 64);
+            field_chain_cost(height, extent, light_buffer_bytes(0), format);
         Ok(Self {
             extent,
+            format,
             height,
             words,
             draws,
@@ -173,16 +224,24 @@ struct HeightChainDraw<'a> {
     words: &'a [[f32; 4]; 8],
     lights: &'a [[f32; 16]],
     height_pipeline: &'a wgpu::RenderPipeline,
+    filter: &'a FieldFilter,
     output_pipeline: &'a wgpu::RenderPipeline,
+}
+
+struct FieldFilter {
+    format: FieldFormat,
+    reduce: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
 }
 
 pub(crate) struct GlassGpu {
     bindings: wgpu::BindGroupLayout,
     height: wgpu::RenderPipeline,
-    reduce: wgpu::RenderPipeline,
-    blur: wgpu::RenderPipeline,
+    scalar: FieldFilter,
+    chroma: FieldFilter,
     shade: wgpu::RenderPipeline,
     vector_blur_height: wgpu::RenderPipeline,
+    vector_blur_chroma: wgpu::RenderPipeline,
     vector_blur: wgpu::RenderPipeline,
 }
 
@@ -271,19 +330,29 @@ impl GlassGpu {
                 cache: None,
             })
         };
-        let height = pipeline("fs_height", HEIGHT_FORMAT);
-        let reduce = pipeline("fs_reduce", HEIGHT_FORMAT);
-        let blur = pipeline("fs_blur", HEIGHT_FORMAT);
+        let scalar = FieldFilter {
+            format: FieldFormat::Scalar,
+            reduce: pipeline("fs_reduce", FieldFormat::Scalar.texture()),
+            blur: pipeline("fs_blur", FieldFormat::Scalar.texture()),
+        };
+        let chroma = FieldFilter {
+            format: FieldFormat::Chroma,
+            reduce: pipeline("fs_reduce_chroma", FieldFormat::Chroma.texture()),
+            blur: pipeline("fs_blur_chroma", FieldFormat::Chroma.texture()),
+        };
+        let height = pipeline("fs_height", scalar.format.texture());
         let shade = pipeline("fs_glass", OUTPUT_FORMAT);
-        let vector_blur_height = pipeline("fs_vector_blur_height", HEIGHT_FORMAT);
+        let vector_blur_height = pipeline("fs_vector_blur_height", scalar.format.texture());
+        let vector_blur_chroma = pipeline("fs_vector_blur_chroma", chroma.format.texture());
         let vector_blur = pipeline("fs_vector_blur", OUTPUT_FORMAT);
         Self {
             bindings,
             height,
-            reduce,
-            blur,
+            scalar,
+            chroma,
             shade,
             vector_blur_height,
+            vector_blur_chroma,
             vector_blur,
         }
     }
@@ -321,6 +390,7 @@ impl GlassGpu {
                 words: plan.controls.uniform_words(),
                 lights: plan.controls.packed_lights(),
                 height_pipeline: &self.height,
+                filter: &self.scalar,
                 output_pipeline: &self.shade,
             },
         );
@@ -350,6 +420,10 @@ impl GlassGpu {
                 "vector_blur_working_set",
             ));
         }
+        let (height_pipeline, filter) = match plan.format {
+            FieldFormat::Scalar => (&self.vector_blur_height, &self.scalar),
+            FieldFormat::Chroma => (&self.vector_blur_chroma, &self.chroma),
+        };
         self.record_height_chain(
             device,
             encoder,
@@ -360,7 +434,8 @@ impl GlassGpu {
                 height: plan.height,
                 words: &plan.words,
                 lights: &[],
-                height_pipeline: &self.vector_blur_height,
+                height_pipeline,
+                filter,
                 output_pipeline: &self.vector_blur,
             },
         );
@@ -381,6 +456,7 @@ impl GlassGpu {
             words,
             lights,
             height_pipeline,
+            filter,
             output_pipeline,
         } = draw;
         let expected = (source.width(), source.height());
@@ -444,15 +520,15 @@ impl GlassGpu {
             );
         };
         let mut size = [expected.0, expected.1];
-        let mut plane = height_plane(device, size);
+        let mut plane = height_plane(device, size, filter.format);
         draw(encoder, height_pipeline, &source, &plane, &payload);
         let mut factor = 1;
         while factor < height.factor {
             size = size.map(|axis| axis.div_ceil(2));
-            let next = height_plane(device, size);
+            let next = height_plane(device, size, filter.format);
             draw(
                 encoder,
-                &self.reduce,
+                &filter.reduce,
                 &plane.create_view(&wgpu::TextureViewDescriptor::default()),
                 &next,
                 &payload,
@@ -462,12 +538,12 @@ impl GlassGpu {
         }
         for (axis, radius) in height.radius.into_iter().enumerate() {
             if radius > 0.0 {
-                let next = height_plane(device, size);
+                let next = height_plane(device, size, filter.format);
                 payload[10][0] = radius;
                 payload[10][1] = axis as f32;
                 draw(
                     encoder,
-                    &self.blur,
+                    &filter.blur,
                     &plane.create_view(&wgpu::TextureViewDescriptor::default()),
                     &next,
                     &payload,
@@ -541,15 +617,70 @@ impl GlassGpu {
     }
 }
 
-fn height_plane(device: &wgpu::Device, [width, height]: [u32; 2]) -> wgpu::Texture {
+fn height_plane(
+    device: &wgpu::Device,
+    [width, height]: [u32; 2],
+    field: FieldFormat,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(LABEL),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: HEIGHT_FORMAT,
+        format: field.texture(),
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mondrian_core::ImageSampling;
+    use mondrian_effects::{VectorBlurGrade, VectorBlurProperty, VectorBlurType};
+
+    #[test]
+    fn vector_blur_scratch_charges_two_components_only_for_hue() {
+        let extent = EffectFrameExtent::new(4096, 2160);
+        let area = 4096 * 2160_u64;
+        for (property, bytes) in [(VectorBlurProperty::Red, 4), (VectorBlurProperty::Hue, 8)] {
+            for softness in [0.0, 2.0, 15.0, 500.0] {
+                let grade = VectorBlurGrade::new(
+                    VectorBlurType::Natural,
+                    12.0,
+                    0.0,
+                    1.0,
+                    property,
+                    softness,
+                    [0.3, 0.6, 0.1],
+                )
+                .unwrap();
+                let pass = EffectGpuSpatialPass::VectorBlur {
+                    grade,
+                    sampling: Some(ImageSampling::UNIT_SQUARE),
+                    external_slot: None,
+                    auxiliary: None,
+                };
+                let stage = EffectRasterBounds::centered_on(extent, extent).unwrap();
+                let plan = VectorBlurGpuPlan::new(&pass, extent, stage).unwrap();
+                let (bound, planes) = VectorBlurGpuPlan::recording_bound(extent, grade);
+                assert!(plan.scratch_bytes <= bound);
+                assert!(u64::from(plan.draws - 1) <= planes);
+                let payload = CONTROL_BYTES * u64::from(plan.draws) + 64;
+                assert_eq!(
+                    plan.scratch_bytes,
+                    (plan.draw_pixels - area) * bytes + payload
+                );
+                if softness <= 2.0 {
+                    let count = if softness == 0.0 { 1 } else { 3 };
+                    assert_eq!(plan.scratch_bytes, area * count * bytes + payload);
+                }
+                assert_eq!(plan.working_bytes, area * 32 + plan.scratch_bytes);
+                assert!(
+                    plan.working_bytes <= crate::spatial_driver::GPU_SPATIAL_SCRATCH_BUDGET_BYTES
+                );
+            }
+        }
+    }
 }

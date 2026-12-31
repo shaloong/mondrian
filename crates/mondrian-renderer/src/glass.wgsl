@@ -105,42 +105,64 @@ fn fs_height(@builtin(position) fragment: vec4<f32>) -> @location(0) f32 {
     return height_channel(associated(textureLoad(original, vec2<i32>(fragment.xy), 0)));
 }
 
-@fragment
-fn fs_reduce(@builtin(position) fragment: vec4<f32>) -> @location(0) f32 {
+fn reduce_field(fragment: vec4<f32>) -> vec2<f32> {
     let p = vec2<i32>(fragment.xy) * 2;
     let q = min(p + vec2<i32>(1), vec2<i32>(textureDimensions(plane)) - vec2<i32>(1));
-    let top = textureLoad(plane, p, 0).x + textureLoad(plane, vec2<i32>(q.x, p.y), 0).x;
-    let bottom = textureLoad(plane, vec2<i32>(p.x, q.y), 0).x + textureLoad(plane, q, 0).x;
+    let top = textureLoad(plane, p, 0).xy + textureLoad(plane, vec2<i32>(q.x, p.y), 0).xy;
+    let bottom = textureLoad(plane, vec2<i32>(p.x, q.y), 0).xy + textureLoad(plane, q, 0).xy;
     return (top + bottom) * 0.25;
 }
 
 @fragment
-fn fs_blur(@builtin(position) fragment: vec4<f32>) -> @location(0) f32 {
+fn fs_reduce(@builtin(position) fragment: vec4<f32>) -> @location(0) f32 {
+    return reduce_field(fragment).x;
+}
+
+@fragment
+fn fs_reduce_chroma(@builtin(position) fragment: vec4<f32>) -> @location(0) vec2<f32> {
+    return reduce_field(fragment);
+}
+
+fn blur_field(fragment: vec4<f32>) -> vec2<f32> {
     let p = vec2<i32>(fragment.xy);
     let last = vec2<i32>(textureDimensions(plane)) - vec2<i32>(1);
     let radius = controls.stage.x;
     let bound = i32(ceil(radius));
     let axis = select(vec2<i32>(1, 0), vec2<i32>(0, 1), controls.stage.y != 0.0);
     var total = 0.0;
-    var sum = 0.0;
+    var sum = vec2<f32>(0.0);
     for (var tap = -bound; tap <= bound; tap += 1) {
         let w = max(radius + 1.0 - f32(abs(tap)), 0.0);
-        sum += textureLoad(plane, clamp(p + axis * tap, vec2<i32>(0), last), 0).x * w;
+        sum += textureLoad(plane, clamp(p + axis * tap, vec2<i32>(0), last), 0).xy * w;
         total += w;
     }
     return sum / total;
 }
 
-fn plane_height(position: vec2<f32>) -> f32 {
+@fragment
+fn fs_blur(@builtin(position) fragment: vec4<f32>) -> @location(0) f32 {
+    return blur_field(fragment).x;
+}
+
+@fragment
+fn fs_blur_chroma(@builtin(position) fragment: vec4<f32>) -> @location(0) vec2<f32> {
+    return blur_field(fragment);
+}
+
+fn plane_field(position: vec2<f32>) -> vec2<f32> {
     let last = vec2<i32>(textureDimensions(plane)) - vec2<i32>(1);
     let p = clamp(position, vec2<f32>(0.0), vec2<f32>(last));
     let base = floor(p);
     let w = weights(p - base);
-    var result = 0.0;
+    var result = vec2<f32>(0.0);
     for (var i = 0u; i < 4u; i += 1u) {
-        result += textureLoad(plane, min(vec2<i32>(base) + BILINEAR_TAPS[i], last), 0).x * w[i];
+        result += textureLoad(plane, min(vec2<i32>(base) + BILINEAR_TAPS[i], last), 0).xy * w[i];
     }
     return result;
+}
+
+fn plane_height(position: vec2<f32>) -> f32 {
+    return plane_field(position).x;
 }
 
 fn picture_at(position: vec2<f32>) -> vec4<f32> {

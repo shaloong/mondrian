@@ -3,7 +3,7 @@
 use crate::gpu_command::GpuCommandEncoder;
 use crate::spatial_pass_gpu::EffectSpatialGpuError;
 use mondrian_effects::film_damage::film_damage_gpu_controls;
-use mondrian_effects::{EffectFrameExtent, EffectGpuSpatialPass, EffectRasterBounds};
+use mondrian_effects::{EffectFrameExtent, EffectGpuSpatialPass, EffectRasterStage};
 use wgpu::util::DeviceExt as _;
 
 const LABEL: &str = "mondrian.film-damage";
@@ -93,16 +93,16 @@ impl FilmDamageGpu {
         pass: &EffectGpuSpatialPass,
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
-        primary_extent: EffectFrameExtent,
+        raster_stage: EffectRasterStage,
     ) -> Result<(), EffectSpatialGpuError> {
         let EffectGpuSpatialPass::FilmDamage { grade, sampling } = pass else {
             return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
         };
         let sampling = sampling.ok_or(EffectSpatialGpuError::MissingImageSampling)?;
         let stage = EffectFrameExtent::new(source.width(), source.height());
-        let bounds = EffectRasterBounds::centered_on(primary_extent, stage).ok_or(
-            EffectSpatialGpuError::UnsupportedPass("film_damage_stage_bounds"),
-        )?;
+        let (primary_extent, bounds) = raster_stage
+            .bind(stage)
+            .map_err(|_| EffectSpatialGpuError::UnsupportedPass("film_damage_stage_bounds"))?;
         if source.format() != FORMAT
             || destination.format() != FORMAT
             || source.size() != destination.size()

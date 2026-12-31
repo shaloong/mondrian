@@ -4,7 +4,7 @@ use wgpu::util::DeviceExt as _;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
-/// A raster-indexed map must describe every row of the bound source.
+/// A raster-indexed map must describe every row of its declared grid.
 /// Variable-size packets are validated by the effect when it builds them.
 enum Payload {
     Variable {
@@ -16,6 +16,8 @@ enum Payload {
     },
     Fixed(u64),
     Raster(fn(u32, u32) -> u64),
+    /// A remap with an independently validated destination extent.
+    OutputRaster(fn(u32, u32) -> u64),
 }
 
 impl Payload {
@@ -23,7 +25,7 @@ impl Payload {
         match self {
             Self::Variable { .. } | Self::Pair { .. } => None,
             Self::Fixed(size) => Some(*size),
-            Self::Raster(bytes) => Some(bytes(width, height)),
+            Self::Raster(bytes) | Self::OutputRaster(bytes) => Some(bytes(width, height)),
         }
     }
 
@@ -31,7 +33,7 @@ impl Payload {
         match self {
             Self::Variable { minimum } | Self::Pair { minimum } => *minimum,
             Self::Fixed(size) => *size,
-            Self::Raster(bytes) => bytes(1, 1),
+            Self::Raster(bytes) | Self::OutputRaster(bytes) => bytes(1, 1),
         }
     }
 }
@@ -126,7 +128,7 @@ impl StorageRemap {
         Self {
             label: "mondrian.magnify",
             shader: MAGNIFY_SHADER,
-            payload: Payload::Raster(mondrian_effects::MagnifyGrade::gpu_upload_bytes),
+            payload: Payload::OutputRaster(mondrian_effects::MagnifyGrade::gpu_upload_bytes),
             format_error: "magnify_texture_format",
             budget_error: "magnify_device_budget",
             pipeline: OnceLock::new(),
@@ -527,7 +529,8 @@ impl StorageRemap {
         }
         if source.format() != FORMAT
             || destination.format() != FORMAT
-            || source.size() != destination.size()
+            || (!matches!(self.payload, Payload::OutputRaster(_))
+                && source.size() != destination.size())
         {
             return Err(EffectSpatialGpuError::UnsupportedPass(self.format_error));
         }
@@ -535,7 +538,7 @@ impl StorageRemap {
         if bytes < self.payload.min_bytes()
             || self
                 .payload
-                .bytes(source.width(), source.height())
+                .bytes(destination.width(), destination.height())
                 .is_some_and(|expected| bytes != expected)
         {
             return Err(EffectSpatialGpuError::UnsupportedPass(

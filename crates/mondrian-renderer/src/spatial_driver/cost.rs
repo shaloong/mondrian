@@ -1379,7 +1379,7 @@ mod tests {
                 * u64::from(output_extent.height()),
             horizontal_halo: pass.horizontal_halo(),
             vertical_halo: pass.vertical_halo(),
-            input_extent,
+            input_bounds: EffectRasterBounds::from_extent(input_extent),
             output_extent,
             pass,
         }

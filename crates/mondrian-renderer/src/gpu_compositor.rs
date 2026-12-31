@@ -1831,11 +1831,16 @@ impl GpuFrameCompositor {
                 }
                 GpuSpatialStagePlan::Spatial {
                     pass,
-                    input_extent,
+                    input_bounds,
                     output_extent,
                     scratch_textures,
                     ..
                 } => {
+                    let input_extent = input_bounds.extent();
+                    let raster_stage = mondrian_effects::EffectRasterStage {
+                        primary: primary_extent,
+                        bounds: *input_bounds,
+                    };
                     if (width, height) != (input_extent.width(), input_extent.height()) {
                         return Err(GpuCompositeError::SpatialChainFailed {
                             pass: pass.name(),
@@ -2181,7 +2186,7 @@ impl GpuFrameCompositor {
                                 &current_texture,
                                 &output.resource().texture,
                                 map,
-                                primary_extent,
+                                raster_stage,
                             )
                             .map_err(|error| GpuCompositeError::SpatialChainFailed {
                                 pass: spatial_failure_pass(&error),
@@ -2244,7 +2249,7 @@ impl GpuFrameCompositor {
                                 crate::camera_lens_blur_gpu::LensBlurInputs {
                                     source: &current_texture,
                                     destination: &output.resource().texture,
-                                    primary_extent,
+                                    raster_stage,
                                     auxiliary: map,
                                 },
                             )
@@ -2291,7 +2296,7 @@ impl GpuFrameCompositor {
                                 crate::mapped_surface_gpu::SurfaceInputs {
                                     source: &current_texture,
                                     destination: &output.resource().texture,
-                                    primary_extent,
+                                    raster_stage,
                                     map,
                                 },
                             )
@@ -2346,7 +2351,7 @@ impl GpuFrameCompositor {
                                 pass,
                                 &current_texture,
                                 &output.resource().texture,
-                                primary_extent,
+                                raster_stage,
                             )
                             .map_err(|error| GpuCompositeError::SpatialChainFailed {
                                 pass: pass.name(),
@@ -2360,7 +2365,7 @@ impl GpuFrameCompositor {
                                 pass,
                                 &current_texture,
                                 &output.resource().texture,
-                                primary_extent,
+                                raster_stage,
                             )
                             .map_err(|error| GpuCompositeError::SpatialChainFailed {
                                 pass: pass.name(),
@@ -3091,7 +3096,7 @@ impl GpuFrameCompositor {
                 crate::camera_lens_blur_gpu::LensBlurInputs {
                     source,
                     destination,
-                    primary_extent: EffectFrameExtent::new(source.width(), source.height()),
+                    raster_stage: EffectFrameExtent::new(source.width(), source.height()).into(),
                     auxiliary: Some((map, auxiliary_sampling, mondrian_effects::IDENTITY_AFFINE)),
                 },
             )
@@ -3115,7 +3120,7 @@ impl GpuFrameCompositor {
                 crate::mapped_surface_gpu::SurfaceInputs {
                     source,
                     destination,
-                    primary_extent: EffectFrameExtent::new(source.width(), source.height()),
+                    raster_stage: EffectFrameExtent::new(source.width(), source.height()).into(),
                     map: Some((map, mondrian_effects::IDENTITY_AFFINE)),
                 },
             )
@@ -3137,7 +3142,7 @@ impl GpuFrameCompositor {
                 source,
                 destination,
                 Some((map, mondrian_effects::IDENTITY_AFFINE, *policy)),
-                EffectFrameExtent::new(source.width(), source.height()),
+                EffectFrameExtent::new(source.width(), source.height()).into(),
             )
         } else {
             // With a blur the matte lands in `scratch[0]` and is copied out;
@@ -19564,6 +19569,66 @@ mod tests {
             },
         );
         assert_auxiliary_texture_cases(&context, AuxiliaryRole::Map, cases);
+    }
+
+    #[test]
+    fn spatial_chain_vector_blur_keeps_hue_periodic_through_a_projected_pyramid() {
+        use mondrian_effects::{
+            AuxiliaryCoordinateMapping, AuxiliaryFilter, AuxiliaryOutOfBounds, AuxiliaryRole,
+            AuxiliarySampling, EffectRenderOp, VectorBlurGrade, VectorBlurProperty, VectorBlurType,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for the vector blur chroma field");
+        let primary = (0..(31 * 17))
+            .map(|i| {
+                let x = (i % 31) as f32;
+                let y = (i / 31) as f32;
+                [
+                    x * 0.05 - 0.1,
+                    y * 0.05,
+                    if (i / 3) % 2 == 0 { 0.0 } else { 1.0 },
+                    1.0,
+                ]
+            })
+            .collect::<Vec<_>>();
+        let map = [
+            [1.0, 0.0, 0.3, 1.0],
+            [1.0, 0.0, 0.03, 0.7],
+            [1.0, 0.23, 0.0, 1.0],
+            [1.0, 0.0, 0.2, 1.0],
+            [1.0, 0.04, 0.0, 0.8],
+            [1.0, 0.31, 0.0, 1.0],
+        ];
+        let sampling = AuxiliarySampling::new(
+            AuxiliaryCoordinateMapping::FrameTransform,
+            AuxiliaryFilter::Linear,
+            AuxiliaryOutOfBounds::Clamp,
+        );
+        let cases = VectorBlurType::OPTIONS.map(|(_, _, kind)| {
+            let grade = VectorBlurGrade::new(
+                kind,
+                -14.0,
+                15.0,
+                0.5,
+                VectorBlurProperty::Hue,
+                15.0,
+                WorkingColorSpace::LinearRec709.luminance_coefficients(),
+            )
+            .unwrap();
+            (
+                EffectRenderOp::VectorBlur { grade },
+                sampling,
+                [0.9, 0.05, 0.0, -0.05, 0.9, 0.07],
+            )
+        });
+        assert_auxiliary_texture_rasters(
+            &context,
+            AuxiliaryRole::Map,
+            AuxiliaryTestRaster { size: [31, 17], pixels: &primary },
+            AuxiliaryTestRaster { size: [3, 2], pixels: &map },
+            cases,
+        );
     }
 
     #[test]

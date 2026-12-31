@@ -4,7 +4,7 @@ use crate::dual_texture_pass::DualTexturePass;
 use crate::gpu_command::GpuCommandEncoder;
 use crate::spatial_pass_gpu::EffectSpatialGpuError;
 use mondrian_effects::lighting_effects::{lighting_effects_gpu_controls, LightingBumpGrid};
-use mondrian_effects::{EffectFrameExtent, EffectGpuSpatialPass, EffectRasterBounds};
+use mondrian_effects::{EffectFrameExtent, EffectGpuSpatialPass, EffectRasterStage};
 
 use std::sync::OnceLock;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
@@ -13,7 +13,7 @@ pub(crate) const LIGHTING_CONTROL_BYTES: u64 = 26 * 16;
 pub(crate) struct SurfaceInputs<'a> {
     pub(crate) source: &'a wgpu::Texture,
     pub(crate) destination: &'a wgpu::Texture,
-    pub(crate) primary_extent: EffectFrameExtent,
+    pub(crate) raster_stage: EffectRasterStage,
     pub(crate) map: Option<(&'a wgpu::Texture, [f32; 6])>,
 }
 
@@ -52,12 +52,12 @@ impl SurfacePipelines {
         pass: &EffectGpuSpatialPass,
         inputs: SurfaceInputs<'_>,
     ) -> Result<(), EffectSpatialGpuError> {
-        let SurfaceInputs { source, destination, primary_extent, map } = inputs;
+        let SurfaceInputs { source, destination, raster_stage, map } = inputs;
         let label = pass.name();
         let stage = EffectFrameExtent::new(source.width(), source.height());
-        let bounds = EffectRasterBounds::centered_on(primary_extent, stage).ok_or(
-            EffectSpatialGpuError::UnsupportedPass("surface_stage_bounds"),
-        )?;
+        let (primary_extent, bounds) = raster_stage
+            .bind(stage)
+            .map_err(|_| EffectSpatialGpuError::UnsupportedPass("surface_stage_bounds"))?;
         let (sampling, auxiliary) = match pass {
             EffectGpuSpatialPass::LightingEffects { sampling, auxiliary, .. }
             | EffectGpuSpatialPass::EnvironmentMap { sampling, auxiliary, .. }

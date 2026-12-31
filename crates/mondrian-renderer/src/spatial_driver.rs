@@ -54,8 +54,8 @@ pub enum GpuSpatialStagePlan {
     Spatial {
         /// Kernel to record.
         pass: EffectGpuSpatialPass,
-        /// Grid read by the stage.
-        input_extent: EffectFrameExtent,
+        /// Exact layer placement of the grid read by the stage.
+        input_bounds: EffectRasterBounds,
         /// Grid written by the stage.
         output_extent: EffectFrameExtent,
         /// Texture passes the kernel's pass table needs from the scratch pool.
@@ -291,7 +291,8 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         return Err(GpuSpatialChainBlocker::MissingAuxiliaryInput { slot });
                     }
                 }
-                let input_extent = output_bounds.extent();
+                let input_bounds = output_bounds;
+                let input_extent = input_bounds.extent();
                 output_bounds =
                     output_bounds.checked_apply(pass.raster_change()).ok_or_else(|| {
                         GpuSpatialChainBlocker::UnsupportedPass {
@@ -1115,7 +1116,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                 }
                 stages.push(GpuSpatialStagePlan::Spatial {
                     pass: resolved,
-                    input_extent,
+                    input_bounds,
                     output_extent: output,
                     scratch_textures: passes,
                     draw_passes,
@@ -1718,11 +1719,11 @@ mod tests {
                 scratch_textures: 1,
                 horizontal_halo: 16,
                 vertical_halo: 16,
-                input_extent,
+                input_bounds,
                 output_extent,
                 ..
-            }] if *input_extent == EffectFrameExtent::new(4096, 2160)
-                && output_extent == input_extent
+            }] if input_bounds.extent() == EffectFrameExtent::new(4096, 2160)
+                && *output_extent == input_bounds.extent()
         ));
     }
 

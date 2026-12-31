@@ -2588,12 +2588,14 @@ fn gpu_recording_device_demand(
             bytes = bytes.saturating_add(scratch);
             materializations = materializations.saturating_add(planes);
         }
-        if matches!(
-            dispatch,
-            PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
-        ) {
+        if let PreparedHeterogeneousGpuDispatch::VectorBlurMap { pass, .. } = dispatch {
+            let mondrian_effects::EffectGpuSpatialPass::VectorBlur { grade, .. } = pass else {
+                return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                    reason: "gpu_vector_blur_dispatch_pass_mismatch",
+                });
+            };
             let (scratch, planes) =
-                crate::glass_gpu::GlassGpuPlan::recording_bound(plan.frame_extent(), 0);
+                crate::glass_gpu::VectorBlurGpuPlan::recording_bound(plan.frame_extent(), *grade);
             bytes = bytes.saturating_add(scratch);
             materializations = materializations.saturating_add(planes);
         }

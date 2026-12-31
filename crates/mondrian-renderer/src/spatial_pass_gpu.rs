@@ -2441,7 +2441,15 @@ impl EffectSpatialGpu {
                 let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 let primary =
                     mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
-                self.record_scalar_map(device, encoder, pass, source, output, None, primary)?;
+                self.record_scalar_map(
+                    device,
+                    encoder,
+                    pass,
+                    source,
+                    output,
+                    None,
+                    primary.into(),
+                )?;
                 return Ok(output.clone());
             }
             EffectGpuSpatialPass::LightRays { .. } => {
@@ -2453,14 +2461,21 @@ impl EffectSpatialGpu {
                 let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 let extent =
                     mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
-                self.record_advanced_lightning(device, encoder, pass, source, output, extent)?;
+                self.record_advanced_lightning(
+                    device,
+                    encoder,
+                    pass,
+                    source,
+                    output,
+                    extent.into(),
+                )?;
                 return Ok(output.clone());
             }
             EffectGpuSpatialPass::FilmDamage { .. } => {
                 let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 let extent =
                     mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
-                self.record_film_damage(device, encoder, pass, source, output, extent)?;
+                self.record_film_damage(device, encoder, pass, source, output, extent.into())?;
                 return Ok(output.clone());
             }
             EffectGpuSpatialPass::CameraLensBlur { auxiliary: None, .. } => {
@@ -2472,10 +2487,11 @@ impl EffectSpatialGpu {
                     crate::camera_lens_blur_gpu::LensBlurInputs {
                         source,
                         destination: output,
-                        primary_extent: mondrian_effects::EffectFrameExtent::new(
+                        raster_stage: mondrian_effects::EffectFrameExtent::new(
                             source.width(),
                             source.height(),
-                        ),
+                        )
+                        .into(),
                         auxiliary: None,
                     },
                 )?;
@@ -2492,10 +2508,11 @@ impl EffectSpatialGpu {
                     crate::mapped_surface_gpu::SurfaceInputs {
                         source,
                         destination: output,
-                        primary_extent: mondrian_effects::EffectFrameExtent::new(
+                        raster_stage: mondrian_effects::EffectFrameExtent::new(
                             source.width(),
                             source.height(),
-                        ),
+                        )
+                        .into(),
                         map: None,
                     },
                 )?;
@@ -2748,6 +2765,20 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Magnify { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let input =
+                    mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
+                let expected = mondrian_effects::EffectRasterBounds::from_extent(input)
+                    .checked_apply(pass.raster_change())
+                    .ok_or(EffectSpatialGpuError::UnsupportedPass("magnify_bounds"))?;
+                if source == destination
+                    || expected.extent()
+                        != mondrian_effects::EffectFrameExtent::new(
+                            destination.width(),
+                            destination.height(),
+                        )
+                {
+                    return Err(EffectSpatialGpuError::UnsupportedPass("magnify_extent"));
+                }
                 let packet = grade
                     .projection_packet(source.width(), source.height())
                     .ok_or(EffectSpatialGpuError::UnsupportedPass("magnify_layout"))?;
@@ -3727,11 +3758,11 @@ impl EffectSpatialGpu {
         pass: &EffectGpuSpatialPass,
         source: &wgpu::Texture,
         output: &wgpu::Texture,
-        primary_extent: mondrian_effects::EffectFrameExtent,
+        raster_stage: mondrian_effects::EffectRasterStage,
     ) -> Result<(), EffectSpatialGpuError> {
         self.film_damage
             .get_or_init(|| crate::film_damage_gpu::FilmDamageGpu::new(device))
-            .record(device, encoder, pass, source, output, primary_extent)
+            .record(device, encoder, pass, source, output, raster_stage)
     }
 
     pub(crate) fn record_advanced_lightning(
@@ -3741,16 +3772,16 @@ impl EffectSpatialGpu {
         pass: &EffectGpuSpatialPass,
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
-        primary: mondrian_effects::EffectFrameExtent,
+        raster_stage: mondrian_effects::EffectRasterStage,
     ) -> Result<(), EffectSpatialGpuError> {
         let EffectGpuSpatialPass::AdvancedLightning { grade, sampling } = pass else {
             return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
         };
         let sampling = sampling.ok_or(EffectSpatialGpuError::MissingImageSampling)?;
         let extent = mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
-        let stage = mondrian_effects::EffectRasterBounds::centered_on(primary, extent).ok_or(
-            EffectSpatialGpuError::UnsupportedPass("advanced_lightning_stage"),
-        )?;
+        let (primary, stage) = raster_stage
+            .bind(extent)
+            .map_err(|_| EffectSpatialGpuError::UnsupportedPass("advanced_lightning_stage"))?;
         let controls = mondrian_effects::advanced_lightning::lightning_gpu_controls(
             **grade, primary, stage, sampling,
         );
@@ -3786,11 +3817,11 @@ impl EffectSpatialGpu {
             [f32; 6],
             mondrian_effects::AuxiliarySampling,
         )>,
-        primary: mondrian_effects::EffectFrameExtent,
+        raster_stage: mondrian_effects::EffectRasterStage,
     ) -> Result<(), EffectSpatialGpuError> {
         let extent = mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
-        let bounds = mondrian_effects::EffectRasterBounds::centered_on(primary, extent)
-            .ok_or(mondrian_effects::GlassError::Extent)?;
+        let (primary, bounds) =
+            raster_stage.bind(extent).map_err(|_| mondrian_effects::GlassError::Extent)?;
         let gpu = || self.glass.get_or_init(|| crate::glass_gpu::GlassGpu::new(device));
         match pass {
             EffectGpuSpatialPass::Glass { .. } => {

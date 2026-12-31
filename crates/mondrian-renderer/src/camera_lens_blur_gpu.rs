@@ -3,7 +3,7 @@
 use crate::{gpu_command::GpuCommandEncoder, spatial_pass_gpu::EffectSpatialGpuError};
 use mondrian_core::ImageSampling;
 use mondrian_effects::{
-    camera_lens_blur::LensFocusMapGrid, EffectFrameExtent, EffectGpuSpatialPass, EffectRasterBounds,
+    camera_lens_blur::LensFocusMapGrid, EffectFrameExtent, EffectGpuSpatialPass, EffectRasterStage,
 };
 use wgpu::util::DeviceExt as _;
 
@@ -67,7 +67,7 @@ impl LensBlurGpuBudget {
 pub(crate) struct LensBlurInputs<'a> {
     pub(crate) source: &'a wgpu::Texture,
     pub(crate) destination: &'a wgpu::Texture,
-    pub(crate) primary_extent: EffectFrameExtent,
+    pub(crate) raster_stage: EffectRasterStage,
     pub(crate) auxiliary: Option<(&'a wgpu::Texture, ImageSampling, [f32; 6])>,
 }
 
@@ -178,18 +178,13 @@ impl CameraLensBlurGpu {
             return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
         };
         let sampling = sampling.ok_or(EffectSpatialGpuError::MissingImageSampling)?;
-        let LensBlurInputs {
-            source,
-            destination,
-            primary_extent,
-            auxiliary: map,
-        } = inputs;
+        let LensBlurInputs { source, destination, raster_stage, auxiliary: map } = inputs;
         let [width, height] = [source.width(), source.height()];
         let extent = EffectFrameExtent::new(width, height);
         let budget = LensBlurGpuBudget::new(pass, extent, &device.limits())?;
-        let stage = EffectRasterBounds::centered_on(primary_extent, extent).ok_or(
-            EffectSpatialGpuError::UnsupportedPass("camera_lens_blur_grid"),
-        )?;
+        let (primary_extent, stage) = raster_stage
+            .bind(extent)
+            .map_err(|_| EffectSpatialGpuError::UnsupportedPass("camera_lens_blur_grid"))?;
         if budget.working_bytes > crate::spatial_driver::GPU_SPATIAL_SCRATCH_BUDGET_BYTES
             || source.format() != FORMAT
             || destination.format() != FORMAT
