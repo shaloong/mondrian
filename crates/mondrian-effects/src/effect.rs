@@ -1846,7 +1846,11 @@ pub enum EffectRenderOp {
     FilmDamage {
         grade: Arc<crate::film_damage::FilmDamage>,
     },
-    /// Interpret a typed original-media plane as coverage, without color conversion.
+    /// Interpret a typed original-media plane as color, without color conversion.
+    ChannelExtract {
+        grade: crate::data_plane::ChannelExtractGrade,
+    },
+    /// Select coverage from a typed original-media plane.
     DataMatte {
         grade: crate::data_plane::DataMatteGrade,
     },
@@ -2561,6 +2565,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::FilmDamage { grade } => {
                 formatter.debug_struct("FilmDamage").field("grade", grade).finish()
+            }
+            Self::ChannelExtract { grade } => {
+                formatter.debug_struct("ChannelExtract").field("grade", grade).finish()
             }
             Self::DataMatte { grade } => {
                 formatter.debug_struct("DataMatte").field("grade", grade).finish()
@@ -3361,6 +3368,7 @@ impl EffectRenderOp {
             EffectRenderOp::Liquify { grade } => grade.estimated_cost(),
             EffectRenderOp::FilmDamage { grade } => 1 + u32::from(grade.has_blur()),
             EffectRenderOp::DataMatte { grade } => grade.estimated_cost(),
+            EffectRenderOp::ChannelExtract { grade } => grade.estimated_cost(),
             EffectRenderOp::FieldDepth { grade } => grade.estimated_cost(),
             EffectRenderOp::CleanPlate { .. } => 1,
             EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
@@ -5385,7 +5393,8 @@ fn define_builtin_enum_property(
             .with_animatable(false);
     if matches!(
         (effect_type, parameter),
-        (EffectType::VideoCollage, "playback") | (EffectType::IdMatte, "channel")
+        (EffectType::VideoCollage, "playback")
+            | (EffectType::IdMatte | EffectType::ChannelExtract, "channel")
     ) {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
     }
@@ -7577,6 +7586,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::CameraLensBlur
         | EffectType::DepthMatte
         | EffectType::IdMatte
+        | EffectType::ChannelExtract
         | EffectType::DepthBlur
         | EffectType::FieldDepth
         | EffectType::SurfaceMap

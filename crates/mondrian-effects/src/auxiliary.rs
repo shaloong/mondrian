@@ -421,6 +421,7 @@ pub const fn render_op_auxiliary_scratch_frames(op: &EffectRenderOp) -> usize {
             | EffectRenderOp::VectorBlur { .. }
             | EffectRenderOp::CameraLensBlur { .. }
             | EffectRenderOp::DataMatte { .. }
+            | EffectRenderOp::ChannelExtract { .. }
             | EffectRenderOp::FieldDepth { .. }
             | EffectRenderOp::DepthBlur { .. }
             | EffectRenderOp::SurfaceMap { .. }
@@ -458,6 +459,7 @@ pub(crate) fn supports_auxiliary_f32(op: &EffectRenderOp) -> bool {
             | EffectRenderOp::VectorBlur { .. }
             | EffectRenderOp::CameraLensBlur { .. }
             | EffectRenderOp::DataMatte { .. }
+            | EffectRenderOp::ChannelExtract { .. }
             | EffectRenderOp::FieldDepth { .. }
             | EffectRenderOp::DepthBlur { .. }
             | EffectRenderOp::SurfaceMap { .. }
@@ -482,6 +484,15 @@ pub(crate) fn apply_auxiliary_effect_f32<E>(
     if let EffectRenderOp::FieldDepth { grade } = op {
         return crate::field_depth::apply_field_depth_controlled(
             primary, width, height, frame, *grade, checkpoint,
+        );
+    }
+    if let EffectRenderOp::ChannelExtract { grade } = op {
+        return crate::data_plane::extract::apply_controlled(
+            primary,
+            crate::adjustment::EffectRasterRegion::full_frame(width, height),
+            frame,
+            *grade,
+            checkpoint,
         );
     }
     if let EffectRenderOp::DataMatte { grade } = op {
@@ -566,6 +577,11 @@ pub(crate) fn apply_auxiliary_effect_f32_region<E>(
             frame,
             *grade,
             checkpoint,
+        );
+    }
+    if let EffectRenderOp::ChannelExtract { grade } = op {
+        return crate::data_plane::extract::apply_controlled(
+            primary, region, frame, *grade, checkpoint,
         );
     }
     if let EffectRenderOp::DataMatte { grade } = op {

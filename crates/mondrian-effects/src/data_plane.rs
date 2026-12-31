@@ -1,18 +1,45 @@
-//! Coverage from floating depth or losslessly split integer IDs. These
+//! Native depth, coverage, vector and exact identifier samples. These
 //! planes carry data. Their channels never pass through a color transform.
+pub mod extract;
 mod filter;
+pub use extract::{channel_extract_frame_f32, ChannelExtractError, ChannelExtractGrade};
 #[cfg(test)]
 mod tests;
 
 use crate::{adjustment::EffectRasterRegion, AuxiliaryFloatFrame, AuxiliarySampling};
 use std::hash::{Hash, Hasher};
 
-/// The decoder supplies [depth, 0, 0, valid] or [low16, high16, coverage, valid].
+/// Data lanes carry scalar or vector components followed by validity.
+/// Missing components are zero. IDs use [low16, high16, coverage, valid].
+/// Velocities are pixels per frame, normals use signed axes and background
+/// RGB is scene-linear in the consumer's working space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaneKind {
     Depth,
     ObjectId { coverage: bool },
     MaterialId { coverage: bool },
+    TextureUv,
+    SurfaceNormal,
+    Coverage,
+    BackgroundRgb,
+    Velocity,
+}
+
+impl PlaneKind {
+    /// Persisted preview and export discriminants. Keep the original Z and
+    /// ID tokens stable and independent of Rust's enum representation.
+    pub const fn identity_bytes(self) -> [u8; 2] {
+        match self {
+            Self::Depth => [0, 0],
+            Self::ObjectId { coverage } => [1, coverage as u8],
+            Self::MaterialId { coverage } => [2, coverage as u8],
+            Self::TextureUv => [3, 0],
+            Self::SurfaceNormal => [4, 0],
+            Self::Coverage => [5, 0],
+            Self::BackgroundRgb => [6, 0],
+            Self::Velocity => [7, 0],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -25,9 +52,9 @@ pub enum DataMatteError {
     InvalidId,
     #[error("ID selection requires an object or material ID plane")]
     InvalidPlane,
-    #[error("invalid data matte raster or binding")]
+    #[error("invalid native data raster or binding")]
     InvalidGrid,
-    #[error("data matte scratch exceeds the device limits")]
+    #[error("native data scratch exceeds the device limits")]
     StorageLimit,
 }
 
@@ -91,7 +118,10 @@ impl DataMatteGrade {
         feather: f32,
         invert: bool,
     ) -> Result<Self, DataMatteError> {
-        if plane == PlaneKind::Depth {
+        if !matches!(
+            plane,
+            PlaneKind::ObjectId { .. } | PlaneKind::MaterialId { .. }
+        ) {
             return Err(DataMatteError::InvalidPlane);
         }
         if id > 32_000 {
@@ -224,7 +254,12 @@ impl DataMatteGrade {
                     PlaneKind::ObjectId { coverage } | PlaneKind::MaterialId { coverage } => {
                         coverage
                     }
-                    PlaneKind::Depth => return None,
+                    PlaneKind::Depth
+                    | PlaneKind::TextureUv
+                    | PlaneKind::SurfaceNormal
+                    | PlaneKind::Coverage
+                    | PlaneKind::BackgroundRgb
+                    | PlaneKind::Velocity => return None,
                 };
                 if coverage && !(0.0..=1.0).contains(&z) {
                     return None;
@@ -246,7 +281,14 @@ impl DataMatteGrade {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DataPlaneOperation {
     Matte(DataMatteGrade),
+    Extract(ChannelExtractGrade),
     FieldDepth(crate::field_depth::FieldDepthGrade),
+}
+
+impl From<ChannelExtractGrade> for DataPlaneOperation {
+    fn from(grade: ChannelExtractGrade) -> Self {
+        Self::Extract(grade)
+    }
 }
 
 impl From<DataMatteGrade> for DataPlaneOperation {
@@ -259,6 +301,7 @@ impl DataPlaneOperation {
     pub const fn plane(self) -> PlaneKind {
         match self {
             Self::Matte(grade) => grade.plane(),
+            Self::Extract(grade) => grade.plane(),
             Self::FieldDepth(_) => PlaneKind::Depth,
         }
     }
@@ -298,6 +341,11 @@ impl<'a> NativeGrid<'a> {
             width: region.frame_width(),
             height: region.frame_height(),
         })
+    }
+
+    pub(crate) fn size(self) -> [u32; 2] {
+        let extent = self.frame.extent();
+        [extent.width(), extent.height()]
     }
 
     pub(crate) fn sample(self, x: u32, y: u32) -> [f32; 4] {

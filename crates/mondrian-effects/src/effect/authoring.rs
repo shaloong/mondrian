@@ -7,6 +7,7 @@
 //! contract in the parent module owns topology and backend requirements.
 
 mod blurs;
+mod channel_extract;
 mod channels;
 mod color_filters;
 mod color_management;
@@ -180,6 +181,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::SetMatte => &mattes::SET_MATTE,
         EffectType::DepthMatte => &mattes::DEPTH_MATTE,
         EffectType::IdMatte => &mattes::ID_MATTE,
+        EffectType::ChannelExtract => &channel_extract::CHANNEL_EXTRACT,
         EffectType::FieldDepth => &mattes::FIELD_DEPTH,
         EffectType::CleanPlate => &mattes::CLEAN_PLATE,
 

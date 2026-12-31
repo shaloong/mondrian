@@ -242,6 +242,7 @@ operation_tags! {
     MotionWarp => (212, 210),
     DataMatte => (213, 211),
     FieldDepth => (214, 212),
+    ChannelExtract => (215, 213),
 }
 
 impl SignatureTag {
@@ -1413,6 +1414,7 @@ impl EffectRenderOp {
             EffectRenderOp::PointTrails { grade } => grade.hash_state(state),
             EffectRenderOp::MotionWarp { grade } => grade.hash_state(state),
             EffectRenderOp::DataMatte { grade } => grade.hash(state),
+            EffectRenderOp::ChannelExtract { grade } => grade.hash(state),
             EffectRenderOp::FieldDepth { grade } => grade.hash(state),
             EffectRenderOp::VideoCollage { grade } => {
                 grade.hash_signature(state);

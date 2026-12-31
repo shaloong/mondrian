@@ -1816,6 +1816,7 @@ impl CompiledEffectGraph {
         let (stage, op) = self.stage_auxiliary_op(slot)?;
         match op {
             EffectRenderOp::DataMatte { grade } => Some((stage, grade.plane())),
+            EffectRenderOp::ChannelExtract { grade } => Some((stage, grade.plane())),
             EffectRenderOp::FieldDepth { .. } => Some((stage, crate::data_plane::PlaneKind::Depth)),
             _ => None,
         }
@@ -1866,6 +1867,7 @@ impl CompiledEffectGraph {
                         | EffectGraphNodeKind::GrainSampleBoxes { .. }
                         | EffectGraphNodeKind::AuxiliaryEffect {
                             op: EffectRenderOp::DataMatte { .. }
+                                | EffectRenderOp::ChannelExtract { .. }
                                 | EffectRenderOp::FieldDepth { .. },
                             ..
                         }
@@ -3470,6 +3472,17 @@ impl EffectGraphBuilderState {
         )
     }
 
+    pub(crate) fn append_channel_extract(
+        &mut self,
+        grade: crate::data_plane::ChannelExtractGrade,
+    ) -> Result<(), crate::EffectGraphBuildError> {
+        self.append_stage_auxiliary(
+            EffectRenderOp::ChannelExtract { grade },
+            AuxiliaryRole::Map,
+            grade.sampling(),
+        )
+    }
+
     pub(crate) fn append_data_matte(
         &mut self,
         grade: crate::data_plane::DataMatteGrade,
@@ -4279,6 +4292,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::DepthBlur { .. }
         | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::ChannelExtract { .. }
         | EffectRenderOp::FieldDepth { .. }
         | EffectRenderOp::SurfaceMap { .. }
         | EffectRenderOp::LightingEffects { .. }
@@ -5214,7 +5228,10 @@ fn compile_node_alpha_contracts(
                     binding.alpha_contract()
                 }
                 EffectGraphNodeKind::AuxiliaryEffect {
-                    op: EffectRenderOp::DataMatte { .. } | EffectRenderOp::FieldDepth { .. },
+                    op:
+                        EffectRenderOp::DataMatte { .. }
+                        | EffectRenderOp::ChannelExtract { .. }
+                        | EffectRenderOp::FieldDepth { .. },
                     ..
                 } => {
                     image_scale_requirement = crate::EffectImageScaleRequirement::Unit;
@@ -5352,6 +5369,7 @@ fn auxiliary_slot_declarations(
                 op:
                     EffectRenderOp::DepthBlur { .. }
                     | EffectRenderOp::DataMatte { .. }
+                    | EffectRenderOp::ChannelExtract { .. }
                     | EffectRenderOp::FieldDepth { .. },
                 ..
             }
@@ -5359,6 +5377,7 @@ fn auxiliary_slot_declarations(
                 op:
                     EffectRenderOp::DepthBlur { .. }
                     | EffectRenderOp::DataMatte { .. }
+                    | EffectRenderOp::ChannelExtract { .. }
                     | EffectRenderOp::FieldDepth { .. },
                 ..
             } => {
@@ -5398,6 +5417,9 @@ fn auxiliary_slot_declarations(
                 let stage_source = match op {
                     EffectRenderOp::CleanPlate { .. } => {
                         Some((AuxiliaryRole::Layer, crate::clean_plate::PLATE_SAMPLING))
+                    }
+                    EffectRenderOp::ChannelExtract { grade } => {
+                        Some((AuxiliaryRole::Map, grade.sampling()))
                     }
                     EffectRenderOp::DataMatte { grade } => {
                         Some((AuxiliaryRole::Map, grade.sampling()))

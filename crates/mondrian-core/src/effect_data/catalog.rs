@@ -261,6 +261,7 @@ builtin_catalog! {
     DepthMatte => ("depth_matte", "深度遮罩", ["通道"]),
     IdMatte => ("id_matte", "ID 遮罩", ["通道"]),
     FieldDepth => ("field_depth", "场深度", ["模糊与锐化"]),
+    ChannelExtract => ("channel_extract", "3D 通道提取", ["通道"]),
 }
 
 impl EffectType {
@@ -278,6 +279,7 @@ impl EffectType {
                 | Self::DepthMatte
                 | Self::IdMatte
                 | Self::FieldDepth
+                | Self::ChannelExtract
         )
     }
 

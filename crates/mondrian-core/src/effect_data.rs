@@ -390,6 +390,8 @@ pub enum EffectType {
     IdMatte,
     /// Defocus original media from a camera depth channel.
     FieldDepth,
+    /// Render a typed original-media channel as a scene-linear image.
+    ChannelExtract,
 }
 
 mod catalog;

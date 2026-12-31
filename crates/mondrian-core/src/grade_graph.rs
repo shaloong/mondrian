@@ -445,6 +445,7 @@ mod tests {
             EffectType::DepthMatte,
             EffectType::IdMatte,
             EffectType::FieldDepth,
+            EffectType::ChannelExtract,
         ] {
             let input = GradeGraphNodeId::new();
             let output = GradeGraphNodeId::new();

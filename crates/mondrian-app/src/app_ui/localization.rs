@@ -1330,7 +1330,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6354;
+    const EXPECTED_MESSAGE_COUNT: usize = 6375;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2515,12 +2515,13 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 203);
+        assert_eq!(registered.len(), 204);
         assert_eq!(universe, registered);
         assert!(universe.contains("builtin.spherical_stabilizer"));
         assert!(universe.contains("builtin.depth_matte"));
         assert!(universe.contains("builtin.id_matte"));
         assert!(universe.contains("builtin.field_depth"));
+        assert!(universe.contains("builtin.channel_extract"));
         assert!(universe.contains("builtin.card_dance"));
         assert!(universe.contains("builtin.caustics"));
         assert!(universe.contains("builtin.depth_blur"));
@@ -2674,6 +2675,19 @@ mod tests {
         let en = Localizer::new(AppUiLocale::EnUs).unwrap();
         for (kind, title, english_title, controls) in [
             (
+                EffectType::ChannelExtract,
+                "3D 通道提取",
+                "3D Channel Extract",
+                &[
+                    ("channel", "3D 通道", "3D Channel"),
+                    ("black_point", "黑场", "Black Point"),
+                    ("white_point", "白场", "White Point"),
+                    ("antialias", "消除锯齿", "Anti-alias"),
+                    ("clamp_output", "固定输出", "Clamp Output"),
+                    ("invert_depth", "反转景深映射", "Invert Depth Mapping"),
+                ][..],
+            ),
+            (
                 EffectType::DepthMatte,
                 "深度遮罩",
                 "Depth Matte",
@@ -2708,6 +2722,20 @@ mod tests {
                 assert_eq!(en.parameter_text(label, "missing"), english);
                 assert_eq!(en.parameter_group_text(label, "通道"), "Channel");
             }
+        }
+        for (key, chinese, english) in [
+            ("depth", "深度", "Depth"),
+            ("texture_uv", "纹理坐标", "Texture UV"),
+            ("surface_normal", "表面法线", "Surface Normals"),
+            ("coverage", "覆盖率", "Coverage"),
+            ("background_rgb", "背景颜色", "Background RGB"),
+            ("material_id", "材质 ID", "Material ID"),
+            ("object_id", "对象 ID", "Object ID"),
+            ("velocity", "速度", "Velocity"),
+        ] {
+            let address = format!("mondrian.effect.channel_extract.channel.{key}");
+            assert_eq!(zh.parameter_text(&address, "missing"), chinese);
+            assert_eq!(en.parameter_text(&address, "missing"), english);
         }
         for (key, chinese, english) in [
             ("object", "对象 ID", "Object ID"),

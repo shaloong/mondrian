@@ -22,6 +22,113 @@ fn plane(width: u32, height: u32, pixels: &[[f32; 4]]) -> AuxiliaryFloatFrame<'_
 }
 
 #[test]
+fn channel_extract_preserves_original_keys_and_refuses_mixed_selection_types() {
+    let mut ids = std::collections::HashSet::new();
+    for (kind, tag) in [
+        (PlaneKind::Depth, [0, 0]),
+        (PlaneKind::ObjectId { coverage: false }, [1, 0]),
+        (PlaneKind::ObjectId { coverage: true }, [1, 1]),
+        (PlaneKind::MaterialId { coverage: false }, [2, 0]),
+        (PlaneKind::MaterialId { coverage: true }, [2, 1]),
+        (PlaneKind::TextureUv, [3, 0]),
+        (PlaneKind::SurfaceNormal, [4, 0]),
+        (PlaneKind::Coverage, [5, 0]),
+        (PlaneKind::BackgroundRgb, [6, 0]),
+        (PlaneKind::Velocity, [7, 0]),
+    ] {
+        assert_eq!(kind.identity_bytes(), tag);
+        assert!(ids.insert(tag));
+        assert_eq!(
+            DataMatteGrade::id(kind, 0, 0., false).is_ok(),
+            matches!(tag[0], 1 | 2)
+        );
+        assert_eq!(
+            ChannelExtractGrade::new(kind, 0., 1., false, false, false).is_ok(),
+            tag[1] == 0
+        );
+    }
+    assert_eq!(
+        ChannelExtractGrade::new(PlaneKind::Depth, f32::NAN, 0., false, false, false),
+        Err(ChannelExtractError::NonFiniteLevel)
+    );
+}
+
+#[test]
+fn channel_extract_extreme_levels_and_inverted_equal_level_preserve_validity() {
+    let data = [
+        0.,
+        f32::from_bits(1),
+        1.,
+        2.,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NAN,
+        -1.,
+    ]
+    .map(|x| [x, 0., 0., 1.]);
+    let depths = plane(8, 1, &data);
+    for (black, white, invert, expected) in [
+        (1., 1., false, [0., 0., 1., 1., 1.]),
+        (1., 1., true, [1., 1., 0., 0., 0.]),
+        (2., 0., true, [0., 0., 0.5, 1., 1.]),
+        (0., f32::from_bits(2), false, [0., 0.5, 1., 1., 1.]),
+        (-f32::MAX, f32::MAX, false, [0.5, 0.5, 0.5, 0.5, 1.]),
+    ] {
+        let grade =
+            ChannelExtractGrade::new(PlaneKind::Depth, black, white, false, true, invert).unwrap();
+        let mut pixels = [[1.; 4]; 8];
+        assert!(channel_extract_frame_f32(&mut pixels, 8, 1, depths, grade));
+        for (p, value) in pixels.iter().zip(expected) {
+            assert_eq!(*p, [value, value, value, 1.]);
+        }
+        assert_eq!(pixels[5..], [[0.; 4]; 3]);
+    }
+    let unclamped =
+        ChannelExtractGrade::new(PlaneKind::Depth, 0., f32::from_bits(1), false, false, false)
+            .unwrap();
+    let mut pixels = [[0.; 4]; 8];
+    assert!(channel_extract_frame_f32(
+        &mut pixels,
+        8,
+        1,
+        depths,
+        unclamped
+    ));
+    assert_eq!(pixels[4], [f32::MAX, f32::MAX, f32::MAX, 1.]);
+}
+
+#[test]
+fn channel_extract_antialias_operates_on_output_colors_across_tile_edges() {
+    let data = [
+        [0., 0., 0., 1.],
+        [2., 0., 0., 1.],
+        [0.; 4],
+        [4., 0., 0., 1.],
+    ];
+    let aux = plane(4, 1, &data);
+    let grade =
+        ChannelExtractGrade::new(PlaneKind::BackgroundRgb, 0., 1., true, true, false).unwrap();
+    let mut pixels = [[0.; 4]; 4];
+    assert!(channel_extract_frame_f32(&mut pixels, 4, 1, aux, grade));
+    assert_eq!(
+        pixels,
+        [
+            [0.25, 0., 0., 1.],
+            [2. / 3., 0., 0., 1.],
+            [0.; 4],
+            [1., 0., 0., 1.]
+        ]
+    );
+    let mut tile = [[1.; 4]; 2];
+    let region = EffectRasterRegion::new(4, 1, 1, 0, 2, 1);
+    assert!(
+        extract::apply_controlled(&mut tile, region, aux, grade, &mut || Ok::<_, ()>(())).unwrap()
+    );
+    assert_eq!(tile, pixels[1..3]);
+    assert!(extract::apply_controlled(&mut tile, region, aux, grade, &mut || Err(())).is_err());
+}
+
+#[test]
 fn depth_matte_includes_exact_threshold_and_inverts_only_measured_samples() {
     let hard = DataMatteGrade::depth(3., 0., false).unwrap();
     let soft = DataMatteGrade::depth(3., 2., false).unwrap();
