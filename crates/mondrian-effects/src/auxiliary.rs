@@ -294,7 +294,7 @@ fn sample_raster(
     transform: [f32; 6],
     uv: [f32; 2],
     sampling: AuxiliarySampling,
-    mut load: impl FnMut(i32, i32, AuxiliaryOutOfBounds) -> [f32; 4],
+    load: impl FnMut(i32, i32, AuxiliaryOutOfBounds) -> [f32; 4],
 ) -> [f32; 4] {
     let uv = match sampling.mapping {
         AuxiliaryCoordinateMapping::PrimaryGrid => uv,
@@ -321,12 +321,47 @@ fn sample_raster(
             uv
         }
     };
-    let x = uv[0] * width - PIXEL_CENTRE;
-    let y = uv[1] * height - PIXEL_CENTRE;
+    sample_texel([uv[0] * width, uv[1] * height], sampling, load)
+}
+
+/// Sample a straight pixel from an aligned raster without normalizing and
+/// reconstructing the coordinate. The caller supplies the final texel centre,
+/// including the half-pixel offset, after mapping to the auxiliary grid.
+pub(crate) fn sample_auxiliary_texel_f32(
+    frame: AuxiliaryFloatFrame<'_>,
+    centre: [f32; 2],
+    sampling: AuxiliarySampling,
+) -> [f32; 4] {
+    debug_assert_eq!(sampling.mapping, AuxiliaryCoordinateMapping::PrimaryGrid);
+    let extent = frame.frame.extent();
+    let load = |x, y, policy| {
+        let Some((x, y)) = texel_position(extent, x, y, policy) else {
+            return [0.0; 4];
+        };
+        frame.frame.pixels()[y as usize * extent.width() as usize + x as usize]
+    };
+    let position = centre.map(|v| v - PIXEL_CENTRE);
+    if position[0].fract() == 0.0 && position[1].fract() == 0.0 {
+        return load(
+            position[0] as i32,
+            position[1] as i32,
+            sampling.out_of_bounds,
+        );
+    }
+    sample_texel(centre, sampling, load)
+}
+
+fn sample_texel(
+    centre: [f32; 2],
+    sampling: AuxiliarySampling,
+    mut load: impl FnMut(i32, i32, AuxiliaryOutOfBounds) -> [f32; 4],
+) -> [f32; 4] {
+    let x = centre[0] - PIXEL_CENTRE;
+    let y = centre[1] - PIXEL_CENTRE;
     match sampling.filter {
         AuxiliaryFilter::Nearest => {
-            let x = (uv[0] * width).floor() as i32;
-            let y = (uv[1] * height).floor() as i32;
+            let x = centre[0].floor() as i32;
+            let y = centre[1].floor() as i32;
             load(x, y, sampling.out_of_bounds)
         }
         AuxiliaryFilter::Linear => {

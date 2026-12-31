@@ -356,16 +356,18 @@ fn mix(base: [f32; 4], source: [f32; 4], strength: f32, mode: CalculationsMode) 
             } else {
                 source_coverage
             };
-            let cut = if matches!(mode, StencilAlpha | StencilLuma) {
-                1.0 - matte
-            } else {
+            let retained = if matches!(mode, StencilAlpha | StencilLuma) {
                 matte
+            } else {
+                1.0 - matte
             };
+            // Interpolate the retained coverage. Subtracting 1 - matte
+            // from 1 discarded faint but visible mattes below 2^-25.
             return [
                 base[0],
                 base[1],
                 base[2],
-                alpha_base * (1.0 - cut * strength),
+                alpha_base * ((1.0 - strength) + retained * strength),
             ];
         }
         Copy => {
@@ -455,14 +457,42 @@ pub(crate) fn apply_calculations_auxiliary_controlled<E>(
     sampling: AuxiliarySampling,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
-    if !region.is_valid_for(pixels.len()) || frame.frame.extent().is_empty() {
+    let extent = frame.frame.extent();
+    if !region.is_valid_for(pixels.len())
+        || extent.is_empty()
+        || (extent.width() as usize).checked_mul(extent.height() as usize)
+            != Some(frame.frame.pixels().len())
+    {
         return Ok(false);
     }
     let (origin_x, origin_y) = (region.x(), region.y());
     let width = region.width() as usize;
     let primary = [region.frame_width() as f32, region.frame_height() as f32];
-    let extent = frame.frame.extent();
     let secondary = [extent.width() as f32, extent.height() as f32];
+    let layout = if grade.0.stretch { primary } else { secondary };
+    let offset: [f32; 2] = std::array::from_fn(|i| (primary[i] - layout[i]) * 0.5);
+    let sample = |centre: [f32; 2]| {
+        let aligned: [f32; 2] = std::array::from_fn(|i| centre[i] - offset[i]);
+        if (0..2).any(|i| !(0.0..=layout[i]).contains(&aligned[i])) {
+            return None;
+        }
+        if sampling.mapping == crate::AuxiliaryCoordinateMapping::FrameTransform {
+            let uv = std::array::from_fn(|i| aligned[i] / layout[i]);
+            return Some(crate::sample_auxiliary_f32(frame, uv, sampling));
+        }
+        // Preserve 1:1 centres on each axis. A UV round trip can bleed
+        // adjacent coverage into a transparent texel, even on the same grid.
+        let texel = std::array::from_fn(|i| {
+            if layout[i] == secondary[i] {
+                aligned[i]
+            } else {
+                aligned[i] / layout[i] * secondary[i]
+            }
+        });
+        Some(crate::auxiliary::sample_auxiliary_texel_f32(
+            frame, texel, sampling,
+        ))
+    };
     for (chunk_index, chunk) in pixels.chunks_mut(4096).enumerate() {
         checkpoint()?;
         for (within_chunk, pixel) in chunk.iter_mut().enumerate() {
@@ -471,22 +501,14 @@ pub(crate) fn apply_calculations_auxiliary_controlled<E>(
                 origin_x as f32 + (index % width) as f32 + crate::PIXEL_CENTRE,
                 origin_y as f32 + (index / width) as f32 + crate::PIXEL_CENTRE,
             ];
-            let uv: [f32; 2] = if grade.0.stretch {
-                std::array::from_fn(|i| centre[i] / primary[i])
-            } else {
-                std::array::from_fn(|i| {
-                    (centre[i] - (primary[i] - secondary[i]) * 0.5) / secondary[i]
-                })
-            };
-            let auxiliary = uv
-                .into_iter()
-                .all(|u| (0.0..=1.0).contains(&u))
-                .then(|| crate::sample_auxiliary_f32(frame, uv, sampling));
-            *pixel = grade.apply_pixel(*pixel, auxiliary);
+            *pixel = grade.apply_pixel(*pixel, sample(centre));
         }
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod numeric_tests;
 
 #[cfg(test)]
 mod tests {
