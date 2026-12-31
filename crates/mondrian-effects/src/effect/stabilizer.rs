@@ -6,8 +6,9 @@ use super::{
 };
 use crate::stabilization::{
     StabilizationError, StabilizationFraming, StabilizationMethod, StabilizationMotion,
-    StabilizationRecord, StabilizationWarp,
+    StabilizationRecord, StabilizationReplay, StabilizationWarp,
 };
+use crate::tracking::rolling::ScanDirection;
 use crate::{EffectNode, EffectRenderOp, EffectType};
 use mondrian_core::{
     automation::{ParameterEnumOption, PropertyBag, PropertyValue},
@@ -21,6 +22,7 @@ const DEFAULT_MAX_ZOOM: f32 = 150.0;
 const DEFAULT_SAFE_MARGIN: f32 = 0.0;
 const DEFAULT_CROP_BALANCE: f32 = 50.0;
 const DEFAULT_ADDITIONAL_ZOOM: f32 = 100.0;
+const DEFAULT_READOUT: f32 = 0.0;
 
 impl StabilizationMethod {
     /// Read only the static selection that changes source measurements.
@@ -56,6 +58,16 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
             "取景",
             &[("auto_zoom", "自动缩放"), ("show_edges", "显示空边")][..],
         ),
+        (
+            "scan_direction",
+            "滚动快门扫描方向",
+            &[
+                ("down", "从上到下"),
+                ("up", "从下到上"),
+                ("right", "从左到右"),
+                ("left", "从右到左"),
+            ][..],
+        ),
     ] {
         define_builtin_enum_property(
             properties,
@@ -90,6 +102,7 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
     );
     for (key, label, default, min, max) in [
         ("smoothness", "平滑度", DEFAULT_SMOOTHNESS, 0.0, 1000.0),
+        ("readout", "滚动快门读出占比", DEFAULT_READOUT, 0., 100.),
         ("max_zoom", "最大缩放", DEFAULT_MAX_ZOOM, 100.0, 10_000.0),
         (
             "action_safe_margin",
@@ -178,15 +191,23 @@ pub(super) fn prepare(
         },
         _ => return Err(invalid(effect, "invalid stabilization framing")),
     };
+    let direction = match option("scan_direction").as_deref() {
+        Some("down") => ScanDirection::TopToBottom,
+        Some("up") => ScanDirection::BottomToTop,
+        Some("right") => ScanDirection::LeftToRight,
+        Some("left") => ScanDirection::RightToLeft,
+        _ => return Err(invalid(effect, "invalid sensor scan direction")),
+    };
+    let replay = StabilizationReplay {
+        motion,
+        framing,
+        additional_scale: percent("additional_zoom", DEFAULT_ADDITIONAL_ZOOM),
+        preserve_scale,
+        readout: percent("readout", DEFAULT_READOUT),
+        direction,
+    };
     let path = record
-        .analysis()
-        .prepare_path_with_scale(
-            motion,
-            framing,
-            percent("additional_zoom", DEFAULT_ADDITIONAL_ZOOM),
-            preserve_scale,
-            || false,
-        )
+        .prepare_replay(replay, || false)
         .map_err(|error| invalid(effect, error))?;
     let retained = path.retained_bytes_estimate();
     let source = record.source();

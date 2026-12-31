@@ -2,7 +2,9 @@
 
 mod camera;
 mod framing;
+mod scan;
 use crate::tracking::bounds;
+use crate::tracking::rolling::ScanDirection;
 pub use crate::tracking::StabilizationMethod;
 use camera::Pose;
 use mondrian_core::Rational;
@@ -427,6 +429,35 @@ pub enum StabilizationFraming {
     },
 }
 
+/// User decisions that can be changed without touching decoded motion evidence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StabilizationReplay {
+    /// Desired motion in each connected shot.
+    pub motion: StabilizationMotion,
+    /// Exposure bounds and crop budget.
+    pub framing: StabilizationFraming,
+    /// Manual magnification applied after automatic framing.
+    pub additional_scale: f64,
+    /// Preserve the original isotropic lens zoom.
+    pub preserve_scale: bool,
+    /// Sensor readout duration as a fraction of the local source sample period.
+    /// Zero disables scan correction, including its crop allowance.
+    pub readout: f64,
+    /// Sensor scan in source image coordinates, independent of Clip retiming.
+    pub direction: ScanDirection,
+}
+
+impl StabilizationRecord {
+    /// Rebuild a replay in source time, preserving holds and reverse retiming.
+    pub fn prepare_replay(
+        &self,
+        replay: StabilizationReplay,
+        canceled: impl FnMut() -> bool,
+    ) -> Result<StabilizationPath, StabilizationError> {
+        self.analysis.prepare_replay(replay, Some(&self.targets), canceled)
+    }
+}
+
 /// One extent-independent inverse mapping to the source raster.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StabilizedView {
@@ -436,20 +467,32 @@ pub struct StabilizedView {
     pub zoom: f64,
     linear: [f64; 4],
     perspective: [f64; 2],
+    scan: scan::Exposure,
 }
 
-/// Float32 inverse warp shared by the complete-frame CPU and device samplers.
+/// A graph invocation retains its analyzed source for admission and identity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StabilizationWarp {
-    matrix: [f32; 9],
+    sampling: StabilizationSampling,
     source: Option<StabilizationSource>,
+}
+
+/// Coefficients shared by both samplers after graph admission. Device plans
+/// never need to carry the analysis provenance through each dispatch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StabilizationSampling {
+    matrix: [f32; 9],
+    scan: [f32; 7],
 }
 
 impl StabilizationWarp {
     /// Convert a stabilized view to the precision used on both execution backends.
     pub fn new(view: StabilizedView) -> Result<Self, StabilizationError> {
         if view.zoom == 0.0 {
-            return Ok(Self { matrix: [0.; 9], source: None });
+            return Ok(Self {
+                sampling: StabilizationSampling { matrix: [0.; 9], scan: [0.; 7] },
+                source: None,
+            });
         }
         let [a, b, c, d] = view.linear.map(|v| v / view.zoom);
         let [p, q] = view.perspective.map(|v| v / view.zoom);
@@ -458,7 +501,10 @@ impl StabilizationWarp {
         if !(view.zoom > 0. && view.zoom.is_finite()) || !matrix.iter().all(|v| v.is_finite()) {
             return Err(StabilizationError::InvalidControls);
         }
-        Ok(Self { matrix, source: None })
+        Ok(Self {
+            sampling: StabilizationSampling { matrix, scan: view.scan.controls() },
+            source: None,
+        })
     }
 
     pub(crate) fn with_source(mut self, source: StabilizationSource) -> Self {
@@ -470,14 +516,32 @@ impl StabilizationWarp {
         self.source
     }
 
+    /// The executable inverse transform, independent of the originating asset.
+    pub const fn sampling(self) -> StabilizationSampling {
+        self.sampling
+    }
+
+    /// Whether this invocation leaves the image unchanged.
+    pub fn is_identity(self) -> bool {
+        self.sampling.is_identity()
+    }
+}
+
+impl StabilizationSampling {
     /// Whether every output center samples the corresponding source texel.
     pub fn is_identity(self) -> bool {
-        self.matrix == [1., 0., 0., 0., 1., 0., 0., 0., 1.]
+        self.scan[6] == 0. && self.matrix == [1., 0., 0., 0., 1., 0., 0., 0., 1.]
     }
 
     /// Centered, normalized, row-major inverse sample matrix.
     pub const fn gpu_controls(self) -> [f32; 9] {
         self.matrix
+    }
+
+    /// Center displacement, row-major velocity gradient, and scan axis
+    /// (0 disabled, 1 horizontal, 2 vertical). Sign is included in velocity.
+    pub const fn scan_controls(self) -> [f32; 7] {
+        self.scan
     }
 }
 
@@ -504,6 +568,7 @@ pub(crate) fn apply_stabilization_f32_controlled<E>(
     if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
         return Ok(false);
     }
+    let warp = warp.sampling();
     if warp.is_identity() {
         return Ok(true);
     }
@@ -529,8 +594,14 @@ pub(crate) fn apply_stabilization_f32_controlled<E>(
                 *pixel = [0.; 4];
                 continue;
             }
-            let x = (a * u + b * v + tx) / w + 0.5;
-            let y = (c * u + d * v + ty) / w + 0.5;
+            let Some([x, y]) = scan::observe(
+                [(a * u + b * v + tx) / w, (c * u + d * v + ty) / w],
+                warp.scan,
+            ) else {
+                *pixel = [0.; 4];
+                continue;
+            };
+            let (x, y) = (x + 0.5, y + 0.5);
             let bounds = -1.0e-6..=1. + 1.0e-6;
             *pixel = if bounds.contains(&x) && bounds.contains(&y) {
                 let x = x * size[0];
@@ -645,9 +716,38 @@ impl StabilizationAnalysis {
         framing: StabilizationFraming,
         additional_scale: f64,
         preserve_scale: bool,
+        canceled: impl FnMut() -> bool,
+    ) -> Result<StabilizationPath, StabilizationError> {
+        self.prepare_replay(
+            StabilizationReplay {
+                motion,
+                framing,
+                additional_scale,
+                preserve_scale,
+                readout: 0.,
+                direction: ScanDirection::default(),
+            },
+            None,
+            canceled,
+        )
+    }
+
+    fn prepare_replay(
+        &self,
+        controls: StabilizationReplay,
+        source_samples: Option<&[SourceSampleTarget]>,
         mut canceled: impl FnMut() -> bool,
     ) -> Result<StabilizationPath, StabilizationError> {
+        let StabilizationReplay {
+            motion,
+            framing,
+            additional_scale,
+            preserve_scale,
+            readout,
+            direction,
+        } = controls;
         if !additional_scale.is_finite()
+            || !(0.0..=1.).contains(&readout)
             || additional_scale < 0.0
             || matches!(motion, StabilizationMotion::Smooth { radius_seconds } if !radius_seconds.is_finite() || radius_seconds < 0.0)
         {
@@ -655,6 +755,14 @@ impl StabilizationAnalysis {
         }
 
         let plan = framing::Plan::new(framing, motion, self.method)?;
+        let source_times = if readout > 0. {
+            let times = source_samples
+                .filter(|t| t.len() == self.samples.len())
+                .ok_or(StabilizationError::InvalidAnalysis)?;
+            Some(times)
+        } else {
+            None
+        };
         let mut samples = Vec::with_capacity(self.samples.len());
         let mut targets = if plan.needs_targets() {
             Vec::with_capacity(self.samples.len())
@@ -681,10 +789,20 @@ impl StabilizationAnalysis {
                         local_line(segment, index, radius_seconds)
                     }
                 };
-                let view = sample
+                let mut view = sample
                     .pose
                     .correction(target, aspect, preserve_scale)
                     .ok_or(StabilizationError::InvalidAnalysis)?;
+                if let Some(times) = source_times {
+                    view.scan = scan::estimate(
+                        segment,
+                        &times[start..end],
+                        index,
+                        self.raster,
+                        readout,
+                        direction,
+                    );
+                }
                 if plan.needs_targets() {
                     targets.push(target);
                 }
@@ -867,6 +985,23 @@ mod tests {
         // A lock has no smoothing tradeoff. Undo restores exact pixel identity
         // and all changes above leave the saved observations untouched.
         assert_eq!(strict, replay(&effect));
+        update(&mut effect, "readout", PropertyValue::Float(75.));
+        let down = replay(&effect);
+        assert_ne!(strict, down);
+        update(
+            &mut effect,
+            "scan_direction",
+            PropertyValue::Enum("up".into()),
+        );
+        let up = replay(&effect);
+        // Opposite scans need the same crop, but different sampling and
+        // different cache identities even when the camera matrix is equal.
+        assert_ne!(down, up);
+        let saved = serde_json::to_vec(&effect).unwrap();
+        let restored = serde_json::from_slice::<EffectNode>(&saved).unwrap();
+        assert_eq!(up, replay(&restored));
+        update(&mut effect, "readout", PropertyValue::Float(0.));
+        assert_eq!(strict, replay(&effect));
         assert_eq!(
             StabilizationRecord::from_effect(&effect).unwrap().as_ref(),
             Some(&record)
@@ -986,7 +1121,7 @@ mod tests {
         let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
         assert!(matches!(pipeline.stages(), [EffectGpuStage::Spatial {
             pass: EffectGpuSpatialPass::StabilizationWarp { warp: lowered }, ..
-        }] if *lowered == warp));
+        }] if *lowered == warp.sampling()));
         let input = [
             [1.5, -0.2, 0.4, 1.0],
             [200.0, 1.0, 0.0, 0.0],

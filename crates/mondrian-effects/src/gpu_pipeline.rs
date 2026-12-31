@@ -254,7 +254,7 @@ pub enum EffectGpuSpatialPass {
     },
     StabilizationWarp {
         /// Extent-independent inverse map frozen for this author time.
-        warp: crate::stabilization::StabilizationWarp,
+        warp: crate::stabilization::StabilizationSampling,
     },
     CornerPin {
         /// Authored destination quad in normalized frame coordinates.
@@ -2257,7 +2257,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             Some(EffectGpuSpatialPass::Transform { grade: *grade })
         }
         EffectRenderOp::StabilizationWarp { warp } => {
-            Some(EffectGpuSpatialPass::StabilizationWarp { warp: *warp })
+            Some(EffectGpuSpatialPass::StabilizationWarp { warp: warp.sampling() })
         }
         EffectRenderOp::CornerPin { grade } => {
             Some(EffectGpuSpatialPass::CornerPin { grade: *grade })

@@ -27,6 +27,18 @@ pub enum ScanDirection {
     RightToLeft,
 }
 
+impl ScanDirection {
+    /// The axis indexes normalized source coordinates, before screen cropping.
+    pub(crate) fn axis_and_sign(self) -> (usize, f64) {
+        match self {
+            Self::TopToBottom => (1, 1.),
+            Self::BottomToTop => (1, -1.),
+            Self::LeftToRight => (0, 1.),
+            Self::RightToLeft => (0, -1.),
+        }
+    }
+}
+
 /// Camera-only motion or camera motion plus a confidence-weighted flow field.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

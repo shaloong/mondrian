@@ -675,7 +675,8 @@ impl EffectRenderOp {
                 grade.sampling().as_u32().hash(state);
             }
             EffectRenderOp::StabilizationWarp { warp } => {
-                warp.gpu_controls().map(f32::to_bits).hash(state);
+                warp.sampling().gpu_controls().map(f32::to_bits).hash(state);
+                warp.sampling().scan_controls().map(f32::to_bits).hash(state);
                 warp.source().hash(state);
             }
             EffectRenderOp::CornerPin { grade } => {

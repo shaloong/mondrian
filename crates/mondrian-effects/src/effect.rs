@@ -5824,7 +5824,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::CameraTracker, "horizontal_fov") => ParameterUnit::Degrees,
         (
             EffectType::Stabilizer,
-            "smoothness" | "max_zoom" | "additional_zoom" | "action_safe_margin" | "crop_balance",
+            "smoothness" | "max_zoom" | "additional_zoom" | "action_safe_margin" | "crop_balance"
+            | "readout",
         ) => ParameterUnit::Percent,
         (EffectType::Scribble, "angle") => ParameterUnit::Degrees,
         (

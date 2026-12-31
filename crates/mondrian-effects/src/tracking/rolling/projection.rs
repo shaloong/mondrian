@@ -186,12 +186,7 @@ impl Path {
     }
 
     fn invert(&self, p: DVec2, t: f64, readout: f64, direction: ScanDirection) -> DVec2 {
-        let (axis, sign) = match direction {
-            ScanDirection::TopToBottom => (1, 1.),
-            ScanDirection::BottomToTop => (1, -1.),
-            ScanDirection::LeftToRight => (0, 1.),
-            ScanDirection::RightToLeft => (0, -1.),
-        };
+        let (axis, sign) = direction.axis_and_sign();
         let reference = self.at(t);
         let offset = |q: f64| self.at(t + readout * sign * (q - 0.5)) - reference;
         let mut q = p[axis];

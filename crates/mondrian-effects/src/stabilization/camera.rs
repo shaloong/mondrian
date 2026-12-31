@@ -121,6 +121,7 @@ impl Pose {
             ],
             perspective: [snap(p * scale, 0.), snap(q * scale, 0.)],
             source_offset: [snap(x, 0.), snap(y, 0.)],
+            scan: super::scan::Exposure::OFF,
             zoom: 1.,
         };
         scale.is_finite().then_some(view)
@@ -140,6 +141,7 @@ impl StabilizedView {
         linear: [1., 0., 0., 1.],
         perspective: [0.; 2],
         source_offset: [0.; 2],
+        scan: super::scan::Exposure::OFF,
         zoom: 1.,
     };
 
@@ -150,29 +152,30 @@ impl StabilizedView {
         }
         let [x, y] = output.map(|v| (v - 0.5) / self.zoom);
         let w = self.perspective[0] * x + self.perspective[1] * y + 1.;
-        (w > 1.0e-6).then(|| {
-            std::array::from_fn(|i| {
-                0.5 + (self.linear[2 * i] * x + self.linear[2 * i + 1] * y + self.source_offset[i])
-                    / w
-            })
-        })
+        if w <= 1.0e-6 {
+            return None;
+        }
+        let z = std::array::from_fn(|i| {
+            (self.linear[2 * i] * x + self.linear[2 * i + 1] * y + self.source_offset[i]) / w
+        });
+        self.scan.observed(z).map(|q| q.map(|v| v + 0.5))
     }
 
     // Along every center-to-corner ray each bound is linear before division.
     // A common safe inverse zoom is the intersection of all half-spaces.
-    pub(super) fn required_zoom(self, aperture: f64) -> f64 {
+    pub(super) fn required_zoom(self, aperture: f64, usable: [f64; 2]) -> f64 {
         // The centered action rectangle spans [-aperture/2, aperture/2].
         // Keep w strictly above the samplers' common horizon threshold.
         let [p, q] = self.perspective;
         let mut zoom = (aperture * (p.abs() + q.abs()) * 0.5 / (1. - 2.0e-6)).max(1.);
-        for i in 0..2 {
+        for (i, span) in usable.into_iter().enumerate() {
             for side in [-1., 1.] {
-                let margin = 1. - 2. * side * self.source_offset[i];
+                let margin = span - 2. * side * self.source_offset[i];
                 if margin < 0. || (margin == 0. && aperture > 0.) {
                     return f64::INFINITY;
                 }
-                let dx = side * self.linear[2 * i] - 0.5 * self.perspective[0];
-                let dy = side * self.linear[2 * i + 1] - 0.5 * self.perspective[1];
+                let dx = side * self.linear[2 * i] - 0.5 * span * self.perspective[0];
+                let dy = side * self.linear[2 * i + 1] - 0.5 * span * self.perspective[1];
                 if aperture > 0. {
                     zoom = zoom.max(aperture * (dx.abs() + dy.abs()) / margin);
                 }
@@ -199,6 +202,7 @@ impl StabilizedView {
             linear: lerp(self.linear, other.linear, phase),
             perspective: lerp(self.perspective, other.perspective, phase),
             source_offset: lerp(self.source_offset, other.source_offset, phase),
+            scan: self.scan.interpolate(other.scan, phase),
             zoom: self.zoom,
         }
     }

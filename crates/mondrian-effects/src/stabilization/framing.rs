@@ -98,7 +98,18 @@ impl Plan {
         let Self::Crop { aperture, limit, adjustment } = self else {
             return Ok(1.);
         };
-        let required = samples.iter().map(|s| s.view.required_zoom(aperture)).fold(1., f64::max);
+        // Bound the velocity across the full aperture and every interpolation
+        // interval. If |z_i| <= (1-sweep_i)/2 the implicit source scan stays
+        // inside [-1/2,1/2]; each component moves at most sweep_i/2.
+        let sweep = samples
+            .iter()
+            .map(|s| s.view.scan.sweep())
+            .fold([0.0_f64; 2], |a, b| [a[0].max(b[0]), a[1].max(b[1])]);
+        let usable = |strength: f64| sweep.map(|v| 1. - strength * v);
+        let required = samples
+            .iter()
+            .map(|s| s.view.required_zoom(aperture, usable(1.)))
+            .fold(1., f64::max);
         if matches!(adjustment, Adjustment::Locked) || required <= limit {
             return Ok(required.min(limit));
         }
@@ -107,12 +118,13 @@ impl Plan {
         if matches!(adjustment, Adjustment::Translation) {
             let largest = samples
                 .iter()
-                .flat_map(|s| s.view.source_offset)
-                .map(f64::abs)
+                .flat_map(|s| s.view.source_offset.into_iter().zip(sweep))
+                .map(|(offset, extent)| 2. * offset.abs() + extent)
                 .fold(0., f64::max);
-            let gain = ((1. - aperture / limit) * 0.5 / largest).clamp(0., 1.);
+            let gain = ((1. - aperture / limit) / largest).clamp(0., 1.);
             for sample in samples {
                 sample.view.source_offset = sample.view.source_offset.map(|v| v * gain);
+                sample.view.scan = sample.view.scan.scaled(gain);
             }
             return Ok(if aperture == 0. { 1. } else { limit });
         }
@@ -129,7 +141,10 @@ impl Plan {
                 if i.is_multiple_of(128) && canceled() {
                     return Err(StabilizationError::Canceled);
                 }
-                if camera.adjusted(i, trial).is_none_or(|v| v.required_zoom(aperture) > limit) {
+                if camera
+                    .adjusted(i, trial)
+                    .is_none_or(|v| v.required_zoom(aperture, usable(trial)) > limit)
+                {
                     rejected = trial;
                     continue 'search;
                 }
@@ -141,8 +156,10 @@ impl Plan {
             if i.is_multiple_of(128) && canceled() {
                 return Err(StabilizationError::Canceled);
             }
+            let scan = sample.view.scan.scaled(ok);
             sample.view = camera.adjusted(i, ok).ok_or(StabilizationError::InvalidAnalysis)?;
-            zoom = zoom.max(sample.view.required_zoom(aperture));
+            sample.view.scan = scan;
+            zoom = zoom.max(sample.view.required_zoom(aperture, usable(ok)));
         }
         Ok(zoom)
     }
