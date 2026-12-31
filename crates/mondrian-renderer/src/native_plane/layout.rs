@@ -7,7 +7,7 @@ type Names = &'static [&'static str];
 fn layouts(kind: PlaneKind) -> &'static [Names] {
     match kind {
         PlaneKind::MultiId { .. } | PlaneKind::Occlusion(_) => &[],
-        PlaneKind::Depth | PlaneKind::FogDepth => &[&["Z"]],
+        PlaneKind::Depth | PlaneKind::NamedDepth(_) | PlaneKind::FogDepth => &[&["Z"]],
         PlaneKind::Coverage => &[&["Coverage"]],
         PlaneKind::TextureUv => &[&["U", "V"], &["UV.X", "UV.Y"]],
         PlaneKind::SurfaceNormal => &[&["N.X", "N.Y", "N.Z"], &["NX", "NY", "NZ"]],
@@ -36,7 +36,7 @@ fn prefix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
 }
 
 pub(super) fn is_depth(name: &str) -> bool {
-    prefix(name, "Z").is_some() && prefix(name, "N.Z").is_none()
+    mondrian_effects::data_plane::DepthChannel::is_depth_name(name)
 }
 
 fn unique<T>(
@@ -67,6 +67,11 @@ pub(super) fn select(
     let default = catalog.projection(0)?.views.default_name();
     let viewed = catalog.channels_for_view(default)?;
     let first = viewed.iter().filter_map(|ch| {
+        if let PlaneKind::NamedDepth(selector) = kind
+            && !selector.matches(ch.channel.layer.as_deref(), &ch.name)
+        {
+            return None;
+        }
         if matches!(kind, PlaneKind::Depth | PlaneKind::FogDepth) && !is_depth(&ch.name) {
             return None;
         }

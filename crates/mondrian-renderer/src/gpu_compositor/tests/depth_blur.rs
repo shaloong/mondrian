@@ -66,23 +66,29 @@ fn spatial_chain_depth_blur_source_z_uses_camera_units_and_missing_sample_validi
         [9.25, 0., 0., 1.],
         [2400., 0., 0., 1.],
     ];
-    let cases = [(8., 2., 4.), (2400., 0., 0.), (2., 0.5, 6.)].into_iter().map(
-        |(focus, width, radius_y)| {
-            let params = DepthBlurParameters {
-                radius_x: 6.,
-                radius_y,
-                lock_xy: false,
-                ..Default::default()
-            };
-            let grade = DepthBlurGrade::from_source_z(params, focus, width).unwrap();
-            let policy = grade.auxiliary_sampling();
-            (
-                EffectRenderOp::DepthBlur { grade },
-                policy,
-                mondrian_effects::IDENTITY_AFFINE,
-            )
-        },
-    );
+    let channel = mondrian_effects::data_plane::DepthChannel::new("camera", "near.Z").unwrap();
+    let cases = [
+        (8., 2., 4., None),
+        (2400., 0., 0., None),
+        (2., 0.5, 6., None),
+        (8., 2., 4., Some(channel)),
+    ]
+    .into_iter()
+    .map(|(focus, width, radius_y, selector)| {
+        let params = DepthBlurParameters {
+            radius_x: 6.,
+            radius_y,
+            lock_xy: false,
+            ..Default::default()
+        };
+        let grade = DepthBlurGrade::from_source_z(params, focus, width, selector).unwrap();
+        let policy = grade.auxiliary_sampling();
+        (
+            EffectRenderOp::DepthBlur { grade },
+            policy,
+            mondrian_effects::IDENTITY_AFFINE,
+        )
+    });
     assert_auxiliary_texture_grid(&context, AuxiliaryRole::Map, grid, cases);
 }
 

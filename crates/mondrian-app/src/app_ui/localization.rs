@@ -1307,7 +1307,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6885;
+    const EXPECTED_MESSAGE_COUNT: usize = 6888;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -3044,6 +3044,21 @@ mod tests {
                 "parameter-mondrian-effect-depth-blur-depth-source-native-z",
                 "原片 Z 通道",
                 "Original Z Channel",
+            ),
+            (
+                "parameter-mondrian-effect-depth-blur-depth-source-named-z",
+                "按名称选择原片 Z",
+                "Named Original Z Channel",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-source-z-part-label",
+                "原片部件名（可留空）",
+                "Part Name (Optional)",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-depth-blur-source-z-channel-label",
+                "原片 Z 通道名（如 near.Z）",
+                "Z Channel Name (e.g. near.Z)",
             ),
             (
                 "parameter-mondrian-effect-builtin-depth-blur-depth-map-label",

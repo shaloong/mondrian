@@ -12,6 +12,42 @@ fn stereo(channels: Vec<Channel<'_>>) -> (TempDir, NativePlaneSource) {
 }
 
 #[test]
+fn native_planes_named_depth_selects_only_the_requested_default_view_layer() {
+    use mondrian_effects::data_plane::DepthChannel;
+    let (_dir, source) = stereo(vec![
+        floats("far.left.Z", [9.; 8]),
+        floats("near.left.Z", [2.; 8]),
+        floats("near.right.Z", [20.; 8]),
+        floats("only.right.Z", [30.; 8]),
+        floats("near.N.left.Z", [1.; 8]),
+        ("index.left.Z", 0, [1; 8]),
+    ]);
+    let named = |part, name| PlaneKind::NamedDepth(DepthChannel::new(part, name).unwrap());
+    assert!(matches!(
+        source.plan(PlaneKind::Depth),
+        Err(NativePlaneError::Ambiguous("Z"))
+    ));
+    for (channel, z) in [("near.Z", 2.), ("far.Z", 9.)] {
+        let plan = source.plan(named("", channel)).unwrap();
+        assert_eq!(plan.decode(|| false).unwrap()[4], [z, 0., 0., 1.]);
+    }
+    for missing in [
+        named("", "only.Z"),
+        named("", "Near.Z"),
+        named("missing", "near.Z"),
+    ] {
+        assert!(matches!(
+            source.plan(missing),
+            Err(NativePlaneError::Missing("Z"))
+        ));
+    }
+    assert!(matches!(
+        source.plan(named("", "index.Z")),
+        Err(NativePlaneError::Precision("Z"))
+    ));
+}
+
+#[test]
 fn native_planes_bind_default_view_before_channel_suffix_and_layer() {
     let (_dir, source) = stereo(vec![
         floats("pass.left.Z", [4.; 8]),

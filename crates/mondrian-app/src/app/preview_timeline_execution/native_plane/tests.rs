@@ -511,6 +511,49 @@ fn native_plane_preview_temporal_multi_id_matte_binds_the_selected_names_and_has
 }
 
 #[test]
+fn native_plane_preview_depth_blur_named_z_never_substitutes_the_cached_automatic_plane() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("named.exr");
+    fixture::write_picture(&path, true);
+    let mut seq = sequence(EffectType::DepthBlur, true);
+    let store = store(1 << 20);
+    let set = |seq: &mut Sequence, key: &str, value| {
+        let node = seq.video_tracks[0].clips[0]
+            .effects
+            .iter_mut()
+            .find(|node| node.effect_type == EffectType::DepthBlur)
+            .unwrap();
+        node.set_static_value_by_parameter(
+            &EffectType::DepthBlur.parameter_id(key).unwrap(),
+            value,
+        )
+        .unwrap();
+    };
+    assert!(matches!(
+        run(&path, &seq, &store),
+        PreviewTimelineResolution::Ready(_)
+    ));
+    set(
+        &mut seq,
+        "depth_source",
+        PropertyValue::Enum("named_z".into()),
+    );
+    assert!(matches!(
+        run(&path, &seq, &store),
+        PreviewTimelineResolution::Ready(_)
+    ));
+    set(
+        &mut seq,
+        "source_z_channel",
+        PropertyValue::Text("missing.Z".into()),
+    );
+    assert!(matches!(
+        run(&path, &seq, &store),
+        PreviewTimelineResolution::Unavailable { .. }
+    ));
+}
+
+#[test]
 fn native_plane_preview_depth_blur_temporal_taps_keep_the_focus_side_sharp() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("focus.exr");

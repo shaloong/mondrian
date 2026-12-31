@@ -215,6 +215,35 @@ fn export_native_planes_select_independent_channels_and_preserve_integer_identit
 }
 
 #[test]
+fn export_native_plane_depth_blur_freezes_named_z_and_rejects_an_absent_layer() {
+    let named = |name: &str| {
+        let kind = EffectType::DepthBlur;
+        let mut node = instantiate_effect_node(kind.clone()).unwrap();
+        for (key, value) in [
+            ("depth_source", PropertyValue::Enum("named_z".into())),
+            ("source_z_channel", PropertyValue::Text(name.into())),
+            ("radius_x", PropertyValue::Float(4.0)),
+            ("source_z_focus", PropertyValue::Float(2.0)),
+        ] {
+            node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        node
+    };
+    // A present unqualified Z must not satisfy another layer's request.
+    assert!(Original::new([named("foreground.Z")], true)
+        .prepare(0)
+        .is_err_and(|e| e.contains("native")));
+    let mut original = Original::new([depth(), named("Z")], true);
+    let closure = original.prepare(0).unwrap();
+    let output = original.working(&closure);
+    let edge = fixture::WIDTH * (fixture::HEIGHT / 2) + fixture::WIDTH / 2;
+    let pixels = &output.rgba_f32().data;
+    assert_eq!(pixels[edge - 1][3], 1.);
+    assert!(pixels[edge][3] > 0. && pixels[edge][3] < 1.);
+}
+
+#[test]
 fn export_native_plane_depth_blur_preserves_units_and_shares_the_original_z() {
     let blur = |focus| {
         let mut node = instantiate_effect_node(EffectType::DepthBlur).unwrap();
