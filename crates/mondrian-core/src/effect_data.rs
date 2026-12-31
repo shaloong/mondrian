@@ -386,6 +386,8 @@ pub enum EffectType {
     AutoReframe,
     /// Stabilize an equirectangular clip using measured camera rotations.
     SphericalStabilizer,
+    /// Calibrated multi-view camera measurements on the original clip raster.
+    CameraTracker,
     /// Use the clip's original linear depth plane to modulate coverage.
     DepthMatte,
     /// Select a material or object by its original integer identifier.

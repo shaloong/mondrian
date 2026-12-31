@@ -262,6 +262,7 @@ builtin_catalog! {
     RollingShutterRepair => ("rolling_shutter_repair", "果冻效应修复", ["修复"]),
     AutoReframe => ("auto_reframe", "自动改幅", ["变换"]),
     SphericalStabilizer => ("spherical_stabilizer", "球面稳定", ["修复"]),
+    CameraTracker => ("camera_tracker", "3D 摄像机跟踪", ["修复"]),
     DepthMatte => ("depth_matte", "深度遮罩", ["通道"]),
     IdMatte => ("id_matte", "ID 遮罩", ["通道"]),
     FieldDepth => ("field_depth", "场深度", ["模糊与锐化"]),
@@ -282,6 +283,7 @@ impl EffectType {
                 | Self::PlanarTracker
                 | Self::RollingShutterRepair
                 | Self::SphericalStabilizer
+                | Self::CameraTracker
                 | Self::AutoReframe
                 | Self::DepthMatte
                 | Self::IdMatte

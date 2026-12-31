@@ -7,6 +7,7 @@
 
 pub mod baked_mesh;
 mod bounds;
+pub mod camera;
 pub mod motion;
 pub mod planar;
 mod points;

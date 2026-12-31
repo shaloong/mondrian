@@ -448,6 +448,7 @@ mod tests {
             EffectType::AutoReframe,
             EffectType::RollingShutterRepair,
             EffectType::SphericalStabilizer,
+            EffectType::CameraTracker,
             EffectType::DepthMatte,
             EffectType::IdMatte,
             EffectType::FieldDepth,

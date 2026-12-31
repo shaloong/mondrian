@@ -82,7 +82,7 @@ fn measured(observation: PointMatch) -> Option<[f32; 2]> {
     }
 }
 
-fn advance(
+pub(super) fn advance(
     previous: &PointTrackingFrame,
     next: &PointTrackingFrame,
     prior: &[PointMatch],
@@ -175,6 +175,19 @@ impl TryFrom<TrackWire> for PointTracks {
 }
 
 impl PointTracks {
+    pub(super) fn camera_batch(
+        raster: [u32; 2],
+        matching: PointTrackingSettings,
+        rows: Vec<PointSample>,
+    ) -> Result<Self, TrackingError> {
+        let count = rows.first().ok_or_else(|| invalid("empty camera batch"))?.observations.len();
+        let request = TrackRequest {
+            reference: 0,
+            seeds: PointSeeds::Automatic(count as u8),
+            matching,
+        };
+        TrackWire { request, raster, samples: rows.into_boxed_slice() }.try_into()
+    }
     /// Freeze the reference once, then walk in both directions with a rolling image pair.
     /// Decode failures and cancellation propagate without publishing a partial record.
     pub fn analyze<E: From<TrackingError>>(

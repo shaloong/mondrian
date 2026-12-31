@@ -1164,6 +1164,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "平面跟踪" => Some("parameter-group-planar-tracker"),
         "果冻效应修复" => Some("parameter-group-rolling-shutter-repair"),
         "球面稳定" => Some("parameter-group-spherical-stabilizer"),
+        "3D 摄像机跟踪" => Some("parameter-group-camera-tracker"),
         "自动改幅" => Some("parameter-group-auto-reframe"),
         "点跟踪" => Some("parameter-group-point-tracker"),
         "画面稳定器" => Some("parameter-group-stabilizer"),
@@ -1334,7 +1335,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6480;
+    const EXPECTED_MESSAGE_COUNT: usize = 6507;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2519,11 +2520,12 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 211);
+        assert_eq!(registered.len(), 212);
         assert!(registered.contains("builtin.vector_motion"));
         assert!(registered.contains("builtin.time_displacement"));
         assert_eq!(universe, registered);
         assert!(universe.contains("builtin.spherical_stabilizer"));
+        assert!(universe.contains("builtin.camera_tracker"));
         assert!(universe.contains("builtin.depth_matte"));
         assert!(universe.contains("builtin.id_matte"));
         assert!(universe.contains("builtin.field_depth"));

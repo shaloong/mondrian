@@ -6310,6 +6310,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         ) => ParameterUnit::Percent,
         (EffectType::PointTracker, "reference_frame" | "smoothing") => ParameterUnit::Frames,
         (EffectType::PointTracker, "search_radius") => ParameterUnit::Pixels,
+        (EffectType::CameraTracker, "point_size" | "target_size") => ParameterUnit::Percent,
+        (EffectType::CameraTracker, "horizontal_fov") => ParameterUnit::Degrees,
         (EffectType::Stabilizer, "smoothness" | "max_zoom" | "additional_zoom") => {
             ParameterUnit::Percent
         }
@@ -7734,6 +7736,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::PlanarTracker
         | EffectType::AutoReframe
         | EffectType::RollingShutterRepair
+        | EffectType::CameraTracker
         | EffectType::SphericalStabilizer => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,

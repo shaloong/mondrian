@@ -6882,6 +6882,34 @@ parameter-mondrian-effect-builtin-time-displacement-max-displacement-time-label 
 parameter-mondrian-effect-builtin-time-displacement-time-resolution-label = 时间分辨率（帧/秒）
 parameter-mondrian-effect-builtin-time-displacement-stretch-map-label = 拉伸置换图以适应画面
 
+effect-camera-tracker = 3D 摄像机跟踪
+parameter-group-camera-tracker = 3D 摄像机跟踪
+parameter-mondrian-effect-builtin-camera-tracker-shot-type-label = 拍摄类型
+parameter-mondrian-effect-builtin-camera-tracker-horizontal-fov-label = 原片水平视角
+parameter-mondrian-effect-builtin-camera-tracker-show-points-label = 显示轨迹点
+parameter-mondrian-effect-builtin-camera-tracker-render-points-label = 渲染跟踪点
+parameter-mondrian-effect-builtin-camera-tracker-point-size-label = 跟踪点大小
+parameter-mondrian-effect-builtin-camera-tracker-target-size-label = 目标大小
+parameter-mondrian-effect-builtin-camera-tracker-solve-method-label = 解决方法
+parameter-mondrian-effect-builtin-camera-tracker-detailed-label = 详细分析
+parameter-mondrian-effect-builtin-camera-tracker-auto-delete-label = 跨时间自动删除点
+parameter-mondrian-effect-builtin-camera-tracker-hide-warning-label = 隐藏警告横幅
+parameter-mondrian-effect-camera-tracker-shot-type-standard = 常规
+parameter-mondrian-effect-camera-tracker-shot-type-slow = 缓动
+parameter-mondrian-effect-camera-tracker-shot-type-fast = 快速
+parameter-mondrian-effect-camera-tracker-shot-type-handheld = 手持
+parameter-mondrian-effect-camera-tracker-show-points-measured = 实测位置
+parameter-mondrian-effect-camera-tracker-show-points-projected = 重投影位置
+parameter-mondrian-effect-camera-tracker-solve-method-perspective = 透视
+parameter-mondrian-effect-camera-tracker-solve-method-strict = 严格透视
+parameter-mondrian-effect-camera-tracker-solve-method-ground = 下部地面
+parameter-mondrian-effect-camera-tracker-solve-method-continuous = 连续点
+parameter-mondrian-effect-camera-tracker-solve-method-rotation = 固定中心旋转
+camera-tracker-guide = 请输入原片水平视角。三维位置采用相对尺度，固定中心旋转仅提供朝向。选择下部地面时，请确保原片下方是地面。
+camera-tracker-bake = 写入序列相机
+camera-tracker-replace = 替换序列相机
+status-camera-tracker-baked = 已写入序列相机，共 { $count } 个采样。
+
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = 时域平滑（秒）

@@ -1436,6 +1436,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::PlanarTracker,
         EffectType::RollingShutterRepair,
         EffectType::SphericalStabilizer,
+        EffectType::CameraTracker,
         EffectType::AutoReframe,
         EffectType::Deinterlace,
         EffectType::Watercolor,

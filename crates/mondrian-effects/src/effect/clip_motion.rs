@@ -1,4 +1,7 @@
 //! Load frozen clip motion once. Replay needs neither a decoder nor a worker.
+mod camera;
+#[cfg(test)]
+mod camera_tests;
 #[cfg(test)]
 mod planar_tests;
 #[cfg(test)]
@@ -32,6 +35,7 @@ use std::sync::Arc;
 pub(super) fn static_control(kind: &EffectType, key: &str) -> bool {
     match kind {
         EffectType::PlanarTracker => key != "smoothing",
+        EffectType::CameraTracker => !matches!(key, "point_size" | "target_size"),
         EffectType::RollingShutterRepair => !matches!(key, "rate" | "detail"),
         EffectType::SphericalStabilizer => key != "smoothing",
         EffectType::AutoReframe => matches!(
@@ -53,6 +57,7 @@ fn options(namespace: &str, entries: &[(&str, &str)]) -> Vec<ParameterEnumOption
 
 pub(super) fn define_properties(properties: &mut PropertyBag, kind: &EffectType) {
     match kind {
+        EffectType::CameraTracker => camera::define_properties(properties, kind),
         EffectType::PlanarTracker => {
             let group = "平面跟踪";
             define_builtin_enum_property(
@@ -335,6 +340,9 @@ fn invalid(effect: &EffectNode, reason: impl ToString) -> EffectGraphBuildError 
 pub(super) fn prepare(
     effect: &EffectNode,
 ) -> Result<PreparedEffectEvaluator, EffectGraphBuildError> {
+    if effect.effect_type == EffectType::CameraTracker {
+        return camera::prepare(effect);
+    }
     if effect.effect_type == EffectType::PlanarTracker {
         // A measurement on the source does not warp that source. Applying its
         // motion creates independent destination curves or a destination mesh.
@@ -549,6 +557,7 @@ fn evaluate(
             let dest = encoded_rect(picture, [0.5; 2], [ratio.min(1.), ratio.recip().min(1.)]);
             MotionWarpGrade::reframe(source, dest).map(Some).map_err(|e| invalid(effect, e))
         }
+        MotionAnalysis::Camera(_) => Err(invalid(effect, "camera overlays do not warp the source")),
         MotionAnalysis::Planar(_) => Err(invalid(
             effect,
             "a planar measurement cannot reconstruct this effect",

@@ -57,6 +57,8 @@ struct Mark {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PointTrailsGrade {
     marks: Arc<[Mark]>,
+    /// Camera display percentages. Absent for legacy point trails.
+    camera_sizes: Option<[f32; 2]>,
     source: Option<AnalysisSource>,
     stage: Option<(EffectFrameExtent, EffectRasterBounds)>,
 }
@@ -116,6 +118,54 @@ impl PointTrailsGrade {
         }
         Ok(Some(Self {
             marks: lines.into(),
+            camera_sizes: None,
+            source: None,
+            stage: None,
+        }))
+    }
+
+    /// Emit one independently scaled crosshair plus the visible markers of
+    /// an observed camera. Both paths share packed primitives and budgets.
+    pub fn camera(
+        analysis: &crate::tracking::camera::CameraAnalysis,
+        index: usize,
+        projected: bool,
+        sizes: [f32; 2],
+    ) -> Result<Option<Self>, PointTrailsError> {
+        if sizes.iter().any(|v| !(0.0..=10000.).contains(v)) {
+            return Err(PointTrailsError::Geometry);
+        }
+        let mut marks = Vec::new();
+        if sizes[0] > 0. {
+            let rows = analysis.markers(index).ok_or(PointTrailsError::Geometry)?;
+            for item in rows {
+                let p = if projected {
+                    item.projected
+                } else {
+                    item.measured
+                };
+                marks.push(Mark {
+                    start: p,
+                    end: p,
+                    slot: item.slot % COLORS.len() as u8,
+                    age: 0,
+                });
+            }
+        }
+        if sizes[1] > 0.
+            && let Some(p) = analysis.target(index)
+            && p.iter().all(|v| (0.0..=1.).contains(v))
+        {
+            for axis in 0..2 {
+                marks.push(Mark { start: p, end: p, slot: axis, age: 1 });
+            }
+        }
+        if marks.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            marks: marks.into(),
+            camera_sizes: Some(sizes),
             source: None,
             stage: None,
         }))
@@ -141,6 +191,10 @@ impl PointTrailsGrade {
 
     pub fn hash_state(&self, state: &mut impl Hasher) {
         self.stage.hash(state);
+        if let Some(sizes) = self.camera_sizes {
+            b"camera".hash(state);
+            sizes.map(|v| if v == 0. { 0 } else { v.to_bits() }).hash(state);
+        }
         self.marks.len().hash(state);
         for mark in self.marks.iter() {
             for x in mark.start.into_iter().chain(mark.end) {
@@ -203,7 +257,7 @@ impl PointTrailsGrade {
             return Err(PointTrailsError::Geometry.into());
         }
         let unit = density as f32;
-        let radius = (5. * unit).max(3.);
+        let radius = (5. * unit).max(3.) * self.camera_sizes.map_or(1., |s| s[0] * 0.01);
         let stroke = (0.9 * unit).max(0.8);
         let border = (0.85 * unit).max(1.);
         let nx = width.div_ceil(TILE);
@@ -235,8 +289,17 @@ impl PointTrailsGrade {
         };
         for (index, mark) in self.marks.iter().enumerate() {
             checkpoint()?;
-            let [x0, y0] = project(mark.start)?;
-            let [x1, y1] = project(mark.end)?;
+            let mut from = project(mark.start)?;
+            let mut to = project(mark.end)?;
+            if mark.age != 0
+                && let Some(sizes) = self.camera_sizes
+            {
+                let arm = (12. * unit).max(6.) * (sizes[1] * 0.01);
+                from[usize::from(mark.slot)] -= arm;
+                to[usize::from(mark.slot)] += arm;
+            }
+            let [x0, y0] = from;
+            let [x1, y1] = to;
             let (vx, vy) = (x1 - x0, y1 - y0);
             let length = vx.hypot(vy);
             let (ux, uy) = if length > 0. {

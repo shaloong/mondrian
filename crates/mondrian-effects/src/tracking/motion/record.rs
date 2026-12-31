@@ -49,6 +49,7 @@ impl<T: MotionPayload> AnalysisRecord<T> {
         {
             return Err(invalid("inconsistent clip analysis evidence"));
         }
+        record.tracks.validate_picture(record.picture.map(|p| p.0))?;
         Ok(Self(record))
     }
 

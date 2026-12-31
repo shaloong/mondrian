@@ -6954,6 +6954,34 @@ parameter-mondrian-effect-builtin-time-displacement-max-displacement-time-label 
 parameter-mondrian-effect-builtin-time-displacement-time-resolution-label = Time Resolution (fps)
 parameter-mondrian-effect-builtin-time-displacement-stretch-map-label = Stretch Map to Fit
 
+effect-camera-tracker = 3D Camera Tracker
+parameter-group-camera-tracker = 3D Camera Tracker
+parameter-mondrian-effect-builtin-camera-tracker-shot-type-label = Shot Type
+parameter-mondrian-effect-builtin-camera-tracker-horizontal-fov-label = Source Horizontal Field of View
+parameter-mondrian-effect-builtin-camera-tracker-show-points-label = Track Point Display
+parameter-mondrian-effect-builtin-camera-tracker-render-points-label = Render Track Points
+parameter-mondrian-effect-builtin-camera-tracker-point-size-label = Track Point Size
+parameter-mondrian-effect-builtin-camera-tracker-target-size-label = Target Size
+parameter-mondrian-effect-builtin-camera-tracker-solve-method-label = Solve Method
+parameter-mondrian-effect-builtin-camera-tracker-detailed-label = Detailed Analysis
+parameter-mondrian-effect-builtin-camera-tracker-auto-delete-label = Delete Inconsistent Points Across Time
+parameter-mondrian-effect-builtin-camera-tracker-hide-warning-label = Hide Warning Banner
+parameter-mondrian-effect-camera-tracker-shot-type-standard = Standard
+parameter-mondrian-effect-camera-tracker-shot-type-slow = Slow Motion
+parameter-mondrian-effect-camera-tracker-shot-type-fast = Fast Motion
+parameter-mondrian-effect-camera-tracker-shot-type-handheld = Handheld
+parameter-mondrian-effect-camera-tracker-show-points-measured = Measured
+parameter-mondrian-effect-camera-tracker-show-points-projected = Reprojected
+parameter-mondrian-effect-camera-tracker-solve-method-perspective = Perspective
+parameter-mondrian-effect-camera-tracker-solve-method-strict = Strict Perspective
+parameter-mondrian-effect-camera-tracker-solve-method-ground = Lower Frame Ground
+parameter-mondrian-effect-camera-tracker-solve-method-continuous = Continuous Tracks
+parameter-mondrian-effect-camera-tracker-solve-method-rotation = Rotation Only
+camera-tracker-guide = Enter the horizontal field of view of the original footage. Positions use relative scale. Rotation Only produces no translation. Choose Lower Frame Ground only when the bottom of the original image shows the ground.
+camera-tracker-bake = Bake Sequence Camera
+camera-tracker-replace = Replace Sequence Camera
+status-camera-tracker-baked = Baked { $count } samples to the sequence camera.
+
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct
 parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label = Temporal Smoothing (s)

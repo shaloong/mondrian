@@ -7,6 +7,7 @@ mod picture;
 mod record;
 
 use super::{
+    camera::{CameraAnalysis, CameraRequest},
     planar::{PlanarRequest, PlanarTracks},
     reframe::{ReframeAnalysis, ReframeRequest},
     rolling::RollingMotion,
@@ -27,8 +28,11 @@ pub use record::AnalysisRecord;
 pub enum MotionRequest {
     /// Track the reference surface onto neighboring images.
     Planar(PlanarRequest),
+    Camera(CameraRequest),
     /// Select the spatial density of rolling shutter evidence.
-    Rolling { detailed: bool },
+    Rolling {
+        detailed: bool,
+    },
     /// Camera trajectory in the encoded equirectangular sphere.
     Spherical,
     /// Follow the subject independently of final crop and output geometry.
@@ -40,6 +44,7 @@ impl MotionRequest {
     pub fn validate(&self, length: usize) -> Result<(), TrackingError> {
         match self {
             Self::Planar(request) => request.validate(length),
+            Self::Camera(request) => request.validate(length),
             Self::Rolling { .. } | Self::Spherical if (1..=MAX_TRACK_FRAMES).contains(&length) => {
                 Ok(())
             }
@@ -56,6 +61,7 @@ impl MotionRequest {
 pub enum MotionAnalysis {
     /// Ordered surface poses and adjacent fit evidence.
     Planar(PlanarTracks),
+    Camera(CameraAnalysis),
     /// Per-interval global and local exposure motion.
     Rolling(RollingMotion),
     /// Per-shot camera orientation, without replay constraints.
@@ -105,6 +111,25 @@ pub trait MotionPayload: private::Sealed + Serialize + DeserializeOwned {
         canceled: impl FnMut() -> bool,
         progress: impl FnMut(usize, usize),
     ) -> Result<Self, E>;
+    /// The capture owns the full-source aperture. Only calibrated motion
+    /// needs it during measurement; older payloads consume just the raster.
+    fn measure_on_picture<E: From<TrackingError>>(
+        request: Self::Request,
+        times: &[TimelineTime],
+        _picture: Option<mondrian_core::ResolvedPictureGeometry>,
+        load: impl FnMut(usize) -> Result<PointTrackingFrame, E>,
+        canceled: impl FnMut() -> bool,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<Self, E> {
+        Self::measure(request, times, load, canceled, progress)
+    }
+    fn validate_picture(
+        &self,
+        _picture: Option<mondrian_core::ResolvedPictureGeometry>,
+    ) -> Result<(), TrackingError> {
+        Ok(())
+    }
+
     /// Compare controls, rejecting the wrong algorithm entirely.
     fn matches_request(&self, request: &Self::Request) -> Result<bool, TrackingError>;
     /// Cheap display hint. May only inspect the small request portion.
@@ -144,6 +169,9 @@ impl MotionPayload for MotionAnalysis {
             MotionRequest::Planar(r) => {
                 PlanarTracks::analyze(r, times, load, canceled, progress).map(Self::Planar)
             }
+            MotionRequest::Camera(_) => {
+                Err(invalid("camera analysis requires source aperture").into())
+            }
             MotionRequest::Rolling { detailed } => {
                 RollingMotion::analyze(detailed, times, load, canceled, progress).map(Self::Rolling)
             }
@@ -156,6 +184,38 @@ impl MotionPayload for MotionAnalysis {
         }
     }
 
+    fn measure_on_picture<E: From<TrackingError>>(
+        request: MotionRequest,
+        times: &[TimelineTime],
+        picture: Option<mondrian_core::ResolvedPictureGeometry>,
+        load: impl FnMut(usize) -> Result<PointTrackingFrame, E>,
+        canceled: impl FnMut() -> bool,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<Self, E> {
+        match request {
+            MotionRequest::Camera(r) => CameraAnalysis::analyze(
+                r,
+                picture.ok_or_else(|| invalid("camera analysis requires source aperture"))?,
+                times,
+                load,
+                canceled,
+                progress,
+            )
+            .map(Self::Camera),
+            _ => Self::measure(request, times, load, canceled, progress),
+        }
+    }
+
+    fn validate_picture(
+        &self,
+        picture: Option<mondrian_core::ResolvedPictureGeometry>,
+    ) -> Result<(), TrackingError> {
+        if let Self::Camera(camera) = self {
+            camera.validate_picture(picture.ok_or_else(|| invalid("camera aperture missing"))?)?;
+        }
+        Ok(())
+    }
+
     fn matches_request(&self, request: &Self::Request) -> Result<bool, TrackingError> {
         match (self, request) {
             (Self::Planar(t), MotionRequest::Planar(r)) => Ok(t.request() == r),
@@ -163,6 +223,7 @@ impl MotionPayload for MotionAnalysis {
                 Ok(t.detailed() == *detailed)
             }
             (Self::Spherical(_), MotionRequest::Spherical) => Ok(true),
+            (Self::Camera(t), MotionRequest::Camera(r)) => Ok(t.request() == r),
             (Self::Reframe(t), MotionRequest::Reframe(r)) => Ok(t.request() == r),
             _ => Err(invalid("motion record does not belong to this effect")),
         }
@@ -181,6 +242,14 @@ impl MotionPayload for MotionAnalysis {
             MotionRequest::Rolling { detailed } => {
                 value.get("rolling").and_then(|v| v.get("detailed")).and_then(Value::as_bool)
                     == Some(*detailed)
+            }
+            MotionRequest::Camera(r) => {
+                value
+                    .get("camera")
+                    .and_then(|v| v.get("request"))
+                    .and_then(|v| CameraRequest::deserialize(v).ok())
+                    .as_ref()
+                    == Some(r)
             }
             MotionRequest::Spherical => {
                 value.get("spherical").and_then(|s| s.get("times")).is_some_and(Value::is_array)
@@ -201,6 +270,7 @@ impl MotionPayload for MotionAnalysis {
             Self::Planar(t) => t.samples().len(),
             Self::Rolling(t) => t.times().len(),
             Self::Spherical(t) => t.times().len(),
+            Self::Camera(t) => t.frames().len(),
             Self::Reframe(t) => t.samples().len(),
         }
     }
@@ -210,6 +280,7 @@ impl MotionPayload for MotionAnalysis {
             Self::Planar(t) => t.samples().get(index).map(|row| row.time),
             Self::Rolling(t) => t.times().get(index).copied(),
             Self::Spherical(t) => t.times().get(index).copied(),
+            Self::Camera(t) => t.frames().get(index).map(|f| f.time()),
             Self::Reframe(t) => t.samples().get(index).map(|row| row.time),
         }
     }
@@ -219,6 +290,7 @@ impl MotionPayload for MotionAnalysis {
             Self::Planar(t) => t.raster(),
             Self::Rolling(t) => t.raster(),
             Self::Spherical(t) => t.raster(),
+            Self::Camera(t) => t.raster(),
             Self::Reframe(t) => t.raster(),
         }
     }
@@ -228,6 +300,7 @@ impl MotionPayload for MotionAnalysis {
             Self::Planar(t) => t.retained_bytes_estimate().saturating_sub(std::mem::size_of_val(t)),
             Self::Rolling(t) => t.retained_bytes(),
             Self::Spherical(t) => t.retained_bytes(),
+            Self::Camera(t) => t.heap_bytes(),
             Self::Reframe(t) => std::mem::size_of_val(t.samples()),
         }
     }

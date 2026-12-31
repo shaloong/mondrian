@@ -444,6 +444,7 @@ const CLIP_MOTION: Builtin = Builtin {
     factory: Factory::Prepared(|_| Arc::new(|effect, _, _| clip_motion::prepare(effect))),
 };
 
+pub(super) static CAMERA_TRACKER: Builtin = CLIP_MOTION;
 pub(super) static PLANAR_TRACKER: Builtin = CLIP_MOTION;
 pub(super) static AUTO_REFRAME: Builtin = CLIP_MOTION;
 pub(super) static ROLLING_SHUTTER_REPAIR: Builtin = CLIP_MOTION;

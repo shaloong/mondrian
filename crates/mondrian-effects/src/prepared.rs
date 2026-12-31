@@ -276,6 +276,7 @@ impl PreparedEffectStack {
                                     | crate::EffectType::AutoReframe
                                     | crate::EffectType::RollingShutterRepair
                                     | crate::EffectType::SphericalStabilizer
+                                    | crate::EffectType::CameraTracker
                             ) =>
                     {
                         continue

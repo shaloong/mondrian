@@ -85,6 +85,9 @@ impl MotionRequest {
                 Self::Rolling { detailed: controls.flag("detailed")? }
             }
             EffectType::SphericalStabilizer => Self::Spherical,
+            EffectType::CameraTracker => {
+                Self::Camera(crate::tracking::camera::CameraRequest::from_effect(effect)?)
+            }
             EffectType::AutoReframe => Self::Reframe(ReframeRequest {
                 reference: controls.integer("reference_frame")?,
                 preference: match controls.key("preference")? {

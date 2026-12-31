@@ -82,6 +82,35 @@ pub(in crate::tracking) fn select_for_motion(
 ) -> Result<Vec<[f32; 2]>, TrackingError> {
     check(&mut canceled)?;
     validate_count(count)?;
+    let selected = survey(frame, count, settings, canceled)?;
+    if selected.len() != count {
+        return Err(TrackingError::InsufficientTexture);
+    }
+    Ok(selected)
+}
+
+/// Survey once across the whole picture before dividing into matching batches.
+pub(in crate::tracking) fn select_camera_points(
+    frame: &PointTrackingFrame,
+    count: usize,
+    settings: PointTrackingSettings,
+    canceled: impl FnMut() -> bool,
+) -> Result<Vec<[f32; 2]>, TrackingError> {
+    if !(1..=super::super::camera::MAX_FEATURES).contains(&count) {
+        return Err(TrackingError::InvalidSettings(
+            "camera feature budget exceeded".into(),
+        ));
+    }
+    survey(frame, count, settings, canceled)
+}
+
+fn survey(
+    frame: &PointTrackingFrame,
+    count: usize,
+    settings: PointTrackingSettings,
+    mut canceled: impl FnMut() -> bool,
+) -> Result<Vec<[f32; 2]>, TrackingError> {
+    check(&mut canceled)?;
     settings.validate()?;
     let size = frame.size();
     let channels = Channels::new(frame, settings.mode);
@@ -158,8 +187,5 @@ pub(in crate::tracking) fn select_for_motion(
         }
     }
     check(&mut canceled)?;
-    if retained.len() != count {
-        return Err(TrackingError::InsufficientTexture);
-    }
     Ok(retained.into_iter().map(|p| (p / size.as_vec2()).to_array()).collect())
 }
