@@ -28288,6 +28288,23 @@ colorspaces:
             projective,
         )
         .unwrap();
+        let two = TimelineTime::new(2, 30).unwrap();
+        let mut jitter = StabilizationAnalyzer::new(settings).unwrap();
+        for (time, shift) in [(TimelineTime::ZERO, 0), (one, 8), (two, 0)] {
+            jitter.push_frame(time, make_frame(shift), false, || false).unwrap();
+        }
+        let smooth = StabilizationRecord::new(
+            source,
+            [1; 32],
+            mondrian_core::Rational::FPS_30,
+            settings,
+            [TimelineTime::ZERO, one, two]
+                .into_iter()
+                .map(SourceSampleTarget::covering)
+                .collect(),
+            jitter.finish(TimelineTime::new(3, 30).unwrap()).unwrap(),
+        )
+        .unwrap();
         let (width, height) = (73, 51);
         let extent = EffectFrameExtent::new(width, height);
         let space = WorkingColorSpace::LinearRec709;
@@ -28316,18 +28333,67 @@ colorspaces:
             ColorFrameAlpha::StraightCoverage,
         );
         let kind = EffectType::Stabilizer;
-        for (model, evidence, framing, zoom, should_expose) in [
-            ("translation", &record, "show_edges", 100.0, true),
-            ("translation", &record, "auto_zoom", 100.0, false),
-            ("translation", &record, "auto_zoom", 0.0, true),
-            ("perspective", &perspective, "show_edges", 100.0, true),
+        for (model, evidence, result, framing, zoom, margin, should_expose) in [
+            (
+                "translation",
+                &record,
+                "lock",
+                "show_edges",
+                100.0,
+                0.0,
+                true,
+            ),
+            (
+                "translation",
+                &record,
+                "lock",
+                "auto_zoom",
+                100.0,
+                0.0,
+                false,
+            ),
+            (
+                "translation",
+                &record,
+                "lock",
+                "auto_zoom",
+                100.0,
+                20.0,
+                true,
+            ),
+            ("translation", &record, "lock", "auto_zoom", 0.0, 0.0, true),
+            (
+                "perspective",
+                &perspective,
+                "lock",
+                "show_edges",
+                100.0,
+                0.0,
+                true,
+            ),
+            (
+                "translation",
+                &smooth,
+                "smooth",
+                "auto_zoom",
+                100.0,
+                0.0,
+                false,
+            ),
         ] {
+            let constrained = result == "smooth";
             let mut effect = instantiate_effect_node(kind.clone()).unwrap();
             evidence.store_in_effect(&mut effect).unwrap();
             for (name, value) in [
                 ("method", PropertyValue::Enum(model.to_owned())),
-                ("result", PropertyValue::Enum("lock".to_owned())),
+                ("result", PropertyValue::Enum(result.to_owned())),
                 ("framing", PropertyValue::Enum(framing.to_owned())),
+                ("action_safe_margin", PropertyValue::Float(margin)),
+                ("crop_balance", PropertyValue::Float(25.0)),
+                (
+                    "max_zoom",
+                    PropertyValue::Float(if constrained { 104.0 } else { 150.0 }),
+                ),
                 ("additional_zoom", PropertyValue::Float(zoom)),
             ] {
                 effect
@@ -28343,6 +28409,19 @@ colorspaces:
                 .unwrap();
             assert_eq!(graph.stabilization_sources().collect::<Vec<_>>(), [source]);
             let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            if constrained {
+                let [mondrian_effects::EffectGpuStage::Spatial {
+                    pass: mondrian_effects::EffectGpuSpatialPass::StabilizationWarp { warp },
+                    ..
+                }] = pipeline.stages()
+                else {
+                    panic!("missing stabilization pass");
+                };
+                let m = warp.gpu_controls();
+                let retained = 0.75 + 0.25 / 1.04;
+                assert!((m[0] - retained).abs() < 1.0e-5);
+                assert!(m[2] > 0.001 && m[2] < 0.005);
+            }
             let layers = [GpuCompositeSpatialLayer {
                 layer: spatial_test_layer(&frame),
                 spatial_plan: Some(&pipeline),
