@@ -82,6 +82,60 @@ fn original(mut channels: Vec<Channel<'_>>) -> (TempDir, NativePlaneSource) {
 }
 
 #[test]
+fn channel_extract_selects_only_complete_same_layer_vectors_and_keeps_raw_values() {
+    let (_dir, source) = original(vec![
+        floats("scene.N.X", [-1.; 8]),
+        floats("scene.N.Y", [0.5; 8]),
+        floats("scene.N.Z", [1.; 8]),
+        floats("scene.Z", [4.; 8]),
+        floats("UV.X", [0.4; 8]),
+        floats("UV.Y", [0.7; 8]),
+        floats("Velocity.X", [2.; 8]),
+        floats("Velocity.Y", [-3.; 8]),
+        floats("Background.R", [7.; 8]),
+        floats("Background.G", [0.25; 8]),
+        floats("Background.B", [-4.; 8]),
+        floats("Coverage", [0.125; 8]),
+    ]);
+    for (kind, expected) in [
+        (PlaneKind::Depth, [4., 0., 0., 1.]),
+        (PlaneKind::SurfaceNormal, [-1., 0.5, 1., 1.]),
+        (PlaneKind::Velocity, [2., -3., 0., 1.]),
+        (PlaneKind::TextureUv, [0.4, 0.7, 0., 1.]),
+        (PlaneKind::BackgroundRgb, [7., 0.25, -4., 1.]),
+        (PlaneKind::Coverage, [0.125, 0., 0., 1.]),
+    ] {
+        let plan = source.plan(kind).unwrap();
+        let pixels = plan.decode(|| false).unwrap();
+        assert_eq!(pixels[4], expected);
+        assert_eq!(pixels[0], [0.; 4]);
+    }
+}
+
+#[test]
+fn channel_extract_rejects_partial_ambiguous_and_lookalike_channels() {
+    let (_dir, source) = original(vec![
+        floats("N.Z", [1.; 8]),
+        floats("layer.N.X", [1.; 8]),
+        floats("layer.N.Y", [1.; 8]),
+        floats("U", [0.; 8]),
+        floats("UV.X", [1.; 8]),
+        floats("V", [0.; 8]),
+        ("Velocity.X", 0, [0; 8]),
+        floats("Velocity.Y", [0.; 8]),
+    ]);
+    for kind in [
+        PlaneKind::Depth,
+        PlaneKind::TextureUv,
+        PlaneKind::SurfaceNormal,
+        PlaneKind::Velocity,
+        PlaneKind::BackgroundRgb,
+    ] {
+        assert!(source.plan(kind).is_err(), "{kind:?}");
+    }
+}
+
+#[test]
 fn native_depth_preserves_zero_and_rejects_invalid_depth_while_clipping_to_original_grid() {
     let (_dir, source) = original(vec![floats(
         "scene.Z",

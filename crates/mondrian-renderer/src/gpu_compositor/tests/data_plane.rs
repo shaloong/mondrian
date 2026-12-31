@@ -4,7 +4,7 @@ use crate::data_plane_gpu::plan;
 use mondrian_core::ImageSampling;
 use mondrian_effects::{
     compile_reference_render_graph,
-    data_plane::{DataMatteGrade, DataPlaneOperation, PlaneKind},
+    data_plane::{ChannelExtractGrade, DataMatteGrade, DataPlaneOperation, PlaneKind},
     field_depth::FieldDepthGrade,
     lower_effect_graph_to_gpu_pipeline, AuxiliaryFloatFrame, AuxiliaryFloatInput, AuxiliaryRole,
     EffectColorDomainContract, EffectExecutionSession, EffectFrameExtent, EffectGpuStage,
@@ -39,6 +39,59 @@ fn data_matte_4k_budget_charges_only_the_filtered_plane_and_uniform() {
         assert_eq!(p.largest_storage_binding, bytes - 32);
         assert!(plan(grade, EffectFrameExtent::new(8193, 1)).is_err());
     }
+}
+
+#[test]
+fn spatial_chain_channel_extract_all_channels_and_antialias_are_resident() {
+    let mut grades = Vec::new();
+    for kind in [
+        PlaneKind::Depth,
+        PlaneKind::TextureUv,
+        PlaneKind::SurfaceNormal,
+        PlaneKind::Coverage,
+        PlaneKind::BackgroundRgb,
+        PlaneKind::MaterialId { coverage: false },
+        PlaneKind::ObjectId { coverage: false },
+        PlaneKind::Velocity,
+    ] {
+        for aa in [false, true] {
+            let grade = ChannelExtractGrade::new(kind, 5., -2., aa, aa, !aa).unwrap();
+            let budget = plan(grade, EffectFrameExtent::new(4096, 2160)).unwrap();
+            assert_eq!(
+                (budget.draws, budget.scratch_bytes, budget.private_textures),
+                (1, 36, 0)
+            );
+            assert_eq!(
+                budget.working_bytes(EffectFrameExtent::new(4096, 2160)),
+                283_115_556
+            );
+            grades.push(DataPlaneOperation::Extract(grade));
+        }
+    }
+    grades.push(DataPlaneOperation::Extract(
+        ChannelExtractGrade::new(PlaneKind::Depth, 0., 0., false, true, true).unwrap(),
+    ));
+    grades.push(DataPlaneOperation::Extract(
+        ChannelExtractGrade::new(PlaneKind::Depth, -f32::MAX, f32::MAX, true, false, false)
+            .unwrap(),
+    ));
+    check_data_plane(
+        |i| match i % 12 {
+            0 => [0.; 4],
+            1 => [-1., -0.5, 1., 1.],
+            2 => [0., 0., 0., 1.],
+            3 => [1., 0., 0., 1.],
+            4 => [0.125, 0., 0., 1.],
+            5 => [65535., 65535., 1., 1.],
+            6 => [7., 0., 0., 1.],
+            7 => [7., 1., 0., 1.],
+            8 => [12.5, -4., 0., 1.],
+            9 => [0.125, 0.75, 0., 1.],
+            10 => [5., 0., 0., 1.],
+            _ => [0.8, 0.3, 0.4, 1.],
+        },
+        &grades,
+    );
 }
 
 #[test]
@@ -190,6 +243,7 @@ fn check_data_plane(sample: impl Fn(u32) -> [f32; 4], grades: &[DataPlaneOperati
         let mut builder = EffectGraphBuilderState::new();
         let aux = builder.append_external_input(0, format, EffectColorDomainContract::SCENE_LINEAR);
         let op = match grade {
+            DataPlaneOperation::Extract(grade) => EffectRenderOp::ChannelExtract { grade },
             DataPlaneOperation::Matte(grade) => EffectRenderOp::DataMatte { grade },
             DataPlaneOperation::FieldDepth(grade) => EffectRenderOp::FieldDepth { grade },
         };

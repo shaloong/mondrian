@@ -78,12 +78,7 @@ impl Source {
         digest.update((path.len() as u64).to_le_bytes());
         digest.update(path);
         digest.update(self.file.video_stream.to_le_bytes());
-        let channel = match self.kind {
-            PlaneKind::Depth => [0, 0],
-            PlaneKind::ObjectId { coverage } => [1, u8::from(coverage)],
-            PlaneKind::MaterialId { coverage } => [2, u8::from(coverage)],
-        };
-        digest.update(channel);
+        digest.update(self.kind.identity_bytes());
         digest.update(
             serde_json::to_vec(&(self.file.revision, self.file.encoded, self.sampling))
                 .map_err(|error| error.to_string())?,

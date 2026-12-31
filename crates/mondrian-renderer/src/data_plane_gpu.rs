@@ -1,15 +1,15 @@
-//! Device-side depth / ID matte. No storage readback or host mask staging.
+//! Native data visualization and depth / ID matte. No storage readback or host mask staging.
 use crate::gpu_command::GpuCommandEncoder;
 use crate::multi_source_gpu::ResourcePlan;
 use crate::spatial_driver::GPU_SPATIAL_MAX_RASTER_DIMENSION;
 use crate::spatial_pass_gpu::{EffectSpatialGpuError, ImageStages};
 use mondrian_effects::{
-    data_plane::{DataMatteError, DataMatteGrade, DataPlaneOperation},
+    data_plane::{DataMatteError, DataPlaneOperation},
     EffectFrameExtent,
 };
 
 type Controls = [[u32; 4]; 2];
-const LABEL: &str = "mondrian.data_matte";
+const LABEL: &str = "mondrian.data_plane";
 const UNIFORM_BYTES: u64 = size_of::<Controls>() as u64;
 
 /// Only pass-private bytes. Both resident source textures and the main
@@ -18,17 +18,17 @@ pub(crate) fn plan(
     grade: impl Into<DataPlaneOperation>,
     extent: EffectFrameExtent,
 ) -> Result<ResourcePlan, EffectSpatialGpuError> {
-    let grade = match grade.into() {
+    let filter = match grade.into() {
         DataPlaneOperation::FieldDepth(grade) => {
             return crate::field_depth_gpu::plan(grade, extent)
         }
-        DataPlaneOperation::Matte(grade) => grade,
+        DataPlaneOperation::Matte(grade) => grade.required_input_halo_pixels() != 0,
+        DataPlaneOperation::Extract(_) => false,
     };
     let (w, h) = (extent.width(), extent.height());
     if w == 0 || h == 0 || w.max(h) > GPU_SPATIAL_MAX_RASTER_DIMENSION {
         return Err(DataMatteError::InvalidGrid.into());
     }
-    let filter = grade.required_input_halo_pixels() != 0;
     let pixels = u64::from(w) * u64::from(h);
     let plane = if filter { pixels * 4 } else { 4 };
     Ok(ResourcePlan {
@@ -62,9 +62,9 @@ pub(crate) fn valid_grids(
         && destination.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
 }
 
-pub(crate) struct DataMatteGpu(ImageStages<Controls, 3, 1>);
+pub(crate) struct DataPlaneGpu(ImageStages<Controls, 4, 1>);
 
-impl DataMatteGpu {
+impl DataPlaneGpu {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         Self(ImageStages::new(
             device,
@@ -72,9 +72,11 @@ impl DataMatteGpu {
             concat!(
                 include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
                 "\n",
-                include_str!("data_plane.wgsl")
+                include_str!("data_plane.wgsl"),
+                "\n",
+                include_str!("channel_extract.wgsl")
             ),
-            ["direct", "horizontal", "vertical"],
+            ["direct", "horizontal", "vertical", "extract_channel"],
             1,
         ))
     }
@@ -86,8 +88,14 @@ impl DataMatteGpu {
         source: &wgpu::Texture,
         auxiliary: &wgpu::Texture,
         destination: &wgpu::Texture,
-        grade: DataMatteGrade,
+        grade: impl Into<DataPlaneOperation>,
     ) -> Result<(), EffectSpatialGpuError> {
+        let grade = grade.into();
+        let (controls, direct) = match grade {
+            DataPlaneOperation::Matte(g) => (g.gpu_controls(), 0),
+            DataPlaneOperation::Extract(g) => (g.gpu_controls(), 3),
+            DataPlaneOperation::FieldDepth(_) => return Err(DataMatteError::InvalidGrid.into()),
+        };
         let (width, height) = (source.width(), source.height());
         let resources = plan(grade, EffectFrameExtent::new(width, height))?;
         if !valid_grids(source, auxiliary, destination) {
@@ -108,7 +116,6 @@ impl DataMatteGpu {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let controls = grade.gpu_controls();
         let group = self.0.bind(
             device,
             &source.create_view(&Default::default()),
@@ -125,7 +132,13 @@ impl DataMatteGpu {
             ],
         );
         if resources.draws == 1 {
-            self.0.dispatch(encoder, &group, 0, width.div_ceil(8), height.div_ceil(8));
+            self.0.dispatch(
+                encoder,
+                &group,
+                direct,
+                width.div_ceil(8),
+                height.div_ceil(8),
+            );
         } else {
             let span = controls[1][2];
             self.0.dispatch(

@@ -462,15 +462,10 @@ fn encode_effect(
 }
 
 fn encode_data_plane(bytes: &mut CanonicalBytes, kind: mondrian_effects::data_plane::PlaneKind) {
-    use mondrian_effects::data_plane::PlaneKind;
     bytes.field(b"native-plane-v1");
-    let (channel, coverage) = match kind {
-        PlaneKind::Depth => (0, false),
-        PlaneKind::ObjectId { coverage } => (1, coverage),
-        PlaneKind::MaterialId { coverage } => (2, coverage),
-    };
-    bytes.u8(channel);
-    bytes.u8(u8::from(coverage));
+    for value in kind.identity_bytes() {
+        bytes.u8(value);
+    }
 }
 
 fn encode_fixed_grain_picture(

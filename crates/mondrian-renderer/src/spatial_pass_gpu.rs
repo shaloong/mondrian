@@ -102,7 +102,7 @@ pub(crate) struct EffectSpatialGpu {
     mask_path_stroke: std::sync::OnceLock<crate::mask_path_stroke_gpu::MaskPathStrokeGpu>,
     particle_system: std::sync::OnceLock<crate::particle_system_gpu::ParticleGpu>,
     point_trails: std::sync::OnceLock<crate::point_trails_gpu::PointTrailsGpu>,
-    data_matte: std::sync::OnceLock<crate::data_plane_gpu::DataMatteGpu>,
+    data_plane: std::sync::OnceLock<crate::data_plane_gpu::DataPlaneGpu>,
     field_depth: std::sync::OnceLock<crate::field_depth_gpu::FieldDepthGpu>,
     motion_warp: std::sync::OnceLock<crate::motion_warp_gpu::MotionWarpGpu>,
     detail_preserving_upscale:
@@ -174,7 +174,7 @@ impl EffectSpatialGpu {
             detail_preserving_upscale: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
             light_rays: std::sync::OnceLock::new(),
-            data_matte: std::sync::OnceLock::new(),
+            data_plane: std::sync::OnceLock::new(),
             field_depth: std::sync::OnceLock::new(),
             camera_lens_blur: std::sync::OnceLock::new(),
             surfaces: Default::default(),
@@ -1859,6 +1859,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Sharpen { .. }
                 | EffectGpuSpatialPass::Equalize { .. }
                 | EffectGpuSpatialPass::DataMatte { .. }
+                | EffectGpuSpatialPass::ChannelExtract { .. }
                 | EffectGpuSpatialPass::FieldDepth { .. }
                 | EffectGpuSpatialPass::PointTrails { .. }
                 | EffectGpuSpatialPass::MotionWarp { .. }
@@ -2045,7 +2046,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::DetailPreservingUpscale { .. } => Ok(1),
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
-            EffectGpuSpatialPass::DataMatte { .. } | EffectGpuSpatialPass::FieldDepth { .. } => Ok(0),
+            EffectGpuSpatialPass::DataMatte { .. } | EffectGpuSpatialPass::ChannelExtract { .. } | EffectGpuSpatialPass::FieldDepth { .. } => Ok(0),
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
             EffectGpuSpatialPass::CropZoom { .. } => Ok(0),
             EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
@@ -2588,6 +2589,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::Glass { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::VectorBlur { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::DataMatte { .. }
+            | EffectGpuSpatialPass::ChannelExtract { .. }
             | EffectGpuSpatialPass::FieldDepth { .. }
             | EffectGpuSpatialPass::CameraLensBlur { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::SurfaceMap { auxiliary: Some(_), .. }
@@ -3571,9 +3573,9 @@ impl EffectSpatialGpu {
     ) -> Result<(), EffectSpatialGpuError> {
         use mondrian_effects::data_plane::DataPlaneOperation;
         match grade {
-            DataPlaneOperation::Matte(grade) => self
-                .data_matte
-                .get_or_init(|| crate::data_plane_gpu::DataMatteGpu::new(device))
+            DataPlaneOperation::Matte(_) | DataPlaneOperation::Extract(_) => self
+                .data_plane
+                .get_or_init(|| crate::data_plane_gpu::DataPlaneGpu::new(device))
                 .record(device, encoder, source, auxiliary, destination, grade),
             DataPlaneOperation::FieldDepth(grade) => self
                 .field_depth
