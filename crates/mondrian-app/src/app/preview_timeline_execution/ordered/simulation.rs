@@ -111,10 +111,11 @@ fn prepared_asset<'a>(
     sources: &'a PreviewSourcePreparation,
     owner: &Node,
     reference: VisualSourceReference,
+    admission_time: TimelineTime,
 ) -> Result<&'a PreviewAuxiliaryAssetPlan, PreviewUnavailability> {
     let request = PreviewAuxiliaryAssetRequest {
         reference,
-        sequence_time: owner.time(),
+        sequence_time: admission_time,
         target_resolution: owner.execution_resolution(),
         input_color: owner.color_context().media_input(false),
     };
@@ -156,8 +157,9 @@ impl AssetSimulationHost<PreparedTimelinePreviewEffectRoutes> for Pictures<'_, '
         &mut self,
         owner: &Node,
         reference: VisualSourceReference,
+        admission_time: TimelineTime,
     ) -> Result<Option<SimulationRevision>, Self::Error> {
-        let plan = prepared_asset(self.sources, owner, reference)?;
+        let plan = prepared_asset(self.sources, owner, reference, admission_time)?;
         let key = requested_key(plan, SourceSampleTarget::covering(TimelineTime::ZERO))?;
         let source = key.decode.source();
         if mondrian_media::MediaFileFingerprint::capture(source.path()) != source.fingerprint() {
@@ -176,13 +178,14 @@ impl AssetSimulationHost<PreparedTimelinePreviewEffectRoutes> for Pictures<'_, '
         &mut self,
         owner: &Node,
         reference: VisualSourceReference,
+        admission_time: TimelineTime,
         sequence_time: TimelineTime,
         available_bytes: usize,
     ) -> Result<&CpuColorFrame, Self::Error> {
         let VisualSourceReference::Asset { retime, .. } = reference else {
             return Err(unavailable("simulation lost its Asset reference"));
         };
-        let plan = prepared_asset(self.sources, owner, reference)?;
+        let plan = prepared_asset(self.sources, owner, reference, admission_time)?;
         let sample = auxiliary_asset_time(plan.extent, retime, sequence_time)
             .map_err(unavailable)?
             .source_sample;

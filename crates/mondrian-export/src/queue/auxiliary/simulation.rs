@@ -43,6 +43,7 @@ impl AssetSimulationHost<PreparedExportNode> for Pictures<'_, '_> {
         &mut self,
         owner: &PreparedVisualFrameNode<PreparedExportNode>,
         reference: VisualSourceReference,
+        _admission_time: TimelineTime,
     ) -> Result<Option<SimulationRevision>, String> {
         let VisualSourceReference::Asset { asset_id, .. } = reference else {
             return Err("historical Asset has no file binding".into());
@@ -76,6 +77,7 @@ impl AssetSimulationHost<PreparedExportNode> for Pictures<'_, '_> {
         &mut self,
         owner: &PreparedVisualFrameNode<PreparedExportNode>,
         reference: VisualSourceReference,
+        _admission_time: TimelineTime,
         sequence_time: TimelineTime,
         available_bytes: usize,
     ) -> Result<&CpuColorFrame, String> {

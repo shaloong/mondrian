@@ -1337,6 +1337,23 @@ impl PreparedTimelineFrameExecution {
         &self.batches
     }
 
+    /// Replace only the execution of each frozen batch. Keep the placement,
+    /// role, source requests, domain and frame-attempt authority intact.
+    pub(crate) fn try_bind_simulation_history<E>(
+        &mut self,
+        mut bind: impl FnMut(
+            TimelineClipExecutionRef,
+            &PreparedEffectTemporalExecution,
+        ) -> Result<PreparedEffectTemporalExecution, E>,
+    ) -> Result<(), E> {
+        for batch in &mut self.batches {
+            if batch.execution.needs_simulation_history() {
+                batch.execution = bind(batch.placement, &batch.execution)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Float32 coverage of bound batches. Media coverage is unknown until its
     /// producer-selected domain is bound; unbound frames cannot execute.
     pub const fn source_coverage_bytes(&self) -> u64 {

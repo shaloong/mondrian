@@ -302,8 +302,27 @@ fn simulation_sequence(asset: &mondrian_assets::AssetRecord) -> Sequence {
 
 #[test]
 fn preview_worker_binds_simulation_assets_before_resolving_the_root_route() {
+    verify_preview_simulation_worker(false);
+}
+
+#[test]
+fn preview_worker_binds_temporal_simulation_assets_on_each_admitted_tap_clock() {
+    verify_preview_simulation_worker(true);
+}
+
+fn verify_preview_simulation_worker(temporal: bool) {
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
-    let sequence = simulation_sequence(&asset);
+    let mut sequence = simulation_sequence(&asset);
+    if temporal {
+        let mut echo = instantiate_effect_node(EffectType::Echo).unwrap();
+        echo.set_static_value_by_parameter(
+            &EffectType::Echo.parameter_id("echo_time").unwrap(),
+            mondrian_core::PropertyValue::Float(-1.0 / 32.0),
+        )
+        .unwrap();
+        sequence.video_tracks[0].clips[0].add_effect_node(echo);
+    }
+    let mut admitted = Vec::new();
     let grid = sequence.settings.resolution;
     let color = sequence.settings.root_program_color_context(&Default::default()).unwrap();
     let store = RefCell::new(PreviewFrameStoreAdapter::new(
@@ -371,7 +390,10 @@ fn preview_worker_binds_simulation_assets_before_resolving_the_root_route() {
             &mut |media: PreviewTimelineMediaRequest| frame_at(media.source_sample.time()),
             &mut |_| panic!("no title"),
         )
-        .with_auxiliary_assets(&mut |intent| Ok(planned(&asset, intent)))
+        .with_auxiliary_assets(&mut |intent| {
+            admitted.push(intent.sequence_time);
+            Ok(planned(&asset, intent))
+        })
         .with_execution(&mut dispatch),
         PreviewTimelineGraph {
             programs: &RefCell::new(PreparedVisualProgramCache::default()),
@@ -387,6 +409,27 @@ fn preview_worker_binds_simulation_assets_before_resolving_the_root_route() {
     let PreviewTimelineResolution::Ready(output) = result else {
         panic!("{result:?}")
     };
+    if temporal {
+        assert!(admitted.contains(&TimelineTime::new(1, 24).unwrap()));
+        assert!(admitted.contains(&TimelineTime::new(1, 96).unwrap()));
+        for tick in 0..5 {
+            assert!(ticks.contains(&TimelineTime::new(tick, 120).unwrap()));
+        }
+        let pixels = crate::app::preview_cpu_execution::composite_resolved_preview_working(
+            grid.width,
+            grid.height,
+            &output.plan.elements,
+            &output.plan.color_context,
+            output.plan.sampling,
+            &mut TimelineCompositeScratch::default(),
+            &mut EffectProcessorControl::uncancelled(),
+        )
+        .unwrap()
+        .frame;
+        assert_eq!(pixels.rgba_f32().data.len(), 3);
+        assert!(pixels.rgba_f32().data.iter().flatten().all(|v| v.is_finite()));
+        return;
+    }
     assert_eq!(
         ticks,
         (0..5).map(|tick| TimelineTime::new(tick, 120).unwrap()).collect::<Vec<_>>()

@@ -6,6 +6,15 @@ use mondrian_timeline::PictureSourceExtent;
 
 #[test]
 fn export_simulation_asset_replay_observes_budget_cancellation_and_exact_source() {
+    verify_simulation_replay(false);
+}
+
+#[test]
+fn export_temporal_simulation_asset_replay_binds_the_sampled_prefix_before_execution() {
+    verify_simulation_replay(true);
+}
+
+fn verify_simulation_replay(temporal: bool) {
     mondrian_core::ensure_mondrian_default_ocio_loaded().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("water.mp4");
@@ -65,6 +74,15 @@ fn export_simulation_asset_replay_observes_budget_cancellation_and_exact_source(
         )
         .unwrap();
     clip.add_effect_node(water);
+    if temporal {
+        let mut echo = instantiate_effect_node(EffectType::Echo).unwrap();
+        echo.set_static_value_by_parameter(
+            &EffectType::Echo.parameter_id("echo_time").unwrap(),
+            PropertyValue::Float(-0.04),
+        )
+        .unwrap();
+        clip.add_effect_node(echo);
+    }
     sequence.video_tracks[0].add_clip(clip).unwrap();
     let mut timeline = TimelineExportSnapshot::unprepared(
         Default::default(),
@@ -104,6 +122,11 @@ fn export_simulation_asset_replay_observes_budget_cancellation_and_exact_source(
         cancellation: &cancel,
     };
     assert!(closure.node(closure.root()).unwrap().needs_asset_simulation_history());
+    if temporal {
+        let batch = &closure.node(closure.root()).unwrap().evaluation().temporal_batches()[0];
+        assert_eq!(batch.auxiliary_demands().demands().len(), 2);
+        assert!(batch.execution().needs_simulation_history());
+    }
     let grant = context.visual_session.composite_scratch.cpu_working_set_diagnostics().grant;
     context.visual_session.composite_scratch.reconfigure_cpu_working_set(
         mondrian_renderer::TimelineCpuWorkingSetGrant { max_active_bytes: 1, ..grant },
@@ -134,6 +157,14 @@ fn export_simulation_asset_replay_observes_budget_cancellation_and_exact_source(
     assert!(held > 0);
     assert!(!bound.node(bound.root()).unwrap().needs_asset_simulation_history());
     assert!(closure.node(closure.root()).unwrap().needs_asset_simulation_history());
+    if temporal {
+        let batch = &bound.node(bound.root()).unwrap().evaluation().temporal_batches()[0];
+        for frame in [1, 2] {
+            let local_time = TimelineTime::new(frame, 25).unwrap();
+            let graph = batch.execution().graph_at(local_time).expect("frozen sample");
+            assert!(!graph.needs_simulation_history());
+        }
+    }
     let mut second = None;
     execute_bound_visual_frame(
         &timeline,
