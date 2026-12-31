@@ -1,6 +1,6 @@
 //! COL-01 Integrated Color Stage A+B+C integration tests.
 //!
-//! Covers the fresh 36-key schema and workbook order, the new `builtin.integrated_color`
+//! Covers the fresh 41-key schema and workbook order, the new `builtin.integrated_color`
 //! registry identity, hash/shape tag 204, cost 12, the reserved scratch ceiling,
 //! Float32 FullFrame admission, authored animation/placement, fail-closed
 //! validation, the four groups, rejection of incomplete 13- and 20-key
@@ -22,27 +22,27 @@ use crate::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_rgba_f32,
     apply_integrated_color_rgba_f32_controlled, build_effect_render_graph,
     compile_clip_effect_graph, compiled_effect_graph_supports_rgba_f32, effect_definition,
-    effect_library_types, instantiate_effect_node, integrated_color_frame_f32,
-    integrated_color_grade_from_node, lower_effect_graph_to_gpu_plan, EffectColorDomain,
-    EffectDeterminism, EffectExecutionModes, EffectFloatFrameView, EffectFrameExtent,
-    EffectGraphBuildError, EffectGraphNodeId, EffectGraphNodeKind, EffectGraphTopology, EffectNode,
-    EffectNodeExt, EffectProcessingBackend, EffectRenderGraph, EffectRenderOp,
-    EffectResourceLifetime, EffectRoiPropagation, EffectTemporalInputExtent, EffectType,
-    EffectValueFormat, EffectWorkingPrecision, IntegratedColorError, IntegratedColorExecutionError,
-    IntegratedColorGrade, IntegratedColorLook, IntegratedColorParameters, ThreeWayColorGrade,
-    INTEGRATED_COLOR_DEFAULT_GRAY, INTEGRATED_COLOR_DEFAULT_VIGNETTE_FEATHER,
-    INTEGRATED_COLOR_DEFAULT_VIGNETTE_MIDPOINT, INTEGRATED_COLOR_ESTIMATED_COST,
-    INTEGRATED_COLOR_GROUP_BASIC, INTEGRATED_COLOR_GROUP_CREATIVE, INTEGRATED_COLOR_GROUP_HSL,
-    INTEGRATED_COLOR_GROUP_VIGNETTE, INTEGRATED_COLOR_LOOK_KEYS, INTEGRATED_COLOR_LOOK_PROFILES,
-    INTEGRATED_COLOR_MAX_HSL_BLUR, INTEGRATED_COLOR_MAX_HSL_DENOISE,
-    INTEGRATED_COLOR_MAX_SCRATCH_FRAMES, INTEGRATED_COLOR_MAX_VIGNETTE_AMOUNT,
-    INTEGRATED_COLOR_MAX_VIGNETTE_FEATHER, INTEGRATED_COLOR_MAX_VIGNETTE_MIDPOINT,
-    INTEGRATED_COLOR_MAX_VIGNETTE_ROUNDNESS, INTEGRATED_COLOR_MIN_HSL_BLUR,
-    INTEGRATED_COLOR_MIN_HSL_DENOISE, INTEGRATED_COLOR_MIN_VIGNETTE_AMOUNT,
-    INTEGRATED_COLOR_MIN_VIGNETTE_FEATHER, INTEGRATED_COLOR_MIN_VIGNETTE_MIDPOINT,
-    INTEGRATED_COLOR_MIN_VIGNETTE_ROUNDNESS, INTEGRATED_COLOR_PARAMETER_IDS,
-    INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS, INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS,
-    INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS,
+    effect_library_types, instantiate_effect_node,
+    integrated_color::integrated_color_grade_from_node, integrated_color_frame_f32,
+    lower_effect_graph_to_gpu_plan, EffectColorDomain, EffectDeterminism, EffectExecutionModes,
+    EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeId,
+    EffectGraphNodeKind, EffectGraphTopology, EffectNode, EffectNodeExt, EffectProcessingBackend,
+    EffectRenderGraph, EffectRenderOp, EffectResourceLifetime, EffectRoiPropagation,
+    EffectTemporalInputExtent, EffectType, EffectValueFormat, EffectWorkingPrecision,
+    IntegratedColorError, IntegratedColorExecutionError, IntegratedColorGrade, IntegratedColorLook,
+    IntegratedColorParameters, ThreeWayColorGrade, INTEGRATED_COLOR_DEFAULT_GRAY,
+    INTEGRATED_COLOR_DEFAULT_VIGNETTE_FEATHER, INTEGRATED_COLOR_DEFAULT_VIGNETTE_MIDPOINT,
+    INTEGRATED_COLOR_ESTIMATED_COST, INTEGRATED_COLOR_GROUP_BASIC, INTEGRATED_COLOR_GROUP_CREATIVE,
+    INTEGRATED_COLOR_GROUP_HSL, INTEGRATED_COLOR_GROUP_VIGNETTE, INTEGRATED_COLOR_LOOK_KEYS,
+    INTEGRATED_COLOR_LOOK_PROFILES, INTEGRATED_COLOR_MAX_HSL_BLUR,
+    INTEGRATED_COLOR_MAX_HSL_DENOISE, INTEGRATED_COLOR_MAX_SCRATCH_FRAMES,
+    INTEGRATED_COLOR_MAX_VIGNETTE_AMOUNT, INTEGRATED_COLOR_MAX_VIGNETTE_FEATHER,
+    INTEGRATED_COLOR_MAX_VIGNETTE_MIDPOINT, INTEGRATED_COLOR_MAX_VIGNETTE_ROUNDNESS,
+    INTEGRATED_COLOR_MIN_HSL_BLUR, INTEGRATED_COLOR_MIN_HSL_DENOISE,
+    INTEGRATED_COLOR_MIN_VIGNETTE_AMOUNT, INTEGRATED_COLOR_MIN_VIGNETTE_FEATHER,
+    INTEGRATED_COLOR_MIN_VIGNETTE_MIDPOINT, INTEGRATED_COLOR_MIN_VIGNETTE_ROUNDNESS,
+    INTEGRATED_COLOR_PARAMETER_IDS, INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS,
+    INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS, INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS,
 };
 
 const WS: WorkingColorSpace = WorkingColorSpace::LinearRec709;
@@ -1383,6 +1383,11 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
         ("vibrance", "自然饱和度"),
         ("creative_saturation", "调整·饱和度"),
         ("tint_balance", "色调平衡"),
+        ("hue_vs_saturation", "色相对饱和度"),
+        ("hue_vs_hue", "色相对色相"),
+        ("hue_vs_luma", "色相对亮度"),
+        ("luma_vs_saturation", "亮度对饱和度"),
+        ("saturation_vs_saturation", "饱和度对饱和度"),
         ("hsl_set_color", "设置颜色"),
         ("hsl_add_color", "添加颜色"),
         ("hsl_remove_color", "移除颜色"),
@@ -1405,7 +1410,9 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
             INTEGRATED_COLOR_GROUP_BASIC
         } else if index < 20 {
             INTEGRATED_COLOR_GROUP_CREATIVE
-        } else if index < 32 {
+        } else if index < 25 {
+            "曲线"
+        } else if index < 37 {
             INTEGRATED_COLOR_GROUP_HSL
         } else {
             INTEGRATED_COLOR_GROUP_VIGNETTE
@@ -1424,17 +1431,17 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
                 )
             })
             .collect::<Vec<_>>(),
-        "exactly thirty-six workbook-order rows: 13 基本校正, 7 创意, 12 HSL 辅助, 4 晕影"
+        "exactly 41 rows: 13 基本校正, 7 创意, 5 曲线, 12 HSL 辅助, 4 晕影"
     );
-    assert_eq!(ordered.len(), 36);
-    assert_eq!(fresh.properties.iter().count(), 36);
+    assert_eq!(ordered.len(), 41);
+    assert_eq!(fresh.properties.iter().count(), 41);
     assert_eq!(
         instantiate_effect_node(EffectType::IntegratedColor)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        36
+        41
     );
     assert_eq!(
         labels.iter().map(|(parameter, _)| *parameter).collect::<Vec<_>>(),
@@ -1452,7 +1459,7 @@ fn fresh_schema_has_exactly_thirty_six_stage_abc_workbook_controls_in_order() {
         "the next seven keys are the frozen Stage B Creative prefix"
     );
     assert_eq!(
-        &INTEGRATED_COLOR_PARAMETER_IDS[20..],
+        &INTEGRATED_COLOR_PARAMETER_IDS[25..],
         &INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS[..],
         "the final sixteen keys are the Stage C HSL Secondary + Vignette controls"
     );
@@ -1949,7 +1956,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
             .properties
             .iter()
             .count(),
-        36
+        41
     );
 
     let colors = crate::effect_category_tree();
@@ -2127,7 +2134,7 @@ fn excluded_fourteen_never_enter_schema_and_stage_c_controls_are_present() {
     }
     assert_eq!(
         fresh.properties.iter().count(),
-        36,
+        41,
         "every implemented Stage C row is present and no excluded row is smuggled in"
     );
     assert!(
@@ -2180,7 +2187,7 @@ fn excluded_fourteen_never_enter_schema_and_stage_c_controls_are_present() {
 
     // A complete Stage A+B bag plus one Stage C control is a 21-key partial
     // bag: it must name the missing Stage C keys and the Stage C control that
-    // is present, never accept a 21..=35-key prefix.
+    // is present, never accept a 21..=40-key prefix.
     let mut stage_b_bag = fresh.clone();
     for parameter in stage_c {
         assert!(
@@ -3607,7 +3614,7 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six
             "{name} must change the fingerprint"
         );
     }
-    // All 36 control IDs are covered by the sensitivity list above (each Color
+    // All 36 scalar-grade control IDs are covered by the sensitivity list above (each Color
     // row contributes r/g/b and one count; all 28 Floats, 3 Bools and the Look
     // Enum are present as separate entries).
     assert_eq!(variants.len(), 44);
@@ -3615,7 +3622,10 @@ fn hash_payload_is_tag_204_plus_controls_and_luminance_and_covers_all_thirty_six
         variants.iter().map(|(name, _)| name.split('.').next().unwrap()).collect();
     assert_eq!(
         covered,
-        INTEGRATED_COLOR_PARAMETER_IDS.into_iter().collect::<BTreeSet<_>>()
+        INTEGRATED_COLOR_PARAMETER_IDS
+            .into_iter()
+            .filter(|key| !key.contains("_vs_"))
+            .collect::<BTreeSet<_>>()
     );
     // Every one of the eight Look option indices changes the hash stream and
     // fingerprint; all eight are distinct from each other.
@@ -4276,7 +4286,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     validate_prepared(&base).expect("base validates");
     assert!(integrated_op(&build(&base).expect("base build")).is_some());
 
-    // A 35-key bag (one key missing from the complete Stage A+B+C schema) is
+    // A 40-key bag (one key missing from the complete Stage A+B+C schema) is
     // not a legal prefix: the direct reader, prepared schema gate and graph
     // build all fail closed naming the missing key. Nothing is defaulted or
     // backfilled. A removed Stage B key names the Stage B tail, a removed
@@ -4284,7 +4294,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     for parameter in INTEGRATED_COLOR_PARAMETER_IDS {
         let partial = remove(&base, parameter);
         let error = integrated_color_grade_from_node(&partial, tt(0), WS)
-            .expect_err("35-key partial bag must fail direct reading");
+            .expect_err("40-key partial bag must fail direct reading");
         match &error {
             IntegratedColorError::InvalidBag { reason } => {
                 assert!(
@@ -4293,11 +4303,11 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 );
                 assert!(reason.contains("missing:"), "{reason}");
             }
-            other => panic!("expected InvalidBag for 35-key partial, got {other:?}"),
+            other => panic!("expected InvalidBag for 40-key partial, got {other:?}"),
         }
-        let prepared = validate_prepared(&partial).expect_err("35-key partial must fail prepared");
+        let prepared = validate_prepared(&partial).expect_err("40-key partial must fail prepared");
         invalid(&prepared, parameter);
-        let built = build(&partial).expect_err("35-key partial must fail graph build");
+        let built = build(&partial).expect_err("40-key partial must fail graph build");
         invalid(&built, parameter);
     }
 
@@ -5442,7 +5452,7 @@ fn full_color_layout_preserves_placement_pixels_and_rejects_truncated_snapshots(
             ));
         }
     }
-    // A full 36-key active bag is StageC and edits by definition-stable id reach
+    // A full 41-key active bag is StageC and edits by definition-stable id reach
     // each new control; its placement keeps the same grade and pixels.
     let mut full = active_b_source.clone();
     for (parameter, value) in [
@@ -7730,4 +7740,33 @@ fn stage_c_alpha_nonfinite_overflow_spatial_poll_cadence_and_checkpoints_fail_cl
     let extended = [2.0_f32, -0.1, 0.5, 1.0];
     let extended_out = grade.apply_pixel(extended);
     assert_eq!(extended_out[3].to_bits(), 1.0_f32.to_bits());
+}
+
+#[test]
+fn integrated_color_secondary_curves_run_between_creative_and_selective_stages() {
+    let pixels = [
+        [0.8, 0.33, 0.21, 1.],
+        [0.14, 0.2, 0.75, 0.35],
+        [0.1, 0.4, 0.7, 0.],
+    ];
+    let t = tt(0);
+    let a = ("exposure", float(-0.6));
+    let b = ("vignette_amount", float(-2.));
+    let before = run_frame(&fresh_node(std::slice::from_ref(&a)), &pixels, 3, 1, t);
+    let mut keys = std::collections::HashSet::new();
+    for &key in &INTEGRATED_COLOR_PARAMETER_IDS[20..25] {
+        let curve = (
+            key,
+            PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.63).unwrap()),
+        );
+        let effect = fresh_node(&[a.clone(), curve.clone(), b.clone()]);
+        let graph = compile_clip_effect_graph(std::slice::from_ref(&effect), &[], t, WS).unwrap();
+        assert!(keys.insert(graph.signature_hash()));
+        let mid = run_frame(&fresh_node(&[curve]), &before, 3, 1, t);
+        assert_ne!(mid, before, "{key}");
+        let expected = run_frame(&fresh_node(std::slice::from_ref(&b)), &mid, 3, 1, t);
+        let actual = run_frame(&effect, &pixels, 3, 1, t);
+        assert_eq!(actual, expected, "{key}");
+        assert_eq!(actual[1][3], pixels[1][3]);
+    }
 }

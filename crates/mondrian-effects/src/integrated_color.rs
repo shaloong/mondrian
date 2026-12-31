@@ -1,14 +1,14 @@
 //! COL-01 Integrated Color Stage A+B+C (`builtin.integrated_color`): clean-room CPU
 //! Float32 Basic Correction + HDR + Creative + HSL Secondary + Vignette kernel.
 //!
-//! The integrated grade has one 36-control schema and a dedicated render operation.
+//! The integrated grade shares a curve operator with the standalone curve editor.
 //!
 //! # Workbook scope (Stage A+B+C)
 //!
 //! The COL-01 reference lists 50 controls. Integrated Color
-//! implements **36 of those 50 rows** in exact workbook order: the thirteen
+//! exposes 41 controls in workbook order. These include the thirteen
 //! Stage A Basic Correction rows under `基本校正` (Basic Correction), the seven
-//! Stage B Creative rows under `创意` (Creative), the twelve HSL Secondary rows
+//! Creative rows, five editable secondary curves, the twelve HSL Secondary rows
 //! under `HSL 辅助` (HSL Secondary) and the four Vignette rows under `晕影`
 //! (Vignette):
 //!
@@ -58,13 +58,10 @@
 //! `warm_film`, `cool_film`, `faded_matte`, `high_contrast`, `bleach_bypass`,
 //! `monochrome`, `teal_orange`).
 //!
-//! The remaining fourteen workbook rows are deliberately **not** represented
-//! by schema, placeholder or inert keys: Input LUT, Auto Tone intensity, Look
-//! colour space, HDR Range, five curve selectors, Face Detection, Wheels HDR
-//! White, SpeedGrade custom layer, Legacy Tone And Saturation and Auto Color
-//! Active never enter this effect's schema. The honest ceiling is therefore
-//! **36/50** (Stage A 13 + Stage B 7 + Stage C 16) effective controls. It is a
-//! P1 partial implementation and does not claim 50/50.
+//! Five normalized curves run in working space after the creative look.
+//! Neutral curves keep both processing halves in the same grade. Active
+//! curves lower to the existing point-pass operator between two grades.
+//! Transform resources and automated analysis require separate host support.
 //!
 //! # Clean-room contract
 //!
@@ -287,7 +284,7 @@ pub const INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
 ];
 
 /// The complete implemented parameter set: Stage A, Stage B and Stage C.
-pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 36] = [
+pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 41] = [
     "high_dynamic_range",
     "basic_hdr_white",
     "white_balance",
@@ -308,6 +305,11 @@ pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 36] = [
     "vibrance",
     "creative_saturation",
     "tint_balance",
+    "hue_vs_saturation",
+    "hue_vs_hue",
+    "hue_vs_luma",
+    "luma_vs_saturation",
+    "saturation_vs_saturation",
     "hsl_set_color",
     "hsl_add_color",
     "hsl_remove_color",
@@ -957,7 +959,7 @@ pub enum IntegratedColorError {
     /// Integrated Color controls were requested for a different effect type.
     #[error("Integrated Color controls may only be evaluated on builtin.integrated_color")]
     WrongEffectType,
-    /// A descriptor differs from the registered 36-control layout.
+    /// A descriptor differs from the registered integrated layout.
     #[error("invalid Integrated Color bag: {reason}")]
     InvalidBag {
         /// Human-readable structural diagnostic naming the affected keys.
@@ -2146,7 +2148,7 @@ fn integrated_color_parameter_id(parameter: &str) -> mondrian_core::ParameterId 
 /// [`IntegratedColorError::InvalidBag`] for a non-canonical stored key set,
 /// [`IntegratedColorError::InvalidOption`] for an unknown Look key and the
 /// parameter-named reader/validation error for any malformed value.
-pub fn integrated_color_grade_from_node(
+pub(crate) fn integrated_color_grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
     working_color_space: WorkingColorSpace,
@@ -2750,6 +2752,157 @@ pub fn apply_integrated_color_rgba_f32_controlled<E>(
     Ok(())
 }
 
+/// A curve is an independent color operation between the creative look and
+/// the secondary key. Keep the fused scalar/spatial grade for neutral curves.
+#[derive(Debug)]
+pub struct IntegratedStages {
+    pub before: Option<IntegratedColorGrade>,
+    pub curves: Option<crate::PreparedColorCurves>,
+    pub after: Option<IntegratedColorGrade>,
+}
+
+/// Compile a complete authoring snapshot in evaluation order.
+pub fn integrated_stages(
+    effect: &EffectNode,
+    time: TimelineTime,
+    space: WorkingColorSpace,
+) -> Result<IntegratedStages, IntegratedColorError> {
+    use mondrian_core::NormalizedCurve;
+    let grade = integrated_color_grade_from_node(effect, time, space)?;
+    let read = |parameter: &'static str| {
+        effect
+            .evaluate_curve_parameter(&integrated_color_parameter_id(parameter), time)
+            .ok_or(IntegratedColorError::WrongType { parameter })
+    };
+    let neutral = NormalizedCurve::flat(0.5).expect("neutral secondary curve");
+    let values = [
+        read("hue_vs_saturation")?,
+        read("hue_vs_hue")?,
+        read("hue_vs_luma")?,
+        read("luma_vs_saturation")?,
+        read("saturation_vs_saturation")?,
+    ];
+    let fused = || IntegratedStages {
+        before: (!grade.is_identity()).then_some(grade),
+        curves: None,
+        after: None,
+    };
+    if values.iter().all(|value| value == &neutral) {
+        return Ok(fused());
+    }
+    let identity = NormalizedCurve::identity();
+    let curves = crate::PreparedColorCurves::new(
+        crate::ColorCurvesAuthoring {
+            mode: crate::ColorCurvesMode::Rgb,
+            master: &identity,
+            red: &identity,
+            green: &identity,
+            blue: &identity,
+            hue_vs_saturation: &values[0],
+            hue_vs_hue: &values[1],
+            hue_vs_luma: &values[2],
+            luma_vs_saturation: &values[3],
+            saturation_vs_saturation: &values[4],
+            saturation_vs_luma: &neutral,
+        },
+        space,
+    );
+    if curves.is_identity() {
+        return Ok(fused());
+    }
+    let IntegratedColorParameters {
+        high_dynamic_range,
+        basic_hdr_white,
+        white_balance,
+        temperature,
+        tint,
+        basic_saturation,
+        exposure,
+        contrast,
+        highlights,
+        shadows,
+        whites,
+        blacks,
+        hdr_specular,
+        look,
+        look_intensity,
+        faded_film,
+        creative_sharpen,
+        vibrance,
+        creative_saturation,
+        tint_balance,
+        hsl_set_color,
+        hsl_add_color,
+        hsl_remove_color,
+        hsl_show_mask,
+        hsl_invert_mask,
+        hsl_denoise,
+        hsl_blur,
+        hsl_correction_temperature,
+        hsl_correction_tint,
+        hsl_correction_contrast,
+        hsl_correction_sharpen,
+        hsl_correction_saturation,
+        vignette_amount,
+        vignette_midpoint,
+        vignette_roundness,
+        vignette_feather,
+    } = grade.parameters;
+    let before = IntegratedColorGrade::new(
+        IntegratedColorParameters {
+            high_dynamic_range,
+            basic_hdr_white,
+            white_balance,
+            temperature,
+            tint,
+            basic_saturation,
+            exposure,
+            contrast,
+            highlights,
+            shadows,
+            whites,
+            blacks,
+            hdr_specular,
+            look,
+            look_intensity,
+            faded_film,
+            creative_sharpen,
+            vibrance,
+            creative_saturation,
+            tint_balance,
+            ..IntegratedColorParameters::documented_defaults()
+        },
+        space,
+    )?;
+    let after = IntegratedColorGrade::new(
+        IntegratedColorParameters {
+            hsl_set_color,
+            hsl_add_color,
+            hsl_remove_color,
+            hsl_show_mask,
+            hsl_invert_mask,
+            hsl_denoise,
+            hsl_blur,
+            hsl_correction_temperature,
+            hsl_correction_tint,
+            hsl_correction_contrast,
+            hsl_correction_sharpen,
+            hsl_correction_saturation,
+            vignette_amount,
+            vignette_midpoint,
+            vignette_roundness,
+            vignette_feather,
+            ..IntegratedColorParameters::documented_defaults()
+        },
+        space,
+    )?;
+    Ok(IntegratedStages {
+        before: (!before.is_identity()).then_some(before),
+        curves: Some(curves),
+        after: (!after.is_identity()).then_some(after),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2881,7 +3034,7 @@ mod tests {
         assert_eq!(INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS.len(), 13);
         assert_eq!(INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS.len(), 7);
         assert_eq!(INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.len(), 16);
-        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 36);
+        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 41);
         assert_eq!(
             &INTEGRATED_COLOR_PARAMETER_IDS[..13],
             &INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS
@@ -2891,7 +3044,7 @@ mod tests {
             &INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS
         );
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[20..],
+            &INTEGRATED_COLOR_PARAMETER_IDS[25..],
             &INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS
         );
         assert_eq!(INTEGRATED_COLOR_DEFAULT_GRAY, 192.0 / 255.0);

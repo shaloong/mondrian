@@ -1660,6 +1660,22 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
                 Some(step),
             );
         }
+        for (key, label) in [
+            ("hue_vs_saturation", "色相对饱和度"),
+            ("hue_vs_hue", "色相对色相"),
+            ("hue_vs_luma", "色相对亮度"),
+            ("luma_vs_saturation", "亮度对饱和度"),
+            ("saturation_vs_saturation", "饱和度对饱和度"),
+        ] {
+            define_builtin_curve_property(
+                properties,
+                effect_type,
+                key,
+                "曲线",
+                label,
+                NormalizedCurve::flat(0.5).expect("neutral secondary curve"),
+            );
+        }
         const HSL_GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_HSL;
         for (parameter, label, default) in [
             ("hsl_set_color", "设置颜色", defaults.hsl_set_color),
@@ -1819,7 +1835,7 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
     },
     factory: Factory::Frame(|_| {
         Arc::new(move |effect, context, graph| {
-            let grade = crate::integrated_color::integrated_color_grade_from_node(
+            let stages = crate::integrated_color::integrated_stages(
                 effect,
                 context.time,
                 context.working_color_space,
@@ -1829,8 +1845,13 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
                 effect_id: effect.id,
                 reason: error.to_string(),
             })?;
-            // All stages share one FullFrame grade. Identity emits no work.
-            if !grade.is_identity() {
+            if let Some(grade) = stages.before {
+                graph.append_unary(EffectRenderOp::IntegratedColor { grade });
+            }
+            if let Some(curves) = stages.curves {
+                graph.append_unary(EffectRenderOp::ColorCurves { curves: Arc::new(curves) });
+            }
+            if let Some(grade) = stages.after {
                 graph.append_unary(EffectRenderOp::IntegratedColor { grade });
             }
             Ok(())
