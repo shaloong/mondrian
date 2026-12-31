@@ -1665,6 +1665,16 @@ fn normalized_rgb_coordinate(rgb: [f32; 3]) -> [f32; 3] {
     positive.map(|channel| channel / scale)
 }
 
+/// Hue in the same scene-linear coordinates used by the qualifier. A neutral
+/// pixel has no center hue and must not silently retarget the key to red.
+pub fn sampled_hue_degrees(rgb: [f32; 3]) -> Option<f32> {
+    if !rgb.into_iter().all(f32::is_finite) {
+        return None;
+    }
+    let (hue, saturation) = rgb_hue_saturation(rgb.map(|channel| channel.max(0.)));
+    (saturation > f32::EPSILON).then_some(hue * 360.)
+}
+
 fn rgb_hue_saturation(rgb: [f32; 3]) -> (f32, f32) {
     let maximum = rgb.into_iter().fold(f32::NEG_INFINITY, f32::max);
     let minimum = rgb.into_iter().fold(f32::INFINITY, f32::min);

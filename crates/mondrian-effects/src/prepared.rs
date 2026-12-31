@@ -2100,6 +2100,28 @@ impl PreparedEffectProgram {
         self.input_for_stage(graph.processor_input_stage(node)?)
     }
 
+    /// Locate the certified binding of one enabled Clip effect, excluding grade
+    /// assignments and synthetic mask stages. Never interpret a UI list index
+    /// as a compiled stage position (disabled effects have no stage).
+    pub fn stack_stage(&self, id: EffectId) -> Option<&CompiledEffectStageBinding> {
+        let mut matches = self
+            .inner
+            .stack
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, instance)| instance.effect.id == id);
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        self.inner
+            .zero_compiled
+            .stage_bindings()
+            .iter()
+            .find(|binding| binding.origin() == Some(EffectStageOrigin::Stack { index }))
+    }
+
     /// Bind an entering-value capability from this program's actual compiler
     /// binding. This is not an authored stack index or an EffectId lookup.
     /// Synthetic composite/mask stages and zero-input producers have no such
