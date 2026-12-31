@@ -1706,6 +1706,22 @@ impl PreparedEffectInput {
         )
     }
 
+    /// Tracked foregrounds belonging to this exact Object Removal stage.
+    /// The entering graph has no downstream mask nodes, so hold the author's
+    /// immutable tracks rather than re-evaluating a consumer recursively.
+    pub fn clean_plate_occlusion(&self) -> Option<crate::clean_plate::CleanPlateOcclusion<'_>> {
+        let EffectStageOrigin::Stack { index } = self.origin else {
+            return None;
+        };
+        let instance = self.program.inner.stack.instances.get(index)?;
+        // Program masks are filtered to Clip coverage. The author stack owns
+        // every target, including masks scoped exclusively to this effect.
+        crate::clean_plate::CleanPlateOcclusion::new(
+            &instance.effect,
+            &self.program.inner.stack.masks,
+        )
+    }
+
     /// Exact Definition position, including any shared grade assignment.
     pub const fn origin(&self) -> EffectStageOrigin {
         self.origin

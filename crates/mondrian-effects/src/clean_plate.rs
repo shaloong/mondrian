@@ -12,6 +12,10 @@ use crate::{EffectProcessorControl, EffectProcessorStopReason};
 
 mod alignment;
 pub use alignment::{CleanPlateAlignedFrame, CleanPlateReprojection};
+mod occlusion;
+pub use occlusion::{
+    accumulate_visible_band_f32, CleanPlateOcclusion, MISSING as CLEAN_PLATE_MISSING,
+};
 
 pub const CLEAN_PLATE_MAX_REFERENCES: usize = 200;
 
@@ -163,6 +167,10 @@ pub enum CleanPlateError {
     InputAlpha,
     #[error("Clean Plate streaming requires an average or maximum reference in order")]
     StreamingReference,
+    #[error("Clean Plate mask workspace exceeds addressable memory")]
+    MaskWorkspace,
+    #[error(transparent)]
+    Mask(#[from] crate::mask_raster::MaskRasterError),
     #[error(transparent)]
     InputFrame(#[from] crate::EffectFloatFrameError),
     #[error("Clean Plate band execution stopped: {0:?}")]
@@ -301,8 +309,8 @@ impl CleanPlateTrack {
 }
 
 /// Reduce equally sized bands of aligned straight RGBA samples in reference order.
-/// Inputs must hold finite RGB and normalized coverage. The caller owns an
-/// unpublished output band and discards it if the scheduler stops the reduction.
+/// Inputs hold finite RGB and normalized coverage or CLEAN_PLATE_MISSING.
+/// Empty sets retain that marker for the host to resolve before publication.
 pub fn reduce_clean_plate_band_f32(
     references: &[&[[f32; 4]]],
     sampling: CleanPlateSampling,
@@ -315,18 +323,33 @@ pub fn reduce_clean_plate_band_f32(
     }
 
     let mut scratch = [0.0; CLEAN_PLATE_MAX_REFERENCES];
-    let values = &mut scratch[..references.len()];
-    let weight = 1.0 / references.len() as f32;
+    let mut visible = [[0.; 4]; CLEAN_PLATE_MAX_REFERENCES];
     for (index, pixel) in output.iter_mut().enumerate() {
         if index.is_multiple_of(64) {
             control.checkpoint().map_err(CleanPlateError::Stopped)?;
         }
+        // Gather and associate once per pixel. The four median selections
+        // then read a short contiguous set rather than revisiting the stack.
+        let mut count = 0;
+        for band in references {
+            let sample = band[index];
+            if sample[3] >= 0. {
+                visible[count] = associate(sample);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            *pixel = occlusion::MISSING;
+            continue;
+        }
+        let included = &visible[..count];
         let associated = match sampling {
-            CleanPlateSampling::Median => median(references, index, values),
+            CleanPlateSampling::Median => median(included, &mut scratch[..count]),
             CleanPlateSampling::Average => {
+                let weight = 1. / count as f32;
                 let mut average = [0.0; 4];
-                for band in references {
-                    for (value, sample) in average.iter_mut().zip(associate(band[index])) {
+                for &sample in included {
+                    for (value, sample) in average.iter_mut().zip(sample) {
                         *value += sample * weight;
                     }
                 }
@@ -334,8 +357,8 @@ pub fn reduce_clean_plate_band_f32(
             }
             CleanPlateSampling::Maximum => {
                 let mut maximum = [f32::NEG_INFINITY; 4];
-                for band in references {
-                    for (value, sample) in maximum.iter_mut().zip(associate(band[index])) {
+                for &sample in included {
+                    for (value, sample) in maximum.iter_mut().zip(sample) {
                         *value = value.max(sample);
                     }
                 }
@@ -411,19 +434,15 @@ fn finish([r, g, b, a]: [f32; 4]) -> [f32; 4] {
     [finite(r), finite(g), finite(b), a.min(1.0)]
 }
 
-fn median(references: &[&[[f32; 4]]], index: usize, values: &mut [f32]) -> [f32; 4] {
-    let midpoint = values.len() / 2;
+fn median(associated: &[[f32; 4]], values: &mut [f32]) -> [f32; 4] {
+    let visible = associated.len();
+    let midpoint = visible / 2;
     std::array::from_fn(|channel| {
-        for (value, band) in values.iter_mut().zip(references) {
-            let pixel = band[index];
-            *value = if channel == 3 {
-                pixel[3]
-            } else {
-                pixel[channel] * pixel[3]
-            };
+        for (value, sample) in values.iter_mut().zip(associated) {
+            *value = sample[channel];
         }
         let (lower, center, _) = values.select_nth_unstable_by(midpoint, f32::total_cmp);
-        if references.len().is_multiple_of(2) {
+        if visible.is_multiple_of(2) {
             let left = lower
                 .iter()
                 .copied()
@@ -442,6 +461,42 @@ mod tests {
     use crate::stabilization::StabilizationAnalyzer;
     use crate::tracking::TrackingFrame;
     use mondrian_core::mask_data::MaskTrackingSettings;
+
+    #[test]
+    fn clean_plate_reduction_keeps_missing_distinct_from_transparent_coverage() {
+        let absent = CLEAN_PLATE_MISSING;
+        let first = [absent, absent, [0.; 4]];
+        let second = [absent, [1., -0.25, 0., 1.], [2., 0., 0., 1.]];
+        for mode in [
+            CleanPlateSampling::Average,
+            CleanPlateSampling::Maximum,
+            CleanPlateSampling::Median,
+        ] {
+            let mut result = [[0.; 4]; 3];
+            reduce_clean_plate_band_f32(
+                &[&first, &second],
+                mode,
+                &mut result,
+                &mut EffectProcessorControl::uncancelled(),
+            )
+            .unwrap();
+            assert_eq!(result[0], absent);
+            assert_eq!(result[1], second[1]);
+            assert_eq!(
+                result[2],
+                [
+                    2.,
+                    0.,
+                    0.,
+                    if mode == CleanPlateSampling::Maximum {
+                        1.
+                    } else {
+                        0.5
+                    }
+                ]
+            );
+        }
+    }
 
     fn time(numerator: i64, denominator: i64) -> TimelineTime {
         TimelineTime::new(numerator, denominator).unwrap()

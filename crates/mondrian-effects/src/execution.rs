@@ -13,6 +13,7 @@ use crate::{
 use crate::{
     coverage::has_positive_coverage,
     graph::{EffectExecutionSchedule, EffectGraphIdentity},
+    mask_raster::combine_mask_coverage,
     CompiledEffectGraph, EffectDomainTransition, EffectExecutionAdmissionError,
     EffectExecutionSession, EffectExecutionSessionConfig, EffectGraphNodeId, EffectGraphNodeKind,
     EffectProcessingBackend, EffectRenderGraph, EffectRenderOp, EffectWorkingPrecision,
@@ -5187,20 +5188,6 @@ fn matte_mix_u8_in_place(base: &mut [u8], graded: &[u8], matte: &[u8], amount: f
                     + (graded_pixel[channel] as f32 / 255.0) * weight,
             );
         }
-    }
-}
-
-fn combine_mask_coverage(a: f32, b: f32, mask_op: crate::MaskCombineMode) -> f32 {
-    use crate::{mask::MaskOp, MaskCombineMode};
-    let a = a.clamp(0.0, 1.0);
-    let b = b.clamp(0.0, 1.0);
-    match mask_op {
-        MaskCombineMode::Coverage(MaskOp::Add) => a.max(b),
-        MaskCombineMode::Coverage(MaskOp::Subtract) => a * (1.0 - b),
-        MaskCombineMode::Coverage(MaskOp::Intersect) => a.min(b),
-        MaskCombineMode::Coverage(MaskOp::Difference) => (a - b).abs(),
-        MaskCombineMode::Screen => a + (1.0 - a) * b,
-        MaskCombineMode::Multiply => a * b,
     }
 }
 

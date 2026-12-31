@@ -89,7 +89,11 @@ impl CleanPlateReprojection {
         }
         source
             .validate_controlled(&mut || control.checkpoint().map_err(CleanPlateError::Stopped))?;
-        Ok(CleanPlateAlignedFrame { reprojection: self, pixels: source.pixels() })
+        Ok(CleanPlateAlignedFrame {
+            reprojection: self,
+            pixels: source.pixels(),
+            occlusion: None,
+        })
     }
 
     /// Resolve an aligned straight RGBA band from a validated temporal tile.
@@ -114,13 +118,14 @@ impl CleanPlateReprojection {
         } else {
             None
         };
-        self.write_pixels(band, source, output, control)
+        self.write_pixels(band, source, None, output, control)
     }
 
     fn write_pixels(
         self,
         band: EffectPixelRoi,
         source: Option<(EffectPixelRoi, &[[f32; 4]])>,
+        occlusion: Option<&[f32]>,
         output: &mut [[f32; 4]],
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<(), CleanPlateError> {
@@ -136,12 +141,26 @@ impl CleanPlateReprojection {
                 let start = (band.y() - region.y()) as usize * stride
                     + row * stride
                     + (band.x() - region.x()) as usize;
-                for (src, dst) in
-                    pixels[start..start + width].chunks(256).zip(destination.chunks_mut(256))
+                for (chunk, (src, dst)) in pixels[start..start + width]
+                    .chunks(256)
+                    .zip(destination.chunks_mut(256))
+                    .enumerate()
                 {
                     control.checkpoint().map_err(CleanPlateError::Stopped)?;
-                    for (sample, output) in src.iter().copied().zip(dst) {
-                        *output = finish(associate(sample));
+                    if let Some(mask) = occlusion {
+                        for ((sample, output), &alpha) in
+                            src.iter().copied().zip(dst).zip(&mask[start + chunk * 256..])
+                        {
+                            *output = if alpha > 0. {
+                                super::occlusion::MISSING
+                            } else {
+                                finish(associate(sample))
+                            };
+                        }
+                    } else {
+                        for (sample, output) in src.iter().copied().zip(dst) {
+                            *output = finish(associate(sample));
+                        }
                     }
                 }
             }
@@ -151,7 +170,12 @@ impl CleanPlateReprojection {
             if index.is_multiple_of(256) {
                 control.checkpoint().map_err(CleanPlateError::Stopped)?;
             }
-            *pixel = source.map_or([0.0; 4], |(region, pixels)| {
+            let unsupported = if occlusion.is_some() {
+                super::occlusion::MISSING
+            } else {
+                [0.; 4]
+            };
+            *pixel = source.map_or(unsupported, |(region, pixels)| {
                 self.sample(
                     [
                         band.x() + (index % width) as u32,
@@ -159,6 +183,7 @@ impl CleanPlateReprojection {
                     ],
                     region,
                     pixels,
+                    occlusion,
                 )
             });
         }
@@ -186,10 +211,17 @@ impl CleanPlateReprojection {
         Some((first_tap, last_tap - first_tap + 1))
     }
 
-    fn sample(self, target: [u32; 2], region: EffectPixelRoi, source: &[[f32; 4]]) -> [f32; 4] {
+    fn sample(
+        self,
+        target: [u32; 2],
+        region: EffectPixelRoi,
+        source: &[[f32; 4]],
+        occlusion: Option<&[f32]>,
+    ) -> [f32; 4] {
         let x = self.axis_taps(0, target[0], self.extent.width());
         let y = self.axis_taps(1, target[1], self.extent.height());
         let mut result = [0.0; 4];
+        let mut supported = false;
         for vertical in y {
             for horizontal in x {
                 let weight = horizontal.phase_weight
@@ -198,14 +230,24 @@ impl CleanPlateReprojection {
                 if weight <= 0.0 {
                     continue;
                 }
+                supported = true;
                 let index = (vertical.coordinate - region.y()) as usize * region.width() as usize
                     + (horizontal.coordinate - region.x()) as usize;
+                // A positive-weight tap touching the target contaminates this
+                // reference. Never reclassify it as a transparent texel.
+                if occlusion.is_some_and(|mask| mask[index] > 0.) {
+                    return super::occlusion::MISSING;
+                }
                 for (total, channel) in result.iter_mut().zip(associate(source[index])) {
                     *total += channel * weight;
                 }
             }
         }
-        finish(result)
+        if occlusion.is_some() && !supported {
+            super::occlusion::MISSING
+        } else {
+            finish(result)
+        }
     }
 
     fn axis_taps(self, axis: usize, index: u32, extent: u32) -> [Tap; 2] {
@@ -232,9 +274,25 @@ impl CleanPlateReprojection {
 pub struct CleanPlateAlignedFrame<'a> {
     reprojection: CleanPlateReprojection,
     pixels: &'a [[f32; 4]],
+    occlusion: Option<&'a [f32]>,
 }
 
-impl CleanPlateAlignedFrame<'_> {
+impl<'a> CleanPlateAlignedFrame<'a> {
+    /// A visibility predicate lives only for this source. It does not alter
+    /// alpha or any shared decoder/cache storage.
+    pub fn with_occlusion(mut self, coverage: Option<&'a [f32]>) -> Result<Self, CleanPlateError> {
+        if coverage.is_some_and(|m| m.len() != self.pixels.len()) {
+            return Err(CleanPlateError::BandLength);
+        }
+        self.occlusion = coverage;
+        Ok(self)
+    }
+
+    /// Full source-grid coverage for device upload.
+    pub fn occlusion(&self) -> Option<&[f32]> {
+        self.occlusion
+    }
+
     /// Borrow the validated original raster in complete-grid row order.
     pub fn source_pixels(&self) -> &[[f32; 4]] {
         self.pixels
@@ -251,7 +309,7 @@ impl CleanPlateAlignedFrame<'_> {
             .reprojection
             .source_roi(band)?
             .map(|_| (self.reprojection.extent.full_frame_roi(), self.pixels));
-        self.reprojection.write_pixels(band, source, output, control)
+        self.reprojection.write_pixels(band, source, self.occlusion, output, control)
     }
 }
 
