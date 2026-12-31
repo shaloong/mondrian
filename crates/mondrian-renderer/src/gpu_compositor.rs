@@ -20001,76 +20001,106 @@ mod tests {
         let [width, height] = [extent.width(), extent.height()];
         let space = WorkingColorSpace::LinearRec709;
         let sampling = ImageSampling::UNIT_SQUARE;
-        let input = vec![[0.0; 4]; (width * height) as usize];
-        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
-            width,
-            height,
-            sampling,
-            color_space: space,
-            alpha: ColorFrameAlpha::StraightCoverage,
-            data: input.clone(),
-        });
-        let mut author = instantiate_effect_node(EffectType::Paint).unwrap();
-        let mut strokes = PaintStrokes::default();
-        for (index, tool) in [
-            PaintToolKind::Brush,
-            PaintToolKind::Eraser,
-            PaintToolKind::Smudge,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            strokes
-                .append(PaintStroke {
-                    id: index as u32 + 1,
-                    begin: TimelineTime::ZERO,
-                    duration: StrokeDuration::UntilClipEnd,
-                    options: PaintOptions {
-                        tool,
-                        diameter: if index == 0 { 12.0 } else { 3.0 },
-                        color: [1.6, 0.2, 0.8, 1.0],
-                        ..Default::default()
-                    },
-                    normalized_path: if index == 0 {
-                        vec![[0.2, 0.5], [0.7, 0.5]]
-                    } else {
-                        vec![[0.5, 0.3], [0.5, 0.8]]
-                    },
-                })
-                .unwrap();
+        for clone in [false, true] {
+            let mut input = vec![[0.0; 4]; (width * height) as usize];
+            let donor = (width * 9 + 9) as usize;
+            let target = (width * 9 + 33) as usize;
+            if clone {
+                // The first brush overwrites this HDR donor. Clone must still read
+                // the immutable graph input, even when both dabs share one draw.
+                input[donor] = [0.0, 0.0, 2.0, 1.0];
+            }
+            let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+                width,
+                height,
+                sampling,
+                color_space: space,
+                alpha: ColorFrameAlpha::StraightCoverage,
+                data: input.clone(),
+            });
+            let mut author = instantiate_effect_node(EffectType::Paint).unwrap();
+            let mut strokes = PaintStrokes::default();
+            for (index, tool) in [
+                PaintToolKind::Brush,
+                PaintToolKind::Eraser,
+                PaintToolKind::Smudge,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                strokes
+                    .append(PaintStroke {
+                        id: index as u32 + 1,
+                        begin: TimelineTime::ZERO,
+                        duration: StrokeDuration::UntilClipEnd,
+                        options: PaintOptions {
+                            tool,
+                            diameter: if index == 0 { 12.0 } else { 3.0 },
+                            color: [1.6, 0.2, 0.8, 1.0],
+                            ..Default::default()
+                        },
+                        normalized_path: if index == 0 {
+                            vec![[0.2, 0.5], [0.7, 0.5]]
+                        } else {
+                            vec![[0.5, 0.3], [0.5, 0.8]]
+                        },
+                    })
+                    .unwrap();
+            }
+            if clone {
+                strokes
+                    .append(PaintStroke {
+                        id: 4,
+                        begin: TimelineTime::ZERO,
+                        duration: StrokeDuration::UntilClipEnd,
+                        options: PaintOptions {
+                            tool: PaintToolKind::Clone,
+                            diameter: 3.0,
+                            clone_offset: [-24.0, 0.0],
+                            ..Default::default()
+                        },
+                        normalized_path: vec![[33.5 / width as f32, 0.5]],
+                    })
+                    .unwrap();
+            }
+            strokes.store_in_params(&mut author.params).unwrap();
+            let graph = compile_clip_effect_graph(&[author], &[], TimelineTime::ZERO, space).unwrap();
+            let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+                .unwrap()
+                .with_image_sampling(sampling);
+            let format = EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                EffectColorDomain::SceneLinearRgb,
+                ColorFrameAlpha::StraightCoverage,
+            );
+            let cpu = apply_compiled_effect_graph_rgba_f32(
+                EffectFloatFrameView::new(extent, format, sampling, &input),
+                &graph,
+                0,
+            )
+            .unwrap();
+            assert!(cpu.pixels().iter().any(|pixel| pixel[0] > 1.1 && pixel[3] > 0.5));
+            if clone {
+                assert!(cpu.pixels()[donor][0] > 1.1);
+                assert!(cpu.pixels()[target][2] > 1.99);
+                assert!(cpu.pixels()[target][0].abs() < 1.0e-5);
+            }
+            let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+                &context,
+                &[GpuCompositeSpatialLayer {
+                    layer: spatial_test_layer(&frame),
+                    spatial_plan: Some(&pipeline),
+                }],
+                width,
+                height,
+                space,
+            );
+            assert_eq!(diagnostics.spatial_effect_passes, 1);
+            assert_eq!(diagnostics.cpu_fallback_composites, 0);
+            let error = max_spatial_float_error(cpu.pixels(), &actual);
+            eprintln!("Native Paint clone={clone} maximum Float32 error {error:.9e}");
+            assert_spatial_chain_matches(cpu.pixels(), &actual);
         }
-        strokes.store_in_params(&mut author.params).unwrap();
-        let graph = compile_clip_effect_graph(&[author], &[], TimelineTime::ZERO, space).unwrap();
-        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
-            .unwrap()
-            .with_image_sampling(sampling);
-        let format = EffectValueFormat::new(
-            EffectWorkingPrecision::Float32,
-            EffectColorDomain::SceneLinearRgb,
-            ColorFrameAlpha::StraightCoverage,
-        );
-        let cpu = apply_compiled_effect_graph_rgba_f32(
-            EffectFloatFrameView::new(extent, format, sampling, &input),
-            &graph,
-            0,
-        )
-        .unwrap();
-        assert!(cpu.pixels().iter().any(|pixel| pixel[0] > 1.1 && pixel[3] > 0.5));
-        let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
-            &context,
-            &[GpuCompositeSpatialLayer {
-                layer: spatial_test_layer(&frame),
-                spatial_plan: Some(&pipeline),
-            }],
-            width,
-            height,
-            space,
-        );
-        assert_eq!(diagnostics.spatial_effect_passes, 1);
-        assert_eq!(diagnostics.cpu_fallback_composites, 0);
-        let error = max_spatial_float_error(cpu.pixels(), &actual);
-        eprintln!("Native Paint over transparent primary maximum Float32 error {error:.9e}");
-        assert_spatial_chain_matches(cpu.pixels(), &actual);
     }
 
     #[test]
@@ -20756,10 +20786,20 @@ colorspaces:
             BumpChannel::Green,
             BumpChannel::Blue,
             BumpChannel::Alpha,
+            BumpChannel::Red,
+            BumpChannel::Alpha,
         ]
         .into_iter()
         .enumerate()
         .map(|(index, channel)| {
+            if index >= 4 {
+                parameters.surface.ambient_color = [0.3, 0.1, 0.9, 1.0];
+                parameters.surface.material = 92.0;
+                for (slot, light) in parameters.lights.iter_mut().enumerate() {
+                    let mix = slot as f32 * 0.25;
+                    light.color = [mix, 1.0 - mix, 0.35, 1.0];
+                }
+            }
             parameters.bump_channel = channel;
             let grade = LightingGrade::new(parameters).unwrap();
             let policy = AuxiliarySampling {
@@ -20812,6 +20852,8 @@ colorspaces:
             let y = index as u32 / width;
             if (7..=10).contains(&x) && (3..=13).contains(&y) {
                 *pixel = [4.0, 1.5 + x as f32 / 8.0, 0.5, 0.85];
+            } else if (x, y) == (14, 7) {
+                *pixel = [8.0, 0.25, 2.0, 1.0e-8];
             } else if x.is_multiple_of(7) || (x > 11 && y > 8) {
                 *pixel = [0.0; 4];
             } else {
