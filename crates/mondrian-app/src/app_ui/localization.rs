@@ -965,6 +965,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "勾画" => Some("parameter-group-contour-lights"),
         "胶片暗角" => Some("parameter-group-film-damage-vignette"),
         "胶片污迹" => Some("parameter-group-film-damage-dirt"),
+        "胶片纤维与曝光" => Some("parameter-group-film-damage-wear"),
         "胶片划痕 1" => Some("parameter-group-film-damage-scratch-1"),
         "胶片划痕 2" => Some("parameter-group-film-damage-scratch-2"),
         "胶片划痕 3" => Some("parameter-group-film-damage-scratch-3"),
@@ -1307,7 +1308,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6888;
+    const EXPECTED_MESSAGE_COUNT: usize = 6899;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),

@@ -3,6 +3,11 @@ struct Scratch {
     color: vec4<f32>,
 }
 
+struct Fiber {
+    center_tangent: vec4<f32>,
+    shape: vec4<f32>,
+}
+
 struct FilmDamage {
     shift: vec4<f32>,
     vignette: vec4<f32>,
@@ -11,6 +16,9 @@ struct FilmDamage {
     dirt: vec4<f32>,
     dirt_params: vec4<u32>,
     scratches: array<Scratch, 5>,
+    edge_light: vec4<f32>,
+    exposure_count_hotspot: vec4<f32>,
+    fibers: array<Fiber, 8>,
 }
 
 @group(0) @binding(0) var original: texture_2d<f32>;
@@ -71,6 +79,46 @@ fn crossfade(a: vec3<f32>, b: vec3<f32>, weight: f32) -> vec3<f32> {
     return a * (1.0 - weight) + b * weight;
 }
 
+fn fiber_coverage(curve: Fiber, point: vec2<f32>, aa: f32) -> f32 {
+    let line = curve.center_tangent;
+    let chord = curve.shape.x;
+    let bend = curve.shape.y;
+    let radius = curve.shape.z;
+    let delta = point - line.xy;
+    if max(abs(delta.x), abs(delta.y)) > chord + abs(bend) + 2.0 * (radius + aa) {
+        return 0.0;
+    }
+    let u = fma(delta.x, line.z, delta.y * line.w) / chord;
+    if abs(u) >= 1.0 {
+        return 0.0;
+    }
+    let v = fma(delta.y, line.z, -delta.x * line.w);
+    let u2 = u * u;
+    let slope = 2.0 * bend * u / chord;
+    let d = abs(fma(-bend, u2, v)) / sqrt(1.0 + slope * slope);
+    let thickness = radius * (1.0 - u2 * u2);
+    return curve.shape.w * (smooth_profile(-aa, aa, thickness - d) - smooth_profile(-aa, aa, -thickness - d));
+}
+
+fn apply_wear(point: vec2<f32>, color: vec3<f32>) -> vec3<f32> {
+    var rgb = color;
+    let viewport = settings.raster;
+    let control = settings.exposure_count_hotspot;
+    let light = settings.edge_light;
+    if light.w > 0.0 {
+        let distance_xy = min(abs(point), abs(viewport.xy - point));
+        let footprint = light.w * (vec2(1.0) - 0.7 * min(abs(point / viewport.xy - control.zw), vec2(1.0)));
+        let side = 1.0 - smooth_profile(0.0, footprint.y, distance_xy.x);
+        let top = 1.0 - smooth_profile(0.0, footprint.x, distance_xy.y);
+        rgb += light.rgb * (side + top - side * top);
+    }
+    var transmission = control.x;
+    for (var i = 0u; i < u32(control.y); i += 1u) {
+        transmission *= 1.0 - fiber_coverage(settings.fibers[i], point, viewport.w);
+    }
+    return clamp(rgb, vec3(-3.402823466e38), vec3(3.402823466e38)) * transmission;
+}
+
 fn apply_overlay(center: vec2<f32>, input: vec3<f32>) -> vec3<f32> {
     let p = (center + settings.grid.xy) * settings.grid.zw;
     let viewport = settings.raster;
@@ -97,7 +145,7 @@ fn apply_overlay(center: vec2<f32>, input: vec3<f32>) -> vec3<f32> {
         let coverage = 1.0 - smooth_profile(half_width * (1.0 - profile.w), half_width * (1.0 + profile.w) + antialias, offset);
         rgb = crossfade(rgb, scratch.color.rgb, profile.z * coverage);
     }
-    return clamp(rgb, vec3(-3.402823466e38), vec3(3.402823466e38));
+    return clamp(apply_wear(p, rgb), vec3(-3.402823466e38), vec3(3.402823466e38));
 }
 
 fn load_blur(pixel: vec2<i32>, horizontal: bool) -> vec4<f32> {

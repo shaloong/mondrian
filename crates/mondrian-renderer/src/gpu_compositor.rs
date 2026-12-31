@@ -20064,7 +20064,8 @@ mod tests {
                     .unwrap();
             }
             strokes.store_in_params(&mut author.params).unwrap();
-            let graph = compile_clip_effect_graph(&[author], &[], TimelineTime::ZERO, space).unwrap();
+            let graph =
+                compile_clip_effect_graph(&[author], &[], TimelineTime::ZERO, space).unwrap();
             let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
                 .unwrap()
                 .with_image_sampling(sampling);
@@ -20574,7 +20575,13 @@ colorspaces:
         );
         let input = EffectFloatFrameView::new(extent, format, sampling, &pixels);
         let kind = EffectType::FilmDamage;
-        for (blur, draws, grow) in [(0.0, 1, false), (0.9, 2, false), (0.9, 3, true)] {
+        for (blur, draws, grow, wear) in [
+            (0.0, 1, false, false),
+            (0.9, 2, false, false),
+            (0.9, 3, true, false),
+            (0.0, 1, false, true),
+            (0.9, 3, true, true),
+        ] {
             let mut effect = instantiate_effect_node(kind.clone()).unwrap();
             let mut set = |key: &str, value| {
                 effect
@@ -20585,6 +20592,26 @@ colorspaces:
             set("dirt_density", PropertyValue::Float(58.0));
             set("vignette_tilt", PropertyValue::Float(0.8));
             set("vignette_angle", PropertyValue::Float(-27.0));
+            if wear {
+                set("wear_seed", PropertyValue::Int(4107));
+                set("fiber_count", PropertyValue::Int(8));
+                set("fiber_width", PropertyValue::Float(1.75));
+                set("fiber_length", PropertyValue::Float(30.0));
+                set("fiber_opacity", PropertyValue::Float(0.85));
+                set("edge_exposure", PropertyValue::Float(1.2));
+                set("edge_width", PropertyValue::Float(25.));
+                set(
+                    "edge_color",
+                    PropertyValue::Color(mondrian_core::types::Color {
+                        r: 0.85,
+                        g: 0.25,
+                        b: 0.05,
+                        a: 0.6,
+                    }),
+                );
+                set("flicker_stops", PropertyValue::Float(0.2));
+                set("flicker_hz", PropertyValue::Float(3.5));
+            }
             for index in 1..=5 {
                 set(&format!("scratch_{index}_add"), PropertyValue::Bool(true));
                 set(

@@ -8,7 +8,8 @@ use wgpu::util::DeviceExt as _;
 
 const LABEL: &str = "mondrian.film-damage";
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
-pub(crate) const FILM_DAMAGE_CONTROL_BYTES: u64 = 16 * 16;
+pub(crate) const FILM_DAMAGE_CONTROL_BYTES: u64 =
+    std::mem::size_of::<mondrian_effects::film_damage::FilmDamageControls>() as u64;
 
 pub(crate) struct FilmDamageGpu {
     bindings: wgpu::BindGroupLayout,
