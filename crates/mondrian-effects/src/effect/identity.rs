@@ -678,6 +678,10 @@ impl EffectRenderOp {
                 warp.sampling().gpu_controls().map(f32::to_bits).hash(state);
                 warp.sampling().scan_controls().map(f32::to_bits).hash(state);
                 warp.source().hash(state);
+                warp.reprojection
+                    .as_ref()
+                    .map(|grade| grade.gpu_controls().map(|row| row.map(f32::to_bits)))
+                    .hash(state);
             }
             EffectRenderOp::CornerPin { grade } => {
                 grade.corners().map(|corner| corner.map(f32::to_bits)).hash(state);

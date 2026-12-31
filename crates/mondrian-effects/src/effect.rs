@@ -30,7 +30,7 @@ mod flow;
 mod point_tracker;
 mod scribble;
 mod set_channels;
-mod stabilizer;
+pub(crate) mod stabilizer;
 mod surface_map;
 pub(crate) mod timewarp;
 mod vector_blur;
@@ -5495,8 +5495,10 @@ fn define_builtin_property(
         // Phase inversion requires the rate to stay between its nonnegative keys.
         descriptor.schema.allowed_interpolations = vec![Hold, Linear];
     }
-    if matches!(effect_type, EffectType::VideoCollage)
-        && matches!(parameter, "columns" | "rows" | "tile_delay")
+    if (matches!(effect_type, EffectType::VideoCollage)
+        && matches!(parameter, "columns" | "rows" | "tile_delay"))
+        || (*effect_type == EffectType::Stabilizer
+            && matches!(parameter, "fill_history" | "local_strength"))
     {
         descriptor = descriptor
             .with_cache_impact(ParameterCacheImpact::Topology)
@@ -5535,6 +5537,7 @@ fn define_builtin_enum_property(
             | (EffectType::DepthBlur, "depth_source")
             | (EffectType::MultiIdMatte, "mode")
             | (EffectType::VideoCollage, "playback")
+            | (EffectType::Stabilizer, "framing")
             | (EffectType::RadioWaves, "shape")
             | (EffectType::IdMatte | EffectType::ChannelExtract, "channel")
             | (EffectType::OcioColorSpaceTransform, "mode")
@@ -5836,8 +5839,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (
             EffectType::Stabilizer,
             "smoothness" | "max_zoom" | "additional_zoom" | "action_safe_margin" | "crop_balance"
-            | "readout",
+            | "readout" | "local_strength",
         ) => ParameterUnit::Percent,
+        (EffectType::Stabilizer, "fill_history") => ParameterUnit::TimelineTime,
+        (EffectType::Stabilizer, "fill_feather") => ParameterUnit::Pixels,
         (EffectType::Scribble, "angle") => ParameterUnit::Degrees,
         (
             EffectType::Scribble,

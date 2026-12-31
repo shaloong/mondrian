@@ -2,6 +2,9 @@
 
 mod camera;
 mod framing;
+mod reprojection;
+use reprojection::ResidualGrid;
+pub use reprojection::StabilizationReprojection;
 mod scan;
 use crate::tracking::bounds;
 use crate::tracking::rolling::ScanDirection;
@@ -51,6 +54,7 @@ pub struct StabilizationSample {
     /// Exact visual Clip author time of the decoded frame.
     pub time: TimelineTime,
     pose: Pose,
+    residual: ResidualGrid,
     /// Evidence at this timestamp, including explicit analysis breaks.
     pub link: StabilizationLink,
 }
@@ -137,6 +141,7 @@ impl StabilizationAnalyzer {
             return Err(TrackingError::FrameExtentMismatch.into());
         }
         let mut pose = Pose::IDENTITY;
+        let mut residual = ResidualGrid::default();
         let link = match (&self.previous_frame, self.samples.last()) {
             (Some(previous), Some(sample)) if !shot_boundary => {
                 if previous == &frame {
@@ -150,7 +155,7 @@ impl StabilizationAnalyzer {
                         self.tracking,
                         canceled,
                     ) {
-                        Ok(observation) => {
+                        Ok((observation, inliers)) => {
                             let aspect = f64::from(frame.width()) / f64::from(frame.height());
                             if let Some(next) = sample.pose.advance(
                                 observation.transform.matrix(),
@@ -158,6 +163,12 @@ impl StabilizationAnalyzer {
                                 aspect,
                             ) {
                                 pose = next;
+                                residual = ResidualGrid::measure(
+                                    &inliers,
+                                    observation.transform.matrix(),
+                                    [frame.width(), frame.height()],
+                                    observation.quality,
+                                );
                                 StabilizationLink::Measured(observation.quality)
                             } else {
                                 StabilizationLink::UnreliableMotion
@@ -179,7 +190,7 @@ impl StabilizationAnalyzer {
             (Some(_), _) => StabilizationLink::ShotBoundary,
             (None, _) => StabilizationLink::FirstFrame,
         };
-        let sample = StabilizationSample { time, pose, link };
+        let sample = StabilizationSample { time, pose, link, residual };
         self.samples.push(sample);
         self.previous_frame = Some(frame);
         Ok(sample)
@@ -228,7 +239,7 @@ impl TryFrom<StabilizationAnalysisWire> for StabilizationAnalysis {
 /// Original media evidence shared by motion analysis jobs.
 pub use crate::tracking::AnalysisSource as StabilizationSource;
 
-const ANALYSIS_REVISION: u32 = 3;
+const ANALYSIS_REVISION: u32 = 4;
 const EFFECT_RECORD_KEY: &str = "stabilization_analysis";
 
 /// A serializable analysis tied to the exact decoded sources of the observations.
@@ -471,10 +482,11 @@ pub struct StabilizedView {
 }
 
 /// A graph invocation retains its analyzed source for admission and identity.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StabilizationWarp {
     sampling: StabilizationSampling,
     source: Option<StabilizationSource>,
+    pub(crate) reprojection: Option<std::sync::Arc<StabilizationReprojection>>,
 }
 
 /// Coefficients shared by both samplers after graph admission. Device plans
@@ -492,6 +504,7 @@ impl StabilizationWarp {
             return Ok(Self {
                 sampling: StabilizationSampling { matrix: [0.; 9], scan: [0.; 7] },
                 source: None,
+                reprojection: None,
             });
         }
         let [a, b, c, d] = view.linear.map(|v| v / view.zoom);
@@ -504,6 +517,7 @@ impl StabilizationWarp {
         Ok(Self {
             sampling: StabilizationSampling { matrix, scan: view.scan.controls() },
             source: None,
+            reprojection: None,
         })
     }
 
@@ -512,18 +526,18 @@ impl StabilizationWarp {
         self
     }
 
-    pub(crate) const fn source(self) -> Option<StabilizationSource> {
+    pub(crate) const fn source(&self) -> Option<StabilizationSource> {
         self.source
     }
 
     /// The executable inverse transform, independent of the originating asset.
-    pub const fn sampling(self) -> StabilizationSampling {
+    pub const fn sampling(&self) -> StabilizationSampling {
         self.sampling
     }
 
     /// Whether this invocation leaves the image unchanged.
-    pub fn is_identity(self) -> bool {
-        self.sampling.is_identity()
+    pub fn is_identity(&self) -> bool {
+        self.reprojection.is_none() && self.sampling.is_identity()
     }
 }
 
@@ -627,6 +641,10 @@ pub(crate) fn apply_stabilization_f32_controlled<E>(
 struct PreparedSample {
     time: TimelineTime,
     view: StabilizedView,
+    pose: Pose,
+    residual: ResidualGrid,
+    reliable: bool,
+    trusted_start: usize,
     starts_segment: bool,
 }
 
@@ -635,6 +653,7 @@ struct PreparedSample {
 pub struct StabilizationPath {
     samples: Box<[PreparedSample]>,
     end: TimelineTime,
+    raster: [u32; 2],
 }
 
 impl StabilizationAnalysis {
@@ -656,7 +675,8 @@ impl StabilizationAnalysis {
             return Err(StabilizationError::InvalidAnalysis);
         }
         for (index, sample) in samples.iter().enumerate() {
-            if !sample.pose.valid(method, f64::from(raster[0]) / f64::from(raster[1]))
+            if !sample.residual.valid(sample.link)
+                || !sample.pose.valid(method, f64::from(raster[0]) / f64::from(raster[1]))
                 || (sample.link.starts_segment() && sample.pose != Pose::IDENTITY)
                 || (index > 0 && sample.link == StabilizationLink::FirstFrame)
                 || (sample.link == StabilizationLink::IdenticalFrame
@@ -764,6 +784,7 @@ impl StabilizationAnalysis {
             None
         };
         let mut samples = Vec::with_capacity(self.samples.len());
+        let mut trusted_start = 0;
         let mut targets = if plan.needs_targets() {
             Vec::with_capacity(self.samples.len())
         } else {
@@ -806,9 +827,17 @@ impl StabilizationAnalysis {
                 if plan.needs_targets() {
                     targets.push(target);
                 }
+                let reliable = matches!(sample.link, StabilizationLink::Measured(q) if reprojection::reliable(q));
+                if !reliable {
+                    trusted_start = samples.len();
+                }
                 samples.push(PreparedSample {
                     time: sample.time,
                     view,
+                    pose: sample.pose,
+                    residual: sample.residual,
+                    reliable,
+                    trusted_start,
                     starts_segment: index == 0,
                 });
             }
@@ -824,7 +853,11 @@ impl StabilizationAnalysis {
                 sample.view.zoom = zoom;
             }
         }
-        Ok(StabilizationPath { samples: samples.into_boxed_slice(), end: self.end })
+        Ok(StabilizationPath {
+            samples: samples.into_boxed_slice(),
+            end: self.end,
+            raster: self.raster,
+        })
     }
 }
 
@@ -1008,6 +1041,48 @@ mod tests {
         );
         update(
             &mut effect,
+            "framing",
+            PropertyValue::Enum("temporal_fill".into()),
+        );
+        let program =
+            PreparedEffectProgram::prepare(std::slice::from_ref(&effect), &[], color).unwrap();
+        assert_eq!(
+            program.input_history_extent().unwrap().past,
+            crate::EffectTemporalSpan::Finite(time(1, 2))
+        );
+        assert!(program.evaluate(clip_in).unwrap().input_history_binding(0).is_none());
+        let corrected = program.evaluate(sample).unwrap();
+        assert_eq!(corrected.analysis_sources().collect::<Vec<_>>(), [source]);
+        assert_eq!(
+            corrected.stabilization_sources().collect::<Vec<_>>(),
+            [source]
+        );
+        assert_eq!(
+            corrected.primary_temporal_input_extent().unwrap(),
+            crate::EffectTemporalInputExtent::CURRENT_FRAME
+        );
+        let (stage, binding) = corrected.input_history_binding(0).unwrap();
+        assert_eq!(binding.offset(), time(-1, 6));
+        let prefix = program.input_for_stage(stage).unwrap().evaluate(clip_in).unwrap();
+        assert!(prefix.stabilization_sources().next().is_none());
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&corrected).unwrap();
+        let [crate::EffectGpuStage::Spatial {
+            pass: crate::EffectGpuSpatialPass::StabilizationReprojection { grade, slots },
+            ..
+        }] = pipeline.stages()
+        else {
+            panic!("missing history pass")
+        };
+        assert_eq!(slots.as_ref(), [Some(0)]);
+        assert_eq!(grade.history_offset(), Some(time(-1, 6)));
+        update(&mut effect, "fill_feather", PropertyValue::Float(0.));
+        assert_ne!(corrected.semantic_fingerprint(), replay(&effect));
+        update(&mut effect, "fill_history", PropertyValue::Float(0.1));
+        let short =
+            PreparedEffectProgram::prepare(std::slice::from_ref(&effect), &[], color).unwrap();
+        assert!(short.evaluate(sample).unwrap().input_history_binding(0).is_none());
+        update(
+            &mut effect,
             "method",
             PropertyValue::Enum("perspective".into()),
         );
@@ -1116,7 +1191,7 @@ mod tests {
         })
         .unwrap();
         let mut builder = EffectGraphBuilderState::new();
-        builder.append_unary(EffectRenderOp::StabilizationWarp { warp });
+        builder.append_unary(EffectRenderOp::StabilizationWarp { warp: warp.clone() });
         let graph = compile_reference_render_graph(builder.finish()).unwrap();
         let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
         assert!(matches!(pipeline.stages(), [EffectGpuStage::Spatial {
@@ -1150,9 +1225,10 @@ mod tests {
         TimelineTime::new(numerator, denominator).unwrap()
     }
 
-    fn observed(time: TimelineTime, tx: f64, ty: f64) -> StabilizationSample {
+    pub(super) fn observed(time: TimelineTime, tx: f64, ty: f64) -> StabilizationSample {
         StabilizationSample {
             time,
+            residual: Default::default(),
             pose: Pose([tx, ty, 0., 0., 0., 0., 0., 0.]),
             link: StabilizationLink::Measured(TrackingQuality {
                 matched_features: 45,
@@ -1164,7 +1240,10 @@ mod tests {
         }
     }
 
-    fn freeze(mut samples: Vec<StabilizationSample>, end: TimelineTime) -> StabilizationAnalysis {
+    pub(super) fn freeze(
+        mut samples: Vec<StabilizationSample>,
+        end: TimelineTime,
+    ) -> StabilizationAnalysis {
         samples[0].link = StabilizationLink::FirstFrame;
         // Synthetic smoothing fixtures can start at a nonzero displacement.
         StabilizationAnalysis {
@@ -1241,6 +1320,7 @@ mod tests {
             observed(time(0, 1), 0.0, 0.0),
             observed(time(1, 1), 0.10, -0.05),
             StabilizationSample {
+                residual: Default::default(),
                 time: time(2, 1),
                 pose: Pose::IDENTITY,
                 link: StabilizationLink::ShotBoundary,
@@ -1330,6 +1410,7 @@ mod tests {
                 observed(time(1, 10), 0.2, -0.05),
                 observed(time(2, 10), 0., 0.),
                 StabilizationSample {
+                    residual: Default::default(),
                     time: time(3, 10),
                     pose: Pose::IDENTITY,
                     link: StabilizationLink::ShotBoundary,

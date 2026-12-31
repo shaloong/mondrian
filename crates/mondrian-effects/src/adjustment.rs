@@ -3144,7 +3144,7 @@ fn apply_render_op_f32_region_impl<E>(
                 working,
                 region.width as usize,
                 region.height as usize,
-                *warp,
+                warp.clone(),
                 checkpoint,
             )
         }

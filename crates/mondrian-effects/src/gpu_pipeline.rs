@@ -757,6 +757,11 @@ pub enum EffectGpuSpatialPass {
         slots: Arc<[Option<u32>]>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Confidence-weighted local warp and an optional earlier image.
+    StabilizationReprojection {
+        grade: Arc<crate::stabilization::StabilizationReprojection>,
+        slots: Arc<[Option<u32>]>,
+    },
     /// Simulated field with optional live terrain.
     WaveWorld {
         grade: Arc<crate::wave_world::WaveWorldGrade>,
@@ -884,6 +889,7 @@ impl EffectGpuSpatialPass {
             | Self::Foam { slots, .. }
             | Self::TimeDisplacement { slots, .. }
             | Self::WaveWorld { slots, .. }
+            | Self::StabilizationReprojection { slots, .. }
             | Self::Fog3D { slots, .. } => Some(slots),
             _ => None,
         }
@@ -1041,6 +1047,7 @@ impl EffectGpuSpatialPass {
             Self::Foam { .. } => "foam",
             Self::TimeDisplacement { .. } => "time_displacement",
             Self::WaveWorld { .. } => "wave_world",
+            Self::StabilizationReprojection { .. } => "stabilization_reprojection",
             Self::Fog3D { .. } => "fog_3d",
         }
     }
@@ -1227,6 +1234,7 @@ impl EffectGpuSpatialPass {
             | Self::Foam { .. }
             | Self::TimeDisplacement { .. }
             | Self::WaveWorld { .. }
+            | Self::StabilizationReprojection { .. }
             | Self::Fog3D { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
             // the reach is bounded even though the tiled map wraps freely.
@@ -1403,6 +1411,7 @@ impl EffectGpuSpatialPass {
             | Self::Foam { .. }
             | Self::TimeDisplacement { .. }
             | Self::WaveWorld { .. }
+            | Self::StabilizationReprojection { .. }
             | Self::Fog3D { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
             // The window resamples on both axes, so the stage always needs the

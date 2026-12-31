@@ -421,9 +421,9 @@ struct Feature {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Match {
-    from: [f64; 2],
-    to: [f64; 2],
+pub(crate) struct Match {
+    pub(crate) from: [f64; 2],
+    pub(crate) to: [f64; 2],
 }
 
 /// Global camera model fitted to the same bounded feature correspondences.
@@ -474,6 +474,7 @@ pub fn track_frame_pair(
     track_frame_pair_with_refinement(
         reference, candidate, region, method, settings, false, canceled,
     )
+    .map(|(global, _)| global)
 }
 
 /// Estimate global camera motion using subpixel refinement on covered patches.
@@ -483,8 +484,8 @@ pub(crate) fn track_stabilization_pair(
     method: StabilizationMethod,
     settings: MaskTrackingSettings,
     canceled: impl FnMut() -> bool,
-) -> Result<TrackingObservation, TrackingError> {
-    let observation = track_frame_pair_with_refinement(
+) -> Result<(TrackingObservation, Vec<Match>), TrackingError> {
+    let (observation, inliers) = track_frame_pair_with_refinement(
         reference,
         candidate,
         TrackingRegion { min: Vec2::ZERO, max: Vec2::ONE },
@@ -496,7 +497,7 @@ pub(crate) fn track_stabilization_pair(
     if observation.quality.feature_coverage < method.minimum_coverage() {
         return Err(TrackingError::LowConfidence);
     }
-    Ok(observation)
+    Ok((observation, inliers))
 }
 
 fn track_frame_pair_with_refinement(
@@ -507,7 +508,7 @@ fn track_frame_pair_with_refinement(
     settings: MaskTrackingSettings,
     refine: bool,
     mut canceled: impl FnMut() -> bool,
-) -> Result<TrackingObservation, TrackingError> {
+) -> Result<(TrackingObservation, Vec<Match>), TrackingError> {
     settings
         .validate()
         .map_err(|error| TrackingError::InvalidSettings(error.to_string()))?;
@@ -554,7 +555,14 @@ fn track_frame_pair_with_refinement(
         rms_error_px: rms_error_px as f32,
         feature_coverage,
     };
-    Ok(TrackingObservation { transform, quality })
+    // Only the stabilizer consumes local residuals. Keep the refined
+    // correspondences only, never retaining outliers or whole images.
+    let accepted = if refine {
+        inliers.into_iter().map(|index| matches[index]).collect()
+    } else {
+        Vec::new()
+    };
+    Ok((TrackingObservation { transform, quality }, accepted))
 }
 
 fn select_features(

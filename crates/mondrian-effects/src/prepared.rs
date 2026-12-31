@@ -919,6 +919,17 @@ fn specialize_builtin_definition(
             roi_propagation:EffectRoiPropagation::PixelLocal,
             ..contract
         },
+        crate::EffectType::Stabilizer => {
+            let limit=crate::effect::stabilizer::history_limit(effect);
+            if limit.is_zero() && crate::effect::stabilizer::local_strength(effect)==0. {
+                return definition;
+            }
+            EffectExecutionContract {
+                topology: EffectGraphTopology::GeneralDag,
+                temporal_input: crate::graph::temporal_input_extent_for_sample_offset(limit),
+                ..contract
+            }
+        },
         crate::EffectType::VideoCollage => {
             let Ok(sources) = crate::video_collage::video_collage_sources(effect) else {
                 return definition;
@@ -1228,7 +1239,9 @@ fn evaluate_instance_into_builder(
                 instance.definition.is_registered_builtin()
                     && matches!(
                         instance.effect.effect_type,
-                        crate::EffectType::Denoise | crate::EffectType::TimeDisplacement
+                        crate::EffectType::Denoise
+                            | crate::EffectType::TimeDisplacement
+                            | crate::EffectType::Stabilizer
                     ),
             );
             if binding.contract().state_model == EffectStateModel::StatefulSequential {
@@ -1807,9 +1820,27 @@ impl PreparedEffectProgram {
     pub fn input_history_extent(
         &self,
     ) -> Result<EffectTemporalInputExtent, crate::EffectExecutionContractError> {
-        self.inner.zero_compiled.stage_bindings().iter().try_fold(
-            EffectTemporalInputExtent::CURRENT_FRAME,
-            |total, stage| {
+        // A cut (always the first sample) deliberately emits no history edge.
+        // Range admission needs the authored envelope even at that sample.
+        let inner = &self.inner;
+        let adaptive = inner
+            .grade_before
+            .iter()
+            .chain(inner.grade_after.iter())
+            .flat_map(|grade| grade.inner.stack.instances.iter())
+            .chain(inner.stack.instances.iter())
+            .filter(|instance| instance.effect.effect_type == crate::EffectType::Stabilizer)
+            .try_fold(
+                EffectTemporalInputExtent::CURRENT_FRAME,
+                |extent, instance| {
+                    extent.accumulate(instance.definition.execution_contract().temporal_input)
+                },
+            )?;
+        self.inner
+            .zero_compiled
+            .stage_bindings()
+            .iter()
+            .try_fold(adaptive, |total, stage| {
                 let local = stage.input_history().iter().fold(
                     EffectTemporalInputExtent::CURRENT_FRAME,
                     |extent, sample| {
@@ -1819,8 +1850,7 @@ impl PreparedEffectProgram {
                     },
                 );
                 total.accumulate(local)
-            },
-        )
+            })
     }
 
     /// Visit the frozen, bound VisualSource addresses of enabled stages.
@@ -1934,6 +1964,16 @@ impl PreparedEffectProgram {
                 continue;
             }
             let effect = &instance.effect;
+            if effect.effect_type == crate::EffectType::Stabilizer {
+                downstream = downstream
+                    .checked_add(crate::effect::stabilizer::history_limit(effect))
+                    .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    })?;
+                continue;
+            }
             if effect.effect_type == crate::EffectType::Timewarp {
                 // An absolute retime replaces the downstream time domain.
                 // Extra downstream reads can lie inside or outside the selected

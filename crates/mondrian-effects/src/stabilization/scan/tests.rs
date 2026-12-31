@@ -11,6 +11,7 @@ fn time(i: i64) -> TimelineTime {
 }
 fn sample(i: i64, x: f64, y: f64) -> StabilizationSample {
     StabilizationSample {
+        residual: Default::default(),
         time: time(i),
         pose: Pose([x, y, 0., 0., 0., 0., 0., 0.]),
         link: if i == 0 {

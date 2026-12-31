@@ -873,6 +873,9 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
             lut.retained_bytes_estimate()
         }
         EffectRenderOp::WaveWorld { grade } => grade.retained_bytes(),
+        EffectRenderOp::StabilizationWarp { warp } => {
+            warp.reprojection.as_deref().map_or(0, std::mem::size_of_val)
+        }
         EffectRenderOp::Caustics { grade } => std::mem::size_of_val(grade.as_ref()),
         EffectRenderOp::Foam { grade } => grade.retained_bytes(),
         EffectRenderOp::CardField { grade } => std::mem::size_of_val(grade.as_ref()),
@@ -1374,13 +1377,25 @@ impl CompiledEffectGraph {
         &self.graph
     }
 
-    fn reachable_unary_operations(&self) -> impl Iterator<Item = &EffectRenderOp> {
+    fn reachable_analysis_sources(
+        &self,
+        include_tracking: bool,
+    ) -> impl Iterator<Item = crate::tracking::AnalysisSource> + '_ {
         self.schedule
             .ordered_nodes
             .iter()
-            .filter_map(|id| match &self.graph.node(*id)?.kind {
+            .filter_map(move |id| match &self.graph.node(*id)?.kind {
                 EffectGraphNodeKind::UnaryEffect { op, .. }
-                | EffectGraphNodeKind::DomainEffect { op, .. } => Some(op),
+                | EffectGraphNodeKind::DomainEffect { op, .. } => match op {
+                    EffectRenderOp::MotionWarp { grade } if include_tracking => grade.source(),
+                    EffectRenderOp::PointTrails { grade } if include_tracking => grade.source(),
+                    EffectRenderOp::StabilizationWarp { warp } => warp.source(),
+                    _ => None,
+                },
+                EffectGraphNodeKind::MultiSource {
+                    effect: crate::MultiSourceEffect::Stabilization(grade),
+                    ..
+                } => grade.source(),
                 _ => None,
             })
     }
@@ -1389,22 +1404,13 @@ impl CompiledEffectGraph {
     pub fn stabilization_sources(
         &self,
     ) -> impl Iterator<Item = crate::stabilization::StabilizationSource> + '_ {
-        self.reachable_unary_operations().filter_map(|op| match op {
-            EffectRenderOp::StabilizationWarp { warp } => warp.source(),
-            _ => None,
-        })
+        self.reachable_analysis_sources(false)
     }
 
     /// Original media used by measured point tracks and stabilization warps.
     pub fn analysis_sources(&self) -> impl Iterator<Item = crate::tracking::AnalysisSource> + '_ {
-        self.reachable_unary_operations().filter_map(|op| match op {
-            EffectRenderOp::MotionWarp { grade } => grade.source(),
-            EffectRenderOp::PointTrails { grade } => grade.source(),
-            EffectRenderOp::StabilizationWarp { warp } => warp.source(),
-            _ => None,
-        })
+        self.reachable_analysis_sources(true)
     }
-
     /// A camera is consumed by either a single-source panorama or an
     /// environment chart supplied through a visual source port.
     pub fn requires_scene_camera(&self) -> bool {
@@ -5904,10 +5910,13 @@ fn auxiliary_slot_declarations(
                     if stage_owned
                         && (*time_offset != TimelineTime::ZERO
                             || *domain != EffectColorDomainContract::SCENE_LINEAR)
-                        || matches!(effect, crate::MultiSourceEffect::TimeDisplacement(_))
-                            && (*domain != EffectColorDomainContract::SCENE_LINEAR
-                                || format.alpha()
-                                    != mondrian_core::ColorFrameAlpha::StraightCoverage)
+                        || matches!(effect,crate::MultiSourceEffect::Stabilization(grade) if grade.history_offset()!=Some(*time_offset))
+                        || matches!(
+                            effect,
+                            crate::MultiSourceEffect::TimeDisplacement(_)
+                                | crate::MultiSourceEffect::Stabilization(_)
+                        ) && (*domain != EffectColorDomainContract::SCENE_LINEAR
+                            || format.alpha() != mondrian_core::ColorFrameAlpha::StraightCoverage)
                         || format.precision() != crate::EffectWorkingPrecision::Float32
                         || format.domain() != EffectColorDomain::SceneLinearRgb
                         || !format.alpha().is_straight_compatible()

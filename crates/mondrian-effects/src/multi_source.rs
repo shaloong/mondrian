@@ -30,6 +30,8 @@ pub enum MultiSourceEffect {
     TimeDisplacement(crate::time_displacement::TimeDisplacementGrade),
     /// A simulated field with one optional animated ground.
     WaveWorld(Arc<crate::wave_world::WaveWorldGrade>),
+    /// Measured local warp with at most one same-shot input history raster.
+    Stabilization(Arc<crate::stabilization::StabilizationReprojection>),
     /// Live particles using a retimed picture for ink or a traced wave contour.
     TexturedParticles(crate::particle_system::TexturedParticles),
     /// Native depth followed by an optional color gradient.
@@ -78,6 +80,9 @@ impl MultiSourceEffect {
                 blend: p.blend,
             },
             Self::WaveWorld(grade) => EffectRenderOp::WaveWorld { grade: Arc::clone(grade) },
+            Self::Stabilization(grade) => {
+                EffectRenderOp::StabilizationWarp { warp: grade.as_warp() }
+            }
             Self::Fog3D(grade) => EffectRenderOp::Fog3D { grade: *grade },
             Self::CardField(grade) => EffectRenderOp::CardField { grade: Arc::clone(grade) },
             Self::Shatter(grade) => EffectRenderOp::Shatter { grade: Arc::clone(grade) },
@@ -96,6 +101,7 @@ impl MultiSourceEffect {
             Self::TimeDisplacement(_) => "time_displacement",
             Self::TexturedParticles(_) => "particle_system",
             Self::WaveWorld(_) => "wave_world",
+            Self::Stabilization(_) => "stabilization_reprojection",
             Self::Fog3D(_) => "fog_3d",
         }
     }
@@ -109,6 +115,7 @@ impl MultiSourceEffect {
             | Self::Foam(_)
             | Self::TexturedParticles(_)
             | Self::WaveWorld(_)
+            | Self::Stabilization(_)
             | Self::TimeDisplacement(_)
             | Self::GuidedMotion(_)
             | Self::Fog3D(_) => "multi_source_requires_primary_raster",
@@ -124,6 +131,7 @@ impl MultiSourceEffect {
             | Self::Foam(_)
             | Self::TexturedParticles(_)
             | Self::WaveWorld(_)
+            | Self::Stabilization(_)
             | Self::TimeDisplacement(_)
             | Self::GuidedMotion(_)
             | Self::Fog3D(_) => "multi-source kernels require the full input grid",
@@ -136,7 +144,7 @@ impl MultiSourceEffect {
         use crate::{card_field::CardFieldSource, caustics::CausticsSource, AuxiliaryRole};
         use MultiSourcePort::{Native, Visual};
         let count = match self {
-            Self::WaveWorld(_) | Self::TexturedParticles(_) => 1,
+            Self::WaveWorld(_) | Self::TexturedParticles(_) | Self::Stabilization(_) => 1,
             Self::GuidedMotion(_) | Self::TimeDisplacement(_) | Self::Fog3D(_) => 2,
             Self::VideoCollage(grade) => grade.tile_count(),
             Self::Caustics(_) => CausticsSource::ALL.len(),
@@ -173,6 +181,13 @@ impl MultiSourceEffect {
                 crate::AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP,
             ),
             Self::WaveWorld(_) => Visual(AuxiliaryRole::Map),
+            Self::Stabilization(grade) if grade.history_offset().is_some() => {
+                MultiSourcePort::RequiredVisual(
+                    AuxiliaryRole::Layer,
+                    crate::AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP,
+                )
+            }
+            Self::Stabilization(_) => Visual(AuxiliaryRole::Layer),
             Self::Fog3D(_) => [
                 Native(crate::data_plane::PlaneKind::FogDepth),
                 Visual(AuxiliaryRole::Layer),
@@ -231,6 +246,7 @@ impl MultiSourceEffect {
             Self::VideoCollage(_)
             | Self::TimeDisplacement(_)
             | Self::WaveWorld(_)
+            | Self::Stabilization(_)
             | Self::GuidedMotion(_)
             | Self::Fog3D(_) => Ok(0),
             Self::Caustics(grade) => {
@@ -260,6 +276,7 @@ impl MultiSourceEffect {
             | Self::Foam(_)
             | Self::TexturedParticles(_)
             | Self::WaveWorld(_)
+            | Self::Stabilization(_)
             | Self::TimeDisplacement(_)
             | Self::GuidedMotion(_)
             | Self::Fog3D(_) => EffectGraphError::InvalidMultiSourceInputs { node },
@@ -294,6 +311,7 @@ impl MultiSourceEffect {
             Self::WaveWorld(grade) => {
                 crate::wave_world::apply_controlled(primary, sources, grade, checkpoint)
             }
+            Self::Stabilization(grade) => grade.apply(primary, sources[0], checkpoint),
             Self::Fog3D(grade) => {
                 crate::fog3d::apply_controlled(primary, sources, *grade, checkpoint)
             }
@@ -344,6 +362,9 @@ impl MultiSourceEffect {
             },
             Self::WaveWorld(grade) => {
                 EffectGpuSpatialPass::WaveWorld { grade: Arc::clone(grade), slots }
+            }
+            Self::Stabilization(grade) => {
+                EffectGpuSpatialPass::StabilizationReprojection { grade: Arc::clone(grade), slots }
             }
             Self::Fog3D(grade) => EffectGpuSpatialPass::Fog3D { grade: *grade, slots },
             Self::VideoCollage(grade) => {
