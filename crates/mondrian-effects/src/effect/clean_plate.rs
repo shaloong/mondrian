@@ -36,34 +36,7 @@ pub(super) fn define_properties(properties: &mut PropertyBag, kind: &EffectType)
         Some(CLEAN_PLATE_MAX_REFERENCES as f64),
         Some(1.0),
     );
-    let option = |parameter, key, label| {
-        ParameterEnumOption::new(
-            key,
-            label,
-            format!("mondrian.effect.clean_plate.{parameter}.{key}"),
-        )
-    };
-    define_builtin_enum_property(
-        properties,
-        kind,
-        "sampling",
-        GROUP,
-        "取样方式",
-        SAMPLING[0].0,
-        SAMPLING.iter().map(|&(key, label, _)| option("sampling", key, label)).collect(),
-    );
-    define_builtin_enum_property(
-        properties,
-        kind,
-        "alignment",
-        GROUP,
-        "对齐模式",
-        ALIGNMENT[0].0,
-        ALIGNMENT
-            .iter()
-            .map(|&(key, label, _)| option("alignment", key, label))
-            .collect(),
-    );
+    define_reduction(properties, kind, GROUP);
     define_builtin_property(
         properties,
         kind,
@@ -77,17 +50,66 @@ pub(super) fn define_properties(properties: &mut PropertyBag, kind: &EffectType)
     );
 }
 
-pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
+pub(super) fn define_reduction(properties: &mut PropertyBag, kind: &EffectType, group: &str) {
+    define_builtin_enum_property(
+        properties,
+        kind,
+        "sampling",
+        group,
+        "取样方式",
+        SAMPLING[0].0,
+        SAMPLING
+            .iter()
+            .map(|&(key, label, _)| {
+                ParameterEnumOption::new(
+                    key,
+                    label,
+                    format!(
+                        "mondrian.effect.{}.sampling.{key}",
+                        kind.property_namespace()
+                    ),
+                )
+            })
+            .collect(),
+    );
+    define_builtin_enum_property(
+        properties,
+        kind,
+        "alignment",
+        group,
+        "对齐模式",
+        ALIGNMENT[0].0,
+        ALIGNMENT
+            .iter()
+            .map(|&(key, label, _)| {
+                ParameterEnumOption::new(
+                    key,
+                    label,
+                    format!("mondrian.effect.clean_plate.alignment.{key}"),
+                )
+            })
+            .collect(),
+    );
+}
+
+/// Both plate consumers must resolve one validated window and alignment
+/// policy before lowering. The removal matte never drives camera motion.
+pub(super) fn plate_evaluator(
+    kind: &EffectType,
+) -> impl Fn(
+    &crate::EffectNode,
+    mondrian_core::TimelineTime,
+) -> Result<CleanPlateGrade, EffectGraphBuildError>
+       + use<> {
     let [count, sampling, alignment, edge] =
         ["reference_count", "sampling", "alignment", "edge_extension"]
             .map(|key| builtin_parameter_id(kind, key));
-    Arc::new(move |effect, context, graph| {
+    move |effect, time| {
         let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
             effect_id: effect.id,
             reason,
         };
-        let time = context.time;
         let Some(PropertyValue::Int(count)) = effect.evaluate_parameter(&count, time) else {
             return Err(invalid(
                 "Clean Plate reference count must be an integer".into(),
@@ -107,10 +129,18 @@ pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
             .find(|&&(key, _, _)| Some(key) == selected.as_deref())
             .map(|&(_, _, value)| value)
             .ok_or_else(|| invalid("unknown Clean Plate alignment mode".into()))?;
-        let edge = effect.evaluate_f32_parameter(&edge, time, 0.0);
-        let grade = CleanPlateGrade::new(count, sampling, alignment, edge)
-            .map_err(|error| invalid(error.to_string()))?;
-        graph.append_clean_plate(grade)?;
+        let Some(PropertyValue::Float(edge)) = effect.evaluate_parameter(&edge, time) else {
+            return Err(invalid("Clean Plate edge extension must be numeric".into()));
+        };
+        CleanPlateGrade::new(count, sampling, alignment, edge)
+            .map_err(|error| invalid(error.to_string()))
+    }
+}
+
+pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
+    let evaluate = plate_evaluator(kind);
+    Arc::new(move |effect, context, graph| {
+        graph.append_clean_plate(evaluate(effect, context.time)?)?;
         Ok(())
     })
 }

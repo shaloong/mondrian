@@ -1,21 +1,15 @@
-//! Project-defined manual-mask object removal built from existing effect graphs.
-//!
-//! The author selects a clip mask, a temporal plate reduction, and RGB feathering.
-//! This is deliberately a bounded CPU Float32 operation: the host supplies the
-//! reference window, and no automatic tracking, mask inference, or temporal
-//! interpolation is implied by these controls.
+//! Targeted removal from the aligned reference window. Clip mask animation
+//! describes the foreground, while reference alignment tracks the background.
+//! An unbound target combines enabled masks in author order.
 
 use std::sync::Arc;
 
-use mondrian_core::automation::{ParameterEnumOption, PropertyBag, PropertyValue};
+use mondrian_core::automation::{PropertyBag, PropertyValue};
 
 use super::{
-    builtin_parameter_id, define_builtin_enum_property, define_builtin_property,
-    EffectGraphBuildError, EffectGraphBuilder,
+    builtin_parameter_id, define_builtin_property, EffectGraphBuildError, EffectGraphBuilder,
 };
-use crate::clean_plate::{
-    CleanPlateAlignmentMode, CleanPlateGrade, CleanPlateSampling, CLEAN_PLATE_MAX_REFERENCES,
-};
+use crate::clean_plate::CLEAN_PLATE_MAX_REFERENCES;
 use crate::EffectType;
 
 const GROUP: &str = "物体移除";
@@ -24,12 +18,6 @@ const DEFAULT_EDGE_EXTENSION: f32 = 4.0;
 const DEFAULT_BLEND_SOFTEN: f32 = 6.0;
 const MAX_EDGE_EXTENSION: f32 = 50.0;
 const MAX_BLEND_SOFTEN: f32 = 50.0;
-const SAMPLING: [(&str, &str, CleanPlateSampling); 3] = [
-    ("median", "中值", CleanPlateSampling::Median),
-    ("average", "平均", CleanPlateSampling::Average),
-    ("maximum", "最大值", CleanPlateSampling::Maximum),
-];
-
 pub(super) fn define_properties(properties: &mut PropertyBag, kind: &EffectType) {
     define_builtin_property(
         properties,
@@ -42,24 +30,7 @@ pub(super) fn define_properties(properties: &mut PropertyBag, kind: &EffectType)
         Some(CLEAN_PLATE_MAX_REFERENCES as f64),
         Some(1.0),
     );
-    define_builtin_enum_property(
-        properties,
-        kind,
-        "sampling",
-        GROUP,
-        "取样方式",
-        SAMPLING[0].0,
-        SAMPLING
-            .iter()
-            .map(|&(key, label, _)| {
-                ParameterEnumOption::new(
-                    key,
-                    label,
-                    format!("mondrian.effect.object_removal.sampling.{key}"),
-                )
-            })
-            .collect(),
-    );
+    super::clean_plate::define_reduction(properties, kind, GROUP);
     define_builtin_property(
         properties,
         kind,
@@ -82,91 +53,46 @@ pub(super) fn define_properties(properties: &mut PropertyBag, kind: &EffectType)
         Some(MAX_BLEND_SOFTEN as f64),
         Some(0.1),
     );
+    define_builtin_property(
+        properties,
+        kind,
+        "target_mask",
+        GROUP,
+        "目标蒙版",
+        PropertyValue::MaskReference(None),
+        None,
+        None,
+        None,
+    );
 }
 
 pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
-    let [count_id, sampling_id, edge_id, soften_id] = [
-        "reference_count",
-        "sampling",
-        "edge_extension",
-        "blend_soften",
-    ]
-    .map(|key| builtin_parameter_id(kind, key));
+    let evaluate = super::clean_plate::plate_evaluator(kind);
+    let target_id = builtin_parameter_id(kind, "target_mask");
+    let soften_id = builtin_parameter_id(kind, "blend_soften");
     Arc::new(move |effect, context, graph| {
         let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
             effect_id: effect.id,
             reason,
         };
-        let time = context.time;
-        let count = match effect.evaluate_parameter(&count_id, time) {
-            Some(PropertyValue::Int(value)) => usize::try_from(value)
-                .map_err(|_| invalid("object removal: reference count must be positive".into()))?,
-            Some(_) => {
-                return Err(invalid(
-                    "object removal: reference count must be an integer".into(),
-                ))
-            }
-            None => DEFAULT_COUNT as usize,
+        let grade = evaluate(effect, context.time)?;
+        let Some(PropertyValue::Float(soften)) =
+            effect.evaluate_parameter(&soften_id, context.time)
+        else {
+            return Err(invalid("object removal: expected blend softness".into()));
         };
-        let sampling = match effect.evaluate_parameter(&sampling_id, time) {
-            Some(PropertyValue::Enum(key)) => SAMPLING
-                .iter()
-                .find(|&&(candidate, _, _)| candidate == key)
-                .map(|&(_, _, value)| value)
-                .ok_or_else(|| invalid(format!("object removal: unknown sampling method {key}")))?,
-            Some(_) => {
-                return Err(invalid(
-                    "object removal: sampling must be an enumeration".into(),
-                ))
-            }
-            None => SAMPLING[0].2,
-        };
-        let number = |id: &mondrian_core::ParameterId,
-                      name: &str,
-                      fallback: f32|
-         -> Result<f32, EffectGraphBuildError> {
-            match effect.evaluate_parameter(id, time) {
-                Some(PropertyValue::Float(value)) => {
-                    if !value.is_finite() {
-                        return Err(invalid(format!("object removal: {name} must be finite")));
-                    }
-                    Ok(value)
-                }
-                Some(PropertyValue::Double(value)) => {
-                    let value = value as f32;
-                    if !value.is_finite() {
-                        return Err(invalid(format!("object removal: {name} must be finite")));
-                    }
-                    Ok(value)
-                }
-                Some(_) => Err(invalid(format!("object removal: {name} must be a number"))),
-                None => Ok(fallback),
-            }
-        };
-        let edge = number(&edge_id, "edge extension", DEFAULT_EDGE_EXTENSION)?;
-        if !(0.0..=MAX_EDGE_EXTENSION).contains(&edge) {
-            return Err(invalid(
-                "object removal: edge extension must be within 0..=50 pixels".into(),
-            ));
+        let target = effect
+            .evaluate_mask_reference_parameter(&target_id)
+            .ok_or_else(|| invalid("object removal: expected a clip mask reference".into()))?;
+        let masks = match target {
+            Some(id) => graph.resolve_effect_mask(id).map(|selected| vec![selected]),
+            None => graph.resolve_all_enabled_effect_masks(),
         }
-        let soften = number(&soften_id, "blend soften", DEFAULT_BLEND_SOFTEN)?;
-        if !(0.0..=MAX_BLEND_SOFTEN).contains(&soften) {
-            return Err(invalid(
-                "object removal: blend soften must be within 0..=50 pixels".into(),
-            ));
-        }
-        let grade = CleanPlateGrade::new(count, sampling, CleanPlateAlignmentMode::Stable, edge)
-            .map_err(|error| invalid(format!("object removal: {error}")))?;
-
-        // All enabled clip masks participate. Disabled masks never contribute,
-        // and duplicate enabled IDs fail closed in the resolver.
-        let masks = graph
-            .resolve_all_enabled_effect_masks()
-            .map_err(|error| invalid(format!("object removal: {error}")))?
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        .map_err(|error| invalid(format!("object removal: {error}")))?
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
         if masks.is_empty() {
             return Ok(());
         }
@@ -204,6 +130,7 @@ pub(super) fn graph_builder(kind: &EffectType) -> EffectGraphBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clean_plate::{CleanPlateAlignmentMode, CleanPlateSampling};
     use crate::{
         compile_clip_effect_graph, instantiate_effect_node, AuxiliaryFloatFrame,
         AuxiliaryFloatInput, AuxiliaryPolicy, EffectExecutionSession, EffectFloatFrameView,
@@ -221,7 +148,7 @@ mod tests {
     ) -> Result<Arc<crate::CompiledEffectGraph>, EffectGraphBuildError> {
         let kind = EffectType::ObjectRemoval;
         let mut effect = instantiate_effect_node(kind.clone()).unwrap();
-        assert_eq!(effect.properties.iter().count(), 4);
+        assert_eq!(effect.properties.iter().count(), 6);
         for (key, value) in values {
             effect
                 .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value.clone())
@@ -257,6 +184,12 @@ mod tests {
                 ParameterUnit::Unitless,
             ),
             (
+                "alignment",
+                "对齐模式",
+                PropertyValue::Enum("stable".into()),
+                ParameterUnit::Unitless,
+            ),
+            (
                 "edge_extension",
                 "边缘扩展",
                 PropertyValue::Float(4.0),
@@ -267,6 +200,12 @@ mod tests {
                 "混合柔化",
                 PropertyValue::Float(6.0),
                 ParameterUnit::Pixels,
+            ),
+            (
+                "target_mask",
+                "目标蒙版",
+                PropertyValue::MaskReference(None),
+                ParameterUnit::Unitless,
             ),
         ];
         for (order, (key, name, default, unit)) in controls.iter().enumerate() {
@@ -341,6 +280,10 @@ mod tests {
         );
         let graph = compile_with_masks(&[("blend_soften", PropertyValue::Float(soften))], &[matte])
             .unwrap();
+        render_graph(&graph, width)
+    }
+
+    fn render_graph(graph: &crate::CompiledEffectGraph, width: usize) -> Vec<[f32; 4]> {
         let [spec] = graph.auxiliary_inputs() else {
             panic!("expected one clean plate auxiliary")
         };
@@ -363,13 +306,57 @@ mod tests {
         let output = EffectExecutionSession::default()
             .apply_compiled_rgba_f32_with_auxiliary(
                 source_view,
-                &graph,
+                graph,
                 0,
                 &bindings,
                 &mut EffectProcessorControl::uncancelled(),
             )
             .unwrap();
         output.pixels().to_vec()
+    }
+
+    #[test]
+    fn removal_target_excludes_unrelated_masks_and_keeps_background_alignment_independent() {
+        let make = |x| {
+            crate::MaskComponent::new(
+                "region".into(),
+                MaskEvaluation {
+                    shape: MaskShape::Rectangle {
+                        x,
+                        y: 0.0,
+                        width: 0.5,
+                        height: 1.0,
+                        corner_radius: 0.0,
+                    },
+                    ..MaskEvaluation::default()
+                },
+            )
+        };
+        let left = make(0.0);
+        let right = make(0.5);
+        let selected = ("target_mask", PropertyValue::MaskReference(Some(left.id)));
+        let values = [
+            selected,
+            ("alignment", PropertyValue::Enum("following".into())),
+            ("blend_soften", PropertyValue::Float(0.0)),
+        ];
+        let both = [right, left.clone()];
+        let graph = compile_with_masks(&values, &both).unwrap();
+        let slot = graph.auxiliary_inputs()[0].slot();
+        assert_eq!(
+            graph.clean_plate_binding(slot).unwrap().1.alignment(),
+            CleanPlateAlignmentMode::Following
+        );
+        assert_eq!(render_graph(&graph, 4), render_removal(0.0, 4));
+        assert_ne!(
+            render_graph(&graph, 4),
+            render_graph(&compile_with_masks(&values[1..], &both).unwrap(), 4)
+        );
+        assert!(compile_with_masks(&values, &both[..1]).is_err());
+        let mut disabled = left.clone();
+        disabled.enabled = false;
+        assert!(compile_with_masks(&values, std::slice::from_ref(&disabled)).is_err());
+        assert!(compile_with_masks(&values, &[disabled, left]).is_err());
     }
 
     #[test]
