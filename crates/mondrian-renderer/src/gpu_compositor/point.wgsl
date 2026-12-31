@@ -189,88 +189,6 @@ fn apply_color_curves(effect: EffectUniform, input: vec3<f32>) -> vec3<f32> {
     );
 }
 
-fn working_to_ap1(rgb: vec3<f32>, space: u32) -> vec3<f32> {
-    if (space == 0u) {
-        return vec3<f32>(
-            dot(vec3<f32>(0.6130974, 0.33952308, 0.047379527), rgb),
-            dot(vec3<f32>(0.07019375, 0.91635394, 0.013452331), rgb),
-            dot(vec3<f32>(0.020615578, 0.109569736, 0.86981463), rgb),
-        );
-    }
-    if (space == 1u) {
-        return vec3<f32>(
-            dot(vec3<f32>(0.974895, 0.019599026, 0.005506001), rgb),
-            dot(vec3<f32>(0.002179594, 0.99553555, 0.00228489), rgb),
-            dot(vec3<f32>(0.004797217, 0.024531983, 0.97067076), rgb),
-        );
-    }
-    if (space == 2u) {
-        return vec3<f32>(
-            dot(vec3<f32>(0.7357979, 0.21216641, 0.052035686), rgb),
-            dot(vec3<f32>(0.047179915, 0.9380458, 0.01477434), rgb),
-            dot(vec3<f32>(0.003563646, 0.04114185, 0.95529443), rgb),
-        );
-    }
-    return rgb;
-}
-
-fn ap1_to_working(rgb: vec3<f32>, space: u32) -> vec3<f32> {
-    if (space == 0u) {
-        return vec3<f32>(
-            dot(vec3<f32>(1.705051, -0.6217919, -0.083259076), rgb),
-            dot(vec3<f32>(-0.13025646, 1.1408046, -0.010548215), rgb),
-            dot(vec3<f32>(-0.024003327, -0.12896892, 1.1529723), rgb),
-        );
-    }
-    if (space == 1u) {
-        return vec3<f32>(
-            dot(vec3<f32>(1.0258248, -0.020053102, -0.005771651), rgb),
-            dot(vec3<f32>(-0.002234402, 1.0045865, -0.002352051), rgb),
-            dot(vec3<f32>(-0.005013327, -0.025290035, 1.0303034), rgb),
-        );
-    }
-    if (space == 2u) {
-        return vec3<f32>(
-            dot(vec3<f32>(1.3792142, -0.308864, -0.07035013), rgb),
-            dot(vec3<f32>(-0.069334894, 1.0822966, -0.012961794), rgb),
-            dot(vec3<f32>(-0.002158984, -0.045459285, 1.0476183), rgb),
-        );
-    }
-    return rgb;
-}
-
-fn aces_gamut_compress_channel(
-    channel: f32,
-    achromatic: f32,
-    achromatic_abs: f32,
-    limit: f32,
-    threshold: f32,
-) -> f32 {
-    let distance = (achromatic - channel) / achromatic_abs;
-    if (distance < threshold) { return channel; }
-    let power = 1.2;
-    let ratio = (1.0 - threshold) / (limit - threshold);
-    let scale = (limit - threshold) / pow(pow(ratio, -power) - 1.0, 1.0 / power);
-    let normalized = (distance - threshold) / scale;
-    var compressed_distance = threshold + scale;
-    if (normalized <= 1.0e20) {
-        compressed_distance = threshold +
-            scale * normalized / pow(1.0 + pow(normalized, power), 1.0 / power);
-    }
-    return achromatic - compressed_distance * achromatic_abs;
-}
-
-fn aces_gamut_compress(rgb: vec3<f32>) -> vec3<f32> {
-    let achromatic = max(rgb.r, max(rgb.g, rgb.b));
-    let achromatic_abs = abs(achromatic);
-    if (achromatic_abs <= 1.17549435e-38) { return rgb; }
-    return vec3<f32>(
-        aces_gamut_compress_channel(rgb.r, achromatic, achromatic_abs, 1.147, 0.815),
-        aces_gamut_compress_channel(rgb.g, achromatic, achromatic_abs, 1.264, 0.803),
-        aces_gamut_compress_channel(rgb.b, achromatic, achromatic_abs, 1.312, 0.880),
-    );
-}
-
 fn apply_hdr_grading(effect: EffectUniform, rgb: vec3<f32>) -> vec3<f32> {
     let luminance = max(dot(rgb, effect.params.xyz), 1.0e-12);
     let stops = log2(luminance / 0.18);
@@ -2402,16 +2320,76 @@ fn gamut_mapping_limit(rgb: vec3<f32>, effect: EffectUniform) -> vec3<f32> {
     return vec3<f32>(hi - chroma) + (bounded - vec3<f32>(lo)) * (chroma / (hi - lo));
 }
 
+// The mapper stays in working RGB. Evaluate p-1 directly near peak
+// to avoid cancellation between the PQ numerator and denominator terms.
+fn mapping_decode_pq(code: f32) -> f32 {
+    if (code <= 0.0) { return 0.0; }
+    if (code >= 1.0) { return 1.0; }
+    let x = log(code) / M2;
+    var delta: f32;
+    if (x < -0.125) {
+        delta = exp(x) - 1.0;
+    } else {
+        let tail = 1.0 / 24.0 + x * (1.0 / 120.0 + x / 720.0);
+        delta = x * (1.0 + x * (0.5 + x * (1.0 / 6.0 + x * tail)));
+    }
+    let numerator = max(0.0, (1.0 - C1) + delta);
+    let denominator = (C2 - C3) - C3 * delta;
+    return pow(numerator / denominator, 1.0 / M1);
+}
+
+fn mapping_hlg_excitation(v: f32) -> f32 {
+    if (v <= 0.5) { return v * v / 3.0; }
+    return (exp((v - HLG_CURVE.z) / HLG_CURVE.x) + HLG_CURVE.y) / 12.0;
+}
+
+fn mapping_decode_channel(value: f32, gamma: u32) -> f32 {
+    switch gamma {
+        case 7u: { return color_space_transform_signed_pow(value, 2.5); }
+        case 8u: { return aces_transform_decode_acescct(value); }
+        case 10u: { return mapping_decode_pq(value); }
+        default: { return color_space_transform_decode(value, gamma); }
+    }
+}
+
+fn mapping_decode(code: vec3<f32>, gamma: u32) -> vec3<f32> {
+    if (gamma == 11u) {
+        let c = saturate(code);
+        let e = vec3<f32>(mapping_hlg_excitation(c.r), mapping_hlg_excitation(c.g),
+            mapping_hlg_excitation(c.b));
+        let y = dot(e, HLG_LUMA);
+        if (y <= 0.0) { return vec3<f32>(0.0); }
+        return e * pow(y, 0.2);
+    }
+    return vec3<f32>(mapping_decode_channel(code.r, gamma),
+        mapping_decode_channel(code.g, gamma), mapping_decode_channel(code.b, gamma));
+}
+
+fn mapping_encode_channel(value: f32, gamma: u32) -> f32 {
+    switch gamma {
+        case 7u: { return color_space_transform_signed_pow(value, 0.4); }
+        case 8u: {
+            if (value <= 0.0078125) { return 10.540238 * value + 0.072905534; }
+            return (log2(value) + 9.72) / 17.52;
+        }
+        case 10u: { return encode_pq(value); }
+        default: { return color_space_transform_encode(value, gamma); }
+    }
+}
+
+fn mapping_encode(rgb: vec3<f32>, gamma: u32) -> vec3<f32> {
+    if (gamma == 11u) { return finish_hlg(rgb); }
+    return vec3<f32>(mapping_encode_channel(rgb.r, gamma),
+        mapping_encode_channel(rgb.g, gamma), mapping_encode_channel(rgb.b, gamma));
+}
+
 fn gamut_mapping_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
     if (!(pixel.a > 0.0) || !point_rgb_finite(pixel.rgb)) {
         return pixel;
     }
     let gamma = u32(effect.params.x);
-    let decoded = vec3<f32>(
-        color_space_transform_decode(pixel.r, gamma),
-        color_space_transform_decode(pixel.g, gamma),
-        color_space_transform_decode(pixel.b, gamma),
-    );
+    let decoded = mapping_decode(pixel.rgb, gamma);
+    if (gamma >= 7u && !point_rgb_finite(decoded)) { return pixel; }
     var rgb = gamut_mapping_limit(gamut_mapping_tone(decoded, effect), effect);
     let direction = effect.color.w;
     if (direction != 0.0) {
@@ -2425,12 +2403,9 @@ fn gamut_mapping_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
             }
         }
     }
-    return vec4<f32>(
-        color_space_transform_encode(rgb.r, gamma),
-        color_space_transform_encode(rgb.g, gamma),
-        color_space_transform_encode(rgb.b, gamma),
-        pixel.a,
-    );
+    let encoded = mapping_encode(rgb, gamma);
+    if (gamma >= 7u && !point_rgb_finite(encoded)) { return pixel; }
+    return vec4<f32>(encoded, pixel.a);
 }
 
 fn color_space_transform_hable(value: f32) -> f32 {
@@ -3485,24 +3460,6 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             pixel = vec4<f32>(vec3<f32>(luma) + (sop - vec3<f32>(luma)) * effect.extra1.x, pixel.a);
         } else if (effect.header.x == 9u) {
             pixel = vec4<f32>(apply_color_curves(effect, pixel.rgb), pixel.a);
-        } else if (effect.header.x == 10u) {
-            let amount = clamp(effect.params.x, 0.0, 1.0);
-            let maximum = max(abs(pixel.r), max(abs(pixel.g), abs(pixel.b)));
-            let normalization = select(1.0, maximum, maximum > 1.0e20);
-            let ap1 = working_to_ap1(pixel.rgb / normalization, effect.header.y);
-            let normalized_compressed =
-                ap1_to_working(aces_gamut_compress(ap1), effect.header.y);
-            let output_maximum = max(
-                abs(normalized_compressed.r),
-                max(abs(normalized_compressed.g), abs(normalized_compressed.b)),
-            );
-            let safe_normalization = select(
-                normalization,
-                min(normalization, 3.402823466e38 / output_maximum),
-                output_maximum > 1.0,
-            );
-            let compressed = normalized_compressed * safe_normalization;
-            pixel = vec4<f32>(mix(pixel.rgb, compressed, amount), pixel.a);
         } else if (effect.header.x == 11u) {
             let threshold = effect.params.x;
             let rolloff = effect.params.y;

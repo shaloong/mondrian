@@ -44,13 +44,6 @@ fn limit_channel(x: f32) -> f32 {
 fn limit(rgb: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(limit_channel(rgb.r), limit_channel(rgb.g), limit_channel(rgb.b));
 }
-
-const M1 = 2610.0 / 16384.0;
-const M2 = 2523.0 / 32.0;
-const C1 = 3424.0 / 4096.0;
-const C2 = 2413.0 / 128.0;
-const C3 = 2392.0 / 128.0;
-
 fn decode_pq(v: f32) -> f32 {
     if (v <= 0.0) { return 0.0; }
     if (v >= 1.0) { return 1.0; }
@@ -60,13 +53,6 @@ fn decode_pq(v: f32) -> f32 {
     let denominator = add_pair(Pair(C2, 0.0), -mul_pair(Pair(C3, 0.0), p));
     let r = div_pair(numerator, denominator);
     return exp2_pair(div_pair(mul_pair(ln_pair(r), LOG2_E), Pair(M1, 0.0))).x;
-}
-
-fn encode_pq(v: f32) -> f32 {
-    let p = pow(clamp(v, 0.0, 1.0), M1);
-    // Evaluate the departure from unity first for codes close to peak.
-    let d = ((1.0 - C1) - (C2 - C3) * p) / (1.0 + C3 * p);
-    return pow(1.0 - d, M2);
 }
 
 // Two-component Float32 arithmetic is confined to the steep transfers.
@@ -152,22 +138,6 @@ fn encode_hlg(rgb: vec3<f32>) -> vec3<f32> {
     let s = root(y, 6u);
     return vec3<f32>(oetf(div_pair(l.r, s)), oetf(div_pair(l.g, s)), oetf(div_pair(l.b, s)));
 }
-
-// Once the last matrix has run there is no subsequent colour subtraction.
-// Native transfer functions suffice for the final conversion back to code.
-fn final_oetf(v: f32) -> f32 {
-    if (v <= 1.0 / 12.0) { return sqrt(3.0 * v); }
-    return coefficient(0u).x * log(12.0 * v - coefficient(1u).x) + coefficient(2u).x;
-}
-
-fn finish_hlg(rgb: vec3<f32>) -> vec3<f32> {
-    let v = max(rgb, vec3<f32>(0.0));
-    let y = dot(v, vec3<f32>(0.2627, 0.6780, 0.0593));
-    if (y <= 0.0) { return vec3<f32>(0.0); }
-    let e = v / pow(y, 1.0 / 6.0);
-    return vec3<f32>(final_oetf(e.r), final_oetf(e.g), final_oetf(e.b));
-}
-
 // The transfer tags are GamutLimiterGamma::as_u8, including the two
 // independent authored selections for current linear timeline and linear.
 fn power(tag: u32) -> f32 {

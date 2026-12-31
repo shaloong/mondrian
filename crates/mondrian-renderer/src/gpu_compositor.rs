@@ -59,6 +59,7 @@ const GPU_COMPOSITOR_SHADER: &str = concat!(
     include_str!("blend_rgb.wgsl"),
     "\n",
     include_str!("gpu_compositor/composite.wgsl"),
+    include_str!("hdr_transfer.wgsl"),
     include_str!("gpu_compositor/point.wgsl"),
     include_str!("channel_combiner.wgsl"),
     include_str!("calculations_channels.wgsl"),
@@ -4910,23 +4911,6 @@ fn effect_uniforms_for_ops(
                     extra3: [0.0; 4],
                 }
             }
-            EffectGpuPointOp::GamutCompression { grade } => {
-                let working_space = match grade.working_color_space() {
-                    mondrian_core::WorkingColorSpace::LinearRec709 => 0,
-                    mondrian_core::WorkingColorSpace::LinearRec2020 => 1,
-                    mondrian_core::WorkingColorSpace::LinearP3D65 => 2,
-                    mondrian_core::WorkingColorSpace::AcesCg => 3,
-                };
-                GpuEffectUniform {
-                    header: [10, working_space, 0, 0],
-                    params: [grade.amount(), 0.0, 0.0, 0.0],
-                    color: [0.0; 4],
-                    extra0: [0.0; 4],
-                    extra1: [0.0; 4],
-                    extra2: [0.0; 4],
-                    extra3: [0.0; 4],
-                }
-            }
             EffectGpuPointOp::HighlightRecovery { grade } => {
                 let luminance = grade.luminance_coefficients();
                 GpuEffectUniform {
@@ -8313,8 +8297,8 @@ mod tests {
     fn gpu_effect_uniforms_preserve_complete_primary_grade_contracts() {
         use mondrian_effects::{
             compile_reference_render_graph, lower_effect_graph_to_gpu_plan, AscCdlGrade,
-            EffectGraphBuilderState, EffectRenderOp, GamutCompressionGrade, HighlightRecoveryGrade,
-            PrimariesGrade, WhiteBalanceGrade,
+            EffectGraphBuilderState, EffectRenderOp, HighlightRecoveryGrade, PrimariesGrade,
+            WhiteBalanceGrade,
         };
 
         let white_balance = WhiteBalanceGrade::new(0.4, -0.2, WorkingColorSpace::LinearP3D65)
@@ -8332,11 +8316,8 @@ mod tests {
         builder.append_unary(EffectRenderOp::WhiteBalance { grade: white_balance });
         builder.append_unary(EffectRenderOp::Primaries { grade: primaries });
         builder.append_unary(EffectRenderOp::AscCdl { grade: cdl });
-        let gamut = GamutCompressionGrade::new(0.6, WorkingColorSpace::LinearP3D65)
-            .expect("gamut compression");
         let highlight = HighlightRecoveryGrade::new(1.0, 0.75, 0.8, WorkingColorSpace::LinearP3D65)
             .expect("highlight recovery");
-        builder.append_unary(EffectRenderOp::GamutCompression { grade: gamut });
         builder.append_unary(EffectRenderOp::HighlightRecovery { grade: highlight });
         let graph = compile_reference_render_graph(builder.finish()).expect("grade graph");
         let plan = lower_effect_graph_to_gpu_plan(&graph).expect("GPU grade plan");
@@ -8357,11 +8338,9 @@ mod tests {
         assert_eq!(uniforms[2].color[..3], cdl.offset());
         assert_eq!(uniforms[2].extra0[..3], cdl.power());
         assert_eq!(uniforms[2].extra1[0], cdl.saturation());
-        assert_eq!(uniforms[3].header, [10, 2, 0, 0]);
-        assert_eq!(uniforms[3].params[0], gamut.amount());
-        assert_eq!(uniforms[4].header[0], 11);
-        assert_eq!(uniforms[4].params[..3], [1.0, 0.75, 0.8]);
-        assert_eq!(uniforms[4].color[..3], highlight.luminance_coefficients());
+        assert_eq!(uniforms[3].header[0], 11);
+        assert_eq!(uniforms[3].params[..3], [1.0, 0.75, 0.8]);
+        assert_eq!(uniforms[3].color[..3], highlight.luminance_coefficients());
     }
 
     #[test]
@@ -8729,8 +8708,8 @@ mod tests {
             apply_compiled_effect_graph_pass_rgba_f32, apply_compiled_effect_graph_rgba_f32,
             compile_reference_render_graph, lower_effect_graph_to_gpu_plan, AscCdlGrade,
             ColorCurvesAuthoring, ColorCurvesMode, EffectGraphBuilderState, EffectRenderOp,
-            GamutCompressionGrade, HdrGradingAuthoring, HdrGradingZone, HighlightRecoveryGrade,
-            Lut3D, PreparedColorCurves, PreparedHdrGrading, PreparedLut3D, PrimariesGrade,
+            HdrGradingAuthoring, HdrGradingZone, HighlightRecoveryGrade, Lut3D,
+            PreparedColorCurves, PreparedHdrGrading, PreparedLut3D, PrimariesGrade,
             WhiteBalanceGrade,
         };
 
@@ -8785,10 +8764,6 @@ mod tests {
                 0.88,
             )
             .expect("valid ASC CDL"),
-        });
-        builder.append_unary(EffectRenderOp::GamutCompression {
-            grade: GamutCompressionGrade::new(0.82, WorkingColorSpace::LinearRec709)
-                .expect("valid gamut compression"),
         });
         builder.append_unary(EffectRenderOp::HighlightRecovery {
             grade: HighlightRecoveryGrade::new(0.72, 0.9, 0.65, WorkingColorSpace::LinearRec709)
@@ -9013,10 +8988,6 @@ mod tests {
             ],
         });
         let mut aces_builder = EffectGraphBuilderState::new();
-        aces_builder.append_unary(EffectRenderOp::GamutCompression {
-            grade: GamutCompressionGrade::new(1.0, WorkingColorSpace::AcesCg)
-                .expect("ACES gamut compression"),
-        });
         aces_builder.append_unary(EffectRenderOp::HighlightRecovery {
             grade: HighlightRecoveryGrade::new(1.0, 1.0, 0.7, WorkingColorSpace::AcesCg)
                 .expect("ACES highlight recovery"),

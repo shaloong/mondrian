@@ -91,6 +91,7 @@ fn compare_grade(
     let (actual, diagnostics) =
         readback_test_composite_with_diagnostics(context, &[layer], width, height, space);
     assert_eq!(diagnostics.execution.fused_point_operations, 1);
+    assert_eq!(diagnostics.cpu_fallback_composites, 0);
     assert_eq!(expected.pixels().len(), input.len());
     assert_eq!(actual.len(), input.len());
     let mut peak = 0.0_f32;
@@ -240,6 +241,10 @@ async fn gpu_color_compressor_matches_the_cpu_kernel() {
 #[tokio::test]
 async fn gpu_gamut_mapping_matches_the_cpu_kernel() {
     let gpu = crate::GpuContext::new().await.expect("GPU required for fused point parity");
+    assert!(matches!(
+        gpu.adapter.get_info().device_type,
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+    ));
     let context = PointParityContext::new(gpu);
     let space = WorkingColorSpace::LinearRec709;
     let grade =
@@ -263,7 +268,8 @@ async fn gpu_gamut_mapping_matches_the_cpu_kernel() {
             let expand =
                 tone == GamutMappingToneMapping::Simple && gamut != GamutMappingMethod::None;
             let params = GamutMappingParameters {
-                gamma: GamutMappingGamma::ALL[i % GamutMappingGamma::ALL.len()],
+                // Preserve every SDR combination from the original parity matrix.
+                gamma: GamutMappingGamma::ALL[i % 7],
                 tone_mapping_method: tone,
                 gamut_mapping_method: gamut,
                 dynamic_range: if expand {
@@ -287,6 +293,38 @@ async fn gpu_gamut_mapping_matches_the_cpu_kernel() {
                 apply_inverse_ootf,
             };
             let grade = GamutMappingGrade::new(params, space).expect("valid grade");
+            peak = peak.max(compare_grade(
+                &context,
+                space,
+                EffectRenderOp::GamutMapping { grade },
+            ));
+        }
+    }
+    // Exercise every appended transfer in each working space with both
+    // luminance and per-channel paths, without recompiling the pipeline.
+    for gamma in GamutMappingGamma::ALL.into_iter().skip(7) {
+        for (i, space) in SPACES.into_iter().enumerate() {
+            let params = GamutMappingParameters {
+                gamma,
+                tone_mapping_method: [
+                    GamutMappingToneMapping::Clip,
+                    GamutMappingToneMapping::LuminanceMapping,
+                    GamutMappingToneMapping::Simple,
+                    GamutMappingToneMapping::SaturationPreserving,
+                ][i],
+                gamut_mapping_method: GamutMappingMethod::ALL[i % 3],
+                max_input_luminance: if gamma == GamutMappingGamma::St2084 {
+                    10000.
+                } else {
+                    1000.
+                },
+                max_output_luminance: 200.,
+                advanced: 1.,
+                apply_forward_ootf: f32::from(i == 1),
+                apply_inverse_ootf: f32::from(i == 2),
+                ..Default::default()
+            };
+            let grade = GamutMappingGrade::new(params, space).unwrap();
             peak = peak.max(compare_grade(
                 &context,
                 space,

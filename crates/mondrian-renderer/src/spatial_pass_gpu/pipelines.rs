@@ -180,6 +180,7 @@ impl Shader {
             .into(),
             Self::GamutLimiter => concat!(
                 include_str!("../float_pair.wgsl"),
+                include_str!("../hdr_transfer.wgsl"),
                 include_str!("gamut_limiter.wgsl"),
             )
             .into(),

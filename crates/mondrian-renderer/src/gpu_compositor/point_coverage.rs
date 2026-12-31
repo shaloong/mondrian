@@ -41,7 +41,6 @@ fn coverage(op: &EffectGpuPointOp) -> Coverage {
         | Primaries { .. }
         | HdrGrading { .. }
         | AscCdl { .. }
-        | GamutCompression { .. }
         | ColorCompressor { .. }
         | GamutMapping { .. }
         | HighlightRecovery { .. }
