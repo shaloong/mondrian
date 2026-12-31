@@ -1803,12 +1803,12 @@ fn gamut_limiter_color_compressor_and_color_transform_remain_distinct() {
         Err(GamutMappingEffectError::WrongEffectType)
     );
 
-    // CMT-02 keeps its frozen 25-row schema, option tables and defaults.
+    // The eleven custom profile controls are independent of gamut mapping.
     let cst = EffectNode::with_defaults(EffectType::ColorSpaceTransform);
     assert_eq!(
         cst.properties.iter().count(),
-        25,
-        "CMT-02 schema stays 25 controls"
+        36,
+        "CMT-02 includes custom primaries, white point and transfer controls"
     );
     for (parameter, expected_keys) in [
         (

@@ -1089,9 +1089,9 @@ pub(super) static CHROMATIC_ADAPTATION: Builtin = Builtin {
 
 pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
     define: |properties, effect_type| {
-        // The twenty-five authored values mirror the specified transform:
-        // the two spaces and transfer functions, then the tone and gamut
-        // mapping controls and the adaptation weights.
+        use crate::color_space_transform::{PiecewiseTransfer, CUSTOM_INPUT_XY, PRIMARY_RANGE};
+        // Custom primaries and transfer belong to the same source profile.
+        // Swap reverses both along with their respective preset endpoints.
         define_builtin_enum_property(
             properties,
             effect_type,
@@ -1107,6 +1107,7 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
                 ("rec2020", "Rec.2020"),
                 ("aces_ap1", "ACES AP1"),
                 ("aces_ap0", "ACES AP0"),
+                ("custom", "自定义 RGB 基色与白点"),
             ]
             .into_iter()
             .map(|(key, caption)| {
@@ -1132,6 +1133,7 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
                 ("gamma_2_2", "Gamma 2.2"),
                 ("gamma_2_4", "Gamma 2.4"),
                 ("gamma_2_6", "Gamma 2.6"),
+                ("custom", "自定义分段曲线"),
             ]
             .into_iter()
             .map(|(key, caption)| {
@@ -1448,6 +1450,52 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
             Some(1.0),
             Some(1.0),
         );
+        let [red, green, blue, white] = CUSTOM_INPUT_XY;
+        let curve = PiecewiseTransfer::default();
+        let xy = PRIMARY_RANGE;
+        for (key, label, value, (min, max), step) in [
+            ("custom_red_x", "红基色 x", red[0], xy, 0.0001),
+            ("custom_red_y", "红基色 y", red[1], xy, 0.0001),
+            ("custom_green_x", "绿基色 x", green[0], xy, 0.0001),
+            ("custom_green_y", "绿基色 y", green[1], xy, 0.0001),
+            ("custom_blue_x", "蓝基色 x", blue[0], xy, 0.0001),
+            ("custom_blue_y", "蓝基色 y", blue[1], xy, 0.0001),
+            ("custom_white_x", "白点 x", white[0], (0., 1.), 0.000001),
+            ("custom_white_y", "白点 y", white[1], (0., 1.), 0.000001),
+            (
+                "custom_gamma",
+                "曲线伽马",
+                curve.gamma,
+                PiecewiseTransfer::GAMMA,
+                0.01,
+            ),
+            (
+                "custom_slope",
+                "线性斜率",
+                curve.slope,
+                PiecewiseTransfer::SLOPE,
+                0.01,
+            ),
+            (
+                "custom_limit",
+                "线性段上限",
+                curve.limit,
+                PiecewiseTransfer::LIMIT,
+                0.0000001,
+            ),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                key,
+                "自定义输入特性",
+                label,
+                PropertyValue::Float(value),
+                Some(f64::from(min)),
+                Some(f64::from(max)),
+                Some(step),
+            );
+        }
     },
     factory: Factory::Frame(|effect_type| {
         let input_space_id = builtin_parameter_id(effect_type, "input_color_space");
@@ -1485,7 +1533,7 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
                 invalid: &dyn Fn(String) -> EffectGraphBuildError,
                 id: &ParameterId,
                 name: &str,
-                from_key: fn(&str) -> Option<T>,
+                from_key: impl Fn(&str) -> Option<T>,
             ) -> Result<Option<T>, EffectGraphBuildError> {
                 match effect.evaluate_parameter(id, context.time) {
                     Some(PropertyValue::Enum(key)) => match from_key(&key) {
@@ -1498,17 +1546,60 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
                     None => Ok(None),
                 }
             }
+            // A custom source is an explicit menu choice. Decode only the
+            // selected component so an inactive edit cannot invalidate a preset.
+            #[derive(Clone, Copy)]
+            enum SourceSelection<T> {
+                Preset(T),
+                Custom,
+            }
+            impl<T> SourceSelection<T> {
+                fn parse(key: &str, preset: fn(&str) -> Option<T>) -> Option<Self> {
+                    if key == "custom" {
+                        Some(Self::Custom)
+                    } else {
+                        preset(key).map(Self::Preset)
+                    }
+                }
+            }
+            use crate::color_space_transform::{
+                PiecewiseTransfer, RgbPrimaries, RgbTransfer, CUSTOM_INPUT_XY,
+            };
             let defaults = crate::ColorSpaceTransformParameters::default();
             let mut parameters = defaults;
+            let field = |key, value| read(effect, context, &invalid, key, value);
             if let Some(value) = read_enum(
                 effect,
                 context,
                 &invalid,
                 &input_space_id,
                 "输入色彩空间",
-                crate::ColorSpaceTransformSpace::from_key,
+                |key| SourceSelection::parse(key, crate::ColorSpaceTransformSpace::from_key),
             )? {
-                parameters.input_color_space = value;
+                parameters.input_color_space = match value {
+                    SourceSelection::Preset(preset) => preset.into(),
+                    SourceSelection::Custom => {
+                        let [red, green, blue, white] = CUSTOM_INPUT_XY;
+                        RgbPrimaries::Custom(mondrian_core::RgbChromaticities::from_xy([
+                            [
+                                field("custom_red_x", red[0])?,
+                                field("custom_red_y", red[1])?,
+                            ],
+                            [
+                                field("custom_green_x", green[0])?,
+                                field("custom_green_y", green[1])?,
+                            ],
+                            [
+                                field("custom_blue_x", blue[0])?,
+                                field("custom_blue_y", blue[1])?,
+                            ],
+                            [
+                                field("custom_white_x", white[0])?,
+                                field("custom_white_y", white[1])?,
+                            ],
+                        ]))
+                    }
+                };
             }
             if let Some(value) = read_enum(
                 effect,
@@ -1516,9 +1607,19 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
                 &invalid,
                 &input_gamma_id,
                 "输入伽马",
-                crate::ColorSpaceTransformGamma::from_key,
+                |key| SourceSelection::parse(key, crate::ColorSpaceTransformGamma::from_key),
             )? {
-                parameters.input_gamma = value;
+                parameters.input_gamma = match value {
+                    SourceSelection::Preset(preset) => preset.into(),
+                    SourceSelection::Custom => {
+                        let curve = PiecewiseTransfer::default();
+                        RgbTransfer::Custom(PiecewiseTransfer {
+                            gamma: field("custom_gamma", curve.gamma)?,
+                            slope: field("custom_slope", curve.slope)?,
+                            limit: field("custom_limit", curve.limit)?,
+                        })
+                    }
+                };
             }
             if let Some(value) = read_enum(
                 effect,

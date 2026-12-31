@@ -162,8 +162,10 @@ pub mod pixel_burst;
 pub mod sphere_grid;
 mod tile_index;
 pub use tile_index::OrderedTileIndex;
+mod generator_aperture;
 #[cfg(test)]
 mod pixel_burst_graph_tests;
+pub use generator_aperture::{GeneratorAperture, GeneratorApertureError};
 pub mod plasma;
 pub use bilateral_blur::{
     bilateral_blur_frame_f32, BilateralBlurError, BilateralBlurGrade, BilateralBlurGrid,

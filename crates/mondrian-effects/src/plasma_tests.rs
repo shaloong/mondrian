@@ -141,8 +141,8 @@ fn oracle_pixel(grade: &PlasmaGrade, x: usize, y: usize, width: usize, height: u
 }
 
 #[test]
-fn schema_has_25_controls_in_contract_order_with_typed_enums() {
-    const NAMES: [&str; 25] = [
+fn schema_has_29_controls_in_contract_order_with_typed_enums() {
+    const NAMES: [&str; 29] = [
         "alpha_phase",
         "phase",
         "red_phase",
@@ -168,6 +168,10 @@ fn schema_has_25_controls_in_contract_order_with_typed_enums() {
         "scale",
         "depth",
         "operation",
+        "fixed_aperture",
+        "aperture_width",
+        "aperture_height",
+        "pixel_aspect",
     ];
     let effect = crate::instantiate_effect_node(crate::EffectType::Plasma)
         .expect("Plasma instantiates from the builtin library");
@@ -188,11 +192,24 @@ fn schema_has_25_controls_in_contract_order_with_typed_enums() {
             descriptor.ui_metadata.group_name.as_deref(),
             Some(if index < 6 {
                 "颜色"
+            } else if index >= 25 {
+                "生成画幅"
             } else {
                 "等离子圆形"
             })
         );
-        if *name == "phase_speed" {
+        if index >= 25 {
+            assert!(!descriptor.schema.is_animatable);
+            assert_eq!(
+                descriptor.schema.default_value,
+                [
+                    PropertyValue::Bool(false),
+                    PropertyValue::Int(1920),
+                    PropertyValue::Int(1080),
+                    PropertyValue::Double(1.),
+                ][index - 25]
+            );
+        } else if *name == "phase_speed" {
             assert!(!descriptor.schema.is_animatable);
             assert_eq!(
                 descriptor.schema.default_value,
@@ -236,6 +253,11 @@ fn schema_has_25_controls_in_contract_order_with_typed_enums() {
             assert_eq!(
                 descriptor.schema.unit,
                 mondrian_core::automation::ParameterUnit::Normalized
+            );
+        } else if matches!(*name, "aperture_width" | "aperture_height") {
+            assert_eq!(
+                descriptor.schema.unit,
+                mondrian_core::automation::ParameterUnit::Pixels
             );
         } else {
             assert_eq!(
@@ -535,7 +557,7 @@ fn zero_weights_emit_the_phase_color_for_every_operation_and_depth() {
 }
 
 #[test]
-fn each_of_the_24_resolved_grade_fields_changes_a_valid_rendered_frame() {
+fn each_resolved_grade_field_changes_a_valid_rendered_frame() {
     let baseline = frame(&control_baseline(), 24, 16).unwrap().1;
     let mut changes: Vec<(&str, GradeChange)> = vec![
         ("alpha_phase", Box::new(|g| g.alpha_phase = 0.3)),
@@ -589,6 +611,10 @@ fn each_of_the_24_resolved_grade_fields_changes_a_valid_rendered_frame() {
             "operation",
             Box::new(|g| g.operation = PlasmaOperation::Maximum),
         ),
+        (
+            "aperture",
+            Box::new(|g| g.aperture = Some(GeneratorAperture::default())),
+        ),
     ];
     let mut covered = std::collections::BTreeSet::new();
     for (name, change) in changes.drain(..) {
@@ -598,7 +624,7 @@ fn each_of_the_24_resolved_grade_fields_changes_a_valid_rendered_frame() {
         assert!(changed != baseline, "control {name} has no visible effect");
         covered.insert(name);
     }
-    assert_eq!(covered.len(), 24);
+    assert_eq!(covered.len(), 25);
 }
 
 #[test]
@@ -672,7 +698,8 @@ fn hash_covers_all_resolved_grade_fields_and_is_stable_across_render_and_debug()
     variant!(|g: &mut PlasmaGrade| g.scale = 0.5);
     variant!(|g: &mut PlasmaGrade| g.depth = 2);
     variant!(|g: &mut PlasmaGrade| g.operation = PlasmaOperation::Product);
-    assert_eq!(variants.len(), 24);
+    variant!(|g: &mut PlasmaGrade| g.aperture = Some(GeneratorAperture::default()));
+    assert_eq!(variants.len(), 25);
     for (index, variant) in variants.iter().enumerate() {
         assert_ne!(
             base_hash, *variant,
@@ -849,11 +876,13 @@ fn plasma_packs_the_projected_axes_without_a_per_pixel_map() {
     let controls = grade.gpu_controls();
     assert!(controls.gpu_words(0, 1, ImageSampling::UNIT_SQUARE).is_none());
     assert!(controls.gpu_words(u32::MAX, 1, ImageSampling::UNIT_SQUARE).is_none());
-    assert_eq!(PlasmaGpuControls::gpu_upload_bytes(4096, 2160), 300_352);
+    assert_eq!(PlasmaGpuControls::gpu_upload_bytes(4096, 2160), 300_384);
     let words = controls.gpu_words(8192, 1, ImageSampling::UNIT_SQUARE).unwrap();
-    assert_eq!(words.len(), 16 + 12 * 8193);
+    assert_eq!(words.len(), 24 + 12 * 8193);
     assert_eq!(&words[14..16], &[8192, 1]);
-    let i = 16 + 12 * 8191;
+    assert_eq!(&words[16..20], &[0, 0, 8192, 1]);
+    assert_eq!(&words[20..24], &[1f32.to_bits(); 4]);
+    let i = 24 + 12 * 8191;
     let n = (u64::from(words[i + 4]) << 32) | u64::from(words[i]);
     assert!(n > u64::from(u32::MAX));
     let projected = n as f64 + f64::from(f32::from_bits(words[i + 8]));
@@ -973,6 +1002,86 @@ fn graph_emits_one_full_frame_plasma_pass_on_both_backends_and_overwrites_input(
             assert!((a - b).abs() < 1e-6);
         }
     }
+}
+
+#[test]
+fn plasma_fixed_aperture_overwrites_the_host_and_preserves_physical_scale() {
+    let kind = crate::EffectType::Plasma;
+    let mut effect = crate::instantiate_effect_node(kind.clone()).unwrap();
+    for (name, value) in [
+        ("fixed_aperture", PropertyValue::Bool(true)),
+        ("aperture_width", PropertyValue::Int(4)),
+        ("aperture_height", PropertyValue::Int(6)),
+        ("pixel_aspect", PropertyValue::Double(1.5)),
+    ] {
+        effect
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: kind.property_path(name),
+                value,
+            })
+            .unwrap();
+    }
+    let program =
+        crate::PreparedEffectProgram::prepare(&[effect], &[], WorkingColorSpace::LinearRec709)
+            .unwrap();
+    let compiled = program.evaluate(TimelineTime::ZERO).unwrap();
+    let source = vec![[0.9, 0.8, 0.7, 1.]; 12 * 10];
+    let view = crate::EffectFloatFrameView::new(
+        EffectFrameExtent::new(12, 10),
+        crate::EffectValueFormat::new(
+            crate::EffectWorkingPrecision::Float32,
+            crate::EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        ),
+        ImageSampling::UNIT_SQUARE,
+        &source,
+    );
+    let physical = crate::apply_compiled_effect_graph_rgba_f32(view, &compiled, 0).unwrap();
+    // Four samples with aspect 1.5 occupy six square pixels at full scale.
+    let expected = frame(&grade(), 6, 6).unwrap().1;
+    for (index, pixel) in physical.pixels().iter().enumerate() {
+        let (x, y) = (index % 12, index / 12);
+        if (3..9).contains(&x) && (2..8).contains(&y) {
+            for (actual, reference) in pixel.iter().zip(expected[(y - 2) * 6 + x - 3]) {
+                assert!((actual - reference).abs() < 1e-6);
+            }
+        } else {
+            assert_eq!(*pixel, [0.; 4]);
+        }
+    }
+    let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+    let [crate::EffectGpuStage::Spatial {
+        pass: crate::EffectGpuSpatialPass::Plasma { controls, .. },
+        ..
+    }] = pipeline.stages()
+    else {
+        panic!("one plasma pass")
+    };
+    let words = controls.gpu_words(12, 10, ImageSampling::UNIT_SQUARE).unwrap();
+    assert_eq!(&words[16..20], &[3, 2, 9, 8]);
+}
+
+#[test]
+fn plasma_fixed_aperture_filters_only_straight_coverage_at_fractional_edges() {
+    let fixed = grade_with(|p| {
+        p.aperture = Some(GeneratorAperture::new(1, 1, 0.25).unwrap());
+        p.alpha_phase = 0.;
+        for c in &mut p.circles {
+            c.weight = 0.;
+        }
+    });
+    let pixels = frame(&fixed, 5, 4).unwrap().1;
+    for (i, pixel) in pixels.into_iter().enumerate() {
+        if i == 7 || i == 12 {
+            assert_eq!(pixel[3], 0.125);
+            assert!(pixel[0] > 0.9);
+        } else {
+            assert_eq!(pixel, [0.; 4]);
+        }
+    }
+    let words = fixed.gpu_controls().gpu_words(5, 4, ImageSampling::UNIT_SQUARE).unwrap();
+    assert_eq!(&words[16..20], &[2, 1, 3, 3]);
+    assert_eq!(&words[20..24], &[0.25f32, 0.5, 0.25, 0.5].map(f32::to_bits));
 }
 
 #[test]

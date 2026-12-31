@@ -777,11 +777,57 @@ pub(super) static PLASMA: Builtin = Builtin {
             "0",
             plasma_enum_options(&crate::PLASMA_OPERATION_OPTIONS, "operation"),
         );
+        let aperture = crate::GeneratorAperture::default();
+        let [width, height] = aperture.dimensions();
+        let group = "生成画幅";
+        define_builtin_property(
+            properties,
+            effect_type,
+            "fixed_aperture",
+            group,
+            "固定画幅",
+            PropertyValue::Bool(false),
+            None,
+            None,
+            None,
+        );
+        for (key, label, value) in [
+            ("aperture_width", "画幅宽度", width),
+            ("aperture_height", "画幅高度", height),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                key,
+                group,
+                label,
+                PropertyValue::Int(i64::from(value)),
+                Some(1.),
+                Some(f64::from(crate::GeneratorAperture::MAX_DIMENSION)),
+                Some(1.),
+            );
+        }
+        let (min, max) = crate::GeneratorAperture::PIXEL_ASPECT;
+        define_builtin_property(
+            properties,
+            effect_type,
+            "pixel_aspect",
+            group,
+            "像素宽高比",
+            PropertyValue::Double(aperture.pixel_aspect()),
+            Some(min),
+            Some(max),
+            Some(0.0001),
+        );
     },
     factory: Factory::Frame(|effect_type| {
         let alpha_phase_id = builtin_parameter_id(effect_type, "alpha_phase");
         let phase_id = builtin_parameter_id(effect_type, "phase");
         let speed_id = builtin_parameter_id(effect_type, "phase_speed");
+        let fixed_id = builtin_parameter_id(effect_type, "fixed_aperture");
+        let width_id = builtin_parameter_id(effect_type, "aperture_width");
+        let height_id = builtin_parameter_id(effect_type, "aperture_height");
+        let pixel_aspect_id = builtin_parameter_id(effect_type, "pixel_aspect");
         let red_phase_id = builtin_parameter_id(effect_type, "red_phase");
         let green_phase_id = builtin_parameter_id(effect_type, "green_phase");
         let blue_phase_id = builtin_parameter_id(effect_type, "blue_phase");
@@ -863,7 +909,34 @@ pub(super) static PLASMA: Builtin = Builtin {
                     "plasma phase_speed must be a static number".to_owned(),
                 ));
             };
+            let aperture = match effect.evaluate_parameter(&fixed_id, TimelineTime::ZERO) {
+                Some(PropertyValue::Bool(false)) => None,
+                Some(PropertyValue::Bool(true)) => {
+                    let dimension = |id: &ParameterId, key: &str| match effect
+                        .evaluate_parameter(id, TimelineTime::ZERO)
+                    {
+                        Some(PropertyValue::Int(value)) => u32::try_from(value)
+                            .map_err(|_| invalid(format!("plasma {key} is out of range"))),
+                        _ => Err(invalid(format!("plasma {key} must be an integer"))),
+                    };
+                    let Some(PropertyValue::Double(par)) =
+                        effect.evaluate_parameter(&pixel_aspect_id, TimelineTime::ZERO)
+                    else {
+                        return Err(invalid("plasma pixel_aspect must be a number".to_owned()));
+                    };
+                    Some(
+                        crate::GeneratorAperture::new(
+                            dimension(&width_id, "aperture_width")?,
+                            dimension(&height_id, "aperture_height")?,
+                            par,
+                        )
+                        .map_err(|e| invalid(e.to_string()))?,
+                    )
+                }
+                _ => return Err(invalid("plasma fixed_aperture must be boolean".to_owned())),
+            };
             let params = crate::PlasmaParameters {
+                aperture,
                 alpha_phase: number(
                     &alpha_phase_id,
                     "alpha_phase",

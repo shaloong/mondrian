@@ -49,9 +49,9 @@ impl PlasmaGpuControls {
         count as u32 * u32::from(self.depth)
     }
 
-    /// Four header vectors and three four-lane vectors per column and row.
+    /// Six header vectors and three four-lane vectors per column and row.
     pub const fn gpu_upload_bytes(width: u32, height: u32) -> u64 {
-        64 + 48 * (width as u64 + height as u64)
+        96 + 48 * (width as u64 + height as u64)
     }
 
     /// Pack radial distance terms, independent of input colour and coverage.
@@ -81,8 +81,15 @@ impl PlasmaGpuControls {
             width,
             height,
         ]);
+        let [x, y] = field.axes;
+        words.extend([x.start as u32, y.start as u32, x.end as u32, y.end as u32]);
+        words.extend([x.first, y.first, x.last, y.last].map(f32::to_bits));
         for (axis, extent) in [width, height].into_iter().enumerate() {
             for index in 0..extent {
+                if field.axes[axis].coverage(index as usize) == 0. {
+                    words.extend([0u32; 12]);
+                    continue;
+                }
                 let terms = field.squared(axis, index as usize);
                 if terms.iter().any(|&t| t >= (1u64 << 52) as f64) {
                     return None;

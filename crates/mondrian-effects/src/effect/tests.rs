@@ -19421,6 +19421,17 @@ fn color_space_transform_defaults_match_the_dump() {
         ("apply_forward_ootf", "应用正向OOTF"),
         ("apply_inverse_ootf", "应用反向OOTF"),
         ("use_white_point_adaptation", "使用白点自适应"),
+        ("custom_red_x", "红基色 x"),
+        ("custom_red_y", "红基色 y"),
+        ("custom_green_x", "绿基色 x"),
+        ("custom_green_y", "绿基色 y"),
+        ("custom_blue_x", "蓝基色 x"),
+        ("custom_blue_y", "蓝基色 y"),
+        ("custom_white_x", "白点 x"),
+        ("custom_white_y", "白点 y"),
+        ("custom_gamma", "曲线伽马"),
+        ("custom_slope", "线性斜率"),
+        ("custom_limit", "线性段上限"),
     ];
     assert_eq!(properties.iter().count(), expected.len());
     for (order, (parameter, name)) in expected.iter().enumerate() {
@@ -19431,7 +19442,11 @@ fn color_space_transform_defaults_match_the_dump() {
         assert_eq!(property.descriptor.display_name, *name);
         assert_eq!(
             property.descriptor.ui_metadata.group_name.as_deref(),
-            Some("色彩空间转换")
+            Some(if parameter.starts_with("custom_") {
+                "自定义输入特性"
+            } else {
+                "色彩空间转换"
+            })
         );
         assert_eq!(
             property.descriptor.ui_metadata.display_order,
@@ -19446,8 +19461,8 @@ fn color_space_transform_defaults_match_the_dump() {
     assert_eq!(effect_type.category_path(), vec!["颜色"]);
 
     let menus = [
-        ("input_color_space", "rec709", 7),
-        ("input_gamma", "linear", 6),
+        ("input_color_space", "rec709", 8),
+        ("input_gamma", "linear", 7),
         ("output_color_space", "rec709", 7),
         ("output_gamma", "linear", 6),
         ("tone_mapping_method", "none", 4),
@@ -19492,6 +19507,17 @@ fn color_space_transform_defaults_match_the_dump() {
         ("apply_forward_ootf", 0.0),
         ("apply_inverse_ootf", 0.0),
         ("use_white_point_adaptation", 1.0),
+        ("custom_red_x", 0.64),
+        ("custom_red_y", 0.33),
+        ("custom_green_x", 0.3),
+        ("custom_green_y", 0.6),
+        ("custom_blue_x", 0.15),
+        ("custom_blue_y", 0.06),
+        ("custom_white_x", 0.312_713),
+        ("custom_white_y", 0.329_016),
+        ("custom_gamma", 2.4),
+        ("custom_slope", 12.92),
+        ("custom_limit", 0.003_130_8),
     ];
     for (parameter, default) in numeric {
         let property = properties
@@ -19530,7 +19556,7 @@ fn color_space_transform_authored_primaries_build_one_point_op() {
     assert_eq!(
         grade,
         crate::ColorSpaceTransformGrade::new(crate::ColorSpaceTransformParameters {
-            input_color_space: crate::ColorSpaceTransformSpace::P3D65,
+            input_color_space: crate::ColorSpaceTransformSpace::P3D65.into(),
             ..crate::ColorSpaceTransformParameters::default()
         })
         .expect("the authored values are in range")
@@ -19585,8 +19611,8 @@ fn color_space_transform_parameters_round_trip() {
     let graph = build_effect_render_graph(&[restored], tt(0), TEST_WORKING_SPACE)
         .expect("the reopened transform should compile");
     let parameters = crate::ColorSpaceTransformParameters {
-        input_color_space: crate::ColorSpaceTransformSpace::AcesAp1,
-        input_gamma: crate::ColorSpaceTransformGamma::Srgb,
+        input_color_space: crate::ColorSpaceTransformSpace::AcesAp1.into(),
+        input_gamma: crate::ColorSpaceTransformGamma::Srgb.into(),
         output_color_space: crate::ColorSpaceTransformSpace::P3D65,
         output_gamma: crate::ColorSpaceTransformGamma::Gamma22,
         tone_mapping_method: crate::ColorSpaceTransformToneMapping::Hable,
@@ -19605,6 +19631,93 @@ fn color_space_transform_parameters_round_trip() {
                 .expect("the authored values are in range")
         )
     );
+}
+
+#[test]
+fn color_space_transform_elides_disabled_or_reciprocal_steps() {
+    for parameters in [
+        vec![
+            ("color_space_transform", PropertyValue::Float(0.)),
+            ("input_gamma", PropertyValue::Enum("custom".to_owned())),
+        ],
+        vec![
+            (
+                "tone_mapping_method",
+                PropertyValue::Enum("hable".to_owned()),
+            ),
+            ("tone_mapping", PropertyValue::Float(0.)),
+            (
+                "gamut_mapping_method",
+                PropertyValue::Enum("clip".to_owned()),
+            ),
+            ("gamut_mapping", PropertyValue::Float(0.)),
+        ],
+        vec![
+            ("apply_forward_ootf", PropertyValue::Float(1.)),
+            ("apply_inverse_ootf", PropertyValue::Float(1.)),
+        ],
+    ] {
+        let effect = author_color_space_transform(&parameters);
+        let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE).unwrap();
+        assert!(color_space_transform_op(&graph).is_none(), "{parameters:?}");
+    }
+}
+
+#[test]
+fn color_space_transform_custom_profile_round_trips_as_one_fused_op() {
+    use crate::color_space_transform::{RgbPrimaries, RgbTransfer};
+    for swap in [0., 1.] {
+        let effect = author_color_space_transform(&[
+            (
+                "input_color_space",
+                PropertyValue::Enum("custom".to_owned()),
+            ),
+            ("input_gamma", PropertyValue::Enum("custom".to_owned())),
+            ("custom_red_x", PropertyValue::Float(0.66)),
+            ("custom_white_x", PropertyValue::Float(0.32)),
+            ("custom_slope", PropertyValue::Float(7.2)),
+            ("swap", PropertyValue::Float(swap)),
+        ]);
+        let restored: EffectNode =
+            serde_json::from_value(serde_json::to_value(effect).unwrap()).unwrap();
+        let graph = build_effect_render_graph(&[restored], tt(0), TEST_WORKING_SPACE).unwrap();
+        assert_eq!(graph.nodes.len(), 2);
+        let grade = color_space_transform_op(&graph).unwrap();
+        let RgbPrimaries::Custom(rgb) = grade.parameters().input_color_space else {
+            panic!("custom primaries")
+        };
+        let RgbTransfer::Custom(curve) = grade.parameters().input_gamma else {
+            panic!("custom transfer")
+        };
+        assert_eq!(rgb.xy()[0], [0.66, 0.33]);
+        assert_eq!(rgb.xy()[3], [0.32, 0.329_016]);
+        assert_eq!(curve.slope, 7.2);
+        let (_, _, tags, _, _, controls) = grade.gpu_controls();
+        assert_eq!(tags[1..3], if swap == 0. { [6., 0.] } else { [0., 6.] });
+        assert_eq!(controls[..3], [2.4, 7.2, 0.003_130_8]);
+    }
+}
+
+#[test]
+fn color_space_transform_validates_only_selected_profile_components() {
+    let settings = [
+        ("custom_green_x", PropertyValue::Float(0.64)),
+        ("custom_green_y", PropertyValue::Float(0.33)),
+        ("custom_limit", PropertyValue::Float(0.1)),
+    ];
+    let preset = author_color_space_transform(&settings);
+    let graph = build_effect_render_graph(&[preset], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert!(color_space_transform_op(&graph).is_none());
+    for (key, invalid) in [
+        ("input_color_space", "custom_primaries"),
+        ("input_gamma", "custom_limit"),
+    ] {
+        let mut controls = settings.to_vec();
+        controls.push((key, PropertyValue::Enum("custom".to_owned())));
+        let authored = author_color_space_transform(&controls);
+        let err = build_effect_render_graph(&[authored], tt(0), TEST_WORKING_SPACE).unwrap_err();
+        assert!(err.to_string().contains(invalid), "{err}");
+    }
 }
 
 #[test]

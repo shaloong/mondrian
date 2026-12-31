@@ -8,7 +8,8 @@
 mod gpu;
 pub use gpu::PlasmaGpuControls;
 
-use crate::{EffectFrameExtent, EffectRasterBounds};
+use crate::generator_aperture::{CoveredAxis, ProjectedAperture};
+use crate::{EffectFrameExtent, EffectRasterBounds, GeneratorAperture};
 use mondrian_core::ImageSampling;
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
@@ -288,6 +289,8 @@ pub struct PlasmaParameters {
     pub depth: i64,
     /// Authored [`PlasmaOperation`] code (0 through 4).
     pub operation: u8,
+    /// Fixed physical aperture or the host project canvas.
+    pub aperture: Option<GeneratorAperture>,
 }
 
 impl Default for PlasmaParameters {
@@ -327,6 +330,7 @@ impl Default for PlasmaParameters {
             scale: PLASMA_DEFAULT_SCALE,
             depth: PLASMA_DEFAULT_DEPTH,
             operation: PLASMA_DEFAULT_OPERATION,
+            aperture: None,
         }
     }
 }
@@ -376,6 +380,7 @@ pub struct PlasmaGrade {
     scale: f64,
     depth: u8,
     operation: PlasmaOperation,
+    aperture: Option<GeneratorAperture>,
 }
 
 fn canonical_zero(value: f64) -> f64 {
@@ -503,6 +508,7 @@ impl PlasmaGrade {
             scale,
             depth,
             operation,
+            aperture,
         } = parameters;
         let alpha_phase = validate_phase(alpha_phase, "alpha_phase")?;
         let phase = validate_phase(phase, "phase")?;
@@ -563,6 +569,7 @@ impl PlasmaGrade {
             scale,
             depth: depth as u8,
             operation,
+            aperture,
         })
     }
 
@@ -710,9 +717,14 @@ impl PlasmaGrade {
         self.operation
     }
 
+    /// The active physical aperture, if the generator overrides the project.
+    pub const fn aperture(self) -> Option<GeneratorAperture> {
+        self.aperture
+    }
+
     /// Hashes the full authored grade identity in canonical schema order.
     ///
-    /// All 24 canonical fields participate, including inactive weights, zero
+    /// All canonical fields participate, including inactive weights, zero
     /// centers, depth zero, enum identities and phase values that may agree on
     /// one frame. Derived radii, frame dimensions and locale text never do.
     pub fn hash_signature<H: Hasher>(&self, state: &mut H) {
@@ -732,6 +744,7 @@ impl PlasmaGrade {
         self.scale.to_bits().hash(state);
         self.depth.hash(state);
         self.operation.code().hash(state);
+        self.aperture.hash(state);
     }
 }
 
@@ -753,6 +766,7 @@ impl PartialEq for PlasmaGrade {
             && self.scale.to_bits() == other.scale.to_bits()
             && self.depth == other.depth
             && self.operation == other.operation
+            && self.aperture == other.aperture
     }
 }
 
@@ -859,6 +873,7 @@ impl PlasmaGrade {
         Geometry {
             centre: self.circles.map(|c| [c.center[0], c.center[1]]),
             inverse_radius: self.circles.map(|c| 4. / (self.scale * c.scale)),
+            aperture: self.aperture,
         }
     }
 }
@@ -869,6 +884,7 @@ impl PlasmaGrade {
 struct Geometry {
     centre: [[f64; 2]; 4],
     inverse_radius: [f64; 4],
+    aperture: Option<GeneratorAperture>,
 }
 
 /// Keep the authoring aperture separate from the current allocation. A
@@ -908,19 +924,22 @@ impl PlasmaGrid {
     }
 
     fn project(self, geometry: Geometry) -> ProjectedGeometry {
-        let [sx, sy] = self.sampling.render_scale();
-        let par = self.sampling.sample_aspect_ratio();
-        let pitch = [
-            f64::from(par.numerator()) / f64::from(par.denominator()) / sx.to_f64(),
-            1. / sy.to_f64(),
-        ];
-        let short_side = (self.aperture[0] * pitch[0]).min(self.aperture[1] * pitch[1]);
+        let aperture = ProjectedAperture::new(
+            geometry.aperture,
+            self.aperture,
+            self.origin,
+            self.size,
+            self.sampling,
+        );
+        let pitch = aperture.pitch;
+        let short_side = (aperture.size[0] * pitch[0]).min(aperture.size[1] * pitch[1]);
         ProjectedGeometry {
             centre: geometry.centre.map(|center| {
-                std::array::from_fn(|i| center[i] * self.aperture[i] - self.origin[i])
+                std::array::from_fn(|i| center[i] * aperture.size[i] + aperture.origin[i])
             }),
             inverse_radius: pitch
                 .map(|step| geometry.inverse_radius.map(|r| r * step / short_side)),
+            axes: aperture.axes,
         }
     }
 }
@@ -928,6 +947,7 @@ impl PlasmaGrid {
 struct ProjectedGeometry {
     centre: [[f64; 2]; 4],
     inverse_radius: [[f64; 4]; 2],
+    axes: [CoveredAxis; 2],
 }
 
 impl ProjectedGeometry {
@@ -973,8 +993,24 @@ fn render_plasma_into<E>(
         let (mut row, mut first) = (start / width, start % width);
         while !block.is_empty() {
             let (line, rest) = block.split_at_mut(block.len().min(width - first));
+            let y_coverage = field.axes[1].coverage(row);
+            if y_coverage == 0.
+                || first >= field.axes[0].end
+                || first + line.len() <= field.axes[0].start
+            {
+                line.fill([0.; 4]);
+                first = 0;
+                row += 1;
+                block = rest;
+                continue;
+            }
             let y = field.squared(1, row);
             for (column, pixel) in line.iter_mut().enumerate() {
+                let coverage = y_coverage * field.axes[0].coverage(first + column);
+                if coverage == 0. {
+                    *pixel = [0.; 4];
+                    continue;
+                }
                 let x = field.squared(0, first + column);
                 let fields = std::array::from_fn(|i| {
                     let circle = grade.circles[i];
@@ -990,6 +1026,7 @@ fn render_plasma_into<E>(
                     let value = 0.5 + 0.5 * (cos * b - sin * a);
                     canonical_zero_f32(value.clamp(0., 1.) as f32)
                 });
+                pixel[3] *= coverage;
             }
             first = 0;
             row += 1;
