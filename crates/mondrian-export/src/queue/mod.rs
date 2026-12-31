@@ -4259,6 +4259,9 @@ struct ExportVisualRenderSession {
     frozen_auxiliary: auxiliary::FrozenFrames,
     displaced_gpu: displacement::ResidentFrames,
     displacement_stack: Vec<displacement::Stage>,
+    // Detached stage inputs have a new instance path. Keep the scheduling
+    // constraint on their shared owner until the entire Map node returns.
+    scheduling_displacement_map: bool,
 }
 
 impl ExportVisualRenderSession {
@@ -4360,6 +4363,7 @@ impl ExportVisualRenderSession {
             frozen_auxiliary: auxiliary::FrozenFrames::new(),
             displaced_gpu: displacement::ResidentFrames::new(),
             displacement_stack: Vec::new(),
+            scheduling_displacement_map: false,
         })
     }
 
@@ -4915,17 +4919,30 @@ impl PreparedVisualExecutionAdapter<PreparedExportNode>
         &mut self,
         inputs: ExportNodeInputs<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        // Maps schedule work and must be CPU-accessible before any prefix
-        // dispatch. Keep the whole child subtree in its native CPU route.
-        if self.mode == ExportPreparedVisualMode::Gpu && displacement::is_map_subtree(&inputs) {
-            return ExportPreparedVisualAdapter {
-                context: self.context,
-                timeline: self.timeline,
-                root_target: None,
-                mode: ExportPreparedVisualMode::Cpu,
-            }
-            .materialize_node(inputs);
+        // Scheduling pixels decide exact sample times. Even a CPU visual
+        // node normally permits independent temporal GPU readbacks, so an
+        // adapter mode alone cannot define this boundary.
+        let inherited = self.context.visual_session.scheduling_displacement_map;
+        if !inherited && !displacement::is_map_subtree(&inputs) {
+            return self.materialize_bound_node(inputs);
         }
+        if !inputs.node().evaluation().payload().heterogeneous.is_empty() {
+            return Err("displacement Map requires a CPU-readable source graph".to_owned().into());
+        }
+        let saved = std::mem::replace(&mut self.mode, ExportPreparedVisualMode::Cpu);
+        self.context.visual_session.scheduling_displacement_map = true;
+        let result = self.materialize_bound_node(inputs);
+        self.context.visual_session.scheduling_displacement_map = inherited;
+        self.mode = saved;
+        result
+    }
+}
+
+impl ExportPreparedVisualAdapter<'_, '_, '_> {
+    fn materialize_bound_node(
+        &mut self,
+        inputs: ExportNodeInputs<'_>,
+    ) -> Result<PreparedExportVisualOutput, ExportPreparedVisualError> {
         let planes = &inputs.node().evaluation().payload().planes;
         let displaced = displacement::required(inputs.node());
         let reduce = inputs.node().auxiliary_visual_sources().iter().any(|(_, source)| {
@@ -4993,9 +5010,7 @@ impl PreparedVisualExecutionAdapter<PreparedExportNode>
         self.context.visual_session.frozen_auxiliary = previous;
         result
     }
-}
 
-impl ExportPreparedVisualAdapter<'_, '_, '_> {
     /// Deduct the directories once around the entire execution, including
     /// detached children, before the normal per-node pixel reservations.
     fn execute(
@@ -5694,7 +5709,13 @@ fn execute_export_visual_frame_closure(
             root_target: Some(target.reborrow()),
             mode,
         };
-        match adapter.execute(closure) {
+        let result = adapter.execute(closure);
+        if mode == ExportPreparedVisualMode::Gpu && result.is_err() {
+            // Drop every provisional picture on cancellation and terminal
+            // failures too, including a partially assembled displacement.
+            context.visual_session.gpu_output.discard_visual_frame();
+        }
+        match result {
             Ok(PreparedExportVisualOutput::Root) => return Ok(()),
             Ok(
                 PreparedExportVisualOutput::NestedCpu(_)
@@ -5721,7 +5742,6 @@ fn execute_export_visual_frame_closure(
                     return Err("export visual execution canceled".to_owned());
                 }
                 tracing::debug!(%error, "Retrying Export visual frame on CPU");
-                context.visual_session.gpu_output.discard_visual_frame();
                 match error {
                     ExportPreparedVisualError::SpatialChainRefused { .. } => {
                         let retries = &mut context

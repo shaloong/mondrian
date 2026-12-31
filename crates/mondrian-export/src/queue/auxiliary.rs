@@ -1169,6 +1169,8 @@ mod tests {
         // One entering grid, one selected prefix and one final delivery. The
         // CPU scheduling map causes neither an output readback nor a GPU retry.
         assert_eq!(stats.gpu_visual_nodes_completed, 3);
+        assert_eq!(stats.temporal_gpu_readbacks, 0);
+        assert_eq!(stats.temporal_gpu_cpu_fallbacks, 0);
         assert_eq!(stats.gpu_visual_spatial_effect_layers, 1);
         assert_eq!(stats.gpu_visual_output_readbacks, 1);
         assert_eq!(stats.gpu_visual_spatial_cpu_retries, 0);

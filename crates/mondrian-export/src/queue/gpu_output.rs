@@ -25,6 +25,11 @@ impl ExportGpuExecutionRuntime {
         self.state = ExportGpuExecutionRuntimeState::Cold;
     }
 
+    pub(super) fn back_off_current_attempt(&mut self) {
+        self.state =
+            ExportGpuExecutionRuntimeState::Backoff { attempt_generation: self.attempt_generation };
+    }
+
     pub(super) fn ensure_ready(&mut self) -> Result<(), ExportGpuOutputFallbackReason> {
         match self.state {
             ExportGpuExecutionRuntimeState::Ready { .. } => return Ok(()),
@@ -38,9 +43,7 @@ impl ExportGpuExecutionRuntime {
         }
 
         let Some(next_device_generation) = self.next_device_generation.checked_add(1) else {
-            self.state = ExportGpuExecutionRuntimeState::Backoff {
-                attempt_generation: self.attempt_generation,
-            };
+            self.back_off_current_attempt();
             return Err(ExportGpuOutputFallbackReason::ContextUnavailable);
         };
         let device_generation = self.next_device_generation;
@@ -56,9 +59,7 @@ impl ExportGpuExecutionRuntime {
                 Ok(())
             }
             Err(_) => {
-                self.state = ExportGpuExecutionRuntimeState::Backoff {
-                    attempt_generation: self.attempt_generation,
-                };
+                self.back_off_current_attempt();
                 Err(ExportGpuOutputFallbackReason::ContextUnavailable)
             }
         }
@@ -438,9 +439,7 @@ impl ExportGpuExecutionRuntime {
             }
         };
         if result.as_ref().is_err_and(export_gpu_error_requires_backend_backoff) {
-            self.state = ExportGpuExecutionRuntimeState::Backoff {
-                attempt_generation: self.attempt_generation,
-            };
+            self.back_off_current_attempt();
         }
         result
     }
@@ -470,9 +469,7 @@ impl ExportGpuExecutionRuntime {
             }
         };
         if result.as_ref().is_err_and(export_gpu_error_requires_backend_backoff) {
-            self.state = ExportGpuExecutionRuntimeState::Backoff {
-                attempt_generation: self.attempt_generation,
-            };
+            self.back_off_current_attempt();
         }
         result
     }

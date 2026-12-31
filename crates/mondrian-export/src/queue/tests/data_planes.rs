@@ -396,6 +396,147 @@ fn export_native_plane_temporal_demands_share_only_the_original_leaf() {
     assert_eq!(working.rgba_f32().data[24][3], 0.);
 }
 
+// The left half of the still is opaque and below neutral luminance. The
+// right half has zero coverage and selects the exact entering time. The map
+// itself must execute a temporal source-grid graph to read the object IDs.
+fn displacement_with_native_map() -> Original {
+    use mondrian_core::{Color, Keyframe, VisualSourceReference};
+    let mut original = Original::new([id("object", false)], true);
+    let mut sequence = Sequence::new("Sparse stage consumer");
+    sequence.settings.resolution = original.timeline.sequence.settings.resolution;
+    sequence.settings.frame_rate = Rational::new(24, 1);
+    let mut clip = Clip::new_solid_color(
+        AssetId::new(),
+        Color::from_rgba8(40, 64, 80, 255),
+        TimelineTime::ZERO,
+        TimelineTime::ONE,
+    )
+    .unwrap();
+    let mut prefix = instantiate_effect_node(EffectType::BasicCorrection).unwrap();
+    let exposure = EffectType::BasicCorrection.property_path("master_exposure");
+    for (time, stops) in [
+        (TimelineTime::ZERO, 0.),
+        (TimelineTime::new(1, 2).unwrap(), 2.),
+    ] {
+        prefix
+            .properties
+            .set_keyframe(
+                &exposure,
+                Keyframe::linear(time, PropertyValue::Float(stops)),
+            )
+            .unwrap();
+    }
+    clip.add_effect_node(prefix);
+    let kind = EffectType::TimeDisplacement;
+    let mut shift = instantiate_effect_node(kind.clone()).unwrap();
+    for (name, value) in [
+        (
+            "map_source",
+            PropertyValue::VisualSource(VisualSourceReference::Sequence {
+                sequence_id: original.timeline.sequence.id,
+                retime: Default::default(),
+            }),
+        ),
+        ("max_displacement_time", PropertyValue::Float(0.25)),
+        ("time_resolution", PropertyValue::Float(60.)),
+    ] {
+        shift
+            .set_static_value_by_parameter(&kind.parameter_id(name).unwrap(), value)
+            .unwrap();
+    }
+    clip.add_effect_node(shift);
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    let map = std::mem::replace(&mut original.timeline.sequence, sequence);
+    original.timeline.sequences.push(map);
+    original.session = captured_visual_session_for_test(&mut original.timeline);
+    original
+}
+
+#[test]
+fn export_time_displacement_native_map_never_attempts_temporal_acceleration() {
+    let mut original = displacement_with_native_map();
+    let closure = original.prepare(6).unwrap();
+    assert!(closure.nodes().iter().any(|node| {
+        node.id() != closure.root()
+            && !node.evaluation().temporal_batches().is_empty()
+            && node.evaluation().payload().planes.retained_bytes > 0
+    }));
+    // A CPU working target with opportunistic acceleration would attempt a
+    // readback and report a fallback on a host without an enabled GPU.
+    let mut output = None;
+    original
+        .render(&closure, SequenceRenderTarget::Working(&mut output), true)
+        .unwrap();
+    let frame = output.unwrap();
+    let data = &frame.rgba_f32().data;
+    assert!(data[5][1] > 0.0 && data[5][1] < data[24][1]);
+    assert!(data.iter().all(|pixel| pixel[3] == 1.0));
+    let stats = original.session.visual_diagnostics();
+    assert_eq!(stats.temporal_gpu_schedules, 0);
+    assert_eq!(stats.temporal_gpu_readbacks, 0);
+    assert_eq!(stats.temporal_gpu_cpu_fallbacks, 0);
+    assert!(!original.session.scheduling_displacement_map);
+    assert!(original.session.resource_policy.opportunistic_gpu_acceleration);
+}
+
+#[test]
+fn export_time_displacement_native_map_failure_restores_the_owner_without_publishing() {
+    let mut original = displacement_with_native_map();
+    let closure = original.prepare(6).unwrap();
+    // A different file revision invalidates the admitted Map before scatter.
+    let path = &original.timeline.media.values().next().unwrap().path;
+    fixture::write_picture(path, false);
+    let mut output = None;
+    original
+        .render(&closure, SequenceRenderTarget::Working(&mut output), true)
+        .unwrap_err();
+    assert!(output.is_none());
+    assert!(!original.session.scheduling_displacement_map);
+    assert!(original.session.resource_policy.opportunistic_gpu_acceleration);
+    assert!(original.session.displacement_stack.is_empty());
+    assert!(original.session.displaced_gpu.is_empty());
+    assert_eq!(
+        original.session.visual_diagnostics().temporal_gpu_cpu_fallbacks,
+        0
+    );
+}
+
+#[test]
+fn export_time_displacement_native_map_keeps_gpu_prefixes_and_delivery_resident() {
+    let _gpu = GpuVisualExecutionGuard::activate();
+    let mut original = displacement_with_native_map();
+    let closure = original.prepare(6).unwrap();
+    let mut cpu = vec![0; fixture::WIDTH * fixture::HEIGHT * 4];
+    let mut gpu = cpu.clone();
+    original
+        .render(&closure, SequenceRenderTarget::Deliverable(&mut cpu), false)
+        .unwrap();
+    original
+        .render(&closure, SequenceRenderTarget::Deliverable(&mut gpu), true)
+        .unwrap();
+    let stats = original.session.visual_diagnostics();
+    assert_eq!(stats.temporal_gpu_readbacks, 0);
+    assert_eq!(stats.temporal_gpu_cpu_fallbacks, 0);
+    assert_eq!(stats.gpu_visual_spatial_cpu_retries, 0);
+    assert_eq!(
+        stats.gpu_visual_nodes_completed, 3,
+        "two distinct times and the root"
+    );
+    assert_eq!(stats.gpu_visual_spatial_effect_layers, 1);
+    assert_eq!(stats.gpu_visual_output_readbacks, 1);
+    assert!(!original.session.scheduling_displacement_map);
+    assert!(original.session.displaced_gpu.is_empty());
+    assert!(original.session.displacement_stack.is_empty());
+    assert!(cpu[4 * 5 + 1] < cpu[4 * 24 + 1]);
+    assert_eq!(cpu.len(), gpu.len());
+    for (index, (cpu, gpu)) in cpu.into_iter().zip(gpu).enumerate() {
+        assert!(
+            cpu.abs_diff(gpu) <= 1,
+            "delivery byte {index}: {cpu} vs {gpu}"
+        );
+    }
+}
+
 #[test]
 fn export_native_plane_gpu_delivery_uses_real_spatial_stages_without_retry() {
     let _gpu = GpuVisualExecutionGuard::activate();

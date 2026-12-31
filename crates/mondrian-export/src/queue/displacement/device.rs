@@ -3,7 +3,7 @@
 use super::*;
 use mondrian_core::ImageSampling;
 use mondrian_renderer::{
-    time_displacement_gpu::TimeDisplacementGpu,
+    time_displacement_gpu::{DisplacementGpuError, TimeDisplacementGpu},
     time_displacement_host::{displacement_residency, publish_displacement, DisplacementPicture},
     GpuVisualFrameExecutionResourceGrant as Grant,
 };
@@ -29,6 +29,22 @@ fn subtract(grant: Grant, bytes: u64, textures: u64) -> Result<Grant, Error> {
         grant.max_active_bytes().checked_sub(bytes).ok_or_else(failed)?,
         grant.max_active_textures().checked_sub(textures).ok_or_else(failed)?,
     ))
+}
+
+// Only device capability and allocation admission can ask the enclosing
+// visual plan to choose another backend. An invalid partition, an incomplete
+// submission or a failed wait must never replay the Clip on CPU.
+fn scatter_error(runtime: &mut ExportGpuExecutionRuntime, error: DisplacementGpuError) -> Error {
+    match error {
+        DisplacementGpuError::Limits | DisplacementGpuError::Budget { .. } => {
+            Error::TemporalPictureRefused(error.to_string())
+        }
+        DisplacementGpuError::Plan(_) => Error::Execution(error.to_string()),
+        DisplacementGpuError::Deadline | DisplacementGpuError::Wait(_) => {
+            runtime.back_off_current_attempt();
+            Error::Execution(error.to_string())
+        }
+    }
 }
 
 fn picture(
@@ -92,7 +108,13 @@ fn picture(
         Ok((picture, sampling))
     });
     context.visual_session.gpu_output.visual_active_grant = saved_grant;
-    let backend = backend(context)?;
+    // A nested submission may have retired the shared device. Keep that
+    // failure terminal instead of turning it into a new capability refusal.
+    let Ok(backend) = backend(context) else {
+        return Err(execution.err().unwrap_or_else(|| {
+            Error::Execution("displacement lost the active device during a prefix turn".into())
+        }));
+    };
     backend.runtime = saved;
     let visual = backend
         .visual
@@ -138,7 +160,7 @@ pub(super) fn render(
     }
     let mut scatter = kernel
         .accumulator(&gpu.device, &plan, available.max_active_bytes())
-        .map_err(|e| Error::TemporalPictureRefused(e.to_string()))?;
+        .map_err(|error| scatter_error(&mut context.visual_session.gpu_output, error))?;
     for sample in plan.samples() {
         if cancel.is_canceled() {
             return Err(Error::Execution("displacement canceled".to_owned()));
@@ -172,11 +194,11 @@ pub(super) fn render(
                 Instant::now() + EXPORT_GPU_READBACK_TIMEOUT,
                 cancel,
             )
-            .map_err(|e| Error::TemporalPictureRefused(e.to_string()))?;
+            .map_err(|error| scatter_error(&mut context.visual_session.gpu_output, error))?;
     }
     let output = scatter
         .finish(cancel)
-        .map_err(|e| Error::TemporalPictureRefused(e.to_string()))?;
+        .map_err(|error| scatter_error(&mut context.visual_session.gpu_output, error))?;
     let handle = publish_displacement(
         &mut backend(context)?.runtime,
         &gpu.device,
@@ -184,4 +206,66 @@ pub(super) fn render(
         descriptor,
     )?;
     Ok((handle, sampling))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mondrian_effects::time_displacement::DisplacementError;
+
+    #[test]
+    fn time_displacement_only_device_admission_can_retry() {
+        let mut runtime = ExportGpuExecutionRuntime::default();
+        runtime.begin_attempt(7);
+        for error in [
+            DisplacementGpuError::Limits,
+            DisplacementGpuError::Budget { required: 256, available: 255 },
+        ] {
+            assert!(matches!(
+                scatter_error(&mut runtime, error),
+                Error::TemporalPictureRefused(_)
+            ));
+        }
+        for failure in [
+            DisplacementError::InvalidImage,
+            DisplacementError::Sequence,
+            DisplacementError::Incomplete,
+            DisplacementError::Cancelled,
+        ] {
+            assert!(matches!(
+                scatter_error(&mut runtime, failure.clone().into()),
+                Error::Execution(reason) if reason == failure.to_string()
+            ));
+        }
+        assert!(matches!(
+            runtime.state,
+            ExportGpuExecutionRuntimeState::Cold
+        ));
+    }
+
+    #[test]
+    fn time_displacement_failed_wait_retires_the_device_for_the_current_attempt() {
+        for error in [
+            DisplacementGpuError::Deadline,
+            DisplacementGpuError::Wait(wgpu::PollError::WrongSubmissionIndex(9, 7)),
+        ] {
+            let mut runtime = ExportGpuExecutionRuntime::default();
+            runtime.begin_attempt(7);
+            let expected = error.to_string();
+            assert!(matches!(
+                scatter_error(&mut runtime, error),
+                Error::Execution(reason) if reason == expected
+            ));
+            runtime.begin_attempt(7);
+            assert!(matches!(
+                runtime.state,
+                ExportGpuExecutionRuntimeState::Backoff { attempt_generation: 7 }
+            ));
+            runtime.begin_attempt(8);
+            assert!(matches!(
+                runtime.state,
+                ExportGpuExecutionRuntimeState::Cold
+            ));
+        }
+    }
 }

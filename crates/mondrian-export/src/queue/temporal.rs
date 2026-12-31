@@ -64,14 +64,15 @@ pub(super) fn resolve_export_temporal_batches(
             None,
         )?;
         control.bind_observation(context.visual_session.composite_scratch.processor_observation());
-        let device_requested =
-            context.visual_session.resource_policy.opportunistic_gpu_acceleration;
-        let device_output = if plan.is_some() {
+        let device_output = if context.visual_session.scheduling_displacement_map
+            || !context.visual_session.resource_policy.opportunistic_gpu_acceleration
+        {
+            // A Map is a scheduling input, never a failed device attempt.
+            None
+        } else if plan.is_some() {
             // A batch that resolves its upstream input lazily during execution
             // has no frozen source set to upload; keep the scalar route.
-            if device_requested {
-                record_temporal_cpu_fallback(context);
-            }
+            record_temporal_cpu_fallback(context);
             None
         } else {
             try_export_temporal_device_schedule(
@@ -236,9 +237,6 @@ fn try_export_temporal_device_schedule(
 ) -> Option<mondrian_effects::EffectTemporalExecutionOutput> {
     use mondrian_effects::{EffectTemporalFrameProvider, PreparedTemporalAuxiliarySet};
 
-    if !context.visual_session.resource_policy.opportunistic_gpu_acceleration {
-        return None;
-    }
     let schedule = match batch.execution().plan_gpu_execution() {
         Ok(schedule) => schedule,
         Err(blocker) => {
