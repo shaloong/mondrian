@@ -3543,6 +3543,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn three_way_color_viewer_split_is_isolated_from_export_and_reference_output() {
+        let ty = EffectType::ColorWheel;
+        let mut effect = EffectNode::with_defaults(ty.clone());
+        for (key, value) in [
+            ("output_black_level", PropertyValue::Float(64.)),
+            ("split_view", PropertyValue::Bool(true)),
+        ] {
+            effect
+                .set_static_value_by_parameter(&ty.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let sequence = single_solid_sequence(Some(effect));
+        let snapshot = PreparedVisualAuthorSnapshotIdentity::new(32);
+        let mut strict = PreparedVisualProgramCache::default();
+        let mut preview = PreparedVisualProgramCache::for_auxiliary_preview();
+        let strict =
+            with_stable_effect_registry(|| strict.bind_author_snapshot(snapshot, &sequence).ok());
+        let preview =
+            with_stable_effect_registry(|| preview.bind_author_snapshot(snapshot, &sequence).ok());
+        let position = fp(&sequence, 1);
+        let viewer = TimelineEvaluationRequest::preview(position, 1.);
+        let controls = |program: &PreparedVisualProgram, request| {
+            let plan = evaluate_prepared_visual_program(program, request).unwrap();
+            let TimelineRenderPlanElement::SolidColor(solid) = &plan.elements[0] else {
+                panic!("expected the graded solid");
+            };
+            let pipeline =
+                mondrian_effects::lower_effect_graph_to_gpu_pipeline(&solid.effect_graph).unwrap();
+            let [mondrian_effects::EffectGpuStage::Spatial {
+                pass: mondrian_effects::EffectGpuSpatialPass::ThreeWayColor { grade },
+                ..
+            }] = pipeline.stages()
+            else {
+                panic!("expected a single spatial grade");
+            };
+            grade.gpu_controls()
+        };
+        let split = controls(preview.program(), viewer);
+        assert_eq!([split[9][3], split[11][3]], [0.5, 0.]);
+        let mut full = split;
+        full[9][3] = 0.;
+        for request in [
+            TimelineEvaluationRequest::export(position),
+            TimelineEvaluationRequest::reference_output(position),
+        ] {
+            assert!(evaluate_prepared_visual_program(preview.program(), request).is_err());
+            assert_eq!(controls(strict.program(), request), full);
+        }
+        assert_eq!(controls(preview.program(), viewer), split);
+    }
+
+    #[test]
     fn auxiliary_preview_program_is_refused_by_export_even_without_missing_inputs() {
         let sequence = single_solid_sequence(None);
         let program = with_stable_effect_registry(|| {

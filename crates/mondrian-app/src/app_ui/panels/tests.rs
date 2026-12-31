@@ -7462,10 +7462,7 @@ fn primary_grade_catalog_and_inspector_are_typed_animatable_and_undoable() {
 
     let primaries = &models.inspector.effects[1];
     assert_eq!(primaries.label, "主色轮");
-    // COL-09 Stage B: the fresh ColorWheel row is now the 50-control
-    // three-way bag (legacy four-row Primaries is covered by the dedicated
-    // legacy/malformed test below).
-    assert_eq!(primaries.properties.len(), 50);
+    assert_eq!(primaries.properties.len(), 53);
     assert_eq!(
         primaries
             .properties
@@ -7486,9 +7483,10 @@ fn primary_grade_catalog_and_inspector_are_typed_animatable_and_undoable() {
     );
     assert!(
         primaries.properties[..49].iter().all(|property| property.is_animatable),
-        "all 49 Float/Color rows are animatable; invert is the non-animatable enum"
+        "all primary and secondary continuous controls are animatable"
     );
-    assert!(!primaries.properties[49].is_animatable);
+    assert!(primaries.properties[49..52].iter().all(|row| !row.is_animatable));
+    assert!(primaries.properties[52].is_animatable);
     assert_eq!(
         primaries
             .properties
@@ -20088,6 +20086,9 @@ fn inspector_key14_stage_a_39_bag_and_partial_filter_bag_never_synthesize_stage_
 
 #[test]
 fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
+    use mondrian_effects::three_way_color::{
+        THREE_WAY_COLOR_GROUP_PREVIEW, THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS,
+    };
     use mondrian_effects::{
         color_wheel_uses_three_way_dialect, legacy_color_wheel_properties,
         THREE_WAY_COLOR_GROUP_BALANCE, THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
@@ -20164,6 +20165,9 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
         "柔化",
         "薄化边缘",
         "反转",
+        "显示拆分视图",
+        "拆分布局",
+        "调色区域占比",
     ];
     let fresh_groups = [
         THREE_WAY_COLOR_GROUP_BALANCE,
@@ -20216,14 +20220,17 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
         THREE_WAY_COLOR_GROUP_SECONDARY,
         THREE_WAY_COLOR_GROUP_SECONDARY,
         THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_PREVIEW,
+        THREE_WAY_COLOR_GROUP_PREVIEW,
+        THREE_WAY_COLOR_GROUP_PREVIEW,
     ];
 
-    // Fresh bag: all 50 rows, their workbook order, groups, types and defaults.
+    // Fresh bag: all 53 rows, their display order, groups, types and defaults.
     {
         let models = AppUiPanelModels::from_app_state(&state);
         let effect = &models.inspector.effects[0];
         assert_eq!(effect.label, "主色轮");
-        assert_eq!(effect.properties.len(), 50);
+        assert_eq!(effect.properties.len(), 53);
         assert_eq!(
             effect
                 .properties
@@ -20261,6 +20268,19 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
             ]),
             "invert menu labels are localized from the FTL option messages"
         );
+        assert_eq!(effect.properties[50].value, PropertyValue::Bool(false));
+        assert_eq!(
+            effect.properties[51].value,
+            PropertyValue::Enum("vertical".into())
+        );
+        assert_eq!(
+            effect.properties[51].enum_labels,
+            std::collections::BTreeMap::from([
+                ("vertical".to_owned(), "左右（左侧调色）".to_owned()),
+                ("horizontal".to_owned(), "上下（上侧调色）".to_owned()),
+            ])
+        );
+        assert_eq!(effect.properties[52].value, PropertyValue::Float(50.));
         let color_rows: Vec<_> = effect
             .properties
             .iter()
@@ -20347,6 +20367,50 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
         );
     }
 
+    let models = AppUiPanelModels::from_app_state(&state);
+    let effect = &models.inspector.effects[0];
+    let action = inspector_effect_property_action(
+        Some(selection),
+        effect.effect_id,
+        effect.properties[50].address.clone(),
+        PropertyValue::Bool(true),
+    )
+    .expect("enable viewer split");
+    state.dispatch_action(action).unwrap();
+    let after = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        after.inspector.effects[0].properties[50].value,
+        PropertyValue::Bool(true)
+    );
+    state.dispatch_action(mondrian_editor_state::Action::Undo).unwrap();
+    let restored = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        restored.inspector.effects[0].properties[50].value,
+        PropertyValue::Bool(false)
+    );
+
+    // The 50-row dialect displays exactly the original grading controls.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let bag = &mut sequence.video_tracks[0].clips[0].effects[0].properties;
+        // Recreate unplaced descriptors so the fixture uses canonical paths.
+        *bag = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
+            .unwrap()
+            .properties;
+        for parameter in THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS {
+            bag.remove_property(&EffectType::ColorWheel.property_path(parameter)).unwrap();
+        }
+    }
+    let saved = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        saved.inspector.effects[0]
+            .properties
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        &fresh_labels[..50]
+    );
+
     // Legacy four-key bag shows only the old Primaries rows and group.
     {
         let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
@@ -20422,7 +20486,10 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
         let mut properties = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
             .expect("fresh ColorWheel")
             .properties;
-        for parameter in mondrian_effects::THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS {
+        for parameter in mondrian_effects::THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS
+            .into_iter()
+            .chain(THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS)
+        {
             assert!(
                 properties
                     .remove_property(&EffectType::ColorWheel.property_path(parameter))
@@ -20468,7 +20535,7 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
     }
 
     // Malformed fresh + legacy key: v2 dialect wins and the old row is hidden;
-    // all 50 stored v2 rows remain visible.
+    // all 53 stored v2 rows remain visible.
     {
         let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
         let mut properties = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
@@ -20489,7 +20556,7 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
         let effect = &models.inspector.effects[0];
         assert_eq!(
             effect.properties.len(),
-            50,
+            53,
             "malformed v2 bag never shows legacy rows"
         );
         assert_eq!(

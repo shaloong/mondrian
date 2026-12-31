@@ -13,11 +13,14 @@ enum Case {
     Refined,
 }
 
-fn authored(case: Case) -> std::sync::Arc<CompiledEffectGraph> {
+fn authored(case: Case, split: Option<(&str, f32)>) -> std::sync::Arc<CompiledEffectGraph> {
     let kind = EffectType::ColorWheel;
     let mut node = instantiate_effect_node(kind.clone()).unwrap();
     if matches!(case, Case::Primary) {
-        for key in THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS {
+        for key in THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS
+            .into_iter()
+            .chain(mondrian_effects::three_way_color::THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS)
+        {
             node.properties.remove_property(&kind.property_path(key)).unwrap();
         }
     }
@@ -81,6 +84,28 @@ fn authored(case: Case) -> std::sync::Arc<CompiledEffectGraph> {
             set("invert", PropertyValue::Enum(mode.into()));
         }
     }
+    if let Some((layout, percent)) = split {
+        set("split_view", PropertyValue::Bool(true));
+        set("split_layout", PropertyValue::Enum(layout.to_owned()));
+        set("split_percent", PropertyValue::Float(percent));
+        let preview = mondrian_effects::PreparedEffectProgram::prepare_for_auxiliary_preview(
+            std::slice::from_ref(&node),
+            &[],
+            WorkingColorSpace::LinearRec709,
+        )
+        .unwrap()
+        .evaluate(TimelineTime::ZERO)
+        .unwrap();
+        let strict = compile_clip_effect_graph(
+            &[node],
+            &[],
+            TimelineTime::ZERO,
+            WorkingColorSpace::LinearRec709,
+        )
+        .unwrap();
+        assert_ne!(preview.signature_hash(), strict.signature_hash());
+        return preview;
+    }
     compile_clip_effect_graph(
         &[node],
         &[],
@@ -93,7 +118,7 @@ fn authored(case: Case) -> std::sync::Arc<CompiledEffectGraph> {
 #[test]
 fn three_way_color_chain_rejects_oversized_mask_storage() {
     use crate::spatial_driver::{gpu_spatial_chain_plan, GpuSpatialChainBlocker};
-    let pipeline = lower_effect_graph_to_gpu_pipeline(&authored(Case::Refined)).unwrap();
+    let pipeline = lower_effect_graph_to_gpu_pipeline(&authored(Case::Refined, None)).unwrap();
     let plan = gpu_spatial_chain_plan(&pipeline, 4096, 2160).unwrap();
     assert_eq!(plan.spatial_passes, 4);
     assert_eq!(plan.scratch_bytes, 70_780_160);
@@ -112,14 +137,42 @@ fn spatial_chain_three_way_color_matches_raw_and_composited_authored_graphs() {
         wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
     ));
     let executor = crate::spatial_pass_gpu::EffectSpatialGpu::new(&context.device);
-    for (case, width, height, draws, halo, bytes) in [
-        (Case::Primary, 47, 53, 1, 0, 320),
-        (Case::Point, 151, 53, 1, 0, 320),
-        (Case::Edge, 53, 79, 2, 1, 35_390_080),
-        (Case::Refined, 4097, 13, 4, 51, 70_780_160),
-        (Case::Refined, 1, 179, 4, 51, 70_780_160),
+    for (case, split, width, height, draws, halo, bytes) in [
+        (Case::Primary, None, 47, 53, 1, 0, 320),
+        (Case::Point, None, 151, 53, 1, 0, 320),
+        (Case::Edge, None, 53, 79, 2, 1, 35_390_080),
+        (Case::Refined, None, 4097, 13, 4, 51, 70_780_160),
+        (Case::Refined, None, 1, 179, 4, 51, 70_780_160),
+        (Case::Point, Some(("vertical", 50.)), 151, 53, 1, 0, 320),
+        (
+            Case::Edge,
+            Some(("horizontal", 28.7)),
+            53,
+            79,
+            2,
+            1,
+            35_390_080,
+        ),
+        (
+            Case::Refined,
+            Some(("vertical", 73.1)),
+            4097,
+            13,
+            4,
+            51,
+            70_780_160,
+        ),
+        (
+            Case::Refined,
+            Some(("horizontal", 50.)),
+            1,
+            179,
+            4,
+            51,
+            70_780_160,
+        ),
     ] {
-        let graph = authored(case);
+        let graph = authored(case, split);
         let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
         let [EffectGpuStage::Spatial { pass, .. }] = pipeline.stages() else {
             panic!("expected one complete three-way GPU stage")
@@ -128,6 +181,17 @@ fn spatial_chain_three_way_color_matches_raw_and_composited_authored_graphs() {
             panic!("expected the three-way color kernel")
         };
         assert_eq!((pass.horizontal_halo(), pass.vertical_halo()), (halo, halo));
+        if let Some((layout, percent)) = split {
+            let controls = grade.gpu_controls();
+            assert_eq!(
+                [controls[9][3], controls[11][3]],
+                if layout == "vertical" {
+                    [percent / 100., 0.]
+                } else {
+                    [0., percent / 100.]
+                }
+            );
+        }
         let extent = EffectFrameExtent::new(width, height);
         let mut pixels = spatial_test_pixels(width, height);
         for (i, p) in pixels.iter_mut().enumerate() {

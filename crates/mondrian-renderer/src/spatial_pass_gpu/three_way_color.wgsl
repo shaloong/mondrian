@@ -190,9 +190,19 @@ fn fs_finish(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let p = vec2i(position.xy);
     let pixel = textureLoad(image, p, 0);
     if !eligible(pixel) || controls[0].w == 0. { return pixel; }
+    // Apply the viewer comparison only at the final blend. Neighbourhood
+    // passes must still use samples on both sides of the cut.
+    var coverage = 1.;
+    if controls[9].w > 0. {
+        coverage = saturate(rounded(controls[9].w * f32(textureDimensions(image).x)) - f32(p.x));
+    } else if controls[11].w > 0. {
+        coverage = saturate(rounded(controls[11].w * f32(textureDimensions(image).y)) - f32(p.y));
+    }
+    if coverage <= 0. { return pixel; }
     let m = effective_mask(p, pixel.rgb);
     if m <= 0. { return pixel; }
-    let corrected = grade(pixel.rgb);
-    if m >= 1. { return vec4f(corrected, pixel.a); }
-    return vec4f(blend(pixel.rgb, corrected, m), pixel.a);
+    var corrected = grade(pixel.rgb);
+    if m < 1. { corrected = blend(pixel.rgb, corrected, m); }
+    if coverage < 1. { corrected = blend(pixel.rgb, corrected, coverage); }
+    return vec4f(corrected, pixel.a);
 }
