@@ -1689,6 +1689,23 @@ pub struct PreparedEffectInput {
 }
 
 impl PreparedEffectInput {
+    /// Audit only the author-controlled picture references entering this
+    /// stack stage. The history visitor must stop *before* the consumer:
+    /// neither its own requests nor downstream retimes affect its input.
+    pub fn visit_stack_input_sources(
+        &self,
+        mut visit: impl FnMut(mondrian_core::VisualSourceReference),
+    ) -> Result<(), EffectGraphBuildError> {
+        let EffectStageOrigin::Stack { index } = self.origin else {
+            return Err(EffectGraphBuildError::InvalidGraph);
+        };
+        self.program.visit_visual_source_windows_until(
+            Some(index),
+            None,
+            |reference, _, _, _, _| visit(reference),
+        )
+    }
+
     /// Exact Definition position, including any shared grade assignment.
     pub const fn origin(&self) -> EffectStageOrigin {
         self.origin
@@ -1837,6 +1854,21 @@ impl PreparedEffectProgram {
     /// additional history/offset. No traversal here requests a pixel.
     pub fn visit_visual_source_windows_in_range(
         &self,
+        selected: Option<(TimelineTime, TimelineTime)>,
+        visit: impl FnMut(
+            mondrian_core::VisualSourceReference,
+            TimelineTime,
+            EffectTemporalInputExtent,
+            EffectVisualSourceWindow,
+            Option<(TimelineTime, TimelineTime)>,
+        ),
+    ) -> Result<(), EffectGraphBuildError> {
+        self.visit_visual_source_windows_until(None, selected, visit)
+    }
+
+    fn visit_visual_source_windows_until(
+        &self,
+        stack_end: Option<usize>,
         mut selected: Option<(TimelineTime, TimelineTime)>,
         mut visit: impl FnMut(
             mondrian_core::VisualSourceReference,
@@ -1847,17 +1879,28 @@ impl PreparedEffectProgram {
         ),
     ) -> Result<(), EffectGraphBuildError> {
         let inner = &self.inner;
-        let stacks = inner
+        let stack = match stack_end {
+            Some(end) => {
+                inner.stack.instances.get(..end).ok_or(EffectGraphBuildError::InvalidGraph)?
+            }
+            None => &inner.stack.instances[..],
+        };
+        let instances = inner
             .grade_before
             .iter()
-            .map(|grade| &grade.inner.stack)
-            .chain(std::iter::once(&inner.stack))
-            .chain(inner.grade_after.iter().map(|grade| &grade.inner.stack));
-        let instances = stacks.flat_map(|stack| stack.instances.iter()).collect::<Vec<_>>();
+            .flat_map(|grade| grade.inner.stack.instances.iter())
+            .chain(stack.iter())
+            .chain(
+                inner
+                    .grade_after
+                    .iter()
+                    .filter(|_| stack_end.is_none())
+                    .flat_map(|grade| grade.inner.stack.instances.iter()),
+            );
         let mut downstream = TimelineTime::ZERO;
         let mut echo = EffectTemporalInputExtent::CURRENT_FRAME;
         let mut window = EffectVisualSourceWindow::Selected;
-        for instance in instances.into_iter().rev() {
+        for instance in instances.rev() {
             // The inactive image reference remains authored for switching back.
             if crate::effect::uses_source_z(&instance.effect) {
                 continue;
