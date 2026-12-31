@@ -28492,11 +28492,38 @@ colorspaces:
         );
         let time = TimelineTime::new(37, 24).unwrap();
         let kind = EffectType::ParticleSystem;
-        for blend in ["add", "normal", "screen", "overlay"] {
+        let rectangle = |x| mondrian_effects::MaskShape::Rectangle {
+            x,
+            y: 0.25,
+            width: 0.2,
+            height: 0.5,
+            corner_radius: 0.,
+        };
+        let mut mask = mondrian_effects::MaskComponent::new(
+            "Emitter".into(),
+            mondrian_effects::MaskEvaluation { shape: rectangle(0.1), ..Default::default() },
+        );
+        mask.participation = mondrian_core::mask_data::MaskParticipation::EffectOnly;
+        mask.set_shape_animation_enabled(true, TimelineTime::ZERO).unwrap();
+        mask.write_shape(
+            TimelineTime::ONE,
+            rectangle(0.7),
+            mondrian_core::mask_data::MaskShapeInterpolation::Hold,
+        )
+        .unwrap();
+        for (blend, shape) in [
+            ("add", "rectangle"),
+            ("normal", "rectangle"),
+            ("screen", "rectangle"),
+            ("overlay", "rectangle"),
+            ("normal", "mask"),
+        ] {
+            let emitter = (shape == "mask").then_some(mask.id);
             let mut effect = instantiate_effect_node(kind.clone()).unwrap();
             for (name, value) in [
                 ("blend", PropertyValue::Enum(blend.to_owned())),
-                ("emitter_shape", PropertyValue::Enum("rectangle".to_owned())),
+                ("emitter_shape", PropertyValue::Enum(shape.to_owned())),
+                ("emitter_mask", PropertyValue::MaskReference(emitter)),
                 ("rate", PropertyValue::Float(240.0)),
                 ("speed", PropertyValue::Float(57.0)),
                 ("emitter_size", PropertyValue::Float(110.0)),
@@ -28516,7 +28543,12 @@ colorspaces:
                     })
                     .unwrap();
             }
-            let graph = PreparedEffectProgram::prepare(&[effect], &[], space)
+            let masks = if emitter.is_some() {
+                std::slice::from_ref(&mask)
+            } else {
+                &[]
+            };
+            let graph = PreparedEffectProgram::prepare(&[effect], masks, space)
                 .unwrap()
                 .evaluate(time)
                 .unwrap();
@@ -28554,7 +28586,7 @@ colorspaces:
                 }
             }
             eprintln!(
-                "particle system {blend}, associated Float32 RGB {rgb:.9e}, alpha {alpha:.9e}"
+                "particle system {blend} {shape}, associated Float32 RGB {rgb:.9e}, alpha {alpha:.9e}"
             );
             assert!(rgb <= 1e-4 && alpha <= 1e-4);
         }
