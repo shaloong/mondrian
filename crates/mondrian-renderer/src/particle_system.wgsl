@@ -19,6 +19,23 @@ struct Particle {
 @group(0) @binding(2) var<storage, read> particles: array<vec4f>;
 @group(0) @binding(3) var<storage, read> index: array<u32>;
 
+@group(0) @binding(4) var picture: texture_2d<f32>;
+
+@group(0) @binding(5) var<uniform> texture_rows:array<vec4f,2>;
+fn row(i:u32)->vec4f { return texture_rows[i]; }
+
+// Preserve the CPU's f32 coordinate rounding before applying the texture's
+// affine transform. A fused multiply-add here can select a different texel.
+fn textured_ink(p: Particle,center:vec2f)->vec4f {
+    let d = (center - p.center_radius.xy) * controls.physical_per_sample;
+    let x = round32(product32(p.orientation.x,d.x)+product32(p.orientation.y,d.y));
+    let y = round32(product32(p.orientation.x,d.y)-product32(p.orientation.y,d.x));
+    let uv = vec2f(round32(product32(x,p.orientation.z)+0.5),round32(product32(y,p.orientation.w)+0.5));
+    let texel=read_uv(picture,mapped(0u,uv),true);
+    if texel.a<=0.0 { return vec4f(0.); }
+    return rounded4(vec4f(rounded3(texel.rgb/texel.a),texel.a)*p.color);
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
     let points = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
@@ -169,7 +186,12 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if controls.blend == 5u { result = vec4(0.0); }
     for (var i = index[slot]; i < end; i += 1u) {
         let p = load_particle(3u * index[i]);
-        result = paint(result, p.color.rgb, particle_coverage(p, center) * p.color.a);
+        let coverage=particle_coverage(p,center);
+        if coverage > 0.0 {
+            var ink=p.color;
+            if p.orientation.z>0.0 { ink=textured_ink(p,center); }
+            result=paint(result,ink.rgb,coverage*ink.a);
+        }
     }
     return result;
 }

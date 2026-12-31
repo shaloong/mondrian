@@ -448,8 +448,18 @@ fn estimate_ns(
                     }
                     let (device_tests, cpu_tests) = layout.coverage_work();
                     gpu += layout.payload_bytes() as f64 / GPU_EFFECTIVE_BANDWIDTH_BYTES_PER_NS;
-                    gpu += device_tests as f64 * 0.6;
-                    cpu += cpu_tests as f64 * 5.0;
+                    if matches!(
+                        pass,
+                        EffectGpuSpatialPass::ParticleSystem { texture: Some(_), .. }
+                    ) {
+                        // Both paths walk the same candidates and fetch up to four RGBA taps.
+                        gpu += device_tests as f64
+                            * (0.6 + 64. / GPU_EFFECTIVE_BANDWIDTH_BYTES_PER_NS);
+                        cpu += device_tests as f64 * 5. + cpu_tests as f64 * 24.;
+                    } else {
+                        gpu += device_tests as f64 * 0.6;
+                        cpu += cpu_tests as f64 * 5.0;
+                    }
                 }
                 let passes = f64::from(*draw_passes);
                 gpu += *draw_pixels as f64 * gpu_ns_per_px(pass) + passes * GPU_PASS_OVERHEAD_NS;

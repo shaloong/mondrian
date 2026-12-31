@@ -3812,11 +3812,12 @@ impl EffectSpatialGpu {
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
         layout: &crate::particle_system_gpu::ParticleGpuLayout,
+        texture: Option<crate::multi_source_gpu::SourceRaster<'_>>,
     ) -> Result<(), EffectSpatialGpuError> {
         layout.check_limits(&device.limits())?;
         self.particle_system
             .get_or_init(|| crate::particle_system_gpu::ParticleGpu::new(device))
-            .record(device, encoder, source, destination, layout)
+            .record(device, encoder, source, destination, layout, texture)
     }
 
     pub(crate) fn record_mask_path_stroke(

@@ -2074,6 +2074,23 @@ impl GpuFrameCompositor {
                                 detail: error.to_string(),
                             })?;
                     } else if let Some(layout) = particle_system {
+                        let texture = match pass.multi_source_slots() {
+                            None => None,
+                            Some(slots) => {
+                                let sources = crate::multi_source_gpu::resolve_sources(
+                                    slots,
+                                    auxiliary_rasters,
+                                    table,
+                                )?;
+                                let [Some(source)] = sources.as_slice() else {
+                                    return Err(GpuCompositeError::SpatialChainFailed {
+                                        pass: pass.name(),
+                                        detail: "expected one bound particle picture".into(),
+                                    });
+                                };
+                                Some(*source)
+                            }
+                        };
                         self.spatial
                             .record_particle_system(
                                 device,
@@ -2081,6 +2098,7 @@ impl GpuFrameCompositor {
                                 &current_texture,
                                 &output.resource().texture,
                                 layout,
+                                texture,
                             )
                             .map_err(|error| GpuCompositeError::SpatialChainFailed {
                                 pass: spatial_failure_pass(&error),
@@ -6459,6 +6477,7 @@ mod tests {
     mod motion_warp;
     mod offset;
     mod paint_bucket;
+    mod particle_texture;
     mod pixel_polly;
     mod plasma;
     mod point_color;

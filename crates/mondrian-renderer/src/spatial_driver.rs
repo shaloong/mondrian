@@ -699,6 +699,57 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     exact_draw_pixels = Some(plan.draw_pixels);
                     workspace.dedicated(output, plan.working_bytes, plan.scratch_bytes);
                     0
+                } else if let EffectGpuSpatialPass::ParticleSystem {
+                    particles,
+                    blend,
+                    sampling,
+                    texture,
+                } = pass
+                {
+                    let reject = |detail| GpuSpatialChainBlocker::UnsupportedPass {
+                        pass: pass.name(),
+                        detail,
+                    };
+                    let sampling = sampling.ok_or_else(|| {
+                        reject("actual source image sampling was not bound".into())
+                    })?;
+                    let raster = mondrian_effects::particle_system::ParticleRaster::prepare(
+                        particles,
+                        input_extent,
+                        sampling,
+                    )
+                    .map_err(|error| reject(error.to_string()))?;
+                    let limits = wgpu::Limits::default();
+                    let index_limit =
+                        limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+                    let index_limit = if blend.uses_tiled_cpu() {
+                        index_limit
+                            .min(mondrian_effects::particle_system::PARTICLE_BRUSH_INDEX_BYTES)
+                    } else {
+                        index_limit
+                    };
+                    let checkpoint = || Ok::<_, std::convert::Infallible>(());
+                    let index = if texture.is_some() {
+                        raster.textured_tile_index(index_limit, checkpoint)
+                    } else {
+                        raster.tile_index(index_limit, checkpoint)
+                    }
+                    .map_err(|error| reject(error.to_string()))?;
+                    let layout = crate::particle_system_gpu::ParticleGpuLayout::new(
+                        &raster,
+                        index,
+                        *blend,
+                        texture.is_some(),
+                    )
+                    .map_err(|error| reject(error.to_string()))?;
+                    layout.check_limits(&limits).map_err(|error| reject(error.to_string()))?;
+                    if layout.is_empty() {
+                        minimum_draw_passes = 0;
+                    } else {
+                        workspace.direct(output, layout.payload_bytes());
+                    }
+                    particle_systems.insert(stages.len(), std::sync::Arc::new(layout));
+                    0
                 } else if pass.multi_source_slots().is_some() || pass.data_plane().is_some() {
                     // The projection belongs to the original layer. Freeze the stage's
                     // true origin once, before both budget admission and recording.
@@ -976,45 +1027,6 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         }
                     })?;
                     workspace.dedicated(output, plan.working_bytes, plan.scratch_bytes);
-                    0
-                } else if let EffectGpuSpatialPass::ParticleSystem { particles, blend, sampling } =
-                    pass
-                {
-                    let reject = |detail| GpuSpatialChainBlocker::UnsupportedPass {
-                        pass: pass.name(),
-                        detail,
-                    };
-                    let sampling = sampling.ok_or_else(|| {
-                        reject("actual source image sampling was not bound".into())
-                    })?;
-                    let raster = mondrian_effects::particle_system::ParticleRaster::prepare(
-                        particles,
-                        input_extent,
-                        sampling,
-                    )
-                    .map_err(|error| reject(error.to_string()))?;
-                    let limits = wgpu::Limits::default();
-                    let index_limit =
-                        limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-                    let index_limit = if blend.uses_tiled_cpu() {
-                        index_limit
-                            .min(mondrian_effects::particle_system::PARTICLE_BRUSH_INDEX_BYTES)
-                    } else {
-                        index_limit
-                    };
-                    let index = raster
-                        .tile_index(index_limit, || Ok::<_, std::convert::Infallible>(()))
-                        .map_err(|error| reject(error.to_string()))?;
-                    let layout =
-                        crate::particle_system_gpu::ParticleGpuLayout::new(&raster, index, *blend)
-                            .map_err(|error| reject(error.to_string()))?;
-                    layout.check_limits(&limits).map_err(|error| reject(error.to_string()))?;
-                    if layout.is_empty() {
-                        minimum_draw_passes = 0;
-                    } else {
-                        workspace.direct(output, layout.payload_bytes());
-                    }
-                    particle_systems.insert(stages.len(), std::sync::Arc::new(layout));
                     0
                 } else if let Some(layout) =
                     crate::mask_path_stroke_gpu::StrokeLayout::prepare(pass, input_extent).map_err(

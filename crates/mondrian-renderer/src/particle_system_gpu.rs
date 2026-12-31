@@ -35,6 +35,7 @@ pub(crate) struct ParticleGpuLayout {
     index: ParticleTileIndex,
     blend: ParticleBlend,
     cpu_coverage_pixels: u64,
+    textured: bool,
 }
 
 impl ParticleGpuLayout {
@@ -42,6 +43,7 @@ impl ParticleGpuLayout {
         raster: &ParticleRaster,
         index: ParticleTileIndex,
         blend: ParticleBlend,
+        textured: bool,
     ) -> Result<Self, EffectSpatialGpuError> {
         let wave = blend == ParticleBlend::WaveIsolate;
         let samples = raster.wave_samples();
@@ -73,13 +75,14 @@ impl ParticleGpuLayout {
                 } else {
                     p.brush_hardness.unwrap_or(-1.0)
                 };
+                let scale = if textured { p.texture_scale() } else { [0.; 2] };
                 records.extend([
                     [p.center[0], p.center[1], p.radius, brush_or_quality],
                     [
                         p.orientation[0],
                         p.orientation[1],
-                        p.wave.map_or(0., |w| w.half_angle),
-                        0.,
+                        p.wave.map_or(scale[0], |w| w.half_angle),
+                        scale[1],
                     ],
                     p.color,
                 ]);
@@ -109,6 +112,7 @@ impl ParticleGpuLayout {
             index,
             blend,
             cpu_coverage_pixels,
+            textured,
         })
     }
 
@@ -129,6 +133,11 @@ impl ParticleGpuLayout {
         } else {
             self.storage_bytes().into_iter().sum::<u64>()
                 + std::mem::size_of::<ParticleUniform>() as u64
+                + if self.textured {
+                    std::mem::size_of::<[Cell; 2]>() as u64
+                } else {
+                    0
+                }
         }
     }
 
@@ -172,7 +181,16 @@ impl ParticleGpu {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mondrian.particle-system.shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("particle_system.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("float_pair.wgsl"),
+                    "\n",
+                    include_str!("picture_sampling.wgsl"),
+                    "\n",
+                    include_str!("particle_system.wgsl")
+                )
+                .into(),
+            ),
         });
         let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -197,7 +215,18 @@ impl ParticleGpu {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
                 buffer(1, wgpu::BufferBindingType::Uniform),
+                buffer(5, wgpu::BufferBindingType::Uniform),
                 buffer(2, wgpu::BufferBindingType::Storage { read_only: true }),
                 buffer(3, wgpu::BufferBindingType::Storage { read_only: true }),
             ],
@@ -242,9 +271,20 @@ impl ParticleGpu {
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
         layout: &ParticleGpuLayout,
+        texture: Option<crate::multi_source_gpu::SourceRaster<'_>>,
     ) -> Result<(), EffectSpatialGpuError> {
         let extent = layout.extent;
         if layout.is_empty()
+            || texture.is_some() != layout.textured
+            || texture.is_some_and(|t| {
+                let tex = t.texture;
+                tex.dimension() != wgpu::TextureDimension::D2
+                    || tex.depth_or_array_layers() != 1
+                    || tex.sample_count() != 1
+                    || tex.format() != wgpu::TextureFormat::Rgba32Float
+                    || !tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                    || !t.transform.into_iter().all(f32::is_finite)
+            })
             || !source.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
             || !destination.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
             || [source, destination].into_iter().any(|texture| {
@@ -270,7 +310,7 @@ impl ParticleGpu {
             blend: layout.blend.gpu_code(),
             particle_count: layout.count,
         };
-        let upload = |label, contents, usage| {
+        let upload = |label, contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents,
@@ -282,6 +322,17 @@ impl ParticleGpu {
             bytemuck::bytes_of(&uniforms),
             wgpu::BufferUsages::UNIFORM,
         );
+        // Procedural particles have a zero UV scale, so the shader never
+        // reads this binding. Alias the existing 32-byte controls in that case.
+        let map = texture.map(|t| {
+            let [a, b, c, d, e, f] = t.transform;
+            let rows = [[a, b, c, 0.], [d, e, f, 0.]];
+            upload(
+                "mondrian.particle-system.affine",
+                bytemuck::bytes_of(&rows),
+                wgpu::BufferUsages::UNIFORM,
+            )
+        });
         let placeholder = [[0.0; 4]; 3];
         let records = upload(
             "mondrian.particle-system.live",
@@ -302,6 +353,7 @@ impl ParticleGpu {
             wgpu::BufferUsages::STORAGE,
         );
         let input = source.create_view(&Default::default());
+        let picture = texture.map(|t| t.texture.create_view(&Default::default()));
         let output = destination.create_view(&Default::default());
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mondrian.particle-system.bind-group"),
@@ -310,6 +362,16 @@ impl ParticleGpu {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(&input),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        picture.as_ref().unwrap_or(&input),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: map.as_ref().unwrap_or(&uniform).as_entire_binding(),
                 },
                 wgpu::BindGroupEntry { binding: 1, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: records.as_entire_binding() },

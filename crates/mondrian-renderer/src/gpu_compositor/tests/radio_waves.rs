@@ -112,6 +112,7 @@ async fn spatial_chain_radio_waves_profiles_match_raw_and_composited_coverage() 
                 &source,
                 &target[0],
                 &plan.particle_systems[&0],
+                None,
             )
             .unwrap();
         gpu.queue.submit(Some(encoder.finish()));
