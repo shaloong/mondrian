@@ -52,7 +52,7 @@ fn paths() -> Vec<MaskComponent> {
 }
 
 #[test]
-fn spatial_chain_vegas_path_projects_stable_authored_dashes_on_device() {
+fn spatial_chain_contour_lights_path_projects_stable_authored_dashes_on_device() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU required for dashed paths");
     assert!(matches!(
@@ -68,7 +68,7 @@ fn spatial_chain_vegas_path_projects_stable_authored_dashes_on_device() {
         ("1", 19, 0., true, 0.5, 0., 0),
         ("2", 3, 0., false, 100., 1., 1),
     ] {
-        let kind = EffectType::Vegas;
+        let kind = EffectType::ContourLights;
         let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
         for (key, value) in [
             ("stroke", PropertyValue::Enum("2".into())),

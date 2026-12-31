@@ -1582,10 +1582,10 @@ mod spatial_grant_tests {
 
     #[test]
     fn mixed_private_resources_exhaust_both_grants_at_the_admitted_limit() {
-        use mondrian_effects::{LumetriColorGrade, LumetriColorParameters, PrismBlurGrade};
+        use mondrian_effects::{IntegratedColorGrade, IntegratedColorParameters, PrismBlurGrade};
         let mut graph = EffectGraphBuilderState::new();
-        let grade = LumetriColorGrade::new(
-            LumetriColorParameters {
+        let grade = IntegratedColorGrade::new(
+            IntegratedColorParameters {
                 hsl_set_color: [0.8, 0.25, 0.1, 1.],
                 hsl_blur: 12.,
                 hsl_show_mask: true,
@@ -1594,7 +1594,7 @@ mod spatial_grant_tests {
             mondrian_core::WorkingColorSpace::LinearRec709,
         )
         .unwrap();
-        graph.append_unary(EffectRenderOp::LumetriColor { grade });
+        graph.append_unary(EffectRenderOp::IntegratedColor { grade });
         graph.append_unary(EffectRenderOp::PrismBlur { grade: PrismBlurGrade::default() });
         let graph = compile_reference_render_graph(graph.finish()).unwrap();
         let spatial = GpuVisualSpatialPlan {

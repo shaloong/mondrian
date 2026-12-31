@@ -24,7 +24,7 @@ mod cpu_visual_execution;
 pub use cpu_visual_execution::TimelineCpuVisualExecutionLease;
 mod ambient_occlusion_gpu;
 mod auto_correct_gpu;
-mod card_dance_gpu;
+mod card_field_gpu;
 mod caustics_gpu;
 pub mod clip_motion;
 mod cpu_yuv;

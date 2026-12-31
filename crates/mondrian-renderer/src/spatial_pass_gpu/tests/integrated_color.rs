@@ -1,11 +1,12 @@
 use super::*;
 use mondrian_core::WorkingColorSpace;
 use mondrian_effects::{
-    lumetri_color_frame_f32, LumetriColorGrade, LumetriColorLook, LumetriColorParameters,
+    integrated_color_frame_f32, IntegratedColorGrade, IntegratedColorLook,
+    IntegratedColorParameters,
 };
 
-fn probes() -> Vec<(LumetriColorParameters, u32, u32)> {
-    let all = LumetriColorParameters {
+fn probes() -> Vec<(IntegratedColorParameters, u32, u32)> {
+    let all = IntegratedColorParameters {
         high_dynamic_range: true,
         basic_hdr_white: 200.0,
         white_balance: [0.9, 0.85, 0.75, 1.0],
@@ -19,7 +20,7 @@ fn probes() -> Vec<(LumetriColorParameters, u32, u32)> {
         whites: 15.0,
         blacks: -12.0,
         hdr_specular: 40.0,
-        look: LumetriColorLook::WarmFilm,
+        look: IntegratedColorLook::WarmFilm,
         look_intensity: 120.0,
         faded_film: 20.0,
         creative_sharpen: 40.0,
@@ -43,14 +44,14 @@ fn probes() -> Vec<(LumetriColorParameters, u32, u32)> {
         vignette_roundness: 20.0,
         vignette_feather: 35.0,
     };
-    let point = LumetriColorParameters {
+    let point = IntegratedColorParameters {
         creative_sharpen: 0.,
         hsl_denoise: 0.,
         hsl_blur: 0.,
         hsl_correction_sharpen: 0.,
         ..all
     };
-    let key = LumetriColorParameters {
+    let key = IntegratedColorParameters {
         hsl_set_color: [0.8, 0.2, 0.2, 0.],
         hsl_show_mask: true,
         ..Default::default()
@@ -59,7 +60,7 @@ fn probes() -> Vec<(LumetriColorParameters, u32, u32)> {
         (all, 97, 67),
         (point, 71, 79),
         (
-            LumetriColorParameters {
+            IntegratedColorParameters {
                 hsl_show_mask: true,
                 hsl_invert_mask: true,
                 hsl_blur: 1000.,
@@ -69,17 +70,17 @@ fn probes() -> Vec<(LumetriColorParameters, u32, u32)> {
             51,
         ),
         (
-            LumetriColorParameters { hsl_show_mask: true, hsl_blur: 0., ..all },
+            IntegratedColorParameters { hsl_show_mask: true, hsl_blur: 0., ..all },
             5,
             4,
         ),
         (
-            LumetriColorParameters { hsl_denoise: 0., hsl_blur: 1., ..all },
+            IntegratedColorParameters { hsl_denoise: 0., hsl_blur: 1., ..all },
             1,
             17,
         ),
         (
-            LumetriColorParameters {
+            IntegratedColorParameters {
                 creative_sharpen: 0.,
                 hsl_blur: 0.,
                 hsl_denoise: 0.,
@@ -89,23 +90,23 @@ fn probes() -> Vec<(LumetriColorParameters, u32, u32)> {
             1,
         ),
         (
-            LumetriColorParameters { creative_sharpen: -100., ..point },
+            IntegratedColorParameters { creative_sharpen: -100., ..point },
             37,
             13,
         ),
         (
-            LumetriColorParameters { hsl_correction_sharpen: 100., ..Default::default() },
+            IntegratedColorParameters { hsl_correction_sharpen: 100., ..Default::default() },
             51,
             39,
         ),
         (
-            LumetriColorParameters { hsl_set_color: [0.5, 0.5, 0.5, 1.], ..key },
+            IntegratedColorParameters { hsl_set_color: [0.5, 0.5, 0.5, 1.], ..key },
             47,
             19,
         ),
         (key, 111, 13),
         (
-            LumetriColorParameters {
+            IntegratedColorParameters {
                 vignette_amount: 3.,
                 vignette_roundness: -100.,
                 vignette_midpoint: 50.,
@@ -116,7 +117,7 @@ fn probes() -> Vec<(LumetriColorParameters, u32, u32)> {
             98,
         ),
         (
-            LumetriColorParameters {
+            IntegratedColorParameters {
                 vignette_amount: 5.,
                 vignette_roundness: 100.,
                 vignette_midpoint: 50.,
@@ -127,7 +128,7 @@ fn probes() -> Vec<(LumetriColorParameters, u32, u32)> {
             82,
         ),
         (
-            LumetriColorParameters {
+            IntegratedColorParameters {
                 vignette_amount: -5.,
                 vignette_roundness: 17.5,
                 vignette_midpoint: 40.,
@@ -138,7 +139,7 @@ fn probes() -> Vec<(LumetriColorParameters, u32, u32)> {
             7,
         ),
         (
-            LumetriColorParameters {
+            IntegratedColorParameters {
                 exposure: 7.,
                 high_dynamic_range: true,
                 hdr_specular: 120.,
@@ -150,14 +151,14 @@ fn probes() -> Vec<(LumetriColorParameters, u32, u32)> {
         ),
     ];
     for look in [
-        LumetriColorLook::CoolFilm,
-        LumetriColorLook::FadedMatte,
-        LumetriColorLook::HighContrast,
-        LumetriColorLook::BleachBypass,
-        LumetriColorLook::Monochrome,
-        LumetriColorLook::TealOrange,
+        IntegratedColorLook::CoolFilm,
+        IntegratedColorLook::FadedMatte,
+        IntegratedColorLook::HighContrast,
+        IntegratedColorLook::BleachBypass,
+        IntegratedColorLook::Monochrome,
+        IntegratedColorLook::TealOrange,
     ] {
-        cases.push((LumetriColorParameters { look, ..all }, 37, 61));
+        cases.push((IntegratedColorParameters { look, ..all }, 37, 61));
     }
     cases
 }
@@ -210,7 +211,7 @@ fn gpu_integrated_color_matches_uncomposited_float_pixels_in_every_working_space
     ] {
         let mut peak = 0.0_f32;
         for (index, (params, width, height)) in probes().into_iter().enumerate() {
-            let grade = LumetriColorGrade::new(params, space).unwrap();
+            let grade = IntegratedColorGrade::new(params, space).unwrap();
             let pass = EffectGpuSpatialPass::IntegratedColor { grade: grade.into() };
             assert_eq!(EffectSpatialGpu::texture_pass_count(&pass), Ok(0));
             let mut reference = patterns(width, height);
@@ -234,7 +235,7 @@ fn gpu_integrated_color_matches_uncomposited_float_pixels_in_every_working_space
             assert_eq!(result, target[0]);
             context.queue.submit(Some(encoder.finish()));
             let actual = readback(&context, &result, width, height);
-            assert!(lumetri_color_frame_f32(
+            assert!(integrated_color_frame_f32(
                 &mut reference,
                 width as usize,
                 height as usize,

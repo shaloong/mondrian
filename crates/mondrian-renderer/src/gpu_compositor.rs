@@ -1535,7 +1535,7 @@ impl GpuFrameCompositor {
                         EffectGpuSpatialPass::Glass { .. }
                         | EffectGpuSpatialPass::VectorBlur { .. }
                         | EffectGpuSpatialPass::Caustics { .. }
-                        | EffectGpuSpatialPass::CardDance { .. }
+                        | EffectGpuSpatialPass::CardField { .. }
                         | EffectGpuSpatialPass::Shatter { .. }
                         | EffectGpuSpatialPass::Foam { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. },
@@ -2312,9 +2312,9 @@ impl GpuFrameCompositor {
                                 pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
-                    } else if let Some(packet) = chain.pixel_polly_packets.get(&stage_index) {
+                    } else if let Some(packet) = chain.pixel_burst_packets.get(&stage_index) {
                         self.spatial
-                            .record_pixel_polly(
+                            .record_pixel_burst(
                                 device,
                                 encoder,
                                 &current_texture,
@@ -5236,7 +5236,7 @@ fn effect_uniforms_for_ops(
                     extra3: [0.0; 4],
                 }
             }
-            EffectGpuPointOp::Colorama { grade } => {
+            EffectGpuPointOp::PaletteMap { grade } => {
                 let controls = grade.gpu_controls();
                 GpuEffectUniform {
                     header: controls.header,
@@ -5894,10 +5894,10 @@ fn prepare_spatial_chains(
                     pass: spatial_chain_blocker_pass(&blocker),
                     detail: blocker.to_string(),
                 })?;
-        for packet in chain.pixel_polly_packets.values() {
+        for packet in chain.pixel_burst_packets.values() {
             if !crate::storage_remap::StorageRemap::fits(packet.upload_bytes(), limits) {
                 return Err(GpuCompositeError::SpatialChainFailed {
-                    pass: "pixel_polly",
+                    pass: "pixel_burst",
                     detail: "Device cannot bind the complete pixel explosion geometry".into(),
                 });
             }
@@ -6295,7 +6295,7 @@ fn spatial_failure_pass(error: &crate::spatial_pass_gpu::EffectSpatialGpuError) 
         crate::spatial_pass_gpu::EffectSpatialGpuError::DataMatte(_) => "data_matte",
         crate::spatial_pass_gpu::EffectSpatialGpuError::FieldDepth(_) => "field_depth",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Caustics(_) => "caustics",
-        crate::spatial_pass_gpu::EffectSpatialGpuError::CardDance(_) => "card_dance",
+        crate::spatial_pass_gpu::EffectSpatialGpuError::CardField(_) => "card_field",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Shatter(_) => "shatter",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Foam(_) => "foam",
         crate::spatial_pass_gpu::EffectSpatialGpuError::WaveWorld(_) => "wave_world",
@@ -6439,15 +6439,15 @@ fn clear_working_texture(
 #[cfg(test)]
 mod tests {
     mod auto_correct;
-    mod ball_action;
     mod bevel;
     mod box_blur;
     mod brush_strokes;
     mod bulge;
-    mod card_dance;
+    mod card_field;
     mod caustics;
     mod chroma_key;
     mod color_offset;
+    mod contour_lights_path;
     mod convolution;
     mod crop_zoom;
     mod data_plane;
@@ -6478,7 +6478,7 @@ mod tests {
     mod offset;
     mod paint_bucket;
     mod particle_texture;
-    mod pixel_polly;
+    mod pixel_burst;
     mod plasma;
     mod point_color;
     mod point_parity;
@@ -6495,6 +6495,7 @@ mod tests {
     mod shatter;
     mod simple_wire_removal;
     mod spatial_parity;
+    mod sphere_grid;
     mod spherize;
     mod split;
     mod surface_map;
@@ -6502,7 +6503,6 @@ mod tests {
     mod three_way_color;
     mod time_displacement;
     mod twirl;
-    mod vegas_path;
     mod vr_converter;
     mod wave_warp;
     mod wave_world;
@@ -13035,15 +13035,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gpu_colorama_matches_the_cpu_kernel() {
+    async fn gpu_palette_map_matches_the_cpu_kernel() {
         use crate::color_accuracy::{
             compare_linear_rgba, LinearAccuracyBudget, LinearRgbaAccuracyBudget,
         };
         use mondrian_effects::{
             apply_compiled_effect_graph_rgba_f32, compile_reference_render_graph,
-            lower_effect_graph_to_gpu_plan, ColoramaGrade, ColoramaMatchMode, ColoramaModify,
-            ColoramaPalette, ColoramaPhaseSource, ColoramaSettings, EffectGraphBuilderState,
-            EffectRenderOp,
+            lower_effect_graph_to_gpu_plan, EffectGraphBuilderState, EffectRenderOp,
+            PaletteMapGrade, PaletteMapMatchMode, PaletteMapModify, PaletteMapPalette,
+            PaletteMapPhaseSource, PaletteMapSettings,
         };
 
         let Ok(context) = crate::GpuContext::new().await.map(PointParityContext::new) else {
@@ -13077,35 +13077,35 @@ mod tests {
         let cases = [
             (
                 "fire",
-                ColoramaSettings {
-                    get_phase_from: ColoramaPhaseSource::Red,
-                    preset_palette: ColoramaPalette::FIRE,
+                PaletteMapSettings {
+                    get_phase_from: PaletteMapPhaseSource::Red,
+                    preset_palette: PaletteMapPalette::FIRE,
                     cycle_repetitions: 3.0,
                     phase_shift: 47.0,
-                    matching_mode: ColoramaMatchMode::Rgb,
+                    matching_mode: PaletteMapMatchMode::Rgb,
                     matching_color: [0.45, 0.20, 0.15],
                     matching_tolerance: 0.35,
                     matching_softness: 0.0,
-                    modify: ColoramaModify::All,
-                    ..ColoramaSettings::default()
+                    modify: PaletteMapModify::All,
+                    ..PaletteMapSettings::default()
                 },
             ),
             (
                 "alpha ramp",
-                ColoramaSettings {
-                    get_phase_from: ColoramaPhaseSource::Red,
-                    preset_palette: ColoramaPalette::ALPHA_RAMP,
+                PaletteMapSettings {
+                    get_phase_from: PaletteMapPhaseSource::Red,
+                    preset_palette: PaletteMapPalette::ALPHA_RAMP,
                     cycle_repetitions: 2.0,
-                    modify: ColoramaModify::All,
+                    modify: PaletteMapModify::All,
                     modify_alpha: 1.0,
-                    ..ColoramaSettings::default()
+                    ..PaletteMapSettings::default()
                 },
             ),
         ];
         for (name, settings) in cases {
-            let grade = ColoramaGrade::new(settings).expect("valid colour map grade");
+            let grade = PaletteMapGrade::new(settings).expect("valid colour map grade");
             let mut builder = EffectGraphBuilderState::new();
-            builder.append_unary(EffectRenderOp::Colorama { grade });
+            builder.append_unary(EffectRenderOp::PaletteMap { grade });
             let graph = compile_reference_render_graph(builder.finish()).expect("valid graph");
             let plan = lower_effect_graph_to_gpu_plan(&graph).expect("supported point effect");
             assert_eq!(plan.operations().len(), 1);

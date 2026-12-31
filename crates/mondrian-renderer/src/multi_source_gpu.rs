@@ -87,7 +87,7 @@ pub(crate) fn plan(
 ) -> Result<ResourcePlan, EffectSpatialGpuError> {
     match pass {
         EffectGpuSpatialPass::Caustics { .. } => crate::caustics_gpu::plan(pass, extent),
-        EffectGpuSpatialPass::CardDance { .. } => crate::card_dance_gpu::plan(pass, extent),
+        EffectGpuSpatialPass::CardField { .. } => crate::card_field_gpu::plan(pass, extent),
         EffectGpuSpatialPass::Shatter { .. } => crate::shatter_gpu::plan(pass, extent),
         EffectGpuSpatialPass::Foam { .. } => crate::foam_gpu::plan(pass, extent),
         EffectGpuSpatialPass::TimeDisplacement { .. } => {
@@ -103,7 +103,7 @@ pub(crate) fn plan(
 #[derive(Default)]
 pub(crate) struct MultiSourceGpu {
     caustics: OnceLock<crate::caustics_gpu::CausticsGpu>,
-    card_dance: OnceLock<crate::card_dance_gpu::CardDanceGpu>,
+    card_field: OnceLock<crate::card_field_gpu::CardFieldGpu>,
     shatter: OnceLock<crate::shatter_gpu::ShatterGpu>,
     foam: OnceLock<crate::foam_gpu::FoamGpu>,
     time_displacement: OnceLock<crate::time_displacement_gpu::result::Publish>,
@@ -153,9 +153,9 @@ impl MultiSourceGpu {
             EffectGpuSpatialPass::Fog3D { .. } => {
                 self.fog.get_or_init(|| crate::fog3d_gpu::Fog3DGpu::new(job.device)).record(job)
             }
-            EffectGpuSpatialPass::CardDance { .. } => self
-                .card_dance
-                .get_or_init(|| crate::card_dance_gpu::CardDanceGpu::new(job.device))
+            EffectGpuSpatialPass::CardField { .. } => self
+                .card_field
+                .get_or_init(|| crate::card_field_gpu::CardFieldGpu::new(job.device))
                 .record(job),
             EffectGpuSpatialPass::Shatter { .. }
                 if !crate::shatter_gpu::supported(&job.device.limits()) =>

@@ -222,11 +222,11 @@ fn fs_glow_extract(@builtin(position) position: vec4<f32>) -> @location(0) vec4<
     return vec4<f32>(tint, weight);
 }
 // The key pass pulls the matte out of the screen colour. Every branch mirrors
-// `KeylightGrade::matte_of_rgb` so the CPU and GPU paths evaluate the same
+// `ScreenKeyerGrade::matte_of_rgb` so the CPU and GPU paths evaluate the same
 // expression, and the matte lands in every channel so later stages can read it
 // from `.x` without an alpha convention.
 @fragment
-fn fs_keylight_key(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_screen_keyer_key(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(floor(position.xy));
     let sample = load_clamped(pixel);
     let key_channel = u32(round(uniforms.extra.x));
@@ -389,13 +389,13 @@ fn fs_matte_refine_feather(@builtin(position) position: vec4<f32>) -> @location(
     return vec4<f32>(value, value, value, 1.0);
 }
 
-// The morphology pass is the separable minimum (keylight's shrink) or maximum
+// The morphology pass is the separable minimum (screen_keyer's shrink) or maximum
 // (matte refine's grow) of the matte over `2r + 1` taps. `params` carries
-// `[radius, axis, mode, read_frame_alpha]`; `mode` 0 is the min filter keylight
-// records, 1 is the max filter matte refine uses to grow the matte. Keylight
+// `[radius, axis, mode, read_frame_alpha]`; `mode` 0 is the min filter screen_keyer
+// records, 1 is the max filter matte refine uses to grow the matte. ScreenKeyer
 // passes 0 in both spare cells, so its behaviour is unchanged.
 @fragment
-fn fs_keylight_erode(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_screen_keyer_erode(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(floor(position.xy));
     let axis = uniforms.params.y;
     let radius = i32(round(uniforms.params.x));

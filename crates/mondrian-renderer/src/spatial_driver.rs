@@ -124,8 +124,8 @@ pub struct GpuSpatialChainPlan {
         HashMap<usize, std::sync::Arc<mondrian_effects::dead_pixel_fixer::DeadPixelGpuPacket>>,
     pub(crate) liquify_packets:
         HashMap<usize, std::sync::Arc<mondrian_effects::liquify::LiquifyPacket>>,
-    pub(crate) pixel_polly_packets:
-        HashMap<usize, std::sync::Arc<mondrian_effects::pixel_polly::PixelPollyPacket>>,
+    pub(crate) pixel_burst_packets:
+        HashMap<usize, std::sync::Arc<mondrian_effects::pixel_burst::PixelBurstPacket>>,
     /// Final raster dimensions and pixel origin relative to the input layer.
     pub output_bounds: EffectRasterBounds,
 }
@@ -244,7 +244,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     let mut paint_packets = HashMap::new();
     let mut dead_pixel_packets = HashMap::new();
     let mut liquify_packets = HashMap::new();
-    let mut pixel_polly_packets = HashMap::new();
+    let mut pixel_burst_packets = HashMap::new();
     let mut spatial_passes = 0_u32;
     let mut point_stages = 0_u32;
     let mut largest_pass_count = 0_u32;
@@ -426,8 +426,8 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         );
                         Some(budget.bytes)
                     }
-                    EffectGpuSpatialPass::BallAction { grade } => {
-                        let plan = crate::spatial_pass_gpu::BallActionPlan::new(*grade, output)
+                    EffectGpuSpatialPass::SphereGrid { grade } => {
+                        let plan = crate::spatial_pass_gpu::SphereGridPlan::new(*grade, output)
                             .ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {
                                 pass: pass.name(),
                                 detail: "ball projection exceeds address, precision or work limits"
@@ -912,13 +912,13 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     workspace.direct(output, payload);
                     dead_pixel_packets.insert(stages.len(), std::sync::Arc::new(packet));
                     0
-                } else if let EffectGpuSpatialPass::PixelPolly { grade } = pass {
+                } else if let EffectGpuSpatialPass::PixelBurst { grade } = pass {
                     let limits = wgpu::Limits::default();
                     let limit = limits
                         .max_storage_buffer_binding_size
                         .min(limits.max_buffer_size)
                         .min(workspace.packet_capacity(output)?);
-                    let packet = mondrian_effects::pixel_polly::PixelPollyPacket::prepare(
+                    let packet = mondrian_effects::pixel_burst::PixelBurstPacket::prepare(
                         grade,
                         input_extent,
                         limit,
@@ -926,12 +926,12 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     .ok_or_else(|| {
                         GpuSpatialChainBlocker::UnsupportedPass {
                             pass: pass.name(),
-                            detail: "Pixel Polly geometry exceeds its storage or tile work budget"
+                            detail: "Pixel Burst geometry exceeds its storage or tile work budget"
                                 .into(),
                         }
                     })?;
                     workspace.direct(output, packet.upload_bytes());
-                    pixel_polly_packets.insert(stages.len(), std::sync::Arc::new(packet));
+                    pixel_burst_packets.insert(stages.len(), std::sync::Arc::new(packet));
                     0
                 } else if let EffectGpuSpatialPass::Liquify { grade, sampling } = pass {
                     let sampling =
@@ -1159,7 +1159,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
         paint_packets,
         dead_pixel_packets,
         liquify_packets,
-        pixel_polly_packets,
+        pixel_burst_packets,
         output_bounds,
     })
 }
@@ -1349,10 +1349,10 @@ mod tests {
 
     #[test]
     fn spatial_chain_counts_private_planes_independently_from_the_pool() {
-        use mondrian_effects::{LumetriColorGrade, LumetriColorParameters, PrismBlurGrade};
+        use mondrian_effects::{IntegratedColorGrade, IntegratedColorParameters, PrismBlurGrade};
         let mut graph = EffectGraphBuilderState::new();
-        let grade = LumetriColorGrade::new(
-            LumetriColorParameters {
+        let grade = IntegratedColorGrade::new(
+            IntegratedColorParameters {
                 hsl_set_color: [0.8, 0.25, 0.1, 1.],
                 hsl_blur: 12.,
                 hsl_show_mask: true,
@@ -1361,7 +1361,7 @@ mod tests {
             mondrian_core::WorkingColorSpace::LinearRec709,
         )
         .unwrap();
-        graph.append_unary(EffectRenderOp::LumetriColor { grade });
+        graph.append_unary(EffectRenderOp::IntegratedColor { grade });
         graph.append_unary(EffectRenderOp::PrismBlur { grade: PrismBlurGrade::default() });
         graph.append_unary(EffectRenderOp::ChromaticAberrationRemoval {
             grade: ChromaticAberrationRemovalGrade::new(5.0, -5.0, 10.0, [0.0, 1.0]).unwrap(),

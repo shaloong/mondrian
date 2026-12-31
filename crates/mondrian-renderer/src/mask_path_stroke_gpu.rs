@@ -18,7 +18,7 @@ struct StrokeUniform {
 #[derive(Debug, PartialEq)]
 pub(crate) enum StrokeLayout {
     Brush(MaskPathStrokeLayout),
-    Dashes(mondrian_effects::vegas::VegasPathLayout),
+    Dashes(mondrian_effects::contour_lights::ContourLightsPathLayout),
 }
 
 impl StrokeLayout {
@@ -28,7 +28,7 @@ impl StrokeLayout {
         pass: &mondrian_effects::EffectGpuSpatialPass,
         extent: mondrian_effects::EffectFrameExtent,
     ) -> Result<Option<Self>, String> {
-        use mondrian_effects::{EffectGpuSpatialPass, VegasControlledError};
+        use mondrian_effects::{ContourLightsControlledError, EffectGpuSpatialPass};
         match pass {
             EffectGpuSpatialPass::MaskPathStroke { geometry, sampling } => {
                 let sampling = sampling
@@ -42,8 +42,8 @@ impl StrokeLayout {
                     .map(|layout| Some(Self::Brush(layout)))
                     .map_err(|error| error.to_string())
             }
-            EffectGpuSpatialPass::VegasPath { grade, masks } => {
-                mondrian_effects::vegas::VegasPathLayout::prepare(
+            EffectGpuSpatialPass::ContourLightsPath { grade, masks } => {
+                mondrian_effects::contour_lights::ContourLightsPathLayout::prepare(
                     extent,
                     **grade,
                     masks,
@@ -51,8 +51,8 @@ impl StrokeLayout {
                 )
                 .map(|layout| Some(Self::Dashes(layout)))
                 .map_err(|error| match error {
-                    VegasControlledError::Vegas(error) => error.to_string(),
-                    VegasControlledError::Checkpoint(never) => match never {},
+                    ContourLightsControlledError::ContourLights(error) => error.to_string(),
+                    ContourLightsControlledError::Checkpoint(never) => match never {},
                 })
             }
             _ => Ok(None),
@@ -75,8 +75,8 @@ impl StrokeLayout {
         match self {
             Self::Brush(_) => include_str!("mask_path_stroke.wgsl"),
             Self::Dashes(_) => concat!(
-                include_str!("vegas_path_math.wgsl"),
-                include_str!("vegas_path.wgsl")
+                include_str!("contour_lights_path_math.wgsl"),
+                include_str!("contour_lights_path.wgsl")
             ),
         }
     }

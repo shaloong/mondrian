@@ -2,7 +2,7 @@ use super::*;
 use mondrian_core::{Color, PropertyValue, TimelineTime};
 use mondrian_effects::{
     compile_clip_effect_graph, lower_effect_graph_to_gpu_pipeline, EffectNode, EffectNodeExt,
-    EffectType, LUMETRI_COLOR_PARAMETER_IDS,
+    EffectType, INTEGRATED_COLOR_PARAMETER_IDS,
 };
 
 enum Grade {
@@ -12,7 +12,7 @@ enum Grade {
 }
 
 fn authored(grade: Grade) -> EffectNode {
-    let kind = EffectType::LumetriColor;
+    let kind = EffectType::IntegratedColor;
     let mut node = EffectNode::with_defaults(kind.clone());
     let mut set = |parameter: &str, value| {
         node.set_static_value_by_parameter(&kind.parameter_id(parameter).unwrap(), value)
@@ -47,8 +47,8 @@ fn authored(grade: Grade) -> EffectNode {
 fn spatial_chain_integrated_color_rejects_incomplete_grades_before_lowering() {
     for count in [13, 20] {
         let mut node = authored(Grade::Selective);
-        for parameter in &LUMETRI_COLOR_PARAMETER_IDS[count..] {
-            let path = EffectType::LumetriColor.property_path(parameter);
+        for parameter in &INTEGRATED_COLOR_PARAMETER_IDS[count..] {
+            let path = EffectType::IntegratedColor.property_path(parameter);
             assert!(node.properties.remove_property(&path).is_some());
         }
         let result = compile_clip_effect_graph(

@@ -20,14 +20,14 @@
 //!   reconstruction. Axial exposures share the box machinery, oblique
 //!   exposures use a symmetric stencil of integer offsets.
 
-mod ball_action;
 mod box_filter;
 mod compute;
 mod paint_bucket;
-pub(crate) use ball_action::BallActionPlan;
+mod sphere_grid;
 pub(crate) use box_filter::BoxBlurPlan;
 pub(crate) use compute::{ImageStages, ScratchImageCompute};
 pub(crate) use paint_bucket::PaintBucketPlan;
+pub(crate) use sphere_grid::SphereGridPlan;
 mod eyedropper_fill;
 mod integrated_color;
 pub(crate) use integrated_color::IntegratedColorGpu;
@@ -75,7 +75,7 @@ pub(crate) enum EffectSpatialGpuError {
     #[error(transparent)]
     VideoCollage(#[from] mondrian_effects::VideoCollageError),
     #[error(transparent)]
-    CardDance(#[from] mondrian_effects::CardDanceError),
+    CardField(#[from] mondrian_effects::CardFieldError),
     #[error(transparent)]
     Shatter(#[from] mondrian_effects::ShatterError),
     #[error(transparent)]
@@ -124,7 +124,7 @@ pub(crate) struct EffectSpatialGpu {
     histogram: crate::histogram_gpu::HistogramGpu,
     auto_correct: crate::auto_correct_gpu::AutoCorrectGpu,
     shadow_highlight: crate::shadow_highlight_gpu::ShadowHighlightGpu,
-    ball_action: ball_action::BallActionGpu,
+    sphere_grid: sphere_grid::SphereGridGpu,
     paint_bucket: paint_bucket::PaintBucketGpu,
     three_way_color: three_way_color::ThreeWayColorGpu,
     pub(crate) mosaic: crate::mosaic_gpu::MosaicGpu,
@@ -132,7 +132,7 @@ pub(crate) struct EffectSpatialGpu {
     paint: std::sync::OnceLock<crate::paint_gpu::PaintGpu>,
     dead_pixel_fixer: std::sync::OnceLock<crate::dead_pixel_fixer_gpu::DeadPixelFixerGpu>,
     liquify: crate::storage_remap::StorageRemap,
-    pixel_polly: crate::storage_remap::StorageRemap,
+    pixel_burst: crate::storage_remap::StorageRemap,
     motion_tile: crate::storage_remap::StorageRemap,
     kaleidoscope: crate::storage_remap::StorageRemap,
     scatter: crate::storage_remap::StorageRemap,
@@ -192,7 +192,7 @@ impl EffectSpatialGpu {
             auto_correct: Default::default(),
             shadow_highlight: Default::default(),
             equalize: Default::default(),
-            ball_action: Default::default(),
+            sphere_grid: Default::default(),
             paint_bucket: Default::default(),
             three_way_color: Default::default(),
             mosaic: Default::default(),
@@ -200,7 +200,7 @@ impl EffectSpatialGpu {
             paint: std::sync::OnceLock::new(),
             dead_pixel_fixer: std::sync::OnceLock::new(),
             liquify: crate::storage_remap::StorageRemap::liquify(),
-            pixel_polly: crate::storage_remap::StorageRemap::pixel_polly(),
+            pixel_burst: crate::storage_remap::StorageRemap::pixel_burst(),
             motion_tile: crate::storage_remap::StorageRemap::motion_tile(),
             kaleidoscope: crate::storage_remap::StorageRemap::kaleidoscope(),
             scatter: crate::storage_remap::StorageRemap::scatter(),
@@ -1877,9 +1877,9 @@ impl EffectSpatialGpu {
                 | EffectGpuSpatialPass::MotionWarp { .. }
                 | EffectGpuSpatialPass::AutoCorrect { .. }
                 | EffectGpuSpatialPass::ShadowHighlight { .. }
-                | EffectGpuSpatialPass::BallAction { .. }
+                | EffectGpuSpatialPass::SphereGrid { .. }
                 | EffectGpuSpatialPass::Caustics { .. }
-                | EffectGpuSpatialPass::CardDance { .. }
+                | EffectGpuSpatialPass::CardField { .. }
                 | EffectGpuSpatialPass::Shatter { .. }
                 | EffectGpuSpatialPass::Foam { .. }
                 | EffectGpuSpatialPass::TimeDisplacement { .. }
@@ -1942,7 +1942,7 @@ impl EffectSpatialGpu {
             // One key pass, two passes per enabled morphology stage, one
             // composite. The preblur, the shrink, and the feather are all
             // optional, so the count follows the authored grade.
-            EffectGpuSpatialPass::Keylight { grade } => Ok(1
+            EffectGpuSpatialPass::ScreenKeyer { grade } => Ok(1
                 + u32::from(grade.preblur() > 0.0) * 2
                 + u32::from(grade.edge_shrink() > 0.0) * 2
                 + u32::from(grade.edge_feather() > 0.0) * 2
@@ -2044,7 +2044,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Highlight { .. } => Ok(1),
             // Intermediate grids and coverage planes are budgeted by their plans.
             EffectGpuSpatialPass::Mosaic { .. } => Ok(0),
-            EffectGpuSpatialPass::BallAction { .. } | EffectGpuSpatialPass::PaintBucket { .. } | EffectGpuSpatialPass::Equalize { .. } => Ok(0),
+            EffectGpuSpatialPass::SphereGrid { .. } | EffectGpuSpatialPass::PaintBucket { .. } | EffectGpuSpatialPass::Equalize { .. } => Ok(0),
             EffectGpuSpatialPass::DropShadow { .. } => Ok(0),
             // The projection, the tap average and the composite all happen in
             // one full-screen draw over the source.
@@ -2059,7 +2059,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::CameraView { .. } => Ok(1),
             EffectGpuSpatialPass::GrowBounds { .. } => Ok(1),
             EffectGpuSpatialPass::Smear { .. } | EffectGpuSpatialPass::Reshape { .. } => Ok(1),
-            EffectGpuSpatialPass::VegasPath { .. } | EffectGpuSpatialPass::MaskPathStroke { .. } | EffectGpuSpatialPass::ParticleSystem { .. } => Ok(0),
+            EffectGpuSpatialPass::ContourLightsPath { .. } | EffectGpuSpatialPass::MaskPathStroke { .. } | EffectGpuSpatialPass::ParticleSystem { .. } => Ok(0),
             EffectGpuSpatialPass::DetailPreservingUpscale { .. } => Ok(1),
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
@@ -2068,7 +2068,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::CropZoom { .. } => Ok(0),
             EffectGpuSpatialPass::EnvironmentMap { .. } | EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
-            EffectGpuSpatialPass::PixelPolly { .. } => Ok(0),
+            EffectGpuSpatialPass::PixelBurst { .. } => Ok(0),
             EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
             EffectGpuSpatialPass::Liquify { .. } | EffectGpuSpatialPass::MotionTile { .. }
             | EffectGpuSpatialPass::Kaleidoscope { .. } | EffectGpuSpatialPass::Bevel { .. }
@@ -2079,7 +2079,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
             EffectGpuSpatialPass::Caustics { .. } => Ok(0),
-            EffectGpuSpatialPass::Shatter { .. } | EffectGpuSpatialPass::Foam { .. } | EffectGpuSpatialPass::WaveWorld { .. } | EffectGpuSpatialPass::CardDance { .. } | EffectGpuSpatialPass::TimeDisplacement { .. }
+            EffectGpuSpatialPass::Shatter { .. } | EffectGpuSpatialPass::Foam { .. } | EffectGpuSpatialPass::WaveWorld { .. } | EffectGpuSpatialPass::CardField { .. } | EffectGpuSpatialPass::TimeDisplacement { .. }
             | EffectGpuSpatialPass::Fog3D { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
@@ -2200,12 +2200,12 @@ impl EffectSpatialGpu {
                 )?;
                 return Ok(output.clone());
             }
-            EffectGpuSpatialPass::BallAction { grade } => {
+            EffectGpuSpatialPass::SphereGrid { grade } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 if source.width() != width || source.height() != height {
-                    return Err(EffectSpatialGpuError::UnsupportedPass("ball_action_extent"));
+                    return Err(EffectSpatialGpuError::UnsupportedPass("sphere_grid_extent"));
                 }
-                self.ball_action.record(device, encoder, *grade, source, destination)?;
+                self.sphere_grid.record(device, encoder, *grade, source, destination)?;
                 return Ok(destination.clone());
             }
             EffectGpuSpatialPass::PaintBucket { grade } => {
@@ -2532,20 +2532,20 @@ impl EffectSpatialGpu {
                 self.record_dead_pixel_fixer(device, encoder, source, output, &packet)?;
                 return Ok(output.clone());
             }
-            EffectGpuSpatialPass::PixelPolly { grade } => {
+            EffectGpuSpatialPass::PixelBurst { grade } => {
                 let limits = device.limits();
                 let extent =
                     mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
-                let packet = mondrian_effects::pixel_polly::PixelPollyPacket::prepare(
+                let packet = mondrian_effects::pixel_burst::PixelBurstPacket::prepare(
                     grade,
                     extent,
                     limits.max_storage_buffer_binding_size.min(limits.max_buffer_size),
                 )
                 .ok_or(EffectSpatialGpuError::UnsupportedPass(
-                    "pixel_polly_device_budget",
+                    "pixel_burst_device_budget",
                 ))?;
                 let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
-                self.record_pixel_polly(device, encoder, source, output, &packet)?;
+                self.record_pixel_burst(device, encoder, source, output, &packet)?;
                 return Ok(output.clone());
             }
             EffectGpuSpatialPass::Liquify { grade, sampling } => {
@@ -2567,14 +2567,14 @@ impl EffectSpatialGpu {
                 ));
             }
             EffectGpuSpatialPass::MaskPathStroke { .. }
-            | EffectGpuSpatialPass::VegasPath { .. } => {
+            | EffectGpuSpatialPass::ContourLightsPath { .. } => {
                 // The driver prepares and validates the extent-bound layout before recording.
                 return Err(EffectSpatialGpuError::UnsupportedPass(
                     "mask_path_stroke_direct_output",
                 ));
             }
             EffectGpuSpatialPass::Caustics { .. }
-            | EffectGpuSpatialPass::CardDance { .. }
+            | EffectGpuSpatialPass::CardField { .. }
             | EffectGpuSpatialPass::Shatter { .. }
             | EffectGpuSpatialPass::Foam { .. }
             | EffectGpuSpatialPass::TimeDisplacement { .. }
@@ -3297,9 +3297,9 @@ impl EffectSpatialGpu {
                     height,
                 );
             }
-            EffectGpuSpatialPass::Keylight { grade } => {
+            EffectGpuSpatialPass::ScreenKeyer { grade } => {
                 return self
-                    .record_keylight(device, encoder, *grade, source, scratch, width, height);
+                    .record_screen_keyer(device, encoder, *grade, source, scratch, width, height);
             }
             EffectGpuSpatialPass::MatteRefine { grade } => {
                 return self
@@ -3688,15 +3688,15 @@ impl EffectSpatialGpu {
             .get_or_init(|| crate::dead_pixel_fixer_gpu::DeadPixelFixerGpu::new(device))
             .record(device, encoder, source, output, packet)
     }
-    pub(crate) fn record_pixel_polly(
+    pub(crate) fn record_pixel_burst(
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
         source: &wgpu::Texture,
         output: &wgpu::Texture,
-        packet: &mondrian_effects::pixel_polly::PixelPollyPacket,
+        packet: &mondrian_effects::pixel_burst::PixelBurstPacket,
     ) -> Result<(), EffectSpatialGpuError> {
-        self.pixel_polly.record(device, encoder, source, output, packet.words())
+        self.pixel_burst.record(device, encoder, source, output, packet.words())
     }
 
     pub(crate) fn record_liquify(
@@ -4359,18 +4359,18 @@ impl EffectSpatialGpu {
 
     /// Records one fullscreen pass that reads the original and one auxiliary
     /// texture and writes the destination.
-    /// Records the keylight stages and returns the merged frame.
+    /// Records the screen_keyer stages and returns the merged frame.
     ///
     /// `scratch[0]` receives the merged frame, `scratch[1]` and `scratch[2]`
     /// carry the preblur and the matte ping-pong, and `scratch[3]` holds the
     /// keyed matte. The preblur and the feather reuse [`Self::box_blur`] with the
     /// exact uniform packing of the standalone box blur; the shrink reuses
-    /// [`Self::keylight_erode`], which upsamples nothing and only reads `.x`.
-    fn record_keylight(
+    /// [`Self::screen_keyer_erode`], which upsamples nothing and only reads `.x`.
+    fn record_screen_keyer(
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        grade: mondrian_effects::KeylightGrade,
+        grade: mondrian_effects::ScreenKeyerGrade,
         source: &wgpu::Texture,
         scratch: &[wgpu::Texture],
         width: u32,
@@ -4378,7 +4378,7 @@ impl EffectSpatialGpu {
     ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
         if scratch.len() < 4 {
             return Err(EffectSpatialGpuError::UnsupportedPass(
-                "keylight_scratch_geometry",
+                "screen_keyer_scratch_geometry",
             ));
         }
         let size = [width as f32, height as f32, 0.0, 0.0];
@@ -4438,7 +4438,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            Kernel::KeylightKey,
+            Kernel::ScreenKeyerKey,
             &key_input_view,
             &matte_view,
             &key,
@@ -4462,7 +4462,7 @@ impl EffectSpatialGpu {
             self.record_pass(
                 device,
                 encoder,
-                Kernel::KeylightErode,
+                Kernel::ScreenKeyerErode,
                 &input_view,
                 &output_view,
                 &uniform,
@@ -4480,7 +4480,7 @@ impl EffectSpatialGpu {
             self.record_pass(
                 device,
                 encoder,
-                Kernel::KeylightErode,
+                Kernel::ScreenKeyerErode,
                 &input_view,
                 &output_view,
                 &uniform,
@@ -4539,7 +4539,7 @@ impl EffectSpatialGpu {
         self.record_composite_pass(
             device,
             encoder,
-            Kernel::KeylightComposite,
+            Kernel::ScreenKeyerComposite,
             &source_view,
             &matte_view,
             &destination_view,
@@ -4627,7 +4627,7 @@ impl EffectSpatialGpu {
                 self.record_matte_pass(
                     device,
                     encoder,
-                    Kernel::KeylightErode,
+                    Kernel::ScreenKeyerErode,
                     source,
                     scratch,
                     &mut matte,
@@ -4645,7 +4645,7 @@ impl EffectSpatialGpu {
                 self.record_matte_pass(
                     device,
                     encoder,
-                    Kernel::KeylightErode,
+                    Kernel::ScreenKeyerErode,
                     source,
                     scratch,
                     &mut matte,
@@ -4772,7 +4772,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            Kernel::KeylightErode,
+            Kernel::ScreenKeyerErode,
             &source_view,
             &horizontal_view,
             &horizontal,
@@ -4789,7 +4789,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            Kernel::KeylightErode,
+            Kernel::ScreenKeyerErode,
             &horizontal_view,
             &matte_view,
             &vertical,
@@ -4863,7 +4863,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            Kernel::KeylightErode,
+            Kernel::ScreenKeyerErode,
             &source_view,
             &horizontal_view,
             &horizontal,
@@ -4879,7 +4879,7 @@ impl EffectSpatialGpu {
         self.record_pass(
             device,
             encoder,
-            Kernel::KeylightErode,
+            Kernel::ScreenKeyerErode,
             &horizontal_view,
             &vertical_view,
             &vertical,
@@ -5806,7 +5806,6 @@ const SPATIAL_BEZIER_WARP_SHADER: &str = include_str!("spatial_pass_gpu/bezier_w
 
 #[cfg(test)]
 mod tests {
-    mod ball_action;
     mod box_blur_tests;
     mod chroma_key;
     mod depth_blur;
@@ -5819,7 +5818,7 @@ mod tests {
     mod luma_key;
     mod mirror;
     mod paint_bucket;
-    mod pixel_polly;
+    mod pixel_burst;
     mod plasma;
     mod polar_coordinates;
     mod qualifier_keyer_device;
@@ -5828,6 +5827,7 @@ mod tests {
     mod shadow_highlight;
     mod sharpen;
     mod simple_wire_removal;
+    mod sphere_grid;
     mod spherize;
     mod twirl;
     mod wave_warp;
@@ -6663,7 +6663,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 blend_mode: mondrian_core::BlendMode::Overlay,
             })
             .expect("valid fractal noise grade");
-        let keylight = mondrian_effects::KeylightGrade::new(
+        let screen_keyer = mondrian_effects::ScreenKeyerGrade::new(
             [0.0, 1.0, 0.0],
             1.0,
             0.5,
@@ -6674,9 +6674,9 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
             2.0,
             1.0,
             0.0,
-            mondrian_effects::KeylightDisplay::Final,
+            mondrian_effects::ScreenKeyerDisplay::Final,
         )
-        .expect("valid keylight grade");
+        .expect("valid screen_keyer grade");
         // Grow, smooth, and composite: five passes, which keeps the stage inside
         // the six scratch textures the chain leaves free beside its source.
         let matte_refine =
@@ -6877,7 +6877,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
             mondrian_effects::EffectGpuSpatialPass::Deband { grade: deband },
             mondrian_effects::EffectGpuSpatialPass::Glow { grade: glow },
             mondrian_effects::EffectGpuSpatialPass::FractalNoise { grade: fractal_noise },
-            mondrian_effects::EffectGpuSpatialPass::Keylight { grade: keylight },
+            mondrian_effects::EffectGpuSpatialPass::ScreenKeyer { grade: screen_keyer },
             mondrian_effects::EffectGpuSpatialPass::MatteRefine { grade: matte_refine },
             mondrian_effects::EffectGpuSpatialPass::Choker { grade: choker },
             mondrian_effects::EffectGpuSpatialPass::Minimax { grade: minimax },
@@ -7017,11 +7017,11 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
             height as usize,
             &fractal_noise,
         ));
-        assert!(mondrian_effects::keylight_frame_f32(
+        assert!(mondrian_effects::screen_keyer_frame_f32(
             &mut cpu,
             width as usize,
             height as usize,
-            &keylight,
+            &screen_keyer,
         ));
         assert!(mondrian_effects::matte_refine_frame_f32(
             &mut cpu,
@@ -8577,9 +8577,9 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 
     #[test]
-    fn gpu_keylight_matches_the_cpu_kernel() {
+    fn gpu_screen_keyer_matches_the_cpu_kernel() {
         let Ok(context) = block_on(crate::GpuContext::new()) else {
-            eprintln!("skipping GPU keylight parity test: no GPU adapter available");
+            eprintln!("skipping GPU screen_keyer parity test: no GPU adapter available");
             return;
         };
         let width = 17_u32;
@@ -8605,12 +8605,12 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         let cases = [
             (
                 "defaults",
-                mondrian_effects::KeylightGrade::documented_defaults()
-                    .expect("documented keylight defaults"),
+                mondrian_effects::ScreenKeyerGrade::documented_defaults()
+                    .expect("documented screen_keyer defaults"),
             ),
             (
                 "morphology",
-                mondrian_effects::KeylightGrade::new(
+                mondrian_effects::ScreenKeyerGrade::new(
                     [0.0, 1.0, 0.0],
                     1.0,
                     0.5,
@@ -8621,13 +8621,13 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     3.0,
                     2.0,
                     2.0,
-                    mondrian_effects::KeylightDisplay::Final,
+                    mondrian_effects::ScreenKeyerDisplay::Final,
                 )
-                .expect("morphology keylight grade"),
+                .expect("morphology screen_keyer grade"),
             ),
             (
                 "matte",
-                mondrian_effects::KeylightGrade::new(
+                mondrian_effects::ScreenKeyerGrade::new(
                     [0.0, 1.0, 0.0],
                     1.2,
                     0.4,
@@ -8638,13 +8638,13 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     0.0,
                     0.0,
                     0.0,
-                    mondrian_effects::KeylightDisplay::Matte,
+                    mondrian_effects::ScreenKeyerDisplay::Matte,
                 )
-                .expect("matte keylight grade"),
+                .expect("matte screen_keyer grade"),
             ),
             (
                 "background",
-                mondrian_effects::KeylightGrade::new(
+                mondrian_effects::ScreenKeyerGrade::new(
                     [0.0, 1.0, 0.0],
                     0.8,
                     0.65,
@@ -8655,14 +8655,14 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     0.0,
                     0.0,
                     0.0,
-                    mondrian_effects::KeylightDisplay::Background,
+                    mondrian_effects::ScreenKeyerDisplay::Background,
                 )
-                .expect("background keylight grade"),
+                .expect("background screen_keyer grade"),
             ),
         ];
         for (index, (label, grade)) in cases.iter().enumerate() {
             let mut cpu = pixels.clone();
-            assert!(mondrian_effects::keylight_frame_f32(
+            assert!(mondrian_effects::screen_keyer_frame_f32(
                 &mut cpu,
                 width as usize,
                 height as usize,
@@ -8673,9 +8673,9 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
             let pool = scratch(&context, width, height, 8);
             let mut encoder =
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("mondrian.effect-spatial.keylight-encoder"),
+                    label: Some("mondrian.effect-spatial.screen-keyer-encoder"),
                 });
-            let pass = mondrian_effects::EffectGpuSpatialPass::Keylight { grade: *grade };
+            let pass = mondrian_effects::EffectGpuSpatialPass::ScreenKeyer { grade: *grade };
             let output = executor
                 .record(
                     &context.device,
@@ -8686,7 +8686,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     width,
                     height,
                 )
-                .expect("recorded keylight");
+                .expect("recorded screen_keyer");
             context.queue.submit(Some(encoder.finish()));
             let gpu = readback(&context, &output, width, height);
             for (pixel_index, (cpu_pixel, gpu_pixel)) in cpu.iter().zip(gpu.iter()).enumerate() {
@@ -8694,7 +8694,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     let difference = (cpu_pixel[channel] - gpu_pixel[channel]).abs();
                     assert!(
                         difference <= 1.0e-4,
-                        "keylight case {index} ({label}) pixel {pixel_index} channel {channel}: cpu {cpu_pixel:?} gpu {gpu_pixel:?}"
+                        "screen_keyer case {index} ({label}) pixel {pixel_index} channel {channel}: cpu {cpu_pixel:?} gpu {gpu_pixel:?}"
                     );
                 }
             }

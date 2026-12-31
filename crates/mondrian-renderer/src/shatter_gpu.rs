@@ -71,7 +71,7 @@ fn resources(
         // translucent layer. Limit both bin density and projected reach.
         let p = grade.settings();
         let ortho =
-            p.camera.projection == mondrian_effects::card_dance::CardProjection::Orthographic;
+            p.camera.projection == mondrian_effects::card_field::CardProjection::Orthographic;
         let distance = if ortho {
             2.
         } else {

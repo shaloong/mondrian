@@ -1375,9 +1375,9 @@ fn change_to_color_weight(colour: vec3<f32>, effect: EffectUniform) -> f32 {
 }
 
 // COL-20 colour map helpers. The five palette stops are packed across the
-// colour and extra cells; `colorama_stop` is the one place that knows the lane
-// layout and mirrors the Rust `ColoramaGpuControls` packing one for one.
-fn colorama_stop(index: u32, effect: EffectUniform) -> vec3<f32> {
+// colour and extra cells; `palette_map_stop` is the one place that knows the lane
+// layout and mirrors the Rust `PaletteMapGpuControls` packing one for one.
+fn palette_map_stop(index: u32, effect: EffectUniform) -> vec3<f32> {
     if (index == 0u) {
         return vec3<f32>(effect.extra1.x, effect.extra1.y, effect.extra1.z);
     }
@@ -1393,11 +1393,11 @@ fn colorama_stop(index: u32, effect: EffectUniform) -> vec3<f32> {
     return vec3<f32>(effect.color.w, effect.extra0.z, effect.extra0.w);
 }
 
-fn colorama_mix(left: f32, right: f32, weight: f32) -> f32 {
+fn palette_map_mix(left: f32, right: f32, weight: f32) -> f32 {
     return left * (1.0 - weight) + right * weight;
 }
 
-fn colorama_hue(rgb: vec3<f32>) -> f32 {
+fn palette_map_hue(rgb: vec3<f32>) -> f32 {
     let maximum = max(rgb.x, max(rgb.y, rgb.z));
     let minimum = min(rgb.x, min(rgb.y, rgb.z));
     let delta = maximum - minimum;
@@ -1417,7 +1417,7 @@ fn colorama_hue(rgb: vec3<f32>) -> f32 {
     return ((rgb.x - rgb.y) / delta + 4.0) / 6.0;
 }
 
-fn colorama_saturation(rgb: vec3<f32>) -> f32 {
+fn palette_map_saturation(rgb: vec3<f32>) -> f32 {
     let maximum = max(rgb.x, max(rgb.y, rgb.z));
     let minimum = min(rgb.x, min(rgb.y, rgb.z));
     if (maximum > 0.0) {
@@ -1426,13 +1426,13 @@ fn colorama_saturation(rgb: vec3<f32>) -> f32 {
     return 0.0;
 }
 
-fn colorama_lightness(rgb: vec3<f32>) -> f32 {
+fn palette_map_lightness(rgb: vec3<f32>) -> f32 {
     let maximum = max(rgb.x, max(rgb.y, rgb.z));
     let minimum = min(rgb.x, min(rgb.y, rgb.z));
     return (maximum + minimum) * 0.5;
 }
 
-fn colorama_hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> vec3<f32> {
+fn palette_map_hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> vec3<f32> {
     if (saturation <= 0.0) {
         return vec3<f32>(value, value, value);
     }
@@ -1486,7 +1486,7 @@ fn point_hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> vec3<f32> {
     return rgb + vec3<f32>(base, base, base);
 }
 
-fn colorama_phase(pixel: vec4<f32>, source: u32) -> f32 {
+fn palette_map_phase(pixel: vec4<f32>, source: u32) -> f32 {
     if (source == 0u) {
         return dot(pixel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     }
@@ -1500,13 +1500,13 @@ fn colorama_phase(pixel: vec4<f32>, source: u32) -> f32 {
         return pixel.b;
     }
     if (source == 4u) {
-        return colorama_hue(pixel.rgb);
+        return palette_map_hue(pixel.rgb);
     }
     if (source == 5u) {
-        return colorama_lightness(pixel.rgb);
+        return palette_map_lightness(pixel.rgb);
     }
     if (source == 6u) {
-        return colorama_saturation(pixel.rgb);
+        return palette_map_saturation(pixel.rgb);
     }
     if (source == 7u) {
         return max(pixel.r, max(pixel.g, pixel.b));
@@ -1517,7 +1517,7 @@ fn colorama_phase(pixel: vec4<f32>, source: u32) -> f32 {
     return 0.0;
 }
 
-fn colorama_add(first: f32, second: f32, mode: u32) -> f32 {
+fn palette_map_add(first: f32, second: f32, mode: u32) -> f32 {
     if (mode == 0u) {
         return fract(first + second);
     }
@@ -1530,17 +1530,17 @@ fn colorama_add(first: f32, second: f32, mode: u32) -> f32 {
     return 1.0 - (1.0 - first) * (1.0 - second);
 }
 
-fn colorama_palette(effect: EffectUniform, t: f32) -> vec4<f32> {
+fn palette_map_palette(effect: EffectUniform, t: f32) -> vec4<f32> {
     let x = fract(t) * 5.0;
     let index = u32(floor(x));
     let f = x - floor(x);
-    let first = colorama_stop(min(index, 4u), effect);
-    let second = colorama_stop((index + 1u) % 5u, effect);
+    let first = palette_map_stop(min(index, 4u), effect);
+    let second = palette_map_stop((index + 1u) % 5u, effect);
     let weight = f * f * (3.0 - 2.0 * f);
     let hue = fract(first.x + (fract(second.x - first.x + 1.5) - 0.5) * weight);
-    let saturation = colorama_mix(first.y, second.y, weight);
-    let value = colorama_mix(first.z, second.z, weight);
-    let colour = colorama_hsv_to_rgb(hue, saturation, value);
+    let saturation = palette_map_mix(first.y, second.y, weight);
+    let value = palette_map_mix(first.z, second.z, weight);
+    let colour = palette_map_hsv_to_rgb(hue, saturation, value);
     let code = (effect.header.z >> 16u) & 0xFFu;
     var alpha = 1.0;
     // Only `Alpha Ramp` (menu index 1) carries a per-sample alpha; every other
@@ -1551,7 +1551,7 @@ fn colorama_palette(effect: EffectUniform, t: f32) -> vec4<f32> {
     return vec4<f32>(colour, alpha);
 }
 
-fn colorama_match(effect: EffectUniform, pixel: vec4<f32>) -> f32 {
+fn palette_map_match(effect: EffectUniform, pixel: vec4<f32>) -> f32 {
     let mode = effect.header.y >> 24u;
     if (mode == 0u) {
         return 1.0;
@@ -1561,13 +1561,13 @@ fn colorama_match(effect: EffectUniform, pixel: vec4<f32>) -> f32 {
         let difference = pixel.rgb - effect.color.rgb;
         distance = min(sqrt(dot(difference, difference)) * 0.5773503, 1.0);
     } else if (mode == 2u) {
-        let delta = abs(colorama_hue(pixel.rgb) - colorama_hue(effect.color.rgb));
+        let delta = abs(palette_map_hue(pixel.rgb) - palette_map_hue(effect.color.rgb));
         distance = 2.0 * min(delta, 1.0 - delta);
     } else {
-        let delta = abs(colorama_hue(pixel.rgb) - colorama_hue(effect.color.rgb));
+        let delta = abs(palette_map_hue(pixel.rgb) - palette_map_hue(effect.color.rgb));
         let hue_distance = 2.0 * min(delta, 1.0 - delta);
         let saturation_distance =
-            abs(colorama_saturation(pixel.rgb) - colorama_saturation(effect.color.rgb));
+            abs(palette_map_saturation(pixel.rgb) - palette_map_saturation(effect.color.rgb));
         distance = min(
             sqrt(hue_distance * hue_distance + saturation_distance * saturation_distance)
                 * 0.70710678,
@@ -1586,7 +1586,7 @@ fn colorama_match(effect: EffectUniform, pixel: vec4<f32>) -> f32 {
     return 1.0 - ramp * ramp * (3.0 - 2.0 * ramp);
 }
 
-fn colorama_matte(effect: EffectUniform, pixel: vec4<f32>) -> f32 {
+fn palette_map_matte(effect: EffectUniform, pixel: vec4<f32>) -> f32 {
     let mode = (effect.header.z >> 8u) & 0xFFu;
     var weight = 1.0;
     if (mode == 1u) {
@@ -1601,7 +1601,7 @@ fn colorama_matte(effect: EffectUniform, pixel: vec4<f32>) -> f32 {
     return clamp(weight, 0.0, 1.0);
 }
 
-fn colorama_modify(pixel: vec4<f32>, palette: vec4<f32>, code: u32) -> vec3<f32> {
+fn palette_map_modify(pixel: vec4<f32>, palette: vec4<f32>, code: u32) -> vec3<f32> {
     let source = pixel.rgb;
     let colour = palette.rgb;
     if (code == 0u) {
@@ -1630,43 +1630,43 @@ fn colorama_modify(pixel: vec4<f32>, palette: vec4<f32>, code: u32) -> vec3<f32>
     }
     if (code == 8u) {
         return point_hsl_to_rgb(
-            colorama_hue(colour),
-            colorama_saturation(source),
-            colorama_lightness(source),
+            palette_map_hue(colour),
+            palette_map_saturation(source),
+            palette_map_lightness(source),
         );
     }
     if (code == 9u) {
         return point_hsl_to_rgb(
-            colorama_hue(source),
-            colorama_saturation(source),
-            colorama_lightness(colour),
+            palette_map_hue(source),
+            palette_map_saturation(source),
+            palette_map_lightness(colour),
         );
     }
     if (code == 10u) {
         return point_hsl_to_rgb(
-            colorama_hue(source),
-            colorama_saturation(colour),
-            colorama_lightness(source),
+            palette_map_hue(source),
+            palette_map_saturation(colour),
+            palette_map_lightness(source),
         );
     }
     if (code == 11u) {
         return point_hsl_to_rgb(
-            colorama_hue(colour),
-            colorama_saturation(source),
-            colorama_lightness(colour),
+            palette_map_hue(colour),
+            palette_map_saturation(source),
+            palette_map_lightness(colour),
         );
     }
     if (code == 12u) {
         return point_hsl_to_rgb(
-            colorama_hue(source),
-            colorama_saturation(colour),
-            colorama_lightness(colour),
+            palette_map_hue(source),
+            palette_map_saturation(colour),
+            palette_map_lightness(colour),
         );
     }
     return point_hsl_to_rgb(
-        colorama_hue(colour),
-        colorama_saturation(colour),
-        colorama_lightness(source),
+        palette_map_hue(colour),
+        palette_map_saturation(colour),
+        palette_map_lightness(source),
     );
 }
 
@@ -4416,7 +4416,7 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 );
             }
         } else if (effect.header.x == 46u) {
-            // `ColoramaGrade`: header = [46, phase source | add source << 8 |
+            // `PaletteMapGrade`: header = [46, phase source | add source << 8 |
             // add mode << 16 | match mode << 24, modify | mask mode << 8 |
             // palette << 16 | flags << 24, 0]; params = [repetitions, phase
             // shift (turns), add phase, blend]; colour = [match r, match g,
@@ -4429,41 +4429,41 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             let change_empty = (flags & 4u) != 0u;
             if (effect.params.x != 0.0 && palette_code != 34u && (pixel.a > 0.0 || change_empty)) {
                 let source = pixel;
-                let p1 = colorama_phase(source, effect.header.y & 0xFFu);
+                let p1 = palette_map_phase(source, effect.header.y & 0xFFu);
                 let add_source = (effect.header.y >> 8u) & 0xFFu;
                 var phase = p1;
                 if (add_source != 9u) {
-                    let p2 = max(effect.params.z, 0.0) * colorama_phase(source, add_source);
-                    phase = colorama_add(p1, p2, (effect.header.y >> 16u) & 0xFFu);
+                    let p2 = max(effect.params.z, 0.0) * palette_map_phase(source, add_source);
+                    phase = palette_map_add(p1, p2, (effect.header.y >> 16u) & 0xFFu);
                 }
                 var t = fract(phase * effect.params.x + effect.params.y);
                 if ((flags & 8u) == 0u) {
                     t = floor(t * 256.0) / 256.0;
                 }
-                let palette = colorama_palette(effect, t);
-                var selection = colorama_match(effect, source);
+                let palette = palette_map_palette(effect, t);
+                var selection = palette_map_match(effect, source);
                 if ((flags & 16u) != 0u) {
-                    selection = selection * colorama_matte(effect, source);
+                    selection = selection * palette_map_matte(effect, source);
                 }
                 selection = clamp(selection, 0.0, 1.0);
-                let destination = colorama_modify(source, palette, effect.header.z & 0xFFu);
+                let destination = palette_map_modify(source, palette, effect.header.z & 0xFFu);
                 let destination_alpha = select(source.a, palette.a, (flags & 2u) != 0u);
                 var rgb = destination;
                 var alpha = source.a * selection;
                 if ((flags & 1u) != 0u) {
                     rgb = vec3<f32>(
-                        colorama_mix(source.r, destination.x, selection),
-                        colorama_mix(source.g, destination.y, selection),
-                        colorama_mix(source.b, destination.z, selection),
+                        palette_map_mix(source.r, destination.x, selection),
+                        palette_map_mix(source.g, destination.y, selection),
+                        palette_map_mix(source.b, destination.z, selection),
                     );
-                    alpha = colorama_mix(source.a, destination_alpha, selection);
+                    alpha = palette_map_mix(source.a, destination_alpha, selection);
                 }
                 let blend = effect.params.w;
                 pixel = vec4<f32>(
-                    colorama_mix(rgb.x, source.r, blend),
-                    colorama_mix(rgb.y, source.g, blend),
-                    colorama_mix(rgb.z, source.b, blend),
-                    colorama_mix(alpha, source.a, blend),
+                    palette_map_mix(rgb.x, source.r, blend),
+                    palette_map_mix(rgb.y, source.g, blend),
+                    palette_map_mix(rgb.z, source.b, blend),
+                    palette_map_mix(alpha, source.a, blend),
                 );
             }
         } else if (effect.header.x == 34u) {

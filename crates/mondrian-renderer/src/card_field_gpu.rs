@@ -5,7 +5,7 @@ use crate::{
     spatial_pass_gpu::{EffectSpatialGpuError, ImageStages},
 };
 use mondrian_effects::{
-    card_dance::{CardDanceControls, CardDanceGrade, CardDriver, CardProjection, CARD_BYTES},
+    card_field::{CardDriver, CardFieldControls, CardFieldGrade, CardProjection, CARD_BYTES},
     EffectFrameExtent, EffectGpuSpatialPass, IDENTITY_AFFINE,
 };
 
@@ -14,15 +14,15 @@ type Controls = [[u32; 4]; 32];
 const SHADER: &str = concat!(
     include_str!("float_pair.wgsl"),
     "\n",
-    include_str!("card_dance.wgsl"),
+    include_str!("card_field.wgsl"),
     "\n",
     include_str!("surface_scene.wgsl"),
     "\n",
     include_str!("picture_sampling.wgsl"),
     "\n",
-    include_str!("card_dance_project.wgsl"),
+    include_str!("card_field_project.wgsl"),
     "\n",
-    include_str!("card_dance_resolve.wgsl")
+    include_str!("card_field_resolve.wgsl")
 );
 type Error = EffectSpatialGpuError;
 
@@ -30,8 +30,8 @@ fn controls(
     pass: &EffectGpuSpatialPass,
     extent: EffectFrameExtent,
     transforms: Option<[Option<[f32; 6]>; 3]>,
-) -> Result<CardDanceControls, Error> {
-    let EffectGpuSpatialPass::CardDance { grade, slots, sampling } = pass else {
+) -> Result<CardFieldControls, Error> {
+    let EffectGpuSpatialPass::CardField { grade, slots, sampling } = pass else {
         return Err(Error::UnsupportedPass(pass.name()));
     };
     let sampling = sampling.ok_or(Error::MissingImageSampling)?;
@@ -42,7 +42,7 @@ fn controls(
         transforms.unwrap_or_else(|| std::array::from_fn(|i| slots[i].map(|_| IDENTITY_AFFINE)));
     let controls = grade.controls(extent, sampling, t)?;
     if !controls.identity() && !work_fits(grade, &controls, extent) {
-        return Err(Error::UnsupportedPass("card_dance_work"));
+        return Err(Error::UnsupportedPass("card_field_work"));
     }
     Ok(controls)
 }
@@ -50,7 +50,7 @@ fn controls(
 // Depth peeling has quadratic worst-case cost when every face covers the
 // same sample and every texel is translucent. Reject high-density grids,
 // wide driver sweeps and large multi-layer footprints before recording.
-fn work_fits(grade: &CardDanceGrade, c: &CardDanceControls, extent: EffectFrameExtent) -> bool {
+fn work_fits(grade: &CardFieldGrade, c: &CardFieldControls, extent: EffectFrameExtent) -> bool {
     let p = grade.parameters();
     let cells = u64::from(c.cells());
     let pixels = u64::from(extent.width()) * u64::from(extent.height());
@@ -81,7 +81,7 @@ fn work_fits(grade: &CardDanceGrade, c: &CardDanceControls, extent: EffectFrameE
     per_ray <= 65_536 && pixels.saturating_mul(per_ray) <= 1 << 29
 }
 
-fn sizes(c: &CardDanceControls) -> [u64; 2] {
+fn sizes(c: &CardFieldControls) -> [u64; 2] {
     if c.identity() {
         [4, CARD_BYTES]
     } else {
@@ -114,15 +114,15 @@ pub(crate) fn plan(
     })
 }
 
-pub(crate) struct CardDanceGpu {
+pub(crate) struct CardFieldGpu {
     stages: ImageStages<Controls, 2, 2>,
 }
-impl CardDanceGpu {
+impl CardFieldGpu {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         Self {
             stages: ImageStages::new(
                 device,
-                "mondrian.card_dance",
+                "mondrian.card_field",
                 SHADER,
                 ["project_cards", "render_cards"],
                 3,
@@ -161,11 +161,11 @@ impl CardDanceGpu {
             || !output.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
             || sources.iter().flatten().any(|s| s.texture == output)
         {
-            return Err(Error::UnsupportedPass("card_dance_device"));
+            return Err(Error::UnsupportedPass("card_field_device"));
         }
         let buffers = sizes(&c).map(|n| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("mondrian.card_dance.workspace"),
+                label: Some("mondrian.card_field.workspace"),
                 size: n,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,

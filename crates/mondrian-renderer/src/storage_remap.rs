@@ -60,9 +60,9 @@ pub(crate) const SPLIT_SHADER: &str = concat!(
 );
 
 impl StorageRemap {
-    pub(crate) fn pixel_polly() -> Self {
+    pub(crate) fn pixel_burst() -> Self {
         Self {
-            label: "mondrian.pixel-polly",
+            label: "mondrian.pixel-burst",
             shader: concat!(
                 include_str!("raster_pattern.wgsl"),
                 "\n",
@@ -70,11 +70,11 @@ impl StorageRemap {
                 "\n",
                 include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
                 "\n",
-                include_str!("pixel_polly.wgsl")
+                include_str!("pixel_burst.wgsl")
             ),
             payload: Payload::Variable { minimum: 44 * 4 },
-            format_error: "pixel_polly_texture_format",
-            budget_error: "pixel_polly_device_budget",
+            format_error: "pixel_burst_texture_format",
+            budget_error: "pixel_burst_device_budget",
             pipeline: OnceLock::new(),
         }
     }

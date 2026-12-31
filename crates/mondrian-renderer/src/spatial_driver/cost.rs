@@ -436,7 +436,7 @@ fn estimate_ns(
                     let uploaded = crate::mask_path_stroke_gpu::payload_bytes(layout) as f64;
                     gpu += uploaded / GPU_EFFECTIVE_BANDWIDTH_BYTES_PER_NS;
                 }
-                if let Some(packet) = plan.pixel_polly_packets.get(&stage_index) {
+                if let Some(packet) = plan.pixel_burst_packets.get(&stage_index) {
                     let (candidates, samples) = packet.coverage_work();
                     gpu += packet.upload_bytes() as f64 / GPU_EFFECTIVE_BANDWIDTH_BYTES_PER_NS;
                     gpu += candidates as f64 * 0.6 + samples as f64 * 3.;
@@ -486,7 +486,7 @@ fn estimate_ns(
                         | EffectGpuSpatialPass::SurfaceMap { .. }
                         | EffectGpuSpatialPass::LightingEffects { .. }
                         | EffectGpuSpatialPass::Caustics { .. }
-                        | EffectGpuSpatialPass::CardDance { .. }
+                        | EffectGpuSpatialPass::CardField { .. }
                         | EffectGpuSpatialPass::Shatter { .. }
                         | EffectGpuSpatialPass::Foam { .. }
                         | EffectGpuSpatialPass::TimeDisplacement { .. }
@@ -514,14 +514,14 @@ fn estimate_ns(
     (gpu, cpu)
 }
 
-fn ball_action_taps(grade: mondrian_effects::BallActionGrade) -> f64 {
+fn sphere_grid_taps(grade: mondrian_effects::SphereGridGrade) -> f64 {
     let filter = if grade.grid_spacing() <= 1.0 {
         1.0
     } else {
         match grade.coloring() {
-            mondrian_effects::BallActionColoring::Crisp => 1.0,
-            mondrian_effects::BallActionColoring::Balanced => 4.0,
-            mondrian_effects::BallActionColoring::Smooth => 16.0,
+            mondrian_effects::SphereGridColoring::Crisp => 1.0,
+            mondrian_effects::SphereGridColoring::Balanced => 4.0,
+            mondrian_effects::SphereGridColoring::Smooth => 16.0,
         }
     };
     std::f64::consts::PI * (grade.ball_size() / 200.0).powi(2) * (filter + 4.0)
@@ -552,11 +552,11 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // Geometry estimate includes a different inverse for each mode.
         return 0.9 + f64::from(grade.estimated_cost()) / 24.;
     }
-    if let EffectGpuSpatialPass::BallAction { grade } = pass {
+    if let EffectGpuSpatialPass::SphereGrid { grade } = pass {
         // Area fraction times the per-hit filter footprint. Scattering
         // adds a projection and an ordered gather over adjacent bins.
         let shifted = grade.displace() != 0.0 || grade.scatter() != 0.0;
-        return (if shifted { 1.4 } else { 0.5 }) + 0.07 * ball_action_taps(*grade);
+        return (if shifted { 1.4 } else { 0.5 }) + 0.07 * sphere_grid_taps(*grade);
     }
     if let EffectGpuSpatialPass::PaintBucket { grade } = pass {
         // The dispatch grid already accounts for each tile and seam level.
@@ -843,7 +843,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "selective_color" => 0.6,
         // Stroke scans up to a hundred and twelve taps per pixel before the
         // band composite, so it sits far above one-pass arithmetic.
-        "stroke" | "mask_path_stroke" | "vegas_path" => 3.0,
+        "stroke" | "mask_path_stroke" | "contour_lights_path" => 3.0,
         "particle_system" | "stabilization_warp" => 1.0,
         // The median gathers the whole window eight times over, so it costs more
         // than a separable blur pass despite the small GPU radius cap.
@@ -906,7 +906,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "paint" => 35.0,
         "dead_pixel_fixer" => 20.0,
         "liquify" => 14.0,
-        "pixel_polly" => 1.0,
+        "pixel_burst" => 1.0,
         "ocio_color_space_transform" => 4.0,
         "advanced_lightning" => 18.0,
         "film_damage" => 24.0,
@@ -917,7 +917,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         },
         "caustics" => 3.5,
         "foam" => 2.4,
-        "card_dance" => 6.0,
+        "card_field" => 6.0,
         "shatter" => 14.0,
         "video_collage" => 2.0,
         "blanking_fill" => match pass {
@@ -952,8 +952,8 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     if let EffectGpuSpatialPass::MotionWarp { grade } = pass {
         return f64::from(grade.estimated_cost());
     }
-    if let EffectGpuSpatialPass::BallAction { grade } = pass {
-        return 10.0 + 4.0 * ball_action_taps(*grade);
+    if let EffectGpuSpatialPass::SphereGrid { grade } = pass {
+        return 10.0 + 4.0 * sphere_grid_taps(*grade);
     }
     if let EffectGpuSpatialPass::PaintBucket { grade } = pass {
         // CPU morphology uses sliding counts. Only Gaussian work grows
@@ -1164,7 +1164,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "paint" => 180.0,
         "dead_pixel_fixer" => 115.0,
         "liquify" => 75.0,
-        "pixel_polly" => 2.0,
+        "pixel_burst" => 2.0,
         "advanced_lightning" => 130.0,
         "film_damage" => 145.0,
         "light_rays" => match pass {
@@ -1173,7 +1173,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         },
         "caustics" => 28.0,
         "foam" => 21.0,
-        "card_dance" => 45.0,
+        "card_field" => 45.0,
         "shatter" => 180.0,
         "video_collage" => 12.0,
         "blanking_fill" => match pass {
@@ -1191,7 +1191,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "selective_color" => 2.0,
         // Fifty-six to a hundred and twelve nearest-neighbour taps with a
         // bracket decision per tap: the most expensive CPU kernel in the family.
-        "stroke" | "mask_path_stroke" | "vegas_path" => 6.0,
+        "stroke" | "mask_path_stroke" | "contour_lights_path" => 6.0,
         "particle_system" => 2.0,
         "stabilization_warp" => 4.0,
         "fill_matte" => 2.5,
@@ -1236,7 +1236,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // One more matrix and the feather band per pixel than the sphere
         // projection, so the f64 chain is slightly above it.
         "vr_project_2d" => 7.0,
-        "turbulent_displace" | "keylight" | "matte_refine" => 4.0,
+        "turbulent_displace" | "screen_keyer" | "matte_refine" => 4.0,
         "minimax" | "choker" | "find_edges" | "bevel" | "emboss" | "color_emboss" => 2.5,
         // Two separable minimum filters plus the softening and the composite,
         // all over a single alpha plane.
@@ -1314,10 +1314,10 @@ mod tests {
 
     #[test]
     fn integrated_color_prunes_unused_passes_from_both_cost_estimates() {
-        use mondrian_effects::{LumetriColorGrade, LumetriColorParameters};
+        use mondrian_effects::{IntegratedColorGrade, IntegratedColorParameters};
         let make = |blur| EffectGpuSpatialPass::IntegratedColor {
-            grade: LumetriColorGrade::new(
-                LumetriColorParameters {
+            grade: IntegratedColorGrade::new(
+                IntegratedColorParameters {
                     hsl_blur: blur,
                     hsl_show_mask: true,
                     hsl_set_color: [0.1, 0.4, 0.3, 1.],
@@ -1408,7 +1408,7 @@ mod tests {
             paint_packets: Default::default(),
             dead_pixel_packets: Default::default(),
             liquify_packets: Default::default(),
-            pixel_polly_packets: Default::default(),
+            pixel_burst_packets: Default::default(),
             spatial_passes,
             point_stages,
             stage_outputs: Default::default(),

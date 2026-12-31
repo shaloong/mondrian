@@ -6,8 +6,8 @@ use crate::{
     gpu_command::GpuCommandEncoder,
 };
 use mondrian_effects::{
-    lumetri_color::{ColorGradeControls, ColorGradePlan},
-    LumetriColorGrade,
+    integrated_color::{ColorGradeControls, ColorGradePlan},
+    IntegratedColorGrade,
 };
 use std::sync::OnceLock;
 use wgpu::util::DeviceExt as _;
@@ -55,7 +55,7 @@ impl IntegratedColorGpu {
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn GpuCommandEncoder,
-        grade: &LumetriColorGrade,
+        grade: &IntegratedColorGrade,
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
     ) -> Result<(), EffectSpatialGpuError> {

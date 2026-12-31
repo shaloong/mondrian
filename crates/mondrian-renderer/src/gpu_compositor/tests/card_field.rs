@@ -1,12 +1,12 @@
 use super::*;
 use crate::{
-    card_dance_gpu::CardDanceGpu,
+    card_field_gpu::CardFieldGpu,
     multi_source_gpu::{MultiSourceJob, SourceRaster},
 };
 use mondrian_core::ImageSampling;
 use mondrian_effects::{
-    card_dance::{
-        card_dance_frame_f32, CardDanceGrade, CardDanceParameters, CardDanceSource, CardDriver,
+    card_field::{
+        card_field_frame_f32, CardDriver, CardFieldGrade, CardFieldParameters, CardFieldSource,
         CardLight, CardOrder, CardProjection,
     },
     EffectFrameExtent, EffectGpuSpatialPass, IDENTITY_AFFINE,
@@ -15,15 +15,15 @@ use std::sync::Arc;
 
 use super::surface_scene::{compare, compare_graph, physical_device};
 #[test]
-fn spatial_chain_card_dance_orders_three_roles_with_independent_grids_and_retimes() {
+fn spatial_chain_card_field_orders_three_roles_with_independent_grids_and_retimes() {
     use mondrian_core::PropertyValue;
     use mondrian_effects::EffectType;
     compare_graph(
-        EffectType::CardDance,
-        CardDanceSource::ALL.map(|r| r.key()),
+        EffectType::CardField,
+        CardFieldSource::ALL.map(|r| r.key()),
         2,
         |node| {
-            let kind = EffectType::CardDance;
+            let kind = EffectType::CardField;
             let mut set = |key: &str, value| {
                 node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
                     .unwrap()
@@ -44,44 +44,44 @@ fn spatial_chain_card_dance_orders_three_roles_with_independent_grids_and_retime
     );
 }
 
-fn stage(p: CardDanceParameters) -> EffectGpuSpatialPass {
-    EffectGpuSpatialPass::CardDance {
-        grade: Arc::new(CardDanceGrade::new(p).unwrap()),
+fn stage(p: CardFieldParameters) -> EffectGpuSpatialPass {
+    EffectGpuSpatialPass::CardField {
+        grade: Arc::new(CardFieldGrade::new(p).unwrap()),
         slots: Arc::from([Some(0), Some(1), Some(2)]),
         sampling: Some(ImageSampling::UNIT_SQUARE),
     }
 }
 
 #[test]
-fn card_dance_staging_charges_the_hierarchy_and_refuses_unbounded_peeling() {
-    let mut p = CardDanceParameters::default();
+fn card_field_staging_charges_the_hierarchy_and_refuses_unbounded_peeling() {
+    let mut p = CardFieldParameters::default();
     let extent = EffectFrameExtent::new(4096, 2160);
-    let identity = crate::card_dance_gpu::plan(&stage(p), extent).unwrap();
+    let identity = crate::card_field_gpu::plan(&stage(p), extent).unwrap();
     assert_eq!(identity.scratch_bytes, 512 + 4 + 96);
     assert_eq!(identity.draws, 1);
     p.axes[3].driver = CardDriver::Luminance1;
-    let plan = crate::card_dance_gpu::plan(&stage(p), extent).unwrap();
+    let plan = crate::card_field_gpu::plan(&stage(p), extent).unwrap();
     assert_eq!(plan.draws, 2);
     assert_eq!(plan.draw_pixels, 4 * 4096 * 2160 + 9 * 12);
     assert_eq!(
         plan.scratch_bytes,
-        512 + CardDanceGrade::new(p).unwrap().scratch_bytes(extent).unwrap() as u64
+        512 + CardFieldGrade::new(p).unwrap().scratch_bytes(extent).unwrap() as u64
     );
     assert!(plan.working_bytes(extent) < 512 * 1024 * 1024);
     p.rows = 1000;
     p.columns = 1000;
     p.axes[6].offset = -1000.;
-    assert!(crate::card_dance_gpu::plan(&stage(p), extent).is_err());
+    assert!(crate::card_field_gpu::plan(&stage(p), extent).is_err());
 }
 
 #[test]
-fn card_dance_raw_projection_matches_coverage_depth_light_and_extreme_flips() {
+fn card_field_raw_projection_matches_coverage_depth_light_and_extreme_flips() {
     use mondrian_effects::{
         AuxiliaryFloatFrame, EffectColorDomain, EffectFloatFrameView, EffectValueFormat,
         EffectWorkingPrecision,
     };
     let context = physical_device();
-    let gpu = CardDanceGpu::new(&context.device);
+    let gpu = CardFieldGpu::new(&context.device);
     let (w, h) = (37, 23);
     let source: Vec<_> = (0..w * h)
         .map(|i| {
@@ -104,7 +104,7 @@ fn card_dance_raw_projection_matches_coverage_depth_light_and_extreme_flips() {
     ];
     let textures = inputs.map(|(x, y, px)| key_cleaner_upload(&context, px, x, y));
     let output = context.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("card_dance.raw"),
+        label: Some("card_field.raw"),
         size: primary_texture.size(),
         mip_level_count: 1,
         sample_count: 1,
@@ -143,7 +143,7 @@ fn card_dance_raw_projection_matches_coverage_depth_light_and_extreme_flips() {
         })
     });
     for case in 0..6 {
-        let mut p = CardDanceParameters { rows: 3, columns: 4, ..Default::default() };
+        let mut p = CardFieldParameters { rows: 3, columns: 4, ..Default::default() };
         match case {
             0 => {}
             1 => p.axes[4].offset = 180.,
@@ -186,10 +186,10 @@ fn card_dance_raw_projection_matches_coverage_depth_light_and_extreme_flips() {
             }
         }
         let pass = stage(p);
-        let reference = card_dance_frame_f32(
+        let reference = card_field_frame_f32(
             view(w, h, &source),
             &cpu_inputs,
-            &CardDanceGrade::new(p).unwrap(),
+            &CardFieldGrade::new(p).unwrap(),
         )
         .unwrap();
         if case == 0 {

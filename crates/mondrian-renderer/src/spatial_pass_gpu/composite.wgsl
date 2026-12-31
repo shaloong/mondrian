@@ -511,11 +511,11 @@ fn fs_glow_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec
     return vec4<f32>(blended, source.a);
 }
 
-// The keylight composite applies the matte to the original source. Every branch
-// mirrors `KeylightGrade::composite`: a pixel without coverage is returned
+// The screen_keyer composite applies the matte to the original source. Every branch
+// mirrors `ScreenKeyerGrade::composite`: a pixel without coverage is returned
 // untouched, and the despill strips the key channel of the output colour.
 @fragment
-fn fs_keylight_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_screen_keyer_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(floor(position.xy));
     let source = load_clamped_from(original_texture, pixel);
     let matte = load_clamped_from(auxiliary_texture, pixel).x;

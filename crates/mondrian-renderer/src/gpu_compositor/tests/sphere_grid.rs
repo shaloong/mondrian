@@ -2,11 +2,11 @@ use super::*;
 use mondrian_core::{PropertyValue, TimelineTime};
 use mondrian_effects::{
     compile_clip_effect_graph, instantiate_effect_node, lower_effect_graph_to_gpu_pipeline,
-    BallActionGrade, CompiledEffectGraph, EffectType,
+    CompiledEffectGraph, EffectType, SphereGridGrade,
 };
 
-fn authored(grade: BallActionGrade) -> std::sync::Arc<CompiledEffectGraph> {
-    let kind = EffectType::BallAction;
+fn authored(grade: SphereGridGrade) -> std::sync::Arc<CompiledEffectGraph> {
+    let kind = EffectType::SphereGrid;
     let mut node = instantiate_effect_node(kind.clone()).unwrap();
     let option = |v: u8| PropertyValue::Enum(v.to_string());
     for (id, value) in [
@@ -41,17 +41,17 @@ fn authored(grade: BallActionGrade) -> std::sync::Arc<CompiledEffectGraph> {
     .unwrap();
     let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
     assert!(
-        matches!(pipeline.stages(),[EffectGpuStage::Spatial{pass:EffectGpuSpatialPass::BallAction{grade:actual},..}]if *actual==grade)
+        matches!(pipeline.stages(),[EffectGpuStage::Spatial{pass:EffectGpuSpatialPass::SphereGrid{grade:actual},..}]if *actual==grade)
     );
     graph
 }
 
 #[test]
-fn ball_action_admission_bounds_work_and_charges_all_grid_storage() {
+fn sphere_grid_admission_bounds_work_and_charges_all_grid_storage() {
     use crate::spatial_driver::{gpu_spatial_chain_plan, GpuSpatialChainBlocker};
     let make = |size, shift, angle| {
         let grade =
-            BallActionGrade::new(1., size, 2, 0., 0., 0., shift, 5, angle, 11, 2, 0.).unwrap();
+            SphereGridGrade::new(1., size, 2, 0., 0., 0., shift, 5, angle, 11, 2, 0.).unwrap();
         lower_effect_graph_to_gpu_pipeline(&authored(grade)).unwrap()
     };
     let dense = make(100., 32., 0.);
@@ -80,7 +80,7 @@ fn ball_action_admission_bounds_work_and_charges_all_grid_storage() {
 }
 
 #[test]
-fn spatial_chain_ball_action_runs_authored_graphs_without_cpu_fallback() {
+fn spatial_chain_sphere_grid_runs_authored_graphs_without_cpu_fallback() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for projected disks");
     assert!(matches!(
@@ -88,28 +88,28 @@ fn spatial_chain_ball_action_runs_authored_graphs_without_cpu_fallback() {
         wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
     ));
     let cases = [
-        (BallActionGrade::default(), 1, 1_036, true),
+        (SphereGridGrade::default(), 1, 1_036, true),
         (
-            BallActionGrade::new(5., 0., 1, 80., 3., 50., 2., 5, 180., 4, 2, 45.).unwrap(),
+            SphereGridGrade::new(5., 0., 1, 80., 3., 50., 2., 5, 180., 4, 2, 45.).unwrap(),
             1,
             244,
             false,
         ),
         (
-            BallActionGrade::new(5., 100., 1, 80., 0., 50., 0., 5, 180., 4, 2, 45.).unwrap(),
+            SphereGridGrade::new(5., 100., 1, 80., 0., 50., 0., 5, 180., 4, 2, 45.).unwrap(),
             2,
             2_840_552,
             true,
         ),
         (
-            BallActionGrade::new(3.5, 148., 3, 84., -4.75, 23., 5.1, 6, 170.3, 11, 7, -13.75)
+            SphereGridGrade::new(3.5, 148., 3, 84., -4.75, 23., 5.1, 6, 170.3, 11, 7, -13.75)
                 .unwrap(),
             2,
             20_994_680,
             true,
         ),
         (
-            BallActionGrade::new(1., 100., 2, 80., 3., 50., 2., 5, 180., 4, 2, 45.).unwrap(),
+            SphereGridGrade::new(1., 100., 2, 80., 3., 50., 2., 5, 180., 4, 2, 45.).unwrap(),
             2,
             180_898_208,
             true,

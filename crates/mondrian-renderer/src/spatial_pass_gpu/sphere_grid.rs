@@ -1,7 +1,7 @@
 //! Device-resident source-cell projection and ordered disk compositing.
 use super::{compute::ImageStages, EffectSpatialGpuError};
 use crate::gpu_command::GpuCommandEncoder;
-use mondrian_effects::{BallActionColoring, BallActionGrade, EffectFrameExtent};
+use mondrian_effects::{EffectFrameExtent, SphereGridColoring, SphereGridGrade};
 use std::sync::OnceLock;
 
 const TILE: u32 = 8;
@@ -9,18 +9,18 @@ type Controls = [[u32; 4]; 14];
 const SHADER: &str = concat!(
     include_str!("../float_pair.wgsl"),
     "\n",
-    include_str!("ball_action.wgsl")
+    include_str!("sphere_grid.wgsl")
 );
 
-pub(crate) struct BallActionPlan {
+pub(crate) struct SphereGridPlan {
     size: [u32; 2],
     grid: [u32; 2],
     bins: [u32; 4],
     storage: [u64; 3],
 }
 
-impl BallActionPlan {
-    pub(crate) fn new(grade: BallActionGrade, extent: EffectFrameExtent) -> Option<Self> {
+impl SphereGridPlan {
+    pub(crate) fn new(grade: SphereGridGrade, extent: EffectFrameExtent) -> Option<Self> {
         let size = [extent.width(), extent.height()];
         if extent.is_empty() {
             return None;
@@ -45,7 +45,7 @@ impl BallActionPlan {
         // Avoid a single pathological GPU job. The estimate bounds the
         // number of potentially covered pixels across ALL disks including
         // overlaps, with a multiplier for the 4x4 smooth footprint.
-        let taps = if pitch > 1.0 && grade.coloring() == BallActionColoring::Smooth {
+        let taps = if pitch > 1.0 && grade.coloring() == SphereGridColoring::Smooth {
             4
         } else {
             1
@@ -126,7 +126,7 @@ impl BallActionPlan {
                 groups.into_iter().all(|n| n <= limits.max_compute_workgroups_per_dimension)
             })
     }
-    fn controls(&self, grade: BallActionGrade) -> Controls {
+    fn controls(&self, grade: SphereGridGrade) -> Controls {
         let mut controls = [[0; 4]; 14];
         controls[..12].copy_from_slice(&grade.gpu_controls().map(|v| v.map(f32::to_bits)));
         let (start, lattice, period, _) = grade.gpu_texture_lattice();
@@ -140,16 +140,16 @@ impl BallActionPlan {
 }
 
 #[derive(Default)]
-pub(super) struct BallActionGpu {
+pub(super) struct SphereGridGpu {
     kernels: OnceLock<ImageStages<Controls, 2, 3>>,
 }
 
-impl BallActionGpu {
+impl SphereGridGpu {
     pub(super) fn record(
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn GpuCommandEncoder,
-        grade: BallActionGrade,
+        grade: SphereGridGrade,
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
     ) -> Result<(), EffectSpatialGpuError> {
@@ -162,21 +162,21 @@ impl BallActionGpu {
             || !destination.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
         {
             return Err(EffectSpatialGpuError::UnsupportedPass(
-                "ball_action_texture",
+                "sphere_grid_texture",
             ));
         }
-        let plan = BallActionPlan::new(
+        let plan = SphereGridPlan::new(
             grade,
             EffectFrameExtent::new(source.width(), source.height()),
         )
         .filter(|p| p.fits(&device.limits()))
         .ok_or(EffectSpatialGpuError::UnsupportedPass(
-            "ball_action_device_budget",
+            "sphere_grid_device_budget",
         ))?;
         let kernels = self.kernels.get_or_init(|| {
             ImageStages::new(
                 device,
-                "mondrian.ball_action",
+                "mondrian.sphere_grid",
                 SHADER,
                 ["project_cells", "render_disks"],
                 0,
@@ -186,18 +186,18 @@ impl BallActionGpu {
         // its empty-list sentinel without a host copy or a reset kernel.
         let uv = grade
             .gpu_texture_coordinates(plan.size)
-            .map_err(|_| EffectSpatialGpuError::UnsupportedPass("ball_action_lattice"))?;
+            .map_err(|_| EffectSpatialGpuError::UnsupportedPass("sphere_grid_lattice"))?;
         let buffers: [_; 3] = std::array::from_fn(|i| {
             if i == 1 && !uv.is_empty() {
                 use wgpu::util::DeviceExt as _;
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("mondrian.ball_action.local_uv"),
+                    label: Some("mondrian.sphere_grid.local_uv"),
                     contents: bytemuck::cast_slice(&uv),
                     usage: wgpu::BufferUsages::STORAGE,
                 })
             } else {
                 device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("mondrian.ball_action.grid"),
+                    label: Some("mondrian.sphere_grid.grid"),
                     size: plan.storage[i],
                     usage: wgpu::BufferUsages::STORAGE,
                     mapped_at_creation: false,

@@ -1,8 +1,8 @@
 use super::*;
-use mondrian_effects::{pixel_polly_frame_f32, PixelPollyGrade};
+use mondrian_effects::{pixel_burst_frame_f32, PixelBurstGrade};
 
 #[test]
-fn pixel_polly_raw_device_samples_preserve_coverage_and_reject_invalid_taps() {
+fn pixel_burst_raw_device_samples_preserve_coverage_and_reject_invalid_taps() {
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU required");
     assert!(matches!(
@@ -22,7 +22,7 @@ fn pixel_polly_raw_device_samples_preserve_coverage_and_reject_invalid_taps() {
         (4, 3, 4096, 7.5, 0.01),
         (5, 13, 7, 250., 0.),
     ] {
-        let grade = PixelPollyGrade::new(
+        let grade = PixelBurstGrade::new(
             -56.,
             0.05,
             211.,
@@ -52,7 +52,7 @@ fn pixel_polly_raw_device_samples_preserve_coverage_and_reject_invalid_taps() {
             .collect();
         let src = upload(&context, &input, w, h);
         let dst = scratch(&context, w, h, 1);
-        let pass = EffectGpuSpatialPass::PixelPolly { grade };
+        let pass = EffectGpuSpatialPass::PixelBurst { grade };
         assert_eq!(EffectSpatialGpu::texture_pass_count(&pass), Ok(0));
         let mut encoder = context.device.create_command_encoder(&Default::default());
         let result =
@@ -61,7 +61,7 @@ fn pixel_polly_raw_device_samples_preserve_coverage_and_reject_invalid_taps() {
         context.queue.submit(Some(encoder.finish()));
         let actual = readback(&context, &result, w, h);
         let mut expected = vec![[0.; 4]; input.len()];
-        pixel_polly_frame_f32(&input, &mut expected, w as usize, h as usize, &grade).unwrap();
+        pixel_burst_frame_f32(&input, &mut expected, w as usize, h as usize, &grade).unwrap();
         assert_eq!(expected.len(), actual.len());
         for (i, (cpu, gpu)) in expected.iter().zip(actual).enumerate() {
             if time < 0. || cpu[3] == 0. {

@@ -6,7 +6,7 @@ use mondrian_effects::{
 };
 
 fn explosion(object: u8, spacing: f64) -> PreparedEffectProgram {
-    let kind = EffectType::PixelPolly;
+    let kind = EffectType::PixelBurst;
     let mut node = EffectNode::with_defaults(kind.clone());
     for (name, value) in [
         ("force", PropertyValue::Double(-80.)),
@@ -37,7 +37,7 @@ fn explosion(object: u8, spacing: f64) -> PreparedEffectProgram {
 }
 
 #[test]
-fn spatial_chain_pixel_polly_tracks_ordered_overlaps_and_partial_edges() {
+fn spatial_chain_pixel_burst_tracks_ordered_overlaps_and_partial_edges() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU required");
     assert!(matches!(
@@ -64,7 +64,7 @@ fn spatial_chain_pixel_polly_tracks_ordered_overlaps_and_partial_edges() {
                 assert_eq!(dci.spatial_passes, 1);
                 assert_eq!(dci.point_stages, 0);
                 assert_eq!(dci.scratch_texture_demand(), Some(0));
-                let packet = &dci.pixel_polly_packets[&0];
+                let packet = &dci.pixel_burst_packets[&0];
                 assert_eq!(dci.scratch_bytes, packet.upload_bytes());
                 if time == 0 {
                     assert_eq!(packet.upload_bytes(), 176);
@@ -78,7 +78,7 @@ fn spatial_chain_pixel_polly_tracks_ordered_overlaps_and_partial_edges() {
 }
 
 #[test]
-fn spatial_chain_pixel_polly_rejects_oversize_rasters_before_geometry_build() {
+fn spatial_chain_pixel_burst_rejects_oversize_rasters_before_geometry_build() {
     let graph = explosion(2, 1.).evaluate(TimelineTime::new(1, 25).unwrap()).unwrap();
     let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
     assert!(matches!(

@@ -85,7 +85,7 @@ fn coverage(op: &EffectGpuPointOp) -> Coverage {
         Strobe { .. } | ColorDifferenceKey { .. } => covered(false),
         Levels { grade } if grade.channel() != LevelsChannel::Alpha => covered(true),
         Levels { .. } | Crop { .. } | CropFeather { .. } => all(false),
-        Colorama { grade } => Coverage {
+        PaletteMap { grade } => Coverage {
             visit_uncovered: grade.paints_empty_pixels(),
             preserves_opaque: !grade.writes_alpha(),
         },
