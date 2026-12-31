@@ -215,6 +215,48 @@ fn export_native_planes_select_independent_channels_and_preserve_integer_identit
 }
 
 #[test]
+fn export_native_plane_depth_blur_preserves_units_and_shares_the_original_z() {
+    let blur = |focus| {
+        let mut node = instantiate_effect_node(EffectType::DepthBlur).unwrap();
+        for (key, value) in [
+            ("depth_source", PropertyValue::Enum("native_z".into())),
+            ("radius_x", PropertyValue::Float(4.)),
+            ("source_z_focus", PropertyValue::Float(focus)),
+        ] {
+            node.set_static_value_by_parameter(
+                &EffectType::DepthBlur.parameter_id(key).unwrap(),
+                value,
+            )
+            .unwrap();
+        }
+        node
+    };
+    assert!(Original::new([blur(2.)], false)
+        .prepare(0)
+        .is_err_and(|error| error.contains("native")));
+    for focus in [2., 8.] {
+        let mut original = Original::new([depth(), blur(focus)], true);
+        let closure = original.prepare(0).unwrap();
+        assert_eq!(
+            planes(&closure).retained_bytes,
+            (fixture::WIDTH * fixture::HEIGHT * 16) as u64
+        );
+        let output = original.working(&closure);
+        let pixels = &output.rgba_f32().data;
+        let edge = fixture::WIDTH * (fixture::HEIGHT / 2) + fixture::WIDTH / 2;
+        let left = pixels[edge - 1][3];
+        let right = pixels[edge][3];
+        if focus == 2. {
+            assert_eq!(left, 1.);
+            assert!(right > 0. && right < 1.);
+        } else {
+            assert_eq!(right, 0.);
+            assert!(left > 0. && left < 1.);
+        }
+    }
+}
+
+#[test]
 fn export_native_plane_budget_cancellation_and_changed_source_fail_before_output() {
     let mut original = Original::new([depth(), depth(), id("object", true)], true);
     let closure = original.prepare(0).unwrap();

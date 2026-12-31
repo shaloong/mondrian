@@ -25,11 +25,7 @@ struct Layers {
 @group(0) @binding(5) var depth_plane: texture_2d<f32>;
 
 fn source_depth(p: vec2u) -> f32 {
-    let grid = textureDimensions(depth_plane);
-    let uv = (p * grid + grid / 2u) / textureDimensions(image);
-    let d = textureLoad(depth_plane, uv, 0);
-    let valid = d.w == 1. && all(d.yz == vec2f(0.)) && d.x >= 0. && bitcast<u32>(abs(d.x)) < 0x7f800000u;
-    return select(-1., d.x, valid);
+    return native_camera_depth(depth_plane, p, textureDimensions(image));
 }
 
 fn radius(z: f32) -> f32 {

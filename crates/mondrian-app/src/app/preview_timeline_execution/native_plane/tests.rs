@@ -42,6 +42,20 @@ fn sequence(kind: EffectType, temporal: bool) -> Sequence {
     };
     if kind == EffectType::DepthMatte {
         set("depth", PropertyValue::Float(5.0));
+    } else if kind == EffectType::DepthBlur {
+        // A depth matte creates a hard coverage edge at the Z transition.
+        // Both effects must observe the same raw plane even on temporal taps.
+        let mut matte = instantiate_effect_node(EffectType::DepthMatte).unwrap();
+        matte
+            .set_static_value_by_parameter(
+                &EffectType::DepthMatte.parameter_id("depth").unwrap(),
+                PropertyValue::Float(5.),
+            )
+            .unwrap();
+        clip.add_effect_node(matte);
+        set("depth_source", PropertyValue::Enum("native_z".into()));
+        set("source_z_focus", PropertyValue::Float(2.));
+        set("radius_x", PropertyValue::Float(4.));
     } else if kind == EffectType::MultiIdMatte {
         set("id_list", PropertyValue::Text("wall,0x3f800002".into()));
     } else if kind == EffectType::Fog3D {
@@ -363,6 +377,27 @@ fn native_plane_preview_temporal_multi_id_matte_binds_the_selected_names_and_has
     let pixels = &working.frame.rgba_f32().data;
     assert!((pixels[0][3] - 0.625).abs() < 1e-6);
     assert!((pixels[fixture::WIDTH - 1][3] - 0.125).abs() < 1e-6);
+}
+
+#[test]
+fn native_plane_preview_depth_blur_temporal_taps_keep_the_focus_side_sharp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("focus.exr");
+    fixture::write_picture(&path, true);
+    let seq = sequence(EffectType::DepthBlur, true);
+    let result = run(&path, &seq, &store(1 << 20));
+    let PreviewTimelineResolution::Ready(output) = result else {
+        panic!("{result:?}");
+    };
+    let [ResolvedPreviewElement::Media { frame, .. }] = output.plan.elements.as_slice() else {
+        panic!("expected a temporal result");
+    };
+    let working = frame.working_frame().unwrap();
+    let pixels = &working.frame.rgba_f32().data;
+    let edge = fixture::WIDTH * (fixture::HEIGHT / 2) + fixture::WIDTH / 2;
+    assert_eq!(pixels[edge - 1][3], 1.);
+    assert!(pixels[edge][3] > 0. && pixels[edge][3] < 1.);
+    assert_eq!(pixels[edge + 12][3], 0.);
 }
 
 #[test]

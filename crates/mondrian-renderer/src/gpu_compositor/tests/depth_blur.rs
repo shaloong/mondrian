@@ -49,6 +49,44 @@ fn spatial_chain_depth_blur_matches_independent_depth_channels_and_axis_locks() 
 }
 
 #[test]
+fn spatial_chain_depth_blur_source_z_uses_camera_units_and_missing_sample_validity() {
+    let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+        .expect("physical GPU required for camera Z parity");
+    assert!(matches!(
+        context.adapter.get_info().device_type,
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+    ));
+    // The 7x5 destination's central row is exactly on the boundary
+    // between the two native rows. No filtering of invalid Z is allowed.
+    let grid = [
+        [2., 0., 0., 1.],
+        [8., 0., 0., 1.],
+        [0.; 4],
+        [7., 0., 0., 1.],
+        [9.25, 0., 0., 1.],
+        [2400., 0., 0., 1.],
+    ];
+    let cases = [(8., 2., 4.), (2400., 0., 0.), (2., 0.5, 6.)].into_iter().map(
+        |(focus, width, radius_y)| {
+            let params = DepthBlurParameters {
+                radius_x: 6.,
+                radius_y,
+                lock_xy: false,
+                ..Default::default()
+            };
+            let grade = DepthBlurGrade::from_source_z(params, focus, width).unwrap();
+            let policy = grade.auxiliary_sampling();
+            (
+                EffectRenderOp::DepthBlur { grade },
+                policy,
+                mondrian_effects::IDENTITY_AFFINE,
+            )
+        },
+    );
+    assert_auxiliary_texture_grid(&context, AuxiliaryRole::Map, grid, cases);
+}
+
+#[test]
 fn spatial_chain_depth_blur_accounts_for_only_sampled_levels_and_bound_storage() {
     use mondrian_core::{
         AssetId, ImageSampling, PropertyValue, TimelineTime, VisualSourceReference,

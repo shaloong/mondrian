@@ -21144,16 +21144,33 @@ colorspaces:
         );
     }
 
+    type AuxiliaryTextureCase = (
+        mondrian_effects::EffectRenderOp,
+        mondrian_effects::AuxiliarySampling,
+        [f32; 6],
+    );
+
     fn assert_auxiliary_texture_cases(
         context: &crate::GpuContext,
         role: mondrian_effects::AuxiliaryRole,
-        cases: impl IntoIterator<
-            Item = (
-                mondrian_effects::EffectRenderOp,
-                mondrian_effects::AuxiliarySampling,
-                [f32; 6],
-            ),
-        >,
+        cases: impl IntoIterator<Item = AuxiliaryTextureCase>,
+    ) {
+        let matte = [
+            [7.0, -1.0, 0.2, 0.0],
+            [-1.5, 0.6, 0.1, 0.2],
+            [0.25, 0.4, 0.8, 0.8],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.75, 0.15, -0.2, 0.6],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        assert_auxiliary_texture_grid(context, role, matte, cases);
+    }
+
+    fn assert_auxiliary_texture_grid(
+        context: &crate::GpuContext,
+        role: mondrian_effects::AuxiliaryRole,
+        matte: [[f32; 4]; 6],
+        cases: impl IntoIterator<Item = AuxiliaryTextureCase>,
     ) {
         use mondrian_core::{ImageSampling, WorkingRgbaF32Frame};
         use mondrian_effects::{
@@ -21170,14 +21187,6 @@ colorspaces:
         let pixels = (0..width * height)
             .map(|index| [index as f32 * 0.1 - 1.0, 0.4, 2.1, (index % 4) as f32 / 3.0])
             .collect::<Vec<_>>();
-        let matte = [
-            [7.0, -1.0, 0.2, 0.0],
-            [-1.5, 0.6, 0.1, 0.2],
-            [0.25, 0.4, 0.8, 0.8],
-            [0.0, 0.0, 0.0, 1.0],
-            [1.75, 0.15, -0.2, 0.6],
-            [0.0, 0.0, 0.0, 0.0],
-        ];
         let frame = |width, height, data| {
             CpuColorFrame::working(WorkingRgbaF32Frame {
                 width,

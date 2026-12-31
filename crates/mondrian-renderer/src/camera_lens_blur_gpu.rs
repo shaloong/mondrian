@@ -86,6 +86,8 @@ impl CameraLensBlurGpu {
                 concat!(
                     include_str!("float_pair.wgsl"),
                     "\n",
+                    include_str!("native_depth.wgsl"),
+                    "\n",
                     include_str!("camera_lens_blur.wgsl"),
                 )
                 .into(),
@@ -202,6 +204,13 @@ impl CameraLensBlurGpu {
         }
         if auxiliary.is_some() != map.is_some() {
             return Err(EffectSpatialGpuError::MissingAuxiliaryInput);
+        }
+        if grade.uses_source_z()
+            && (*auxiliary != Some(grade.auxiliary_sampling())
+                || map
+                    .is_none_or(|(_, _, transform)| transform != mondrian_effects::IDENTITY_AFFINE))
+        {
+            return Err(EffectSpatialGpuError::UnsupportedPass("native_depth_grid"));
         }
         let map_grid =
             map.zip(*auxiliary)

@@ -167,9 +167,22 @@ fn depth_dot(a: vec3<f32>, b: vec3<f32>) -> f32 {
     return round32(xy + round32(a.z * b.z));
 }
 
+fn depth_band_radius(value: f32) -> f32 {
+    let outside = abs(value - lens.radius_map.y) - lens.radius_map.z;
+    if (outside <= lens.map_y.w) { return 0.0; }
+    if (outside >= 1.0 && lens.luminance.w >= 1.0) { return lens.radius_map.x; }
+    return lens.radius_map.x * min(1.0, outside * lens.luminance.w);
+}
+
 fn lens_radius(local_center: vec2<f32>) -> f32 {
     if (lens.radius_map.w == 0.0) {
         return lens.radius_map.x;
+    }
+    // SOURCE_Z_CHANNEL is independent of image placement and normalization.
+    if (lens.options.x == 5u) {
+        let z = native_camera_depth(lens_map, vec2u(local_center), textureDimensions(lens_source));
+        if (z < 0.) { return 0.; }
+        return depth_band_radius(z);
     }
     let p = vec3<f32>(local_center, 1.0);
     var uv = vec2<f32>(dot(lens.map_x.xyz, p), dot(lens.map_y.xyz, p));
@@ -191,9 +204,7 @@ fn lens_radius(local_center: vec2<f32>) -> f32 {
     // A positive slope selects an explicit depth band. Legacy lens
     // packets keep luminance.w at zero, with radius_map.z as the invert flag.
     if (lens.luminance.w > 0.0) {
-        let outside = abs(value - lens.radius_map.y) - lens.radius_map.z;
-        if (outside <= lens.map_y.w) { return 0.0; }
-        return lens.radius_map.x * min(1.0, outside * lens.luminance.w);
+        return depth_band_radius(value);
     }
     let mapped = select(value, 1.0 - value, lens.radius_map.z != 0.0);
     let distance = abs(mapped - lens.radius_map.y);
