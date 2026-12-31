@@ -27742,7 +27742,14 @@ colorspaces:
 
         // None selects the single path, Some controls progress over all paths.
         let mut sequential_output = None;
-        for ((kind, style, sequence, spacing, end), [overlap, variation]) in [
+        for ((kind, style, sequence, spacing, end), [overlap, variation], edge) in [
+            (
+                EffectType::MaskPathStroke,
+                StrokePaintStyle::RevealOriginal,
+                None,
+                0.0,
+                0.0,
+            ),
             (
                 EffectType::MaskPathStroke,
                 StrokePaintStyle::OnOriginal,
@@ -27840,7 +27847,21 @@ colorspaces:
                 ),
                 [-4., 1.25],
             ),
-        ]) {
+        ])
+        .map(|(case, shifts)| (case, shifts, None))
+        .chain(["centered", "inside", "outside"].map(|fill| {
+            (
+                (
+                    EffectType::Scribble,
+                    StrokePaintStyle::OnTransparent,
+                    Some(true),
+                    3.,
+                    89.,
+                ),
+                [0., 0.25],
+                Some(fill),
+            )
+        })) {
             let mut clip =
                 Clip::new(AssetId::new(), TimelineTime::ZERO, TimelineTime::ONE).unwrap();
             clip.masks.push(first.clone());
@@ -27895,6 +27916,23 @@ colorspaces:
                     })
                     .unwrap();
             }
+            if let Some(fill) = edge {
+                for (name, value) in [
+                    ("fill_type", PropertyValue::Enum(fill.into())),
+                    ("join", PropertyValue::Enum("miter".into())),
+                    ("trim_target", PropertyValue::Enum("path".into())),
+                    ("edge_width", PropertyValue::Float(6.)),
+                    ("combine_masks", PropertyValue::Bool(true)),
+                    ("wiggles_per_second", PropertyValue::Float(3.)),
+                ] {
+                    stroke
+                        .apply_property_mutation(PropertyMutation::SetStaticValue {
+                            path: kind.property_path(name),
+                            value,
+                        })
+                        .unwrap();
+                }
+            }
             clip.add_effect_node(stroke);
             let graph = PreparedEffectProgram::prepare(&clip.effects, &clip.masks, space)
                 .unwrap()
@@ -27928,7 +27966,7 @@ colorspaces:
             assert_eq!(diagnostics.cpu_fallback_composites, 0);
             assert!(diagnostics.spatial_scratch_bytes_peak > 0);
             assert!(max_spatial_float_error(&pixels, expected.pixels()) > 0.01);
-            if kind == EffectType::Scribble && style != StrokePaintStyle::OnOriginal {
+            if style != StrokePaintStyle::OnOriginal {
                 assert_eq!(expected.pixels()[1], [0.0; 4]);
             }
             if end > 0.0 {
@@ -28151,18 +28189,24 @@ colorspaces:
         );
         let time = TimelineTime::ONE;
         let kind = EffectType::WriteOn;
-        for (style, size, duration) in [
-            ("on_original", 9.0, 0.0),
-            ("on_transparent", 9.0, 0.5),
-            ("reveal_original", 9.0, 0.5),
-            ("on_transparent", 0.0, 0.0),
+        for (style, size, duration, spacing) in [
+            ("on_original", 9.0, 0.0, 0.25),
+            ("on_transparent", 9.0, 0.5, 0.25),
+            ("reveal_original", 9.0, 0.5, 0.25),
+            ("on_transparent", 0.0, 0.0, 0.25),
+            (
+                "on_transparent",
+                9.0,
+                0.5,
+                f32::from_bits(0.25f32.to_bits() - 1),
+            ),
         ] {
             let mut effect = instantiate_effect_node(kind.clone()).unwrap();
             for (name, value) in [
                 ("paint_style", PropertyValue::Enum(style.to_owned())),
                 ("size", PropertyValue::Float(size)),
                 ("duration", PropertyValue::Float(duration)),
-                ("spacing", PropertyValue::Float(0.25)),
+                ("spacing", PropertyValue::Float(spacing)),
                 (
                     "color",
                     PropertyValue::Color(Color { r: 1.4, g: -0.2, b: 0.5, a: 0.7 }),
