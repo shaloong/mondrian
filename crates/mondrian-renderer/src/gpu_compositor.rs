@@ -4695,15 +4695,12 @@ fn identity_gpu_layer<'a>(
         return None;
     };
     let descriptor = handle.descriptor();
-    // An associated layer over transparent black retains its stored light
-    // and alpha. Straight coverage still needs to canonicalize hidden RGB.
     let preserves_pixels = preserves_single_layer_geometry(
         layer.opacity,
         layer.blend_policy,
         layer.transform,
         layer.effect_plan,
-    ) && (descriptor.alpha == ColorFrameAlpha::Opaque
-        || descriptor.alpha.is_premultiplied())
+    ) && descriptor.preserves_samples_over_transparent_black()
         && descriptor.width == request.width
         && descriptor.height == request.height
         && handle.texture_format() == product_gpu_working_texture_format();

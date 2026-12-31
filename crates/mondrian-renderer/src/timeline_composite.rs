@@ -2720,6 +2720,7 @@ fn exact_zero_copy_identity_passthrough<'frame>(
         && layer.blend_mode == BlendMode::Normal
         && is_identity_transform(layer.transform)
         && layer.effect_graph.graph().is_identity()
+        && layer.frame.allows_identity_passthrough()
         && descriptor.width == width
         && descriptor.height == height
         && layer.frame.rgba_f32().sampling == runtime.sampling
@@ -5211,6 +5212,95 @@ mod tests {
         assert_eq!(output.execution.zero_copy_identity_passthroughs, 1);
         assert_eq!(output.execution.direct_first_layer_initializations, 0);
         assert_eq!(output.execution.fused_first_two_full_frame_normal_blends, 0);
+    }
+
+    #[test]
+    fn temporal_identity_suffix_composites_hidden_rgb_without_mutating_the_graph_result() {
+        use mondrian_core::{ImageSampling, TimelineTime};
+        use mondrian_effects::{EffectFrameExtent, EffectFrameTileF32};
+
+        let extent = EffectFrameExtent::new(3, 1);
+        let working = WorkingColorSpace::LinearRec709;
+        let pixels = [
+            [0.8, -1.0, 3.0, 0.0],
+            [2.0, -0.25, 0.125, 0.5],
+            [4.0, -0.5, 0.25, 1.0 / 16_777_216.0],
+        ];
+        let tile = EffectFrameTileF32::new(
+            TimelineTime::ZERO,
+            extent,
+            ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            0,
+            pixels.to_vec(),
+        )
+        .unwrap();
+        let temporal = CpuColorFrame::from_temporal_tile(tile, working).unwrap();
+        let cloned = temporal.clone();
+        assert!(temporal.shares_storage_with(&cloned));
+        let composite = |frame: &CpuColorFrame, bytes| {
+            let mut scratch = TimelineCompositeScratch::default();
+            scratch.reconfigure_cpu_working_set(TimelineCpuWorkingSetGrant {
+                max_active_bytes: bytes,
+                max_retained_scratch_bytes: 0,
+            });
+            composite_timeline_elements_color_frame_with_diagnostics(
+                extent.width(),
+                extent.height(),
+                &[identity_media(frame)],
+                TimelineCompositeOptions::default(),
+                test_color_runtime(working),
+                &mut scratch,
+                &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+            )
+        };
+
+        // Bilinear projection alone does not make raw media an evaluated layer.
+        let raw = CpuColorFrame::working_with_bilinear_projection(temporal.rgba_f32().clone());
+        let passthrough = composite(&raw, 0).unwrap();
+        assert!(passthrough.frame.shares_storage_with(&raw));
+        assert_eq!(passthrough.frame.rgba_f32().data, pixels);
+        assert!(matches!(
+            composite(&cloned, 47),
+            Err(TimelineCompositeError::CpuWorkingSet(
+                TimelineCpuWorkingSetError::ActiveGrantExceeded { .. }
+            ))
+        ));
+        let output = composite(&cloned, 48).expect("only one output canvas is needed");
+        assert_eq!(output.execution.zero_copy_identity_passthroughs, 0);
+        assert_eq!(output.execution.direct_first_layer_initializations, 1);
+        assert!(!output.frame.shares_storage_with(&temporal));
+        assert_eq!(
+            output.frame.rgba_f32().data,
+            [[0.0; 4], pixels[1], pixels[2]]
+        );
+        assert_eq!(temporal.rgba_f32().data, pixels);
+    }
+
+    #[test]
+    fn evaluated_identity_suffix_preserves_associated_zero_alpha_emission() {
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: ColorFrameAlpha::PremultipliedCoverage,
+            width: 1,
+            height: 1,
+            data: vec![[8.0, -1.0, 0.5, 0.0]],
+            color_space: WorkingColorSpace::LinearRec709,
+        })
+        .into_evaluated_layer();
+        let output = composite_timeline_elements_color_frame_with_diagnostics(
+            1,
+            1,
+            &[identity_media(&frame)],
+            TimelineCompositeOptions::default(),
+            test_color_runtime(WorkingColorSpace::LinearRec709),
+            &mut TimelineCompositeScratch::default(),
+            &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+        )
+        .unwrap();
+        assert_eq!(output.execution.zero_copy_identity_passthroughs, 1);
+        assert!(output.frame.shares_storage_with(&frame));
+        assert_eq!(output.frame.rgba_f32().data, [[8.0, -1.0, 0.5, 0.0]]);
     }
 
     #[test]

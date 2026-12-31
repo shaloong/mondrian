@@ -136,6 +136,13 @@ pub struct ColorFrameDescriptor {
 }
 
 impl ColorFrameDescriptor {
+    /// At unit opacity a Normal layer over transparent black preserves
+    /// associated light (including zero-alpha emission). Straight samples
+    /// still have to shed any hidden RGB during composition.
+    pub(crate) fn preserves_samples_over_transparent_black(&self) -> bool {
+        self.alpha == ColorFrameAlpha::Opaque || self.alpha.is_premultiplied()
+    }
+
     /// Number of pixels described by this frame.
     pub fn pixel_count(&self) -> usize {
         self.width as usize * self.height as usize
@@ -3424,6 +3431,9 @@ pub struct CpuColorFrame {
     descriptor: ColorFrameDescriptor,
     frame: Arc<WorkingRgbaF32Frame>,
     bilinear_composite_projection: bool,
+    // Independent of sampling. Completed effects can leave an identity
+    // suffix, but their result is still a foreground layer awaiting Over.
+    allows_source_passthrough: bool,
 }
 
 impl CpuColorFrame {
@@ -3442,16 +3452,15 @@ impl CpuColorFrame {
         if tile.roi() != tile.frame_extent().full_frame_roi() {
             return Err("temporal execution did not produce a full-frame result");
         }
-        Ok(Self::working_with_bilinear_projection(
-            WorkingRgbaF32Frame {
-                alpha: ColorFrameAlpha::StraightCoverage,
-                sampling: tile.sampling(),
-                width: tile.frame_extent().width(),
-                height: tile.frame_extent().height(),
-                data: tile.try_into_pixels().unwrap_or_else(|shared| shared.pixels().to_vec()),
-                color_space,
-            },
-        ))
+        Ok(Self::working_with_bilinear_projection(WorkingRgbaF32Frame {
+            alpha: ColorFrameAlpha::StraightCoverage,
+            sampling: tile.sampling(),
+            width: tile.frame_extent().width(),
+            height: tile.frame_extent().height(),
+            data: tile.try_into_pixels().unwrap_or_else(|shared| shared.pixels().to_vec()),
+            color_space,
+        })
+        .into_evaluated_layer())
     }
 
     /// Wrap a working frame whose canvas projection uses bilinear sampling.
@@ -3476,7 +3485,19 @@ impl CpuColorFrame {
             descriptor,
             frame: Arc::new(frame),
             bilinear_composite_projection: bilinear,
+            allows_source_passthrough: true,
         }
+    }
+
+    /// Preserve the exact graph result for downstream effects. A compositor
+    /// receiving an empty remaining graph must still perform the layer blend.
+    pub(crate) fn into_evaluated_layer(mut self) -> Self {
+        self.allows_source_passthrough = false;
+        self
+    }
+
+    pub(crate) fn allows_identity_passthrough(&self) -> bool {
+        self.allows_source_passthrough || self.descriptor.preserves_samples_over_transparent_black()
     }
 
     /// This working picture requires the same bilinear taps as the CPU projection.

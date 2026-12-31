@@ -2305,7 +2305,8 @@ impl HeterogeneousGpuContinuationRuntime {
             height: extent.height(),
             color_space: binding.working_color_space(),
             data: pixels,
-        });
+        })
+        .into_evaluated_layer();
         let evidence = completed.evidence.clone();
         self.release_output(completed.output.id());
         drop(completed);
