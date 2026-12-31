@@ -45,6 +45,8 @@ impl Fog3DGpu {
                 "\n",
                 include_str!("depth_range.wgsl"),
                 "\n",
+                include_str!("spatial_pass_gpu/associated_plane.wgsl"),
+                "\n",
                 include_str!("fog3d.wgsl")
             ),
             ["fog3d"],

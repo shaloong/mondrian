@@ -64,6 +64,7 @@ mod spatial_pass_gpu;
 pub mod stabilization;
 mod storage_remap;
 mod video_collage_gpu;
+mod wave_world_gpu;
 pub use display_matte::GpuDisplayCalibrationBackdrop;
 pub use spatial_driver::{
     choose_spatial_chain, choose_spatial_chain_for_plan, gpu_spatial_chain_plan,

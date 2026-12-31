@@ -480,6 +480,7 @@ fn estimate_ns(
                         | EffectGpuSpatialPass::Shatter { .. }
                         | EffectGpuSpatialPass::Foam { .. }
                         | EffectGpuSpatialPass::TimeDisplacement { .. }
+                        | EffectGpuSpatialPass::WaveWorld { .. }
                         | EffectGpuSpatialPass::Fog3D { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                 ) {

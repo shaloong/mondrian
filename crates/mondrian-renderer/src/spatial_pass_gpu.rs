@@ -81,6 +81,8 @@ pub(crate) enum EffectSpatialGpuError {
     #[error(transparent)]
     Foam(#[from] mondrian_effects::FoamError),
     #[error(transparent)]
+    WaveWorld(#[from] mondrian_effects::wave_world::WaveWorldError),
+    #[error(transparent)]
     Fog3D(#[from] mondrian_effects::fog3d::Fog3DError),
     #[error(transparent)]
     Caustics(#[from] mondrian_effects::CausticsError),
@@ -1881,6 +1883,7 @@ impl EffectSpatialGpu {
                 | EffectGpuSpatialPass::Shatter { .. }
                 | EffectGpuSpatialPass::Foam { .. }
                 | EffectGpuSpatialPass::TimeDisplacement { .. }
+                | EffectGpuSpatialPass::WaveWorld { .. }
                 | EffectGpuSpatialPass::Fog3D { .. }
                 | EffectGpuSpatialPass::PaintBucket { .. }
                 | EffectGpuSpatialPass::EyedropperFill { .. }
@@ -2076,7 +2079,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
             EffectGpuSpatialPass::Caustics { .. } => Ok(0),
-            EffectGpuSpatialPass::Shatter { .. } | EffectGpuSpatialPass::Foam { .. } | EffectGpuSpatialPass::CardDance { .. } | EffectGpuSpatialPass::TimeDisplacement { .. }
+            EffectGpuSpatialPass::Shatter { .. } | EffectGpuSpatialPass::Foam { .. } | EffectGpuSpatialPass::WaveWorld { .. } | EffectGpuSpatialPass::CardDance { .. } | EffectGpuSpatialPass::TimeDisplacement { .. }
             | EffectGpuSpatialPass::Fog3D { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
@@ -2575,6 +2578,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::Shatter { .. }
             | EffectGpuSpatialPass::Foam { .. }
             | EffectGpuSpatialPass::TimeDisplacement { .. }
+            | EffectGpuSpatialPass::WaveWorld { .. }
             | EffectGpuSpatialPass::Fog3D { .. }
             | EffectGpuSpatialPass::VideoCollage { .. } => {
                 return Err(EffectSpatialGpuError::UnsupportedPass(

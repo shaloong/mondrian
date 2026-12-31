@@ -6298,6 +6298,7 @@ fn spatial_failure_pass(error: &crate::spatial_pass_gpu::EffectSpatialGpuError) 
         crate::spatial_pass_gpu::EffectSpatialGpuError::CardDance(_) => "card_dance",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Shatter(_) => "shatter",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Foam(_) => "foam",
+        crate::spatial_pass_gpu::EffectSpatialGpuError::WaveWorld(_) => "wave_world",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Fog3D(_) => "fog_3d",
         crate::spatial_pass_gpu::EffectSpatialGpuError::VideoCollage(_) => "video_collage",
         crate::spatial_pass_gpu::EffectSpatialGpuError::FilmDamage(_) => "film_damage",
@@ -6503,6 +6504,7 @@ mod tests {
     mod vegas_path;
     mod vr_converter;
     mod wave_warp;
+    mod wave_world;
 
     use super::*;
     use mondrian_core::{

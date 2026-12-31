@@ -10,31 +10,6 @@ struct Fog {
 @group(0) @binding(3) var depth_plane: texture_2d<f32>;
 @group(0) @binding(4) var gradient_layer: texture_2d<f32>;
 
-fn coordinate(m:vec4f,p:vec2f)->f32{
-    return rounded(rounded(rounded(m.x*p.x)+rounded(m.y*p.y))+m.z);
-}
-
-fn gradient(p:vec2u, size:vec2u)->vec4f{
-    if cfg.row_y.w==0. || cfg.row_x.w==0. {return vec4f(0.);}
-    let uv=vec2f(divide(f32(p.x)+0.5,f32(size.x)),divide(f32(p.y)+0.5,f32(size.y)));
-    let q=vec2f(coordinate(cfg.row_x,uv),coordinate(cfg.row_y,uv));
-    if any((bitcast<vec2u>(q)&vec2u(0x7fffffffu))>=vec2u(0x7f800000u)) {return vec4f(0.);}
-    let sz=textureDimensions(gradient_layer);
-    let xy=clamp(q,vec2f(0.),vec2f(1.))*vec2f(sz);
-    let t=vec2f(rounded(xy.x)-0.5,rounded(xy.y)-0.5);
-    let base=vec2i(floor(t));
-    let f=fract(t);
-    var sum=vec4f(0.);
-    for(var i=0;i<4;i++){
-        let offset=vec2i(i&1,i>>1);
-        let w=select(1.-f.x,f.x,offset.x!=0)*select(1.-f.y,f.y,offset.y!=0);
-        let tap=textureLoad(gradient_layer,clamp(base+offset,vec2i(0),vec2i(sz)-1),0);
-        let alpha=clamp(tap.w,0.,1.);
-        let associated=rounded4(vec4f(tap.xyz*alpha,alpha));
-        sum=rounded4(sum+rounded4(associated*rounded(w)));
-    }
-    return sum;
-}
 
 fn order_key(v:u32)->u32{
     return select(v|0x80000000u,~v,(v>>31u)!=0u);
@@ -75,7 +50,7 @@ fn fog3d(@builtin(global_invocation_id) gid:vec3u) {
     let out_alpha=min(alpha+back,1.);
     if factor<0. || fog<=0. || out_alpha<=0. {textureStore(result,p,pixel);return;}
     let weight=min(divide(fog,out_alpha),1.);
-    let layer=gradient(p,size);
+    let layer=associated_plane(gradient_layer,p,size,cfg.row_x,cfg.row_y);
     let base=1.-rounded(clamp(layer.w,0.,1.)*cfg.row_x.w);
     let finite=vec4f(bitcast<f32>(0x7f7fffffu));
     let color=clamp(rounded4(cfg.color*base)+rounded4(layer*cfg.row_x.w),-finite,finite);

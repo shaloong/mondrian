@@ -282,6 +282,7 @@ fn float_execution_is_blocked(mut error: &EffectFloatExecutionError) -> bool {
             | EffectFloatExecutionError::Liquify(_)
             | EffectFloatExecutionError::DeadPixelFixer(_)
             | EffectFloatExecutionError::Caustics(_)
+            | EffectFloatExecutionError::WaveWorld(_)
             | EffectFloatExecutionError::Fog3D(_)
             | EffectFloatExecutionError::TimeDisplacement(_)
             | EffectFloatExecutionError::CardDance(_)
