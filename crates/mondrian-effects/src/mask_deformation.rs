@@ -644,6 +644,53 @@ fn physical_extent(extent: EffectFrameExtent, sampling: ImageSampling) -> DVec2 
     DVec2::new(width, height) / width.max(height)
 }
 
+/// A point on the closed contour used by the deformation solve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CorrespondenceVertex {
+    /// Location in normalized image coordinates.
+    pub position: [f64; 2],
+    /// Normalized physical distance from the first vertex in the source winding.
+    pub arc: f64,
+}
+
+/// Resolve both editor paths using the same tessellation, winding and physical
+/// metric as the renderer. A repeated vertex at arc 1 closes each polyline.
+pub fn correspondence_contours(
+    source: &MaskShape,
+    destination: &MaskShape,
+    physical_extent: [f64; 2],
+) -> Result<[Vec<CorrespondenceVertex>; 2], MaskDeformationError> {
+    if !physical_extent.iter().all(|x| x.is_finite() && *x > 0.0) {
+        return Err(MaskDeformationError::InvalidControls("physical extent"));
+    }
+    let [source, destination] = [source, destination].map(|shape| {
+        if matches!(shape, MaskShape::Path { closed: false, .. }) {
+            return Err(MaskDeformationError::InvalidContour(
+                "Reshape requires closed masks",
+            ));
+        }
+        Contour::for_geometry(shape, false)
+    });
+    let source = source?;
+    let mut destination = destination?;
+    if source.positive_winding != destination.positive_winding {
+        destination.points[1..].reverse();
+    }
+    Ok([source, destination].map(|contour| {
+        let lengths = ArcLengthContour::new(&contour, DVec2::from_array(physical_extent));
+        let total = lengths.distances[contour.points.len()];
+        lengths
+            .distances
+            .into_iter()
+            .enumerate()
+            .map(|(index, distance)| CorrespondenceVertex {
+                position: contour.points[index % contour.points.len()].to_array(),
+                arc: distance / total,
+            })
+            .collect()
+    }))
+}
+
 #[derive(Debug, PartialEq)]
 struct Contour {
     points: Vec<DVec2>,
@@ -656,6 +703,13 @@ struct Contour {
 
 impl Contour {
     fn from_shape(shape: &MaskShape) -> Result<Self, MaskDeformationError> {
+        Self::for_geometry(shape, true)
+    }
+
+    fn for_geometry(
+        shape: &MaskShape,
+        index_crossings: bool,
+    ) -> Result<Self, MaskDeformationError> {
         let mut points: Vec<DVec2> = match shape {
             MaskShape::Rectangle { x, y, width, height, corner_radius }
                 if *width > 0.0 && *height > 0.0 =>
@@ -741,8 +795,8 @@ impl Contour {
             return Err(MaskDeformationError::InvalidContour("zero area"));
         }
         let center = min + weighted_center / (3.0 * area);
-        let crossing_index =
-            (points.len() > ELLIPSE_STEPS).then(|| ContourCrossingIndex::new(&points));
+        let crossing_index = (index_crossings && points.len() > ELLIPSE_STEPS)
+            .then(|| ContourCrossingIndex::new(&points));
         Ok(Self {
             points,
             crossing_index,
@@ -1351,6 +1405,19 @@ mod tests {
     }
 
     #[test]
+    fn reshape_editor_contours_follow_the_physical_raster_metric() {
+        let square = rect(0., 0., 1., 1.);
+        let [source, destination] =
+            correspondence_contours(&square, &square, [300., 100.]).unwrap();
+        assert_eq!(source, destination);
+        assert_eq!(source.len(), 5);
+        assert_eq!(source[0].position, source[4].position);
+        assert_eq!(source[1].arc, 0.375);
+        assert_eq!(source[4].arc, 1.);
+        assert!(correspondence_contours(&square, &square, [0., 100.]).is_err());
+    }
+
+    #[test]
     fn reshape_author_graph_resolves_destination_and_hashes_correspondence() {
         use crate::{EffectGpuSpatialPass, EffectGpuStage, EffectType, PreparedEffectStack};
         use mondrian_core::{
@@ -1422,6 +1489,34 @@ mod tests {
                 ..
             }] if *value == ImageSampling::UNIT_SQUARE
         ));
+        let mut animated = effect.clone();
+        let path = kind.property_path("correspondence_points");
+        for (numerator, destination) in [(0, 0.25), (2, 0.5)] {
+            let key = mondrian_core::automation::Keyframe::linear(
+                TimelineTime::new(numerator, 24).unwrap(),
+                value(MaskCorrespondencePoint { destination, ..pair }),
+            );
+            animated.properties.set_keyframe(&path, key).unwrap();
+        }
+        let program = PreparedEffectStack::prepare_with_masks(
+            &[animated],
+            &masks,
+            WorkingColorSpace::LinearRec709,
+        )
+        .unwrap();
+        let sample = |tick| {
+            let graph = program.evaluate_graph(TimelineTime::new(tick, 24).unwrap()).unwrap();
+            crate::compile_reference_render_graph(graph).unwrap()
+        };
+        let halfway = sample(1);
+        assert_ne!(sample(2).identity(), halfway.identity());
+        assert_eq!(sample(0).identity(), authored.identity());
+        pair.destination = 0.375;
+        effect.set_static_value_by_parameter(&pair_parameter, value(pair)).unwrap();
+        assert_eq!(
+            halfway.identity(),
+            compile(&effect, &masks).unwrap().identity()
+        );
     }
 
     #[test]

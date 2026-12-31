@@ -735,7 +735,9 @@ impl ParameterSchema {
                 value_type,
                 PropertyValueType::Bytes | PropertyValueType::ParametricCurves
             );
-        let allowed_interpolations = if matches!(
+        let allowed_interpolations = if value_type == PropertyValueType::MaskCorrespondencePoints {
+            vec![ParameterInterpolation::Linear, ParameterInterpolation::Hold]
+        } else if matches!(
             value_type,
             PropertyValueType::Bool
                 | PropertyValueType::Int
@@ -748,7 +750,6 @@ impl ParameterSchema {
                 | PropertyValueType::Resource
                 | PropertyValueType::VisualSource
                 | PropertyValueType::MaskReference
-                | PropertyValueType::MaskCorrespondencePoints
                 | PropertyValueType::Text
                 | PropertyValueType::Bytes
         ) {
@@ -900,6 +901,11 @@ impl ParameterSchema {
         if self.is_animatable && !self.value_type.supports_animation() {
             return Err(ParameterSchemaError::UnsupportedAnimationType);
         }
+        if self.value_type == PropertyValueType::MaskCorrespondencePoints
+            && self.allowed_interpolations.contains(&ParameterInterpolation::Bezier)
+        {
+            return Err(ParameterSchemaError::InterpolationTypeMismatch);
+        }
         if matches!(
             self.value_type,
             PropertyValueType::Bool
@@ -910,7 +916,6 @@ impl ParameterSchema {
                 | PropertyValueType::Resource
                 | PropertyValueType::VisualSource
                 | PropertyValueType::MaskReference
-                | PropertyValueType::MaskCorrespondencePoints
                 | PropertyValueType::Text
                 | PropertyValueType::Bytes
         ) && self.allowed_interpolations != [ParameterInterpolation::Hold]
@@ -1812,14 +1817,13 @@ impl PropertyValueType {
             Self::Vec2 | Self::DoubleVec2 | Self::IntVec2 => 2,
             Self::Vec3 | Self::DoubleVec3 | Self::DoubleRgb | Self::IntVec3 => 3,
             Self::Color | Self::Vec4 | Self::DoubleColor => 4,
-            Self::Enum | Self::Bytes | Self::ParametricCurves => 1,
+            Self::Enum | Self::Bytes | Self::ParametricCurves | Self::MaskCorrespondencePoints => 1,
             Self::Curve
             | Self::QualifierSamples
             | Self::Resource
             | Self::Text
             | Self::VisualSource
-            | Self::MaskReference
-            | Self::MaskCorrespondencePoints => 0,
+            | Self::MaskReference => 0,
         }
     }
 
@@ -1831,7 +1835,6 @@ impl PropertyValueType {
                 | Self::Resource
                 | Self::VisualSource
                 | Self::MaskReference
-                | Self::MaskCorrespondencePoints
                 | Self::Text
         )
     }
@@ -1848,8 +1851,7 @@ impl PropertyValueType {
             | Self::Text
             | Self::Bytes
             | Self::VisualSource
-            | Self::MaskReference
-            | Self::MaskCorrespondencePoints => InterpolationType::Hold,
+            | Self::MaskReference => InterpolationType::Hold,
             _ => interpolation,
         }
     }
@@ -2038,6 +2040,8 @@ pub enum AnimationChannelValue {
     Bytes(ParameterBytes),
     /// Immutable transfer shape. One timeline key covers all of its input curves.
     ParametricCurves(ParametricCurves),
+    /// A single key holds an entire set of paired contour coordinates.
+    MaskCorrespondencePoints(MaskCorrespondencePoints),
 }
 
 impl AnimationChannelValue {
@@ -2047,7 +2051,10 @@ impl AnimationChannelValue {
         match self {
             Self::Number(value) => *value,
             Self::Integer(value) => *value as f64,
-            Self::Choice(_) | Self::Bytes(_) | Self::ParametricCurves(_) => 0.0,
+            Self::Choice(_)
+            | Self::Bytes(_)
+            | Self::ParametricCurves(_)
+            | Self::MaskCorrespondencePoints(_) => 0.0,
         }
     }
 }
@@ -2063,6 +2070,7 @@ impl crate::AuthoringFootprint for AnimationChannelValue {
             Self::Choice(key) => collector.collect(key),
             Self::Bytes(value) => collector.collect(value),
             Self::ParametricCurves(value) => collector.collect(value),
+            Self::MaskCorrespondencePoints(value) => collector.collect(value),
         }
     }
 }
@@ -2351,6 +2359,10 @@ impl AnimatedProperty {
                         != (self.value_type() == PropertyValueType::Bytes)
                     || matches!(keyframe.value, AnimationChannelValue::ParametricCurves(_))
                         != (self.value_type() == PropertyValueType::ParametricCurves)
+                    || matches!(
+                        keyframe.value,
+                        AnimationChannelValue::MaskCorrespondencePoints(_)
+                    ) != (self.value_type() == PropertyValueType::MaskCorrespondencePoints)
                 {
                     return Err(parameter_value_error(
                         &self.descriptor.path,
@@ -2674,13 +2686,16 @@ impl AnimatedProperty {
     }
 
     fn evaluate_channels(&self, time: TimelineTime) -> PropertyValue {
-        if self.uses_exact_hold_channel()
+        if self.uses_typed_channel()
             && let Some(channel) = self.channels.first()
             && !channel.keyframes.is_empty()
         {
             let index = channel.keyframes.partition_point(|key| key.time <= time).saturating_sub(1);
+            let position = channel.keyframes.get(index + 1).map_or(0.0, |next| {
+                normalize_time(time, channel.keyframes[index].time, next.time)
+            });
             return self
-                .exact_hold_value_at_index(index)
+                .typed_value_at_index(index, position)
                 .unwrap_or_else(|| self.static_value.clone());
         }
         let fallback = self
@@ -2697,23 +2712,40 @@ impl AnimatedProperty {
         self.value_from_channel_values(&channels, &self.static_value)
     }
 
-    fn uses_exact_hold_channel(&self) -> bool {
+    fn uses_typed_channel(&self) -> bool {
         (self.value_type() == PropertyValueType::Int
             && self.descriptor.schema.allowed_interpolations == [ParameterInterpolation::Hold])
             || self.descriptor.schema.enum_domain != ParameterEnumDomain::Declared
             || matches!(
                 self.value_type(),
-                PropertyValueType::Bytes | PropertyValueType::ParametricCurves
+                PropertyValueType::Bytes
+                    | PropertyValueType::ParametricCurves
+                    | PropertyValueType::MaskCorrespondencePoints
             )
     }
 
-    fn exact_hold_value_at_index(&self, index: usize) -> Option<PropertyValue> {
-        match &self.channels.first()?.keyframes.get(index)?.value {
+    fn typed_value_at_index(&self, index: usize, position: f64) -> Option<PropertyValue> {
+        let keys = &self.channels.first()?.keyframes;
+        let key = keys.get(index)?;
+        match &key.value {
             AnimationChannelValue::Integer(value) => Some(PropertyValue::Int(*value)),
             AnimationChannelValue::Choice(key) => Some(PropertyValue::Enum(key.clone())),
             AnimationChannelValue::Bytes(value) => Some(PropertyValue::Bytes(value.clone())),
             AnimationChannelValue::ParametricCurves(value) => {
                 Some(PropertyValue::ParametricCurves(value.clone()))
+            }
+            AnimationChannelValue::MaskCorrespondencePoints(left) => {
+                let points = if position > 0.0
+                    && let Some(next) = keys.get(index + 1)
+                    && key.interp_out == KeyframeInterpolation::Linear
+                    && next.interp_in == KeyframeInterpolation::Linear
+                    && let AnimationChannelValue::MaskCorrespondencePoints(right) = &next.value
+                {
+                    left.interpolate(right, position)
+                } else {
+                    left.clone()
+                };
+                Some(PropertyValue::MaskCorrespondencePoints(points))
             }
             AnimationChannelValue::Number(_) => None,
         }
@@ -2815,7 +2847,7 @@ impl AnimatedProperty {
             && self.descriptor.schema.is_animatable
             && !self.channels.is_empty()
         {
-            if self.uses_exact_hold_channel() || matches!(value, PropertyValue::Int(_)) {
+            if self.uses_typed_channel() || matches!(value, PropertyValue::Int(_)) {
                 self.ensure_interpolation_allowed(interpolation.parameter_interpolation())?;
                 let mut key = self
                     .keyframe_at(time)
@@ -3154,6 +3186,10 @@ impl AnimatedProperty {
             }
             (PropertyValueType::Bytes, AnimationChannelValue::Bytes(_)) => return Ok(()),
             (
+                PropertyValueType::MaskCorrespondencePoints,
+                AnimationChannelValue::MaskCorrespondencePoints(_),
+            ) => return Ok(()),
+            (
                 PropertyValueType::ParametricCurves,
                 AnimationChannelValue::ParametricCurves(curves),
             ) => {
@@ -3166,6 +3202,7 @@ impl AnimatedProperty {
             (
                 PropertyValueType::Int
                 | PropertyValueType::Bytes
+                | PropertyValueType::MaskCorrespondencePoints
                 | PropertyValueType::ParametricCurves,
                 _,
             )
@@ -3173,6 +3210,7 @@ impl AnimatedProperty {
                 _,
                 AnimationChannelValue::Integer(_)
                 | AnimationChannelValue::Bytes(_)
+                | AnimationChannelValue::MaskCorrespondencePoints(_)
                 | AnimationChannelValue::ParametricCurves(_),
             ) => {
                 return Err(parameter_value_error(
@@ -3295,7 +3333,9 @@ impl AnimatedProperty {
     ) -> Result<()> {
         if matches!(
             self.value_type(),
-            PropertyValueType::Bytes | PropertyValueType::ParametricCurves
+            PropertyValueType::Bytes
+                | PropertyValueType::ParametricCurves
+                | PropertyValueType::MaskCorrespondencePoints
         ) || self.descriptor.schema.enum_domain != ParameterEnumDomain::Declared
         {
             return Err(parameter_value_error(
@@ -3592,6 +3632,7 @@ impl AnimatedProperty {
                                 }
                                 AnimationChannelValue::Choice(_)
                                 | AnimationChannelValue::Bytes(_)
+                                | AnimationChannelValue::MaskCorrespondencePoints(_)
                                 | AnimationChannelValue::ParametricCurves(_) => {
                                     return Err(parameter_value_error(
                                         &candidate.descriptor.path,
@@ -4156,6 +4197,11 @@ impl AnimatedProperty {
             PropertyValue::Bytes(value) => Ok(vec![AnimationChannelValue::Bytes(value.clone())]),
             PropertyValue::ParametricCurves(value) => {
                 Ok(vec![AnimationChannelValue::ParametricCurves(value.clone())])
+            }
+            PropertyValue::MaskCorrespondencePoints(value) => {
+                Ok(vec![AnimationChannelValue::MaskCorrespondencePoints(
+                    value.clone(),
+                )])
             }
             _ => Ok(self
                 .value_to_channel_values(value)?

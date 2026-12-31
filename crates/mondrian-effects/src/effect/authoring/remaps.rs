@@ -1380,7 +1380,6 @@ pub(super) static RESHAPE: Builtin = Builtin {
                 .transpose()?;
             let points = match effect.evaluate_parameter(&points, context.time) {
                 Some(PropertyValue::MaskCorrespondencePoints(value)) => value,
-                None => Default::default(),
                 _ => return Err(invalid("correspondence points require a point list".into())),
             };
             let integer = |id| match effect.evaluate_parameter(id, context.time) {

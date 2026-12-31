@@ -81,6 +81,71 @@ impl MaskCorrespondencePoints {
         &self.0
     }
 
+    /// Key the entire set as a unit. A different topology has no unambiguous
+    /// in-between, so a cut uses the left set until the next exact key.
+    pub(super) fn interpolate(&self, right: &Self, t: f64) -> Self {
+        if self.0.is_empty() || self.0.len() != right.0.len() || t <= 0.0 || self == right {
+            return self.clone();
+        }
+        let Some(points) = self.interpolated_points(right, t) else {
+            return self.clone();
+        };
+        // Very close neighbours can coincide when projected back to f32.
+        // Do not publish a singular correspondence to the deformation solve.
+        Self::new(points).unwrap_or_else(|_| self.clone())
+    }
+
+    fn interpolated_points(&self, right: &Self, t: f64) -> Option<Vec<MaskCorrespondencePoint>> {
+        // Both masks use the same cyclic order. Start from a stable identity
+        // so the author can move points through the first vertex or reorder
+        // stored rows without changing the path taken by their neighbours.
+        let ordered = |set: &Self| {
+            let mut order: Vec<_> = (0..set.0.len()).collect();
+            order.sort_unstable_by(|&a, &b| set.0[a].source.total_cmp(&set.0[b].source));
+            let anchor = order.iter().position(|&i| set.0[i].id == self.0[0].id)?;
+            order.rotate_left(anchor);
+            Some(order)
+        };
+        let left = ordered(self)?;
+        let next = ordered(right)?;
+        if left.iter().zip(&next).any(|(&a, &b)| self.0[a].id != right.0[b].id) {
+            return None;
+        }
+        let mut result = self.0.clone();
+        for source in [true, false] {
+            let position = |p: MaskCorrespondencePoint| {
+                f64::from(if source { p.source } else { p.destination })
+            };
+            // Unroll each circle once. Choose a single integer turn for the
+            // whole contour minimizing total squared motion. Shortest paths
+            // per point could independently cross adjacent landmarks.
+            let at = |set: &Self, i: usize, anchor: usize| {
+                let p = position(set.0[i]);
+                if p < position(set.0[anchor]) {
+                    p + 1.0
+                } else {
+                    p
+                }
+            };
+            let offsets = || {
+                left.iter()
+                    .zip(&next)
+                    .map(|(&a, &b)| (a, at(right, b, next[0]) - at(self, a, left[0])))
+            };
+            let turn = (offsets().map(|(_, delta)| delta).sum::<f64>() / left.len() as f64).round();
+            for (i, delta) in offsets() {
+                let p = (position(self.0[i]) + (delta - turn) * t).rem_euclid(1.0) as f32;
+                let p = if p == 1.0 { 0.0 } else { p };
+                if source {
+                    result[i].source = p;
+                } else {
+                    result[i].destination = p;
+                }
+            }
+        }
+        Some(result)
+    }
+
     /// Insert a pair halfway along the widest source interval that can be
     /// split on both contours. Preserve author order and outgoing interpolation.
     /// Returns `None` at the point limit or if no joint interval is representable.
@@ -121,6 +186,47 @@ impl MaskCorrespondencePoints {
                 .1
         };
         points.push(next);
+        Self::new(points).ok()
+    }
+
+    /// Insert at a picked position on either contour. Split the corresponding
+    /// interval on the other contour at the same fraction to keep cyclic order.
+    pub fn with_inserted_at(&self, source: bool, position: f32) -> Option<Self> {
+        if !(0.0..1.0).contains(&position) || self.0.len() == MAX_MASK_CORRESPONDENCE_POINTS {
+            return None;
+        }
+        let id = (1..=MAX_MASK_CORRESPONDENCE_POINTS as u32)
+            .find(|id| self.0.iter().all(|p| p.id != *id))?;
+        let mut point = MaskCorrespondencePoint {
+            id,
+            source: position,
+            destination: position,
+            interpolation: MaskCorrespondenceInterpolation::Linear,
+        };
+        if !self.0.is_empty() {
+            let picked =
+                |p: &MaskCorrespondencePoint| if source { p.source } else { p.destination };
+            let other = |p: &MaskCorrespondencePoint| if source { p.destination } else { p.source };
+            let distance = |p: &MaskCorrespondencePoint| {
+                (f64::from(position) - f64::from(picked(p))).rem_euclid(1.0)
+            };
+            let left = self.0.iter().min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+            let right = self.0.iter().max_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+            let width =
+                |a: f32, b: f32| f64::from(b) - f64::from(a) + if b <= a { 1.0 } else { 0.0 };
+            let fraction = distance(left) / width(picked(left), picked(right));
+            let match_at = (f64::from(other(left)) + fraction * width(other(left), other(right)))
+                .rem_euclid(1.0) as f32;
+            let match_at = if match_at == 1.0 { 0.0 } else { match_at };
+            if source {
+                point.destination = match_at;
+            } else {
+                point.source = match_at;
+            }
+            point.interpolation = left.interpolation;
+        }
+        let mut points = self.0.clone();
+        points.push(point);
         Self::new(points).ok()
     }
 }
@@ -218,6 +324,17 @@ mod tests {
     }
 
     #[test]
+    fn picked_correspondence_splits_the_same_seam_interval_from_either_side() {
+        let pairs =
+            MaskCorrespondencePoints::new(vec![point(1, 0.75, 0.5), point(3, 0.25, 0.0)]).unwrap();
+        let from_source = pairs.with_inserted_at(true, 0.).unwrap();
+        assert_eq!(from_source, pairs.with_inserted_at(false, 0.75).unwrap());
+        assert_eq!(from_source.points()[2], point(2, 0.0, 0.75));
+        assert!(pairs.with_inserted_at(false, 0.5).is_none());
+        assert!(pairs.with_inserted_at(true, f32::NAN).is_none());
+    }
+
+    #[test]
     fn insertion_skips_a_source_gap_when_its_target_has_no_interior_float() {
         let pairs = MaskCorrespondencePoints::new(vec![
             point(2, 0.75, 0.5_f32.next_up()),
@@ -237,8 +354,98 @@ mod tests {
         assert_eq!(serde_json::from_str::<PropertyValue>(&json).unwrap(), value);
         assert_eq!(points.points()[0].id, 7);
         let descriptor = PropertyDescriptor::new("test.correspondence", "Correspondence", value);
-        assert!(!descriptor.schema.is_animatable);
-        assert_eq!(descriptor.schema.value_type.channel_count(), 0);
+        assert!(descriptor.schema.is_animatable);
+        assert_eq!(descriptor.schema.value_type.channel_count(), 1);
+    }
+
+    #[test]
+    fn timed_correspondences_follow_both_seams_and_preserve_key_identity() {
+        use crate::automation::{
+            AnimatedProperty, AnimationChannelValue, AutomationQueryTime, InterpolationType,
+            Keyframe, PreparedPropertyQuery,
+        };
+        use crate::{TimeScale, TimelineTime};
+        let value = |pairs| {
+            PropertyValue::MaskCorrespondencePoints(MaskCorrespondencePoints::new(pairs).unwrap())
+        };
+        let start = value(vec![point(1, 0.875, 0.125), point(2, 0.25, 0.5)]);
+        let end = value(vec![point(2, 0.5, 0.25), point(1, 0.125, 0.875)]);
+        let mid = value(vec![point(1, 0.0, 0.0), point(2, 0.375, 0.375)]);
+        let mut property = AnimatedProperty::from_descriptor(PropertyDescriptor::new(
+            "test.correspondence",
+            "Correspondence",
+            start.clone(),
+        ));
+        let a = TimelineTime::ZERO;
+        let b = TimelineTime::new(1, 12).unwrap();
+        let halfway = TimelineTime::new(1, 24).unwrap();
+        property.enable_animation(a).unwrap();
+        property.write_value(b, end.clone(), InterpolationType::Linear).unwrap();
+        let mut property: AnimatedProperty =
+            serde_json::from_slice(&serde_json::to_vec(&property).unwrap()).unwrap();
+        property.validate().unwrap();
+        assert_eq!(property.evaluate(halfway), mid);
+        assert_eq!(property.evaluate(b), end);
+        let query =
+            PreparedPropertyQuery::prepare(&property, TimeScale::new(24, 1).unwrap()).unwrap();
+        for (time, expected) in [
+            (-1., &start),
+            (0., &start),
+            (1., &mid),
+            (2., &end),
+            (3., &end),
+        ] {
+            assert_eq!(
+                &query.evaluate(AutomationQueryTime::new(time).unwrap()).unwrap(),
+                expected
+            );
+        }
+        let before = property.clone();
+        assert!(property.write_channels(a, &[(0, 0.5)], InterpolationType::Linear).is_err());
+        assert!(property
+            .set_channel_keyframe(0, Keyframe::linear(a, AnimationChannelValue::Number(0.)))
+            .is_err());
+        assert!(property.write_value(halfway, mid, InterpolationType::Bezier).is_err());
+        assert_eq!(property, before);
+        let key = property.keyframe_at(a).unwrap();
+        property
+            .set_exact_keyframe(Keyframe {
+                id: key.id,
+                ..Keyframe::from_preset(a, start.clone(), InterpolationType::Hold)
+            })
+            .unwrap();
+        assert_eq!(property.evaluate(halfway), start);
+        assert_eq!(property.evaluate(b), end);
+        assert_eq!(property.keyframe_at(a).unwrap().id, key.id);
+    }
+
+    #[test]
+    fn topology_edits_hold_until_the_next_key_and_neighbours_cannot_collide() {
+        let points = |ids: [u32; 3]| {
+            MaskCorrespondencePoints::new(vec![
+                point(ids[0], 0.0, 0.0),
+                point(ids[1], 0.25, 0.25),
+                point(ids[2], 0.5, 0.5),
+            ])
+            .unwrap()
+        };
+        let left = points([1, 2, 3]);
+        for changed in [
+            points([2, 1, 3]),
+            points([1, 2, 9]),
+            left.with_inserted_midpoint().unwrap(),
+        ] {
+            assert_eq!(left.interpolate(&changed, 0.99), left);
+        }
+        let right = MaskCorrespondencePoints::new(vec![
+            point(1, 0.125, 0.125),
+            point(2, 0.875, 0.875),
+            point(3, 0., 0.),
+        ])
+        .unwrap();
+        let mid = left.interpolate(&right, 0.5);
+        assert_eq!(mid.points()[1].source, 0.5625);
+        assert_eq!(mid.points()[2].destination, 0.75);
     }
 
     #[test]

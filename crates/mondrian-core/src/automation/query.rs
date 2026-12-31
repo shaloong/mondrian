@@ -82,7 +82,7 @@ impl PreparedPropertyQuery {
         };
         property.validate().map_err(|_| AutomationQueryError::InvalidSource)?;
         let animated = property.is_enabled() && property.is_animated();
-        let channels = if animated && !property.uses_exact_hold_channel() {
+        let channels = if animated && !property.uses_typed_channel() {
             let fallback = property
                 .value_to_channel_values(property.static_value())
                 .map_err(|_| AutomationQueryError::InvalidSource)?;
@@ -166,11 +166,16 @@ impl PreparedPropertyQuery {
         &self,
         time: AutomationQueryTime,
     ) -> Result<PropertyValue, AutomationQueryError> {
-        if self.property.uses_exact_hold_channel() && !self.key_times.is_empty() {
+        if self.property.uses_typed_channel() && !self.key_times.is_empty() {
             let index = self.held_index(time);
+            let start = self.key_times[index];
+            let position = self
+                .key_times
+                .get(index + 1)
+                .map_or(0.0, |end| (time.0 - start) / (end - start));
             return self
                 .property
-                .exact_hold_value_at_index(index)
+                .typed_value_at_index(index, position)
                 .ok_or(AutomationQueryError::InvalidSource);
         }
         if self.channels.is_empty() {
