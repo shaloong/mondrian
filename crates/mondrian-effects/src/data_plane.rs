@@ -1,5 +1,6 @@
 //! Native depth, coverage, vector and exact identifier samples. These
 //! planes carry data. Their channels never pass through a color transform.
+pub(crate) mod depth_range;
 pub mod extract;
 mod filter;
 pub use extract::{channel_extract_frame_f32, ChannelExtractError, ChannelExtractGrade};
@@ -16,13 +17,19 @@ use std::hash::{Hash, Hasher};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaneKind {
     Depth,
-    ObjectId { coverage: bool },
-    MaterialId { coverage: bool },
+    ObjectId {
+        coverage: bool,
+    },
+    MaterialId {
+        coverage: bool,
+    },
     TextureUv,
     SurfaceNormal,
     Coverage,
     BackgroundRgb,
     Velocity,
+    /// Raw depth with an explicit positive infinity code for atmosphere.
+    FogDepth,
 }
 
 impl PlaneKind {
@@ -38,6 +45,7 @@ impl PlaneKind {
             Self::Coverage => [5, 0],
             Self::BackgroundRgb => [6, 0],
             Self::Velocity => [7, 0],
+            Self::FogDepth => [8, 0],
         }
     }
 }
@@ -259,7 +267,8 @@ impl DataMatteGrade {
                     | PlaneKind::SurfaceNormal
                     | PlaneKind::Coverage
                     | PlaneKind::BackgroundRgb
-                    | PlaneKind::Velocity => return None,
+                    | PlaneKind::Velocity
+                    | PlaneKind::FogDepth => return None,
                 };
                 if coverage && !(0.0..=1.0).contains(&z) {
                     return None;

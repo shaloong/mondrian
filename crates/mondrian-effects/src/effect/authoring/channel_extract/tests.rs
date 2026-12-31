@@ -71,6 +71,7 @@ fn channel_extract_binds_all_typed_planes_and_authors_coverage_over_transparency
         assert_eq!(*external_slot, Some(slot.slot()));
         assert_eq!(grade.plane(), kind);
         let (raw, expected) = match kind {
+            PlaneKind::FogDepth => panic!("unexpected fog plane"),
             PlaneKind::Depth => ([1250., 0., 0., 1.], Some([0.75, 0.75, 0.75, 1.])),
             PlaneKind::ObjectId { .. } => ([7., 1., 1., 1.], None),
             PlaneKind::MaterialId { .. } => ([7., 0., 1., 1.], None),

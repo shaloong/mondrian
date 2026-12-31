@@ -724,6 +724,11 @@ pub enum EffectGpuSpatialPass {
         slots: Arc<[Option<u32>]>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Native depth and an optional, independently registered gradient.
+    Fog3D {
+        grade: crate::fog3d::Fog3DGrade,
+        slots: Arc<[Option<u32>]>,
+    },
     /// Projected cards with optional back and two independent gradient images.
     CardDance {
         grade: Arc<crate::CardDanceGrade>,
@@ -807,7 +812,8 @@ impl EffectGpuSpatialPass {
         match self {
             Self::VideoCollage { slots, .. }
             | Self::Caustics { slots, .. }
-            | Self::CardDance { slots, .. } => Some(slots),
+            | Self::CardDance { slots, .. }
+            | Self::Fog3D { slots, .. } => Some(slots),
             _ => None,
         }
     }
@@ -956,6 +962,7 @@ impl EffectGpuSpatialPass {
             Self::VideoCollage { .. } => "video_collage",
             Self::Caustics { .. } => "caustics",
             Self::CardDance { .. } => "card_dance",
+            Self::Fog3D { .. } => "fog_3d",
         }
     }
 
@@ -1132,7 +1139,8 @@ impl EffectGpuSpatialPass {
             | Self::LightingEffects { .. }
             | Self::VideoCollage { .. }
             | Self::Caustics { .. }
-            | Self::CardDance { .. } => u32::MAX,
+            | Self::CardDance { .. }
+            | Self::Fog3D { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
             // the reach is bounded even though the tiled map wraps freely.
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
@@ -1299,7 +1307,8 @@ impl EffectGpuSpatialPass {
             | Self::LightingEffects { .. }
             | Self::VideoCollage { .. }
             | Self::Caustics { .. }
-            | Self::CardDance { .. } => u32::MAX,
+            | Self::CardDance { .. }
+            | Self::Fog3D { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
             // The window resamples on both axes, so the stage always needs the
             // complete frame raster vertically as well.

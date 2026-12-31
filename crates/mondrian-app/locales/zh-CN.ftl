@@ -6720,6 +6720,24 @@ parameter-mondrian-effect-builtin-auto-reframe-smoothing-label = 关键帧平滑
 parameter-mondrian-effect-builtin-auto-reframe-max-zoom-label = 缩放上限
 parameter-mondrian-effect-builtin-auto-reframe-reference-frame-label = 起始参考帧
 
+effect-fog-3d = 雾 3D
+parameter-mondrian-effect-builtin-fog-3d-color-label = 雾颜色
+parameter-mondrian-effect-builtin-fog-3d-color-description = 设置场景线性雾色。
+parameter-mondrian-effect-builtin-fog-3d-start-depth-label = 雾开始深度
+parameter-mondrian-effect-builtin-fog-3d-start-depth-description = 使用原片的深度单位。两端相等时，雾从此深度之后开始。
+parameter-mondrian-effect-builtin-fog-3d-end-depth-label = 雾结束深度
+parameter-mondrian-effect-builtin-fog-3d-end-depth-description = 设为小于开始深度的数值可使近处雾更浓。
+parameter-mondrian-effect-builtin-fog-3d-opacity-label = 雾不透明度
+parameter-mondrian-effect-builtin-fog-3d-opacity-description = 设置雾的最大不透明度。
+parameter-mondrian-effect-builtin-fog-3d-scattering-label = 散布浓度
+parameter-mondrian-effect-builtin-fog-3d-scattering-description = 50% 时雾量随深度线性变化。
+parameter-mondrian-effect-builtin-fog-3d-fog-background-label = 多雾背景
+parameter-mondrian-effect-builtin-fog-3d-fog-background-description = 设置雾填充透明部分的比例。缺少深度的像素保持原样。
+parameter-mondrian-effect-builtin-fog-3d-gradient-layer-label = 渐变图层
+parameter-mondrian-effect-builtin-fog-3d-gradient-layer-description = 使用另一幅图像给雾着色。透明部分保留原雾色。
+parameter-mondrian-effect-builtin-fog-3d-layer-contribution-label = 图层贡献
+parameter-mondrian-effect-builtin-fog-3d-layer-contribution-description = 设置渐变图层对雾色的影响。
+
 effect-channel-extract = 3D 通道提取
 parameter-mondrian-effect-builtin-channel-extract-channel-label = 3D 通道
 parameter-mondrian-effect-builtin-channel-extract-channel-description = 读取原片中的独立数据通道。速度以每帧像素为单位，法线分量以 −1 到 1 表示。背景颜色使用工作空间的线性 RGB。

@@ -2323,31 +2323,10 @@ fn specialize_builtin_definition(
         | crate::EffectType::VectorBlur
         | crate::EffectType::CameraLensBlur
         | crate::EffectType::DepthBlur
-        | crate::EffectType::LightingEffects => {
-            let parameter = match effect.effect_type {
-                crate::EffectType::SetMatte => "matte_source",
-                crate::EffectType::Glass => "bump_map",
-                crate::EffectType::VectorBlur => "vector_map",
-                crate::EffectType::CameraLensBlur => "blur_map",
-                crate::EffectType::DepthBlur => "depth_map",
-                crate::EffectType::LightingEffects => "bump_layer",
-                _ => unreachable!("only single-map effects enter this branch"),
-            };
-            let source = effect.effect_type.parameter_id(parameter).expect("builtin visual source");
-            let Some(retime) = effect
-                .evaluate_visual_source_parameter(&source)
-                .and_then(mondrian_core::VisualSourceReference::retime)
-            else {
-                return definition;
-            };
-            EffectExecutionContract {
-                temporal_input: crate::graph::temporal_input_extent_for_sample_offset(
-                    retime.time_offset,
-                ),
-                ..contract
-            }
-        }
-        crate::EffectType::Caustics | crate::EffectType::CardDance => {
+        | crate::EffectType::LightingEffects
+        | crate::EffectType::Caustics
+        | crate::EffectType::CardDance
+        | crate::EffectType::Fog3D => {
             // A fixed bank of independent visual sources is sampled in
             // parallel. Merge offsets, never accumulate one port onto another.
             let temporal_input = effect

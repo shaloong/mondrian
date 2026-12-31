@@ -1559,6 +1559,9 @@ pub enum EffectTemporalExecutionError {
     /// Invalid card grid, projection or index workspace.
     #[error(transparent)]
     CardDance(#[from] crate::CardDanceError),
+    /// Fog depth or color layer is invalid.
+    #[error(transparent)]
+    Fog3D(#[from] crate::fog3d::Fog3DError),
     /// One definition stage does not admit CPU Float32.
     #[error("effect stage {stage_index} does not admit CPU Float32 temporal execution")]
     ExecutionModeNotAdmitted {
@@ -5185,6 +5188,37 @@ mod tests {
         EffectTemporalInputExtent,
     };
     use mondrian_core::BlendMode;
+
+    #[test]
+    fn fog_3d_temporal_peak_keeps_native_and_gradient_resident_across_the_dispatch() {
+        let effect = crate::MultiSourceEffect::Fog3D(
+            crate::fog3d::Fog3DGrade::new(Default::default()).unwrap(),
+        );
+        let extent = EffectFrameExtent::new(32, 16);
+        let frame = 32 * 16 * 16;
+        for gradient in [false, true] {
+            let ports = [
+                Some(EffectGraphNodeId(1)),
+                gradient.then_some(EffectGraphNodeId(2)),
+            ];
+            let bound = frame + if gradient { 17 * 7 * 16 } else { 0 };
+            let required = frame * 2 + bound;
+            for budget in [required - 1, required] {
+                let mut work = ScalarWorkingSet::new(budget, frame);
+                work.reserve_frame().unwrap();
+                work.reserve_bytes(bound).unwrap();
+                let admission = work.reserve_multi_source(&effect, extent, &ports);
+                if budget < required {
+                    assert!(
+                        matches!(admission,Err(EffectTemporalExecutionError::WorkingSetBudgetExceeded{required_bytes,..}) if required_bytes==required)
+                    );
+                } else {
+                    admission.unwrap();
+                    assert_eq!(work.peak, required);
+                }
+            }
+        }
+    }
 
     #[test]
     fn multi_source_caustics_temporal_peak_includes_bound_raster_and_transient_storage() {

@@ -1474,6 +1474,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::IdMatte,
         EffectType::FieldDepth,
         EffectType::ChannelExtract,
+        EffectType::Fog3D,
         EffectType::Caustics,
         EffectType::CardDance,
         EffectType::AdvancedLightning,

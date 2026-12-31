@@ -1194,6 +1194,11 @@ pub struct CompiledEffectGraph {
     image_scale_requirement: crate::EffectImageScaleRequirement,
 }
 
+enum StageAuxiliary {
+    Plate(crate::clean_plate::CleanPlateGrade),
+    Plane(crate::data_plane::PlaneKind),
+}
+
 impl CompiledEffectGraph {
     /// Test execution on independent CPU owners using the reachable IR.
     /// Planned temporal inputs are allowed. Their graphs and resources are
@@ -1802,10 +1807,10 @@ impl CompiledEffectGraph {
         &CompiledEffectStageBinding,
         crate::clean_plate::CleanPlateGrade,
     )> {
-        let (stage, EffectRenderOp::CleanPlate { grade }) = self.stage_auxiliary_op(slot)? else {
-            return None;
-        };
-        Some((stage, *grade))
+        match self.stage_auxiliary(slot)? {
+            (stage, StageAuxiliary::Plate(grade)) => Some((stage, grade)),
+            _ => None,
+        }
     }
 
     /// Return the exact original-media plane required by this stage-owned slot.
@@ -1813,37 +1818,48 @@ impl CompiledEffectGraph {
         &self,
         slot: u32,
     ) -> Option<(&CompiledEffectStageBinding, crate::data_plane::PlaneKind)> {
-        let (stage, op) = self.stage_auxiliary_op(slot)?;
-        match op {
-            EffectRenderOp::DataMatte { grade } => Some((stage, grade.plane())),
-            EffectRenderOp::ChannelExtract { grade } => Some((stage, grade.plane())),
-            EffectRenderOp::FieldDepth { .. } => Some((stage, crate::data_plane::PlaneKind::Depth)),
+        match self.stage_auxiliary(slot)? {
+            (stage, StageAuxiliary::Plane(kind)) => Some((stage, kind)),
             _ => None,
         }
     }
 
-    fn stage_auxiliary_op(
-        &self,
-        slot: u32,
-    ) -> Option<(&CompiledEffectStageBinding, &EffectRenderOp)> {
+    fn stage_auxiliary(&self, slot: u32) -> Option<(&CompiledEffectStageBinding, StageAuxiliary)> {
+        let owns = |source| {
+            matches!(self.graph.node(source).map(|node| &node.kind),
+            Some(EffectGraphNodeKind::ExternalInput { slot:candidate,.. }) if *candidate==slot)
+        };
         self.schedule.ordered_nodes.iter().find_map(|id| {
-            let EffectGraphNodeKind::AuxiliaryEffect { auxiliary, op, .. } =
-                &self.graph.node(*id)?.kind
-            else {
-                return None;
+            let binding = match &self.graph.node(*id)?.kind {
+                EffectGraphNodeKind::AuxiliaryEffect { auxiliary, op, .. } if owns(*auxiliary) => {
+                    match op {
+                        EffectRenderOp::CleanPlate { grade } => StageAuxiliary::Plate(*grade),
+                        EffectRenderOp::DataMatte { grade } => StageAuxiliary::Plane(grade.plane()),
+                        EffectRenderOp::ChannelExtract { grade } => {
+                            StageAuxiliary::Plane(grade.plane())
+                        }
+                        EffectRenderOp::FieldDepth { .. } => {
+                            StageAuxiliary::Plane(crate::data_plane::PlaneKind::Depth)
+                        }
+                        _ => return None,
+                    }
+                }
+                EffectGraphNodeKind::MultiSource { sources, effect, .. } => {
+                    sources.iter().zip(effect.ports()).find_map(|(source, port)| match port {
+                        crate::multi_source::MultiSourcePort::Native(plane)
+                            if source.is_some_and(owns) =>
+                        {
+                            Some(StageAuxiliary::Plane(plane))
+                        }
+                        _ => None,
+                    })?
+                }
+                _ => return None,
             };
-            let EffectGraphNodeKind::ExternalInput { slot: candidate, .. } =
-                self.graph.node(*auxiliary)?.kind
-            else {
-                return None;
-            };
-            if candidate != slot {
-                return None;
-            }
             self.stage_bindings
                 .iter()
                 .find(|stage| stage.emitted_nodes().contains(id))
-                .map(|stage| (stage, op))
+                .map(|stage| (stage, binding))
         })
     }
 
@@ -1865,6 +1881,10 @@ impl CompiledEffectGraph {
                     node.kind,
                     EffectGraphNodeKind::PreviewWindow { .. }
                         | EffectGraphNodeKind::GrainSampleBoxes { .. }
+                        | EffectGraphNodeKind::MultiSource {
+                            effect: crate::MultiSourceEffect::Fog3D(_),
+                            ..
+                        }
                         | EffectGraphNodeKind::AuxiliaryEffect {
                             op: EffectRenderOp::DataMatte { .. }
                                 | EffectRenderOp::ChannelExtract { .. }
@@ -3511,6 +3531,16 @@ impl EffectGraphBuilderState {
         role: AuxiliaryRole,
         sampling: AuxiliarySampling,
     ) -> Result<(), crate::EffectGraphBuildError> {
+        let source = self.append_stage_input()?;
+        self.current_output =
+            self.add_auxiliary_effect(self.current_output, source, op, role, sampling);
+        Ok(())
+    }
+
+    /// Required leaf owned by a definition, outside the authored visual references.
+    pub(crate) fn append_stage_input(
+        &mut self,
+    ) -> Result<EffectGraphNodeId, crate::EffectGraphBuildError> {
         let slot = self.next_auxiliary_slot()?;
         let alpha = mondrian_core::ColorFrameAlpha::StraightCoverage;
         let format = crate::EffectValueFormat::new(
@@ -3525,9 +3555,7 @@ impl EffectGraphBuilderState {
             EffectColorDomainContract::SCENE_LINEAR,
             TimelineTime::ZERO,
         );
-        self.current_output =
-            self.add_auxiliary_effect(self.current_output, source, op, role, sampling);
-        Ok(())
+        Ok(source)
     }
 
     fn next_auxiliary_slot(&self) -> Result<u32, crate::EffectGraphBuildError> {
@@ -4286,6 +4314,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::Caustics { .. }
         | EffectRenderOp::CardDance { .. }
+        | EffectRenderOp::Fog3D { .. }
         | EffectRenderOp::Glass { .. }
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
@@ -5227,7 +5256,11 @@ fn compile_node_alpha_contracts(
                     }
                     binding.alpha_contract()
                 }
-                EffectGraphNodeKind::AuxiliaryEffect {
+                EffectGraphNodeKind::MultiSource {
+                    effect: crate::MultiSourceEffect::Fog3D(_),
+                    ..
+                }
+                | EffectGraphNodeKind::AuxiliaryEffect {
                     op:
                         EffectRenderOp::DataMatte { .. }
                         | EffectRenderOp::ChannelExtract { .. }
@@ -5360,7 +5393,9 @@ fn auxiliary_slot_declarations(
             | EffectGraphNodeKind::AuxiliaryEffect { op, .. }
                 if matches!(
                     op,
-                    EffectRenderOp::Caustics { .. } | EffectRenderOp::CardDance { .. }
+                    EffectRenderOp::Caustics { .. }
+                        | EffectRenderOp::CardDance { .. }
+                        | EffectRenderOp::Fog3D { .. }
                 ) =>
             {
                 return Err(EffectGraphError::InvalidMultiSourceInputs { node: node.id });
@@ -5455,8 +5490,8 @@ fn auxiliary_slot_declarations(
             }
             EffectGraphNodeKind::MultiSource { input, sources, effect } => {
                 let invalid = effect.invalid_sources(node.id);
-                let roles = effect.roles();
-                if sources.len() != roles.len()
+                let ports = effect.ports();
+                if sources.len() != ports.len()
                     || matches!(
                         graph.node(*input).map(|node| &node.kind),
                         Some(EffectGraphNodeKind::ExternalInput { .. })
@@ -5464,14 +5499,28 @@ fn auxiliary_slot_declarations(
                 {
                     return Err(invalid);
                 }
-                for (source, role) in sources.iter().zip(roles) {
-                    let Some(source) = source else { continue };
-                    let Some(EffectGraphNodeKind::ExternalInput { slot, format, alpha, .. }) =
-                        graph.node(*source).map(|node| &node.kind)
+                for (source, port) in sources.iter().zip(ports) {
+                    let native = matches!(port, crate::multi_source::MultiSourcePort::Native(_));
+                    let Some(source) = source else {
+                        if native {
+                            return Err(invalid);
+                        }
+                        continue;
+                    };
+                    let Some(EffectGraphNodeKind::ExternalInput {
+                        slot,
+                        format,
+                        alpha,
+                        time_offset,
+                        domain,
+                    }) = graph.node(*source).map(|node| &node.kind)
                     else {
                         return Err(invalid);
                     };
-                    if format.precision() != crate::EffectWorkingPrecision::Float32
+                    if native
+                        && (*time_offset != TimelineTime::ZERO
+                            || *domain != EffectColorDomainContract::SCENE_LINEAR)
+                        || format.precision() != crate::EffectWorkingPrecision::Float32
                         || format.domain() != EffectColorDomain::SceneLinearRgb
                         || !format.alpha().is_straight_compatible()
                         || !alpha
@@ -5481,7 +5530,7 @@ fn auxiliary_slot_declarations(
                     }
                     // The host supplies the complete transformed source. Any
                     // authored repetition is applied by the kernel itself.
-                    declare(*slot, role, AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP)?;
+                    declare(*slot, port.role(), port.sampling())?;
                 }
             }
             EffectGraphNodeKind::GrainSampleBoxes { input, .. } => {

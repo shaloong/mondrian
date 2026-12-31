@@ -14,6 +14,7 @@ mod color_management;
 mod color_selection;
 mod distortions;
 mod film;
+mod fog3d;
 mod generators;
 mod grading;
 mod keyers;
@@ -182,6 +183,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::DepthMatte => &mattes::DEPTH_MATTE,
         EffectType::IdMatte => &mattes::ID_MATTE,
         EffectType::ChannelExtract => &channel_extract::CHANNEL_EXTRACT,
+        EffectType::Fog3D => &fog3d::FOG_3D,
         EffectType::FieldDepth => &mattes::FIELD_DEPTH,
         EffectType::CleanPlate => &mattes::CLEAN_PLATE,
 

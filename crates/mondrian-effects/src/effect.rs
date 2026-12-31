@@ -1850,6 +1850,10 @@ pub enum EffectRenderOp {
     ChannelExtract {
         grade: crate::data_plane::ChannelExtractGrade,
     },
+    /// Composite a color or an independent gradient through native depth.
+    Fog3D {
+        grade: crate::fog3d::Fog3DGrade,
+    },
     /// Select coverage from a typed original-media plane.
     DataMatte {
         grade: crate::data_plane::DataMatteGrade,
@@ -2566,6 +2570,7 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::FilmDamage { grade } => {
                 formatter.debug_struct("FilmDamage").field("grade", grade).finish()
             }
+            Self::Fog3D { grade } => formatter.debug_struct("Fog3D").field("grade", grade).finish(),
             Self::ChannelExtract { grade } => {
                 formatter.debug_struct("ChannelExtract").field("grade", grade).finish()
             }
@@ -3369,6 +3374,7 @@ impl EffectRenderOp {
             EffectRenderOp::FilmDamage { grade } => 1 + u32::from(grade.has_blur()),
             EffectRenderOp::DataMatte { grade } => grade.estimated_cost(),
             EffectRenderOp::ChannelExtract { grade } => grade.estimated_cost(),
+            EffectRenderOp::Fog3D { .. } => 16,
             EffectRenderOp::FieldDepth { grade } => grade.estimated_cost(),
             EffectRenderOp::CleanPlate { .. } => 1,
             EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
@@ -6665,6 +6671,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         ) => ParameterUnit::Percent,
         (EffectType::Caustics, key) => caustics::parameter_unit(key),
         (EffectType::CardDance, key) => card_dance::parameter_unit(key),
+        (EffectType::Fog3D, "opacity" | "scattering" | "layer_contribution") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::Fog3D, "fog_background") => ParameterUnit::Normalized,
         (EffectType::VideoCollage, "spacing" | "border_width") => ParameterUnit::Pixels,
         (EffectType::VideoCollage, "roundness") => ParameterUnit::Percent,
         (EffectType::Glass, "light_position") => ParameterUnit::Normalized,
@@ -7587,6 +7597,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::DepthMatte
         | EffectType::IdMatte
         | EffectType::ChannelExtract
+        | EffectType::Fog3D
         | EffectType::DepthBlur
         | EffectType::FieldDepth
         | EffectType::SurfaceMap

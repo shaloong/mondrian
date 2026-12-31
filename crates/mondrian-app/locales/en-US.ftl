@@ -6792,6 +6792,24 @@ parameter-mondrian-effect-builtin-auto-reframe-smoothing-label = Keyframe Smooth
 parameter-mondrian-effect-builtin-auto-reframe-max-zoom-label = Maximum Zoom
 parameter-mondrian-effect-builtin-auto-reframe-reference-frame-label = Starting Reference Frame
 
+effect-fog-3d = Fog 3D
+parameter-mondrian-effect-builtin-fog-3d-color-label = Fog Color
+parameter-mondrian-effect-builtin-fog-3d-color-description = Set the scene-linear fog color.
+parameter-mondrian-effect-builtin-fog-3d-start-depth-label = Start Depth
+parameter-mondrian-effect-builtin-fog-3d-start-depth-description = Uses the original depth units. Equal endpoints place the fog beyond this depth.
+parameter-mondrian-effect-builtin-fog-3d-end-depth-label = End Depth
+parameter-mondrian-effect-builtin-fog-3d-end-depth-description = Set below the start depth for denser fog near the camera.
+parameter-mondrian-effect-builtin-fog-3d-opacity-label = Fog Opacity
+parameter-mondrian-effect-builtin-fog-3d-opacity-description = Set the maximum opacity of the fog.
+parameter-mondrian-effect-builtin-fog-3d-scattering-label = Scattering Density
+parameter-mondrian-effect-builtin-fog-3d-scattering-description = At 50%, fog increases linearly through the depth range.
+parameter-mondrian-effect-builtin-fog-3d-fog-background-label = Fog Background
+parameter-mondrian-effect-builtin-fog-3d-fog-background-description = Fill transparent areas with fog. Pixels without a depth sample remain unchanged.
+parameter-mondrian-effect-builtin-fog-3d-gradient-layer-label = Gradient Layer
+parameter-mondrian-effect-builtin-fog-3d-gradient-layer-description = Tint fog with a second image. Transparent areas retain the original fog color.
+parameter-mondrian-effect-builtin-fog-3d-layer-contribution-label = Layer Contribution
+parameter-mondrian-effect-builtin-fog-3d-layer-contribution-description = Control how much the gradient layer affects the fog color.
+
 effect-channel-extract = 3D Channel Extract
 parameter-mondrian-effect-builtin-channel-extract-channel-label = 3D Channel
 parameter-mondrian-effect-builtin-channel-extract-channel-description = Read an original data channel. Velocity uses pixels per frame, normals use −1 to 1, and background RGB uses the linear working space.

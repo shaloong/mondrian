@@ -1330,7 +1330,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6375;
+    const EXPECTED_MESSAGE_COUNT: usize = 6392;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2515,13 +2515,14 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 204);
+        assert_eq!(registered.len(), 205);
         assert_eq!(universe, registered);
         assert!(universe.contains("builtin.spherical_stabilizer"));
         assert!(universe.contains("builtin.depth_matte"));
         assert!(universe.contains("builtin.id_matte"));
         assert!(universe.contains("builtin.field_depth"));
         assert!(universe.contains("builtin.channel_extract"));
+        assert!(universe.contains("builtin.fog_3d"));
         assert!(universe.contains("builtin.card_dance"));
         assert!(universe.contains("builtin.caustics"));
         assert!(universe.contains("builtin.depth_blur"));
@@ -2674,6 +2675,21 @@ mod tests {
         let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
         let en = Localizer::new(AppUiLocale::EnUs).unwrap();
         for (kind, title, english_title, controls) in [
+            (
+                EffectType::Fog3D,
+                "雾 3D",
+                "Fog 3D",
+                &[
+                    ("color", "雾颜色", "Fog Color"),
+                    ("start_depth", "雾开始深度", "Start Depth"),
+                    ("end_depth", "雾结束深度", "End Depth"),
+                    ("opacity", "雾不透明度", "Fog Opacity"),
+                    ("scattering", "散布浓度", "Scattering Density"),
+                    ("fog_background", "多雾背景", "Fog Background"),
+                    ("gradient_layer", "渐变图层", "Gradient Layer"),
+                    ("layer_contribution", "图层贡献", "Layer Contribution"),
+                ][..],
+            ),
             (
                 EffectType::ChannelExtract,
                 "3D 通道提取",

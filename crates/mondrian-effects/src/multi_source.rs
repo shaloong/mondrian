@@ -20,6 +20,31 @@ pub enum MultiSourceEffect {
     Caustics(Arc<crate::CausticsGrade>),
     /// Back image and two independent gradient fields.
     CardDance(Arc<crate::CardDanceGrade>),
+    /// Native depth followed by an optional color gradient.
+    Fog3D(crate::fog3d::Fog3DGrade),
+}
+
+/// Port provenance determines whether a missing binding is meaningful
+/// and whether sampling is allowed to blend neighboring source values.
+#[derive(Clone, Copy)]
+pub(crate) enum MultiSourcePort {
+    Visual(crate::AuxiliaryRole),
+    Native(crate::data_plane::PlaneKind),
+}
+
+impl MultiSourcePort {
+    pub(crate) fn role(self) -> crate::AuxiliaryRole {
+        match self {
+            Self::Visual(role) => role,
+            Self::Native(_) => crate::AuxiliaryRole::Map,
+        }
+    }
+    pub(crate) fn sampling(self) -> crate::AuxiliarySampling {
+        match self {
+            Self::Visual(_) => crate::AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP,
+            Self::Native(_) => crate::AuxiliarySampling::PRIMARY_GRID_NEAREST_CLAMP,
+        }
+    }
 }
 
 impl MultiSourceEffect {
@@ -27,6 +52,7 @@ impl MultiSourceEffect {
         match self {
             Self::VideoCollage(grade) => EffectRenderOp::VideoCollage { grade: *grade },
             Self::Caustics(grade) => EffectRenderOp::Caustics { grade: Arc::clone(grade) },
+            Self::Fog3D(grade) => EffectRenderOp::Fog3D { grade: *grade },
             Self::CardDance(grade) => EffectRenderOp::CardDance { grade: Arc::clone(grade) },
         }
     }
@@ -36,20 +62,23 @@ impl MultiSourceEffect {
             Self::VideoCollage(_) => "video_collage",
             Self::Caustics(_) => "caustics",
             Self::CardDance(_) => "card_dance",
+            Self::Fog3D(_) => "fog_3d",
         }
     }
 
     pub(crate) fn primary_raster_requirement(&self) -> &'static str {
         match self {
             Self::VideoCollage(_) => "video_collage_requires_primary_raster",
-            Self::Caustics(_) | Self::CardDance(_) => "multi_source_requires_primary_raster",
+            Self::Caustics(_) | Self::CardDance(_) | Self::Fog3D(_) => {
+                "multi_source_requires_primary_raster"
+            }
         }
     }
 
     pub(crate) fn full_grid_requirement(&self) -> &'static str {
         match self {
             Self::VideoCollage(_) => "video collage requires the full input grid",
-            Self::Caustics(_) | Self::CardDance(_) => {
+            Self::Caustics(_) | Self::CardDance(_) | Self::Fog3D(_) => {
                 "multi-source kernels require the full input grid"
             }
         }
@@ -58,21 +87,33 @@ impl MultiSourceEffect {
     /// The iterator length is the arity, including ports currently left unbound.
     /// Keep indices inside the descriptor so a graph cannot query a missing role.
     pub(crate) fn roles(&self) -> impl ExactSizeIterator<Item = crate::AuxiliaryRole> + '_ {
+        self.ports().map(MultiSourcePort::role)
+    }
+
+    pub(crate) fn ports(&self) -> impl ExactSizeIterator<Item = MultiSourcePort> + '_ {
         use crate::{card_dance::CardDanceSource, caustics::CausticsSource, AuxiliaryRole};
+        use MultiSourcePort::{Native, Visual};
         let count = match self {
+            Self::Fog3D(_) => 2,
             Self::VideoCollage(grade) => grade.tile_count(),
             Self::Caustics(_) => CausticsSource::ALL.len(),
             Self::CardDance(_) => CardDanceSource::ALL.len(),
         };
         (0..count).map(move |index| match self {
-            Self::VideoCollage(_) => AuxiliaryRole::Layer,
+            Self::Fog3D(_) => [
+                Native(crate::data_plane::PlaneKind::FogDepth),
+                Visual(AuxiliaryRole::Layer),
+            ][index],
+            Self::VideoCollage(_) => Visual(AuxiliaryRole::Layer),
             Self::CardDance(_) => match CardDanceSource::ALL[index] {
-                CardDanceSource::Back => AuxiliaryRole::Layer,
-                CardDanceSource::Gradient1 | CardDanceSource::Gradient2 => AuxiliaryRole::Map,
+                CardDanceSource::Back => Visual(AuxiliaryRole::Layer),
+                CardDanceSource::Gradient1 | CardDanceSource::Gradient2 => {
+                    Visual(AuxiliaryRole::Map)
+                }
             },
             Self::Caustics(_) => match CausticsSource::ALL[index] {
-                CausticsSource::WaterSurface => AuxiliaryRole::Map,
-                CausticsSource::Bottom | CausticsSource::Sky => AuxiliaryRole::Layer,
+                CausticsSource::WaterSurface => Visual(AuxiliaryRole::Map),
+                CausticsSource::Bottom | CausticsSource::Sky => Visual(AuxiliaryRole::Layer),
             },
         })
     }
@@ -85,7 +126,7 @@ impl MultiSourceEffect {
         sources: &[Option<EffectGraphNodeId>],
     ) -> Result<usize, E> {
         match self {
-            Self::VideoCollage(_) => Ok(0),
+            Self::VideoCollage(_) | Self::Fog3D(_) => Ok(0),
             Self::Caustics(grade) => {
                 // Validate the raster ceiling even for the flat-water path.
                 let bytes = grade.scratch_bytes(extent).ok_or(crate::CausticsError::Budget)?;
@@ -102,7 +143,7 @@ impl MultiSourceEffect {
     pub(crate) fn invalid_sources(&self, node: EffectGraphNodeId) -> EffectGraphError {
         match self {
             Self::VideoCollage(_) => EffectGraphError::InvalidVideoCollageSources { node },
-            Self::Caustics(_) | Self::CardDance(_) => {
+            Self::Caustics(_) | Self::CardDance(_) | Self::Fog3D(_) => {
                 EffectGraphError::InvalidMultiSourceInputs { node }
             }
         }
@@ -119,9 +160,13 @@ impl MultiSourceEffect {
         E: From<crate::VideoCollageError>
             + From<crate::CausticsError>
             + From<crate::CardDanceError>
+            + From<crate::fog3d::Fog3DError>
             + From<EffectFloatFrameError>,
     {
         match self {
+            Self::Fog3D(grade) => {
+                crate::fog3d::apply_controlled(primary, sources, *grade, checkpoint)
+            }
             Self::VideoCollage(grade) => crate::video_collage::apply_video_collage_controlled(
                 primary, sources, *grade, checkpoint,
             ),
@@ -152,6 +197,7 @@ impl MultiSourceEffect {
     ) -> Result<EffectGpuSpatialPass, E> {
         let slots = Arc::from(resolve_sources(sources, resolve)?);
         Ok(match self {
+            Self::Fog3D(grade) => EffectGpuSpatialPass::Fog3D { grade: *grade, slots },
             Self::VideoCollage(grade) => {
                 EffectGpuSpatialPass::VideoCollage { grade: *grade, slots, sampling: None }
             }

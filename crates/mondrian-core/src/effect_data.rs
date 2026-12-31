@@ -392,6 +392,8 @@ pub enum EffectType {
     FieldDepth,
     /// Render a typed original-media channel as a scene-linear image.
     ChannelExtract,
+    /// Composite atmospheric fog using native depth and an optional gradient.
+    Fog3D,
 }
 
 mod catalog;

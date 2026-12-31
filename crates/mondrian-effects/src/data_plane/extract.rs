@@ -8,6 +8,8 @@ use std::hash::{Hash, Hasher};
 pub enum ChannelExtractError {
     #[error("channel extraction requires finite black and white points")]
     NonFiniteLevel,
+    #[error("atmospheric infinity codes are not ordinary depth samples")]
+    InvalidPlane,
     #[error("ID extraction reads the ID alone, without a coverage channel")]
     UnexpectedCoverage,
 }
@@ -38,6 +40,9 @@ impl ChannelExtractGrade {
         clamp: bool,
         invert: bool,
     ) -> Result<Self, ChannelExtractError> {
+        if plane == PlaneKind::FogDepth {
+            return Err(ChannelExtractError::InvalidPlane);
+        }
         if !black.is_finite() || !white.is_finite() {
             return Err(ChannelExtractError::NonFiniteLevel);
         }
@@ -76,7 +81,7 @@ impl ChannelExtractGrade {
 
     pub fn gpu_controls(self) -> [[u32; 4]; 2] {
         let channel = match self.plane {
-            PlaneKind::Depth => 0,
+            PlaneKind::Depth | PlaneKind::FogDepth => 0,
             PlaneKind::TextureUv => 1,
             PlaneKind::SurfaceNormal => 2,
             PlaneKind::Coverage => 3,
@@ -104,31 +109,7 @@ impl ChannelExtractGrade {
         } else {
             (self.black, self.white)
         };
-        if z == b {
-            return 0.;
-        }
-        if z == w {
-            return 1.;
-        }
-        if self.clamp {
-            if (z < b) == (w > b) {
-                return 0.;
-            }
-            if (z > w) == (w > b) {
-                return 1.;
-            }
-        }
-        // Normalize extreme pairs independently. A common scale for all
-        // three can silently flush a narrow, representable level range.
-        let (n, ns) = difference(z, b);
-        let (d, ds) = difference(w, b);
-        let n = if d < 0. { -n } else { n };
-        let d = d.abs();
-        if ns == ds {
-            return (n / d).clamp(f32::MIN, f32::MAX);
-        }
-        (f64::from(n) / f64::from(d) * 2_f64.powi(ns - ds))
-            .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+        super::depth_range::ratio(z, b, w, self.clamp)
     }
 
     fn map(self, [x, y, z, valid]: [f32; 4], [width, height]: [u32; 2]) -> Option<[f32; 3]> {
@@ -158,19 +139,6 @@ impl ChannelExtractGrade {
         } else {
             rgb
         })
-    }
-}
-
-fn difference(a: f32, b: f32) -> (f32, i32) {
-    let large = a.abs().max(b.abs()).to_bits();
-    if large < 0x20000000 {
-        let up = f32::from_bits(191 << 23);
-        (a * up - b * up, -64)
-    } else if large > 0x5f800000 {
-        let down = f32::from_bits(63 << 23);
-        (a * down - b * down, 64)
-    } else {
-        (a - b, 0)
     }
 }
 
