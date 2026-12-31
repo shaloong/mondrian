@@ -14,6 +14,8 @@ struct Plasma {
     operation: u32,
     width: u32,
     height: u32,
+    bounds: vec4<u32>,
+    edge: vec4<f32>,
     axes: array<AxisTerms>,
 }
 
@@ -92,6 +94,13 @@ fn combine_fields(v: vec4<f32>) -> f32 {
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<u32>(position.xy);
+    if any(p < plasma.bounds.xy) || any(p >= plasma.bounds.zw) {
+        return vec4(0.);
+    }
+    // Both edges of a subpixel interval may fall in the same pixel.
+    // The host supplied its exact integrated coverage at each end.
+    let tail = select(vec2(1.), plasma.edge.zw, p + vec2(1u) == plasma.bounds.zw);
+    let coverage = select(tail, plasma.edge.xy, p == plasma.bounds.xy);
     let x = plasma.axes[p.x];
     let y = plasma.axes[plasma.width + p.y];
     let lo = x.lo + y.lo;
@@ -107,5 +116,6 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let turns = 2. * combine_fields(fields);
     let u = vec4(turns - round(turns)) + plasma.phase;
     let wave = sin(3.141592653589793 * (u - round(u)));
-    return wave * wave;
+    let colour = wave * wave;
+    return vec4(colour.rgb, colour.a * (coverage.x * coverage.y));
 }

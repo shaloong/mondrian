@@ -46,10 +46,45 @@ fn spatial_chain_plasma_clock_keeps_signed_and_distant_subframes_on_gpu() {
             true,
             |plan| {
                 assert_eq!(plan.point_stages, 0);
-                assert_eq!(plan.scratch_bytes, 300_352);
+                assert_eq!(plan.scratch_bytes, 300_384);
             },
         );
     }
+}
+
+#[test]
+fn spatial_chain_plasma_fixed_aperture_keeps_coverage_and_no_cpu_fallback() {
+    use mondrian_core::{PropertyValue, TimelineTime};
+    let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+        .expect("GPU required for plasma aperture");
+    let mut node = instantiate_effect_node(EffectType::Plasma).unwrap();
+    for (key, value) in [
+        ("fixed_aperture", PropertyValue::Bool(true)),
+        ("aperture_width", PropertyValue::Int(27)),
+        ("aperture_height", PropertyValue::Int(20)),
+        ("pixel_aspect", PropertyValue::Double(1.5)),
+    ] {
+        node.set_static_value_by_parameter(&EffectType::Plasma.parameter_id(key).unwrap(), value)
+            .unwrap();
+    }
+    let graph = compile_clip_effect_graph(
+        &[node],
+        &[],
+        TimelineTime::ZERO,
+        WorkingColorSpace::LinearRec709,
+    )
+    .unwrap();
+    super::spatial_parity::compare_compiled(
+        &context,
+        EffectFrameExtent::new(67, 35),
+        &graph,
+        1,
+        true,
+        |plan| {
+            assert_eq!(plan.point_stages, 0);
+            assert_eq!(plan.scratch_bytes, 300_384);
+        },
+    );
 }
 
 #[test]
@@ -139,7 +174,7 @@ fn spatial_chain_plasma_authors_coverage_on_a_transparent_layer_and_matches_cpu(
             true,
             |dci| {
                 assert_eq!(dci.spatial_passes, 1);
-                assert_eq!(dci.scratch_bytes, 300_352);
+                assert_eq!(dci.scratch_bytes, 300_384);
             },
         );
     }

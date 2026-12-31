@@ -47,6 +47,19 @@ fn gpu_plasma_matches_raw_straight_channels_including_far_periods_and_zero_cover
         actual[0]
     };
     compare(4096, 2160, PlasmaParameters::default());
+    for (w, h, par) in [(33, 24, 1.5), (1, 1, 0.25), (121, 90, 1.25)] {
+        let first = compare(
+            79,
+            53,
+            PlasmaParameters {
+                aperture: Some(mondrian_effects::GeneratorAperture::new(w, h, par).unwrap()),
+                ..Default::default()
+            },
+        );
+        if w < 79 {
+            assert_eq!(first, [0.; 4]);
+        }
+    }
     for operation in 0..=4 {
         let mut params = PlasmaParameters {
             phase: -7.1167,

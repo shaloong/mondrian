@@ -2520,11 +2520,21 @@ fn color_space_transform_ootf(colour: vec3<f32>, inverse: bool) -> vec3<f32> {
     if (luma <= 0.0) {
         return colour;
     }
-    let gain = pow(luma, 0.2);
-    if (inverse) {
-        return colour / gain;
-    }
-    return colour * gain;
+    return colour * pow(luma, select(0.2, -1.0 / 6.0, inverse));
+}
+
+// The CPU solves the continuous piecewise coefficient once per grade.
+// Keep negative and sub-toe values linear in both directions.
+fn profile_decode(x: f32, tag: u32, curve: vec4<f32>) -> f32 {
+    if tag != 6u { return color_space_transform_decode(x, tag); }
+    if x <= curve.y * curve.z { return x / curve.y; }
+    return pow(max((x + (curve.w - 1.0)) / curve.w, 0.0), curve.x);
+}
+
+fn profile_encode(x: f32, tag: u32, curve: vec4<f32>) -> f32 {
+    if tag != 6u { return color_space_transform_encode(x, tag); }
+    if x <= curve.z { return x * curve.y; }
+    return curve.w * pow(x, 1.0 / curve.x) - (curve.w - 1.0);
 }
 
 fn color_space_transform_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
@@ -2543,9 +2553,9 @@ fn color_space_transform_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<
         vec3<f32>(effect.params.z, effect.color.y, effect.extra0.x),
     );
     var colour = vec3<f32>(
-        color_space_transform_decode(pixel.r, input_tag),
-        color_space_transform_decode(pixel.g, input_tag),
-        color_space_transform_decode(pixel.b, input_tag),
+        profile_decode(pixel.r, input_tag, effect.extra3),
+        profile_decode(pixel.g, input_tag, effect.extra3),
+        profile_decode(pixel.b, input_tag, effect.extra3),
     );
     colour = matrix * colour;
     if ((flags & 1u) != 0u && tone_tag != 0u) {
@@ -2572,9 +2582,9 @@ fn color_space_transform_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<
         colour = color_space_transform_ootf(colour, true);
     }
     return vec4<f32>(
-        color_space_transform_encode(colour.r, output_tag),
-        color_space_transform_encode(colour.g, output_tag),
-        color_space_transform_encode(colour.b, output_tag),
+        profile_encode(colour.r, output_tag, effect.extra3),
+        profile_encode(colour.g, output_tag, effect.extra3),
+        profile_encode(colour.b, output_tag, effect.extra3),
         pixel.a,
     );
 }

@@ -1114,6 +1114,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "反转后偏移" => Some("parameter-group-post-inversion-offset"),
         "颜色" => Some("parameter-group-color"),
         "等离子圆形" => Some("parameter-group-plasma-circles"),
+        "生成画幅" => Some("parameter-group-generator-aperture"),
         "物体移除" => Some("parameter-group-object-removal"),
         "高品质" => Some("parameter-group-quality"),
         "蒙尘与划痕" => Some("parameter-group-dust-scratches"),
@@ -1154,6 +1155,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "色度适应" => Some("parameter-group-chromatic-adaptation"),
         "星空" => Some("parameter-group-star-burst"),
         "色彩空间转换" => Some("parameter-group-color-space-transform"),
+        "自定义输入特性" => Some("parameter-group-custom-input-profile"),
         "OCIO 色彩配置转换" => Some("parameter-group-ocio-color-space-transform"),
         "配置文件转换" => Some("parameter-group-color-profile-converter"),
         "ACES 转换" => Some("parameter-group-aces-transform"),
@@ -1310,7 +1312,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6982;
+    const EXPECTED_MESSAGE_COUNT: usize = 7001;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -5615,6 +5617,44 @@ fn col23_color_compressor_localization_covers_title_group_and_six_labels_in_both
         catalog_key_sets[0], catalog_key_sets[1],
         "catalog key sets must match"
     );
+}
+
+#[test]
+fn custom_input_profile_and_generator_aperture_localize_separately() {
+    use mondrian_effects::{instantiate_effect_node, EffectType};
+    let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
+    let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+    for (kind, group, count) in [
+        (EffectType::ColorSpaceTransform, "自定义输入特性", 11),
+        (EffectType::Plasma, "生成画幅", 4),
+    ] {
+        let node = instantiate_effect_node(kind).unwrap();
+        let mut rows = 0;
+        let group_id = builtin_parameter_group_message_id(group).unwrap();
+        assert_eq!(zh.text(group_id), group);
+        assert_ne!(en.text(group_id), group);
+        for (_, property) in node.properties.iter() {
+            let descriptor = &property.descriptor;
+            if descriptor.ui_metadata.group_name.as_deref() == Some(group) {
+                rows += 1;
+                let id = &descriptor.schema.message_id;
+                assert_eq!(zh.parameter_text(id, "missing"), descriptor.display_name);
+                let english = en.parameter_text(id, "missing");
+                assert_ne!(english, "missing");
+                assert_ne!(english, descriptor.display_name);
+            }
+            for option in &descriptor.schema.enum_options {
+                if option.key == "custom" {
+                    assert_eq!(
+                        zh.parameter_text(&option.message_id, "missing"),
+                        option.display_name
+                    );
+                    assert_ne!(en.parameter_text(&option.message_id, "missing"), "missing");
+                }
+            }
+        }
+        assert_eq!(rows, count);
+    }
 }
 
 #[test]

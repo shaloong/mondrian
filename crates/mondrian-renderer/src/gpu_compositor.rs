@@ -11372,20 +11372,44 @@ mod tests {
         };
         const WIDTH: u32 = 12;
         const HEIGHT: u32 = 9;
-        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
-            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
-            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-            width: WIDTH,
-            height: HEIGHT,
-            color_space: WorkingColorSpace::LinearRec709,
-            data: color_space_transform_test_pixels(WIDTH, HEIGHT),
-        });
         let defaults = ColorSpaceTransformParameters::default();
+        use mondrian_effects::color_space_transform::{
+            PiecewiseTransfer, RgbPrimaries, RgbTransfer,
+        };
+        let profile =
+            ColorSpaceTransformParameters {
+                input_color_space: RgbPrimaries::Custom(mondrian_core::RgbChromaticities::from_xy(
+                    [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06], [0.34567, 0.3585]],
+                )),
+                input_gamma: RgbTransfer::Custom(PiecewiseTransfer {
+                    gamma: 2.2,
+                    slope: 4.5,
+                    limit: 0.018,
+                }),
+                ..defaults
+            };
         let cases = [
+            ("custom primaries and transfer to linear", profile),
+            (
+                "custom profile with inverse OOTF",
+                ColorSpaceTransformParameters { apply_inverse_ootf: 1., ..profile },
+            ),
+            (
+                "custom profile with cancelling OOTFs",
+                ColorSpaceTransformParameters {
+                    apply_forward_ootf: 1.,
+                    apply_inverse_ootf: 1.,
+                    ..profile
+                },
+            ),
+            (
+                "linear to custom primaries and transfer",
+                ColorSpaceTransformParameters { swap: 1., ..profile },
+            ),
             (
                 "Rec.709 sRGB to Rec.2020 linear",
                 ColorSpaceTransformParameters {
-                    input_gamma: ColorSpaceTransformGamma::Srgb,
+                    input_gamma: ColorSpaceTransformGamma::Srgb.into(),
                     output_color_space: ColorSpaceTransformSpace::Rec2020,
                     ..defaults
                 },
@@ -11393,8 +11417,8 @@ mod tests {
             (
                 "P3 D65 to Rec.709 with gamma 2.2",
                 ColorSpaceTransformParameters {
-                    input_color_space: ColorSpaceTransformSpace::P3D65,
-                    input_gamma: ColorSpaceTransformGamma::Gamma22,
+                    input_color_space: ColorSpaceTransformSpace::P3D65.into(),
+                    input_gamma: ColorSpaceTransformGamma::Gamma22.into(),
                     output_gamma: ColorSpaceTransformGamma::Gamma22,
                     ..defaults
                 },
@@ -11402,9 +11426,9 @@ mod tests {
             (
                 "swap reverses the transform",
                 ColorSpaceTransformParameters {
-                    input_color_space: ColorSpaceTransformSpace::P3D65,
+                    input_color_space: ColorSpaceTransformSpace::P3D65.into(),
                     output_color_space: ColorSpaceTransformSpace::Rec2020,
-                    input_gamma: ColorSpaceTransformGamma::Rec709,
+                    input_gamma: ColorSpaceTransformGamma::Rec709.into(),
                     output_gamma: ColorSpaceTransformGamma::Srgb,
                     swap: 1.0,
                     ..defaults
@@ -11413,7 +11437,7 @@ mod tests {
             (
                 "Reinhard over a bright input",
                 ColorSpaceTransformParameters {
-                    input_color_space: ColorSpaceTransformSpace::AcesAp0,
+                    input_color_space: ColorSpaceTransformSpace::AcesAp0.into(),
                     output_color_space: ColorSpaceTransformSpace::Rec709,
                     tone_mapping_method: ColorSpaceTransformToneMapping::Reinhard,
                     use_custom_max_input: 1.0,
@@ -11424,8 +11448,8 @@ mod tests {
             (
                 "ACES AP1 to Rec.709 with Hable",
                 ColorSpaceTransformParameters {
-                    input_color_space: ColorSpaceTransformSpace::AcesAp1,
-                    input_gamma: ColorSpaceTransformGamma::Srgb,
+                    input_color_space: ColorSpaceTransformSpace::AcesAp1.into(),
+                    input_gamma: ColorSpaceTransformGamma::Srgb.into(),
                     tone_mapping_method: ColorSpaceTransformToneMapping::Hable,
                     ..defaults
                 },
@@ -11434,7 +11458,7 @@ mod tests {
                 "desaturate back into gamut",
                 ColorSpaceTransformParameters {
                     output_color_space: ColorSpaceTransformSpace::Rec2020,
-                    input_gamma: ColorSpaceTransformGamma::Gamma24,
+                    input_gamma: ColorSpaceTransformGamma::Gamma24.into(),
                     output_gamma: ColorSpaceTransformGamma::Gamma24,
                     gamut_mapping_method: ColorSpaceTransformGamutMapping::Desaturate,
                     saturation_knee: 0.3,
@@ -11453,6 +11477,25 @@ mod tests {
         ];
         for (label, parameters) in cases {
             let grade = ColorSpaceTransformGrade::new(parameters).expect("valid transform grade");
+            let mut data = color_space_transform_test_pixels(WIDTH, HEIGHT);
+            if let RgbTransfer::Custom(curve) = parameters.input_gamma {
+                let join = if parameters.swap >= 0.5 {
+                    curve.limit
+                } else {
+                    curve.limit * curve.slope
+                };
+                data[0] = [-0.05, 0.02, 1.2, 1.];
+                data[1] = [join - 1e-6, join, join + 1e-6, 0.5];
+                data[2] = [0., 0.001, 0.015, 0.25];
+            }
+            let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                width: WIDTH,
+                height: HEIGHT,
+                color_space: WorkingColorSpace::LinearRec709,
+                data,
+            });
             let mut builder = EffectGraphBuilderState::new();
             builder.append_unary(EffectRenderOp::ColorSpaceTransform { grade });
             let graph = compile_reference_render_graph(builder.finish()).expect("valid graph");
