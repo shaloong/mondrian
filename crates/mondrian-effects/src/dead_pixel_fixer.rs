@@ -12,7 +12,7 @@ use crate::{
     EffectFloatFrame, EffectFrameExtent, EffectProcessorControl, EffectRasterBounds,
 };
 
-pub use author::{PatchFill, PatchShape, RepairPatch, RepairPatches};
+pub use author::{PatchFill, PatchShape, RepairAnchor, RepairPatch, RepairPatches};
 
 type Pixel = [f32; 4];
 const MIN_COVERAGE: f32 = 1.0e-6;
@@ -32,6 +32,10 @@ pub enum DeadPixelFixerError {
     TileBudget,
     #[error("dead pixel detection tolerance must be in 0..=1")]
     InvalidTolerance,
+    #[error("dead pixel grid falloff must be in 0..=2")]
+    InvalidGridFalloff,
+    #[error("invalid repair tracking anchor")]
+    InvalidAnchor,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +43,31 @@ pub struct DeadPixelGrade {
     automatic: bool,
     tolerance: f32,
     repair_mask: bool,
-    patches: Vec<RepairPatch>,
+    grid_falloff: f32,
+    patches: Vec<FramePatch>,
+}
+
+/// Resolve the tracking sample once. Keeping the original relative donor
+/// displacement prevents rounding changes when a half-pixel clone moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FramePatch {
+    center: [f32; 2],
+    size: [f32; 2],
+    feather: f32,
+    shape: PatchShape,
+    clone_offset: Option<[f32; 2]>,
+}
+
+impl FramePatch {
+    fn resolve(patch: RepairPatch, follow: Option<RepairAnchor>) -> Self {
+        Self {
+            center: patch.projected(follow).center,
+            size: patch.size,
+            feather: patch.feather,
+            shape: patch.shape,
+            clone_offset: patch.clone_offset(),
+        }
+    }
 }
 
 impl DeadPixelGrade {
@@ -49,15 +77,27 @@ impl DeadPixelGrade {
         tolerance: f32,
         repair_mask: bool,
         patches: &RepairPatches,
+        grid_falloff: f32,
+        follow: Option<RepairAnchor>,
     ) -> Result<Self, DeadPixelFixerError> {
         if !(0.0..=1.0).contains(&tolerance) {
             return Err(DeadPixelFixerError::InvalidTolerance);
+        }
+        if !(0.0..=2.0).contains(&grid_falloff) {
+            return Err(DeadPixelFixerError::InvalidGridFalloff);
         }
         Ok(Self {
             automatic,
             tolerance,
             repair_mask,
-            patches: patches.as_slice().iter().copied().filter(|patch| patch.enabled).collect(),
+            grid_falloff,
+            patches: patches
+                .as_slice()
+                .iter()
+                .copied()
+                .filter(|patch| patch.enabled)
+                .map(|patch| FramePatch::resolve(patch, follow))
+                .collect(),
         })
     }
 
@@ -209,7 +249,7 @@ impl DeadPixelGrade {
         let patches: Vec<_> = self
             .patches
             .iter()
-            .map(|&patch| RasterPatch::new(patch, extent, grid))
+            .map(|&patch| RasterPatch::new(patch, extent, grid, self.grid_falloff))
             .collect();
         let tiles = if patches.is_empty() {
             None
@@ -235,19 +275,14 @@ impl Hash for DeadPixelGrade {
         self.automatic.hash(state);
         self.tolerance.to_bits().hash(state);
         self.repair_mask.hash(state);
+        self.grid_falloff.to_bits().hash(state);
         self.patches.len().hash(state);
         for patch in &self.patches {
             patch.center.map(f32::to_bits).hash(state);
             patch.size.map(f32::to_bits).hash(state);
             patch.feather.to_bits().hash(state);
             patch.shape.hash(state);
-            match patch.fill {
-                PatchFill::Grid => 0u8.hash(state),
-                PatchFill::Clone { center } => {
-                    1u8.hash(state);
-                    center.map(f32::to_bits).hash(state);
-                }
-            }
+            patch.clone_offset.map(|offset| offset.map(f32::to_bits)).hash(state);
         }
     }
 }
@@ -287,6 +322,7 @@ struct RasterPatch {
     feather: f32,
     shape: PatchShape,
     fill: RasterFill,
+    grid_falloff: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -296,13 +332,13 @@ enum RasterFill {
 }
 
 impl RasterPatch {
-    fn new(patch: RepairPatch, extent: [f32; 2], grid: OrderedTileGrid) -> Self {
+    fn new(patch: FramePatch, extent: [f32; 2], grid: OrderedTileGrid, grid_falloff: f32) -> Self {
         let center = std::array::from_fn(|axis| patch.center[axis] * extent[axis]);
         let radii = patch.size.map(|size| size * 0.5);
         let grid_center =
             |axis: usize| center[axis] / grid.pixel_step[axis] - grid.origin[axis] - 0.5;
-        let fill = match patch.fill {
-            PatchFill::Grid => {
+        let fill = match patch.clone_offset {
+            None => {
                 let edge = |axis| radii[axis] / grid.pixel_step[axis];
                 RasterFill::Grid([
                     ((grid_center(0) - edge(0)).ceil() as i32).saturating_sub(1),
@@ -311,9 +347,8 @@ impl RasterPatch {
                     ((grid_center(1) + edge(1)).floor() as i32).saturating_add(1),
                 ])
             }
-            PatchFill::Clone { center: donor } => RasterFill::Clone(std::array::from_fn(|axis| {
-                ((donor[axis] - patch.center[axis]) * extent[axis] / grid.pixel_step[axis]).round()
-                    as i32
+            Some(offset) => RasterFill::Clone(std::array::from_fn(|axis| {
+                (offset[axis] * extent[axis] / grid.pixel_step[axis]).round() as i32
             })),
         };
         Self {
@@ -323,6 +358,7 @@ impl RasterPatch {
             feather: patch.feather,
             shape: patch.shape,
             fill,
+            grid_falloff,
         }
     }
 
@@ -361,7 +397,12 @@ impl RasterPatch {
                     if let Some(pixel) =
                         lookup(input, grid.extent, point).filter(|&pixel| covered(pixel))
                     {
-                        let weight = distance.max(1.0e-6).recip();
+                        let inverse = distance.max(1.0e-6).recip();
+                        let weight = if self.grid_falloff == 1.0 {
+                            inverse
+                        } else {
+                            inverse.powf(self.grid_falloff)
+                        };
                         total += weight;
                         let fraction = weight / total;
                         for (value, sample) in average.iter_mut().zip(pixel) {
@@ -391,7 +432,7 @@ impl RasterPatch {
                 self.feather.to_bits(),
                 u32::from(self.shape == PatchShape::Rectangle),
                 mode,
-                0,
+                self.grid_falloff.to_bits(),
             ],
             donors.map(|value| value as u32),
         ]
@@ -492,6 +533,7 @@ mod tests {
         RepairPatch {
             id,
             center,
+            follow_anchor: None,
             size: [1.0; 2],
             feather: 0.0,
             shape: PatchShape::Ellipse,
@@ -509,7 +551,7 @@ mod tests {
     ) -> Vec<Pixel> {
         let extent = EffectFrameExtent::new(size[0], size[1]);
         let patches = RepairPatches::try_from(patches).unwrap();
-        DeadPixelGrade::new(automatic, DEFAULT_TOLERANCE, mask, &patches)
+        DeadPixelGrade::new(automatic, DEFAULT_TOLERANCE, mask, &patches, 1.0, None)
             .unwrap()
             .render_cpu::<DeadPixelFixerError>(
                 input,
@@ -557,6 +599,61 @@ mod tests {
         assert_eq!(output[12], [0.25, 0.5, 2.0, 0.65]);
         assert_eq!(output[0], [0.25, 0.5, 2.0, 1.0]);
         assert_eq!(output[1], pixels[1]);
+    }
+
+    #[test]
+    fn grid_falloff_varies_the_physical_donor_weights_and_gpu_packet() {
+        let mut grid = patch(1, [0.5, 0.5], PatchFill::Grid);
+        grid.size = [3.0, 1.0];
+        let patches = RepairPatches::try_from(vec![grid]).unwrap();
+        let mut pixels = [[0.0, 0.0, 0.0, 1.0]; 5];
+        pixels[4][0] = 1.0;
+        let extent = EffectFrameExtent::new(5, 1);
+        let stage = EffectRasterBounds::from_extent(extent);
+        let sampling = ImageSampling::UNIT_SQUARE;
+        // Pixel x=1 has donors at grid distance one and three.
+        for (falloff, expected) in [(0.0, 0.5), (1.0, 0.25), (2.0, 0.1)] {
+            let grade =
+                DeadPixelGrade::new(false, DEFAULT_TOLERANCE, false, &patches, falloff, None)
+                    .unwrap();
+            let rendered = grade
+                .render_cpu::<DeadPixelFixerError>(&pixels, extent, stage, sampling, &mut || Ok(()))
+                .unwrap();
+            assert!((rendered[1][0] - expected).abs() < 1.0e-6);
+            let packet = grade.gpu_packet(extent, stage, sampling).unwrap();
+            assert_eq!(packet.patches[0][1][3], falloff.to_bits());
+        }
+        assert!(
+            DeadPixelGrade::new(false, DEFAULT_TOLERANCE, false, &patches, f32::NAN, None).is_err()
+        );
+    }
+
+    #[test]
+    fn follow_preserves_clone_displacement_and_does_not_pin_offscreen_donors() {
+        let mut clone = patch(1, [0.25, 0.5], PatchFill::Clone { center: [0.75, 0.5] });
+        clone.follow_anchor = Some(RepairAnchor::try_from([0.25, 0.5]).unwrap());
+        let follow = Some(RepairAnchor::try_from([0.75, 0.5]).unwrap());
+        let projected = clone.projected(follow);
+        assert_eq!(projected.center, [0.75, 0.5]);
+        assert_eq!(projected.fill, PatchFill::Clone { center: [1.25, 0.5] });
+        let patches = RepairPatches::try_from(vec![clone]).unwrap();
+        let extent = EffectFrameExtent::new(10, 1);
+        let stage = EffectRasterBounds::from_extent(extent);
+        let grade = DeadPixelGrade::new(false, 0.0, false, &patches, 1.0, follow).unwrap();
+        let pixels: [[f32; 4]; 10] = std::array::from_fn(|i| [i as f32, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            grade
+                .render_cpu::<DeadPixelFixerError>(
+                    &pixels,
+                    extent,
+                    stage,
+                    ImageSampling::UNIT_SQUARE,
+                    &mut || Ok(())
+                )
+                .unwrap(),
+            pixels
+        );
+        assert!(RepairAnchor::try_from([f32::NAN, 0.0]).is_err());
     }
 
     #[test]

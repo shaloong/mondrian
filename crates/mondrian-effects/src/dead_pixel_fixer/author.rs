@@ -22,12 +22,55 @@ pub enum PatchFill {
     Clone { center: [f32; 2] },
 }
 
+/// Position of the selected clip mask at one exact clip-local author time.
+/// Only translation is transferred. Shape size, feather and opacity must not
+/// change a sensor repair's physical footprint or its donor spacing.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "[f32; 2]")]
+pub struct RepairAnchor([f32; 2]);
+
+impl TryFrom<[f32; 2]> for RepairAnchor {
+    type Error = DeadPixelFixerError;
+
+    fn try_from(point: [f32; 2]) -> Result<Self, Self::Error> {
+        point
+            .into_iter()
+            .all(|x| (-16.0..=16.0).contains(&x))
+            .then_some(Self(point))
+            .ok_or(DeadPixelFixerError::InvalidAnchor)
+    }
+}
+
+impl RepairAnchor {
+    /// Use the geometric center for primitives or the mean of the path's
+    /// authored vertices. Editing a Bezier handle alone cannot move the patch.
+    pub fn from_mask(mask: &crate::MaskEvaluation) -> Result<Self, DeadPixelFixerError> {
+        use crate::MaskShape;
+        let center = match &mask.shape {
+            MaskShape::Rectangle { x, y, width, height, .. } => [x + width * 0.5, y + height * 0.5],
+            MaskShape::Ellipse { center, .. } => center.to_array(),
+            MaskShape::Path { points, .. } => {
+                if points.is_empty() {
+                    return Err(DeadPixelFixerError::InvalidAnchor);
+                }
+                std::array::from_fn(|axis| {
+                    (points.iter().map(|p| f64::from(p.position[axis])).sum::<f64>()
+                        / points.len() as f64) as f32
+                })
+            }
+        };
+        center.try_into()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepairPatch {
     pub id: u32,
     /// Center in normalized Clip source coordinates.
     pub center: [f32; 2],
+    /// Mask anchor captured on Add or Apply Settings. None is sensor-fixed.
+    pub follow_anchor: Option<RepairAnchor>,
     /// Width and height in physical source pixels.
     pub size: [f32; 2],
     /// Feather as a fraction of the patch radius.
@@ -38,6 +81,30 @@ pub struct RepairPatch {
 }
 
 impl RepairPatch {
+    /// Aligned cloning reuses this displacement in normalized source space.
+    pub fn clone_offset(self) -> Option<[f32; 2]> {
+        match self.fill {
+            PatchFill::Clone { center } => {
+                Some(std::array::from_fn(|i| center[i] - self.center[i]))
+            }
+            PatchFill::Grid => None,
+        }
+    }
+
+    /// Evaluate both ends of a clone in source coordinates without clamping.
+    /// A patch partly outside the image still contributes inside the frame.
+    pub fn projected(mut self, current: Option<RepairAnchor>) -> Self {
+        if let (Some(origin), Some(current)) = (self.follow_anchor, current) {
+            let shift = |p: [f32; 2]| std::array::from_fn(|i| p[i] + (current.0[i] - origin.0[i]));
+            self.center = shift(self.center);
+            if let PatchFill::Clone { center } = &mut self.fill {
+                *center = shift(*center);
+            }
+            self.follow_anchor = Some(current);
+        }
+        self
+    }
+
     fn validate(self) -> Result<(), DeadPixelFixerError> {
         let valid_center =
             |center: [f32; 2]| center.into_iter().all(|value| (0.0..=1.0).contains(&value));
