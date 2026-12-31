@@ -224,11 +224,15 @@ fn project_pieces(@builtin(global_invocation_id) g:vec3u){
     var hi=-lo;
     var ahead=false;
     var behind=false;
+    var max_distance=vec4f(-3.4028234e38);
+    var max_coord=1.;
     for(var j=0u;j<count;j++){
         let p=round2((vertex(index,j)-uv)*vec2f(aspect,1.));
         for(var side=0u;side<2u;side++){
             let corner=rounded3(position+world(b,vec3f(p,select(-0.5,0.5,side==1u)*depth)));
             let q=to_camera(corner,1.);
+            max_distance=max(max_distance,vec4f(q.xy,q.zz-q.xy));
+            max_coord=max(max_coord,max(abs(corner.x),max(abs(corner.y),abs(corner.z))));
             if q.z<=1e-5{behind=true;continue;}
             ahead=true;
             let xy=round2(round2(q.xy*reciprocal32(q.z))*vec2f(dims));
@@ -237,7 +241,15 @@ fn project_pieces(@builtin(global_invocation_id) g:vec3u){
         }
     }
     if !ahead{return;}
-    if behind{lo=vec2f(0.);hi=vec2f(dims);}
+    if behind{
+        // Cull only if every vertex lies outside one homogeneous side.
+        let m=max(abs(row(13u)),max(abs(row(14u)),abs(row(15u))));
+        let magnitude=max(1.,max(max(m.x,m.y),max(m.z,m.w)));
+        let margin=3.814697265625e-6*max_coord*magnitude;
+        if any(max_distance < vec4f(-margin)){return;}
+        lo=vec2f(0.);
+        hi=vec2f(dims);
+    }
     lo-=vec2f(1.);
     hi+=vec2f(1.);
     if any(hi<vec2f(0.))||any(lo>=vec2f(dims)){return;}

@@ -106,12 +106,16 @@ impl Body {
         let mut hi = -lo;
         let mut front = false;
         let mut back = false;
+        let mut max_distance = Vec4::splat(-f32::MAX);
+        let mut max_coord = 1_f32;
         for i in 0..cell[0][2] as usize {
             let p = (vertex(cell, i) - self.pivot) * Vec2::new(aspect, 1.);
             for z in [-0.5 * depth, 0.5 * depth] {
                 let point = self.center + self.world(p.extend(z));
                 let q =
                     Vec3::from_array([13, 14, 15].map(|i| c.vector(i).dot(point) + c.row(i)[3]));
+                max_distance = max_distance.max(Vec4::new(q.x, q.y, q.z - q.x, q.z - q.y));
+                max_coord = max_coord.max(point.abs().max_element());
                 if q.z <= 1e-5 {
                     back = true;
                     continue;
@@ -126,6 +130,17 @@ impl Body {
             return None;
         }
         if back {
+            // Homogeneous side distances are affine before division. If
+            // every corner fails one side, a convex prism cannot intersect
+            // the viewport, even where its projection crosses infinity.
+            // Pad for cancellation in both projected terms.
+            let magnitude = (13..=15)
+                .map(|i| Vec4::from_array(c.row(i)).abs().max_element())
+                .fold(1_f32, f32::max);
+            let margin = 32. * f32::EPSILON * max_coord * magnitude;
+            if max_distance.min_element() < -margin {
+                return None;
+            }
             return Some([0, 0, w - 1, h - 1]);
         }
         lo -= Vec2::ONE;

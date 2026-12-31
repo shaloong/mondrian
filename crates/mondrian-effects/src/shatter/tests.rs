@@ -219,3 +219,48 @@ fn shatter_resting_walls_are_hidden_only_when_backed_by_solid_neighbors() {
     assert_eq!(hole[16 * 64 + 37], sheet[0]);
     assert_eq!(hole[16 * 64 + 45], [0.5, 0., 0.5, 1.]);
 }
+
+#[test]
+fn shatter_crossing_camera_retains_only_frustum_candidates() {
+    use mondrian_core::{Rational, SampleAspectRatio};
+    let settings = ShatterSettings {
+        viscosity: 0.,
+        rotation_speed: 0.,
+        jitter: 0.,
+        mass_variance: 0.,
+        gravity: 100.,
+        inclination: -90.,
+        ..Default::default()
+    };
+    let mut impact = Impact { age: 0.205, ..Default::default() };
+    impact.forces[0].strength = 1e-5;
+    impact.forces[0].radius = 5.;
+    let tiles = Partition::new(Pattern::Squares, 32, 0., [128.; 2]).unwrap();
+    let grade = ShatterGrade::new(tiles, settings, &[impact]).unwrap();
+    for sampling in [
+        ImageSampling::UNIT_SQUARE,
+        ImageSampling::new(
+            SampleAspectRatio::new(4, 3).unwrap(),
+            [Rational::new(1, 2), Rational::new(1, 3)],
+        )
+        .unwrap(),
+    ] {
+        // z_front = 2 - 50 * .205², z_back = z_front + .2.
+        // Only a narrow cone near the optical axis overlaps the screen.
+        let c = grade.controls(EffectFrameExtent::new(128, 72), sampling, [None; 5]).unwrap();
+        let mut candidates = 0;
+        for (i, cell) in grade.tiles().iter().enumerate() {
+            let body = solids::body(&c, &grade, i, &[], None).unwrap();
+            let bounds = body.bounds(&c, cell);
+            if bounds.is_some() {
+                candidates += 1;
+                assert_eq!(bounds, Some([0, 0, 127, 71]));
+            }
+            let pivot = body.pivot - Vec2::splat(0.5);
+            if pivot.abs().max_element() < 0.02 {
+                assert!(bounds.is_some());
+            }
+        }
+        assert_eq!(candidates, 4);
+    }
+}
