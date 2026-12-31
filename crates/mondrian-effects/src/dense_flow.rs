@@ -1,0 +1,307 @@
+//! Stateless, bidirectional correspondence between two complete working frames.
+//!
+//! Inputs have straight coverage and a common actual pixel grid. Pixel centers
+//! are integer indices. A direction names the frame in which the query lives.
+//! Confidence is local to the pair, never a promise about a longer trajectory.
+
+mod guide;
+mod matching;
+mod sample;
+#[cfg(test)]
+mod tests;
+
+use guide::Guide;
+use matching::Node;
+use std::fmt;
+
+const MAX_LEVELS: usize = 6;
+const HALO: usize = 3;
+const MAX_EDGE: u32 = 16_384;
+const FRACTIONS: i32 = 16;
+type Pixel = [f32; 4];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Forward,
+    Backward,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Motion {
+    /// Endpoint minus origin, in actual-grid pixels.
+    pub displacement: [f32; 2],
+    /// Includes appearance, support and round-trip consistency.
+    pub confidence: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unavailable {
+    Cut,
+    Outside,
+    Ambiguous,
+    Occluded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowError {
+    InvalidExtent,
+    InvalidDetail,
+    InvalidCoefficients,
+    InvalidFrame,
+    Budget { required: u64, available: u64 },
+    Allocation,
+    Canceled,
+}
+
+impl fmt::Display for FlowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match *self {
+            Self::InvalidExtent => "invalid motion analysis dimensions",
+            Self::InvalidDetail => "motion detail must be between 5 and 100",
+            Self::InvalidCoefficients => "invalid working-space luminance coefficients",
+            Self::InvalidFrame => "motion analysis needs two full, finite working frames",
+            Self::Budget { required, available } => {
+                return write!(
+                    f,
+                    "motion analysis requires {required} bytes, {available} available"
+                )
+            }
+            Self::Allocation => "motion analysis allocation failed",
+            Self::Canceled => "motion analysis canceled",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for FlowError {}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Level {
+    width: usize,
+    height: usize,
+    stride: usize,
+    step: usize,
+    columns: usize,
+    rows: usize,
+    offset: usize,
+}
+
+impl Level {
+    fn new([width, height]: [usize; 2], step: usize, offset: usize) -> Self {
+        Self {
+            width,
+            height,
+            stride: width + HALO * 2,
+            step,
+            columns: (width - 1).div_ceil(step) + 1,
+            rows: (height - 1).div_ceil(step) + 1,
+            offset,
+        }
+    }
+    fn area(self) -> usize {
+        self.stride * (self.height + 2 * HALO)
+    }
+    fn len(self) -> usize {
+        self.rows * self.columns
+    }
+    fn consensus_radius(self) -> i32 {
+        let bound = if self.offset == 0 { 16 } else { 4 };
+        bound.min((self.width.min(self.height) / 2) as i32)
+    }
+    fn index(self, x: usize, y: usize) -> usize {
+        (y + HALO) * self.stride + x + HALO
+    }
+    fn point(self, x: usize, y: usize) -> [i32; 2] {
+        [
+            (x * self.step).min(self.width - 1) as i32,
+            (y * self.step).min(self.height - 1) as i32,
+        ]
+    }
+    fn contains(self, [x, y]: [i32; 2]) -> bool {
+        (x as usize) < self.width && (y as usize) < self.height
+    }
+}
+
+/// Exact heap payloads for one CPU solve. Excludes borrowed input, caller's
+/// output, allocator bookkeeping and fixed-size stack locals.
+#[derive(Clone, Copy, Debug)]
+pub struct FlowPlan {
+    levels: [Level; MAX_LEVELS],
+    depth: usize,
+    cells: usize,
+    peak: u64,
+    work: u64,
+}
+
+/// Per-level layout, finest first. The guide image has a three-pixel halo.
+/// Both execution backends derive bounds and sampling from this plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowLevel {
+    pub extent: [u32; 2],
+    pub grid: [u32; 2],
+    pub step: u32,
+    pub consensus_radius: u32,
+}
+
+impl FlowPlan {
+    pub fn levels(&self) -> impl ExactSizeIterator<Item = FlowLevel> + DoubleEndedIterator + '_ {
+        self.levels[..self.depth].iter().map(|level| FlowLevel {
+            extent: [level.width as u32, level.height as u32],
+            grid: [level.columns as u32, level.rows as u32],
+            step: level.step as u32,
+            consensus_radius: level.consensus_radius() as u32,
+        })
+    }
+
+    pub fn new(extent: [u32; 2], detail: u8) -> Result<Self, FlowError> {
+        if !extent.iter().all(|d| (1..=MAX_EDGE).contains(d)) {
+            return Err(FlowError::InvalidExtent);
+        }
+        if !(5..=100).contains(&detail) {
+            return Err(FlowError::InvalidDetail);
+        }
+        let mut levels = [Level::default(); MAX_LEVELS];
+        let mut shape = extent.map(|n| n as usize);
+        let step = 2 + (100 - detail as usize) * 6 / 95;
+        let mut cells = 0;
+        let mut depth = 0;
+        loop {
+            let level = Level::new(shape, step.min(if depth == 0 { 8 } else { 4 }), cells);
+            levels[depth] = level;
+            depth += 1;
+            cells += level.area();
+            if depth == MAX_LEVELS || shape[0].min(shape[1]) < 24 {
+                break;
+            }
+            shape = shape.map(|d| d.div_ceil(2));
+        }
+        let mut nodes = 0;
+        let mut work = 0;
+        for (i, level) in levels[..depth].iter().enumerate() {
+            let parent = if i + 1 < depth {
+                levels[i + 1].len()
+            } else {
+                0
+            };
+            // On the last level both final directions and the remaining
+            // parent grids are counted. No frame-sized per-pixel vector copy.
+            nodes = nodes.max(2 * (level.len() + parent));
+            let candidates = if i + 1 == depth { 81 } else { 19 };
+            let diameter = 2 * level.consensus_radius() as u64 + 1;
+            work += 2 * (diameter * diameter + 25) * 16 * 16;
+            work += 2 * level.len() as u64 * (candidates + 1) * 25;
+        }
+        let peak =
+            2 * cells as u64 * size_of::<Guide>() as u64 + nodes as u64 * size_of::<Node>() as u64;
+        Ok(Self { levels, depth, cells, peak, work })
+    }
+
+    pub fn peak_bytes(&self) -> u64 {
+        self.peak
+    }
+    pub fn retained_bytes(&self) -> u64 {
+        2 * self.levels[0].len() as u64 * size_of::<Node>() as u64
+    }
+    /// Upper bound on matching and local refinement taps for both directions.
+    pub fn work_units(&self) -> u64 {
+        self.work
+    }
+
+    /// The cancellation callback is polled between bounded groups of pixels
+    /// or search nodes. Errors never publish a partially estimated field.
+    pub fn estimate<'a>(
+        &self,
+        first: &'a [Pixel],
+        second: &'a [Pixel],
+        luma: [f32; 3],
+        budget: u64,
+        mut canceled: impl FnMut() -> bool,
+    ) -> Result<FlowPair<'a>, FlowError> {
+        let base = self.levels[0];
+        let pixels = base.width * base.height;
+        if first.len() != pixels || second.len() != pixels {
+            return Err(FlowError::InvalidFrame);
+        }
+        if luma.iter().any(|v| !v.is_finite() || v.abs() > 2.)
+            || (luma.iter().sum::<f32>() - 1.).abs() > 0.001
+        {
+            return Err(FlowError::InvalidCoefficients);
+        }
+        if budget < self.peak {
+            return Err(FlowError::Budget { required: self.peak, available: budget });
+        }
+        check(&mut canceled)?;
+        let (a, hist_a) = guide::pyramid(self, first, luma, &mut canceled)?;
+        let (b, hist_b) = guide::pyramid(self, second, luma, &mut canceled)?;
+        let mut fields = [Vec::new(), Vec::new()];
+        let mut dominant = [[0, 0]; 2];
+        for i in (0..self.depth).rev() {
+            let level = self.levels[i];
+            let range = level.offset..level.offset + level.area();
+            let views = [&a[range.clone()], &b[range]];
+            let mut next = [Vec::new(), Vec::new()];
+            for k in 0..2 {
+                let parent =
+                    (i + 1 < self.depth).then(|| (self.levels[i + 1], fields[k].as_slice()));
+                dominant[k] = matching::translation(
+                    level,
+                    views[k],
+                    views[k ^ 1],
+                    dominant[k],
+                    &mut canceled,
+                )?;
+                next[k] = matching::solve(
+                    level,
+                    views[k],
+                    views[k ^ 1],
+                    parent,
+                    dominant[k],
+                    &mut canceled,
+                )?;
+            }
+            fields = next;
+        }
+        check(&mut canceled)?;
+        let cut = guide::is_cut(&hist_a, &hist_b, &fields, &mut canceled)?;
+        check(&mut canceled)?;
+        Ok(FlowPair {
+            level: base,
+            fields,
+            frames: [first, second],
+            luma,
+            cut,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct FlowPair<'a> {
+    level: Level,
+    fields: [Vec<Node>; 2],
+    frames: [&'a [Pixel]; 2],
+    luma: [f32; 3],
+    cut: bool,
+}
+
+impl FlowPair<'_> {
+    pub fn is_cut(&self) -> bool {
+        self.cut
+    }
+    pub fn extent(&self) -> [u32; 2] {
+        [self.level.width as u32, self.level.height as u32]
+    }
+}
+
+fn reserve<T>(len: usize) -> Result<Vec<T>, FlowError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| FlowError::Allocation)?;
+    Ok(out)
+}
+
+fn check(cancel: &mut impl FnMut() -> bool) -> Result<(), FlowError> {
+    if cancel() {
+        Err(FlowError::Canceled)
+    } else {
+        Ok(())
+    }
+}

@@ -245,6 +245,7 @@ operation_tags! {
     ChannelExtract => (215, 213),
     Fog3D => (216, 214),
     MultiIdMatte => (217, 215),
+    MotionBlur => (218, 216),
 }
 
 impl SignatureTag {
@@ -1086,6 +1087,7 @@ impl EffectRenderOp {
             EffectRenderOp::TemporalGrain { grade } => {
                 grade.hash_controls(state);
             }
+            EffectRenderOp::MotionBlur { grade } => grade.hash_controls(state),
             EffectRenderOp::Deflicker { grade } => {
                 grade.semantic_fingerprint().hash(state);
             }

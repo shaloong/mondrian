@@ -1953,6 +1953,7 @@ impl CompiledEffectGraph {
                         EffectRenderOp::TemporalFrameBlend { .. }
                             | EffectRenderOp::TemporalFrameResample { .. }
                             | EffectRenderOp::TemporalGrain { .. }
+                            | EffectRenderOp::MotionBlur { .. }
                             | EffectRenderOp::Deflicker { .. }
                             | EffectRenderOp::AutoCorrectTemporal { .. }
                             | EffectRenderOp::ShadowHighlightTemporal { .. }
@@ -1964,6 +1965,7 @@ impl CompiledEffectGraph {
                             | EffectRenderOp::TemporalFrameBlend { .. }
                             | EffectRenderOp::TemporalFrameResample { .. }
                             | EffectRenderOp::TemporalGrain { .. }
+                            | EffectRenderOp::MotionBlur { .. }
                             | EffectRenderOp::Deflicker { .. }
                             | EffectRenderOp::AutoCorrectTemporal { .. }
                             | EffectRenderOp::ShadowHighlightTemporal { .. }
@@ -4675,6 +4677,12 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             temporal_input: grade.temporal_extent(),
             ..cpu_float
         },
+        EffectRenderOp::MotionBlur { grade } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: grade.window().extent(),
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
+            ..cpu_float
+        },
         // A single frozen reference uses the complete stage-entering raster
         // on both Float32 backends, even for a small requested output.
         EffectRenderOp::Deflicker { grade } => EffectImplementationRequirements {
@@ -4808,6 +4816,7 @@ fn domain_render_op_requirements(
                 | EffectRenderOp::AutoCorrectTemporal { .. }
                 | EffectRenderOp::ShadowHighlight { .. }
                 | EffectRenderOp::ShadowHighlightTemporal { .. }
+                | EffectRenderOp::MotionBlur { .. }
                 | EffectRenderOp::Vegas { .. }
         )
     {

@@ -2,6 +2,105 @@
 
 use super::*;
 
+pub(super) static MOTION_BLUR: Builtin = Builtin {
+    define: |properties, effect_type| {
+        for (key, label, default, min, max, step) in [
+            (
+                "shutter_control",
+                "快门控制（1 居中，2 尾随）",
+                PropertyValue::Int(1),
+                1.,
+                2.,
+                1.,
+            ),
+            (
+                "shutter_angle",
+                "快门角度",
+                PropertyValue::Float(180.),
+                0.,
+                5000.,
+                0.1,
+            ),
+            (
+                "shutter_samples",
+                "快门采样",
+                PropertyValue::Int(5),
+                1.,
+                256.,
+                1.,
+            ),
+            (
+                "vector_detail",
+                "矢量详细信息",
+                PropertyValue::Int(20),
+                5.,
+                100.,
+                1.,
+            ),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                key,
+                "运动模糊",
+                label,
+                default,
+                Some(min),
+                Some(max),
+                Some(step),
+            );
+        }
+    },
+    factory: Factory::Frame(|kind| {
+        let [control, angle, samples, detail] = [
+            "shutter_control",
+            "shutter_angle",
+            "shutter_samples",
+            "vector_detail",
+        ]
+        .map(|key| builtin_parameter_id(kind, key));
+        Arc::new(move |effect, context, graph| {
+            let invalid = |reason: &str| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: reason.into(),
+            };
+            let integer = |id, default| match effect.evaluate_parameter(id, context.time) {
+                Some(PropertyValue::Int(v)) => Ok(v),
+                None => Ok(default),
+                _ => Err(invalid("motion blur requires integral shutter settings")),
+            };
+            let shutter = crate::motion_blur::Shutter {
+                control: integer(&control, 1)?,
+                angle: match effect.evaluate_parameter(&angle, context.time) {
+                    Some(PropertyValue::Float(v)) => v,
+                    None => 180.,
+                    _ => return Err(invalid("shutter angle must be a float")),
+                },
+                samples: integer(&samples, 5)?,
+                detail: integer(&detail, 20)?,
+            };
+            if shutter.angle == 0. || shutter.samples == 1 {
+                return Ok(());
+            }
+            let frame = context
+                .frame_context
+                .ok_or_else(|| invalid("motion blur requires the owner frame grid"))?;
+            if let Some(grade) = crate::motion_blur::MotionBlurGrade::new(
+                shutter,
+                frame,
+                context.time,
+                context.working_color_space.luminance_coefficients(),
+            )
+            .map_err(invalid)?
+            {
+                graph.append_unary(EffectRenderOp::MotionBlur { grade: Arc::new(grade) });
+            }
+            Ok(())
+        })
+    }),
+};
+
 pub(super) static ECHO: Builtin = Builtin {
     define: |properties, effect_type| {
         for (parameter, name, value, minimum, maximum, step) in [

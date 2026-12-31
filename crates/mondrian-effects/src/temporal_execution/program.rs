@@ -27,8 +27,11 @@ pub(super) enum TemporalValueAddress {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum TemporalReads {
+    /// Chronological, distinct frame neighbors. The current edge is ordinary
+    /// input and is inserted exactly once when the window is consumed.
+    Motion(Arc<[TemporalValueAddress]>),
     Blend(TemporalValueAddress),
     Neighbors([Option<TemporalValueAddress>; 2]),
     Resample {
@@ -54,9 +57,32 @@ pub(super) enum TemporalReads {
 }
 
 impl TemporalReads {
-    pub(super) fn values(self) -> impl Iterator<Item = TemporalValueAddress> {
+    pub(super) fn motion_frames(
+        &self,
+        current: TemporalValueAddress,
+        window: &crate::motion_window::MotionWindow,
+    ) -> Option<Vec<TemporalValueAddress>> {
+        let Self::Motion(neighbors) = self else {
+            return None;
+        };
+        if neighbors.len() + 1 != window.shifts().len() {
+            return None;
+        }
+        let mut frames = Vec::with_capacity(neighbors.len() + 1);
+        frames.extend_from_slice(&neighbors[..window.current()]);
+        frames.push(current);
+        frames.extend_from_slice(&neighbors[window.current()..]);
+        Some(frames)
+    }
+    pub(super) fn values(&self) -> impl Iterator<Item = TemporalValueAddress> {
+        let motion: &[TemporalValueAddress] = if let Self::Motion(values) = self {
+            values
+        } else {
+            &[]
+        };
         let slots: [Option<TemporalValueAddress>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES] =
-            match self {
+            match *self {
+                Self::Motion(_) => [None; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
                 Self::Blend(sample) => [Some(sample), None, None, None, None],
                 Self::Neighbors([previous, following]) => [previous, following, None, None, None],
                 Self::Resample { first, following } => [Some(first), following, None, None, None],
@@ -64,7 +90,7 @@ impl TemporalReads {
                 Self::FrameOffsetSample(sample) => [Some(sample), None, None, None, None],
                 Self::Window { samples, .. } => samples,
             };
-        slots.into_iter().flatten()
+        slots.into_iter().flatten().chain(motion.iter().copied())
     }
 }
 
@@ -110,7 +136,8 @@ impl PreparedTemporalValueProgram {
     ) -> Option<TemporalValueAddress> {
         match self.temporal_reads(address)? {
             TemporalReads::Blend(sample) => Some(sample),
-            TemporalReads::Neighbors(_)
+            TemporalReads::Motion(_)
+            | TemporalReads::Neighbors(_)
             | TemporalReads::Resample { .. }
             | TemporalReads::Reference(_)
             | TemporalReads::FrameOffsetSample(_)
@@ -119,7 +146,7 @@ impl PreparedTemporalValueProgram {
     }
 
     pub(super) fn temporal_reads(&self, address: TemporalValueAddress) -> Option<TemporalReads> {
-        self.temporal_samples.get(&address).copied()
+        self.temporal_samples.get(&address).cloned()
     }
 
     pub(super) fn source_times(&self) -> &[TimelineTime] {
@@ -392,6 +419,16 @@ impl TemporalProgramBuilder<'_> {
                             }
                         }
                         Some(TemporalReads::Neighbors(neighbors))
+                    }
+                    crate::EffectRenderOp::MotionBlur { grade } => {
+                        let stage = self.temporal_owner_stage(context, node_id, input)?;
+                        let mut neighbors = Vec::with_capacity(grade.window().shifts().len() - 1);
+                        for &shift in grade.window().shifts() {
+                            if !shift.is_zero() {
+                                neighbors.push(self.visit_sample(context, stage, input, shift)?);
+                            }
+                        }
+                        Some(TemporalReads::Motion(neighbors.into()))
                     }
                     crate::EffectRenderOp::Deflicker { grade } => {
                         let stage = self.temporal_owner_stage(context, node_id, input)?;
@@ -752,6 +789,12 @@ fn fingerprint_program(
             Some(TemporalReads::FrameOffsetSample(sample)) => {
                 hasher.update([5]);
                 hash_address(&mut hasher, *sample);
+            }
+            Some(TemporalReads::Motion(neighbors)) => {
+                hasher.update([7, neighbors.len() as u8]);
+                for &neighbor in neighbors.iter() {
+                    hash_address(&mut hasher, neighbor);
+                }
             }
             Some(TemporalReads::Window { samples, len }) => {
                 hasher.update([6, *len]);

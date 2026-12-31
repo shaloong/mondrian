@@ -259,6 +259,8 @@ pub enum EffectType {
     /// Hold each output on a reduced frame rate by sampling an earlier instant.
     PosterizeTime,
     Timewarp,
+    /// Integrate a shutter over motion-compensated adjacent frame pairs.
+    MotionBlur,
     /// Sweep a beam of light across the frame with an authorable beam and edge.
     LightSweep,
     /// Draw a soft line of light between two points, with a travelling highlight.

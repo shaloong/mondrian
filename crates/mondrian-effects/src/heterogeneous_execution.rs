@@ -6483,6 +6483,7 @@ pub(crate) fn cpu_node_scratch_frames(
             crate::EffectRenderOp::TemporalFrameBlend { .. }
             | crate::EffectRenderOp::TemporalFrameResample { .. }
             | crate::EffectRenderOp::TemporalGrain { .. }
+            | crate::EffectRenderOp::MotionBlur { .. }
             | crate::EffectRenderOp::Deflicker { .. }
             | crate::EffectRenderOp::VideoCollage { .. }
             | crate::EffectRenderOp::Caustics { .. }

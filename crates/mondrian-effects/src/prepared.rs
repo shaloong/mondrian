@@ -2235,6 +2235,10 @@ fn specialize_builtin_definition(
             temporal_input: posterize_time_author_time_extent(effect),
             ..contract
         },
+        crate::EffectType::MotionBlur => EffectExecutionContract {
+            temporal_input: crate::motion_blur::author_time_extent(effect, frame_context),
+            ..contract
+        },
         crate::EffectType::Timewarp => EffectExecutionContract {
             temporal_input: frame_context.map_or(EffectTemporalInputExtent::UNBOUNDED, |frame| {
                 let span = crate::EffectTemporalSpan::Finite(frame.available_range().duration);

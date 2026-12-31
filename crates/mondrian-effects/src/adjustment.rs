@@ -1299,6 +1299,7 @@ pub(crate) fn apply_render_op(
         EffectRenderOp::TemporalFrameBlend { .. }
         | EffectRenderOp::TemporalFrameResample { .. }
         | EffectRenderOp::TemporalGrain { .. }
+        | EffectRenderOp::MotionBlur { .. }
         | EffectRenderOp::Deflicker { .. } => {
             return Err(EffectExecutionError::TemporalFrameProviderRequired);
         }
@@ -2191,6 +2192,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::TemporalFrameBlend { .. }
         | EffectRenderOp::TemporalFrameResample { .. }
         | EffectRenderOp::TemporalGrain { .. }
+        | EffectRenderOp::MotionBlur { .. }
         | EffectRenderOp::Deflicker { .. }
         | EffectRenderOp::Scanlines { .. }
         | EffectRenderOp::LightLeak { .. }
@@ -4389,6 +4391,7 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::TemporalFrameBlend { .. }
         | EffectRenderOp::TemporalFrameResample { .. }
         | EffectRenderOp::TemporalGrain { .. }
+        | EffectRenderOp::MotionBlur { .. }
         | EffectRenderOp::Deflicker { .. } => Ok(false),
         EffectRenderOp::Lut3D { lut, intensity, options } => {
             lut.apply_rgba_f32_in_place_with_options_controlled(

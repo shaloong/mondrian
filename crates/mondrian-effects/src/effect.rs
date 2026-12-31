@@ -1429,6 +1429,11 @@ pub enum EffectRenderOp {
         /// Bound offsets and shared RGB calibration.
         grade: crate::grain_temporal::GrainTemporalGrade,
     },
+    /// Finite shutter over distinct, stage-entering frame samples.
+    MotionBlur {
+        /// Exposure phases, exact owner-relative samples and luma weights.
+        grade: Arc<crate::motion_blur::MotionBlurGrade>,
+    },
     /// First-frame colour stabilisation driven by current and reference samples.
     ///
     /// Both Float32 backends require the stage-entering value at the
@@ -2388,6 +2393,7 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::TemporalGrain { grade } => {
                 formatter.debug_tuple("TemporalGrain").field(grade).finish()
             }
+            Self::MotionBlur { grade } => formatter.debug_tuple("MotionBlur").field(grade).finish(),
             Self::Deflicker { grade } => {
                 formatter.debug_struct("Deflicker").field("grade", grade).finish()
             }
@@ -3418,6 +3424,7 @@ impl EffectRenderOp {
             EffectRenderOp::TemporalFrameBlend { .. } => 2,
             EffectRenderOp::TemporalFrameResample { .. } => 2,
             EffectRenderOp::TemporalGrain { .. } => 3,
+            EffectRenderOp::MotionBlur { grade } => grade.estimated_cost(),
             EffectRenderOp::Deflicker { .. } => 2,
             EffectRenderOp::SimpleWireRemoval { .. } => 6,
             EffectRenderOp::SpatialGrain { .. } => 3,
@@ -6236,6 +6243,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             | "circle_1_type" | "circle_2_type" | "circle_3_type" | "circle_4_type" | "operation",
         ) => ParameterUnit::Unitless,
         (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
+        (EffectType::MotionBlur, "shutter_angle") => ParameterUnit::Degrees,
+        (EffectType::MotionBlur, _) => ParameterUnit::Unitless,
         (EffectType::ParticleSystem, "emitter_position") => ParameterUnit::Normalized,
         (EffectType::PlanarTracker | EffectType::AutoReframe, "reference_frame") => {
             ParameterUnit::Frames
@@ -8206,6 +8215,12 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             temporal_input: EffectTemporalInputExtent::UNBOUNDED,
             roi_propagation: EffectRoiPropagation::FullFrame,
             topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::MotionBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
         EffectType::Deflicker => EffectExecutionContract {

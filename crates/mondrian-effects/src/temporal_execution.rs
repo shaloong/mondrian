@@ -3500,6 +3500,11 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
                                 };
                                 self.temporal_grain(input, neighbors, grade, control)?
                             }
+                            crate::EffectRenderOp::MotionBlur { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                self.temporal_motion_blur(address, input, &grade, control)?
+                            }
                             crate::EffectRenderOp::Deflicker { grade } => {
                                 let input =
                                     self.temporal_program.address_for_input(context, input)?;
@@ -4420,6 +4425,59 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
         Ok(current)
     }
 
+    fn temporal_motion_blur(
+        &mut self,
+        address: TemporalValueAddress,
+        input: TemporalValueAddress,
+        grade: &crate::motion_blur::MotionBlurGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        use crate::motion_blur::IntegrationError;
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "motion blur requires a full raster",
+            });
+        }
+        let extent = [
+            self.raster_region.frame_width(),
+            self.raster_region.frame_height(),
+        ];
+        let addresses = self
+            .temporal_program
+            .temporal_reads(address)
+            .and_then(|reads| reads.motion_frames(input, grade.window()))
+            .ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "motion blur lost its temporal neighbors",
+            })?;
+        let frames = addresses
+            .into_iter()
+            .map(|a| self.take_value(a))
+            .collect::<Result<Vec<_>, _>>()?;
+        let budget = self.working.reserve_motion_blur(grade, extent)?;
+        let views = frames.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let output =
+            crate::motion_blur::motion_blur_frame_f32(grade, extent, &views, budget, || {
+                processor_input_checkpoint(self.request, control)
+            })
+            .map_err(|e| match e {
+                IntegrationError::Checkpoint(e) => e,
+                IntegrationError::InvalidWindow => {
+                    EffectTemporalExecutionError::InvalidGraphLiveness {
+                        reason: "motion blur inputs differ in size",
+                    }
+                }
+                IntegrationError::Analysis(_) => {
+                    EffectTemporalExecutionError::InvalidTemporalOperation {
+                        reason: "motion blur analysis failed on the working raster",
+                    }
+                }
+            })?;
+        for _ in 1..frames.len() {
+            self.working.release_frame()?;
+        }
+        Ok(output)
+    }
+
     /// Apply first-frame colour stabilisation to the complete current raster.
     ///
     /// The reference frame is the exact `start` instant frozen by the value
@@ -4794,6 +4852,27 @@ struct ScalarWorkingSet {
 impl ScalarWorkingSet {
     const fn new(budget: usize, frame_bytes: usize) -> Self {
         Self { budget, frame_bytes, resident_bytes: 0, peak: 0 }
+    }
+
+    // The private difference plane becomes the result. Reserve its lifetime
+    // with one pair of analysis pyramids while all incoming values are live.
+    fn reserve_motion_blur(
+        &mut self,
+        grade: &crate::motion_blur::MotionBlurGrade,
+        extent: [u32; 2],
+    ) -> Result<u64, EffectTemporalExecutionError> {
+        let bytes = grade.scratch_bytes(extent).map_err(|_| {
+            EffectTemporalExecutionError::InvalidTemporalOperation {
+                reason: "motion analysis grid is outside its supported dimensions",
+            }
+        })?;
+        self.ensure_transient(usize::try_from(bytes).map_err(|_| {
+            EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                required_bytes: usize::MAX,
+                budget_bytes: self.budget,
+            }
+        })?)?;
+        Ok(bytes)
     }
 
     /// Schedule and execute against the same peak while primary, source

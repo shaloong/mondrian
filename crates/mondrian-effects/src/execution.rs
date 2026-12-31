@@ -4534,6 +4534,7 @@ fn effect_render_op_supports_rgba_f32(op: &EffectRenderOp) -> bool {
         EffectRenderOp::TemporalFrameBlend { .. }
         | EffectRenderOp::TemporalFrameResample { .. }
         | EffectRenderOp::TemporalGrain { .. }
+        | EffectRenderOp::MotionBlur { .. }
         | EffectRenderOp::Deflicker { .. }
         | EffectRenderOp::DisplacementMap { .. }
         | EffectRenderOp::VideoCollage { .. }
@@ -4750,6 +4751,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::TemporalFrameBlend { .. } => "temporal_frame_blend",
         EffectRenderOp::TemporalFrameResample { .. } => "temporal_frame_resample",
         EffectRenderOp::TemporalGrain { .. } => "temporal_grain",
+        EffectRenderOp::MotionBlur { .. } => "motion_blur",
         EffectRenderOp::Deflicker { .. } => "deflicker",
         EffectRenderOp::SimpleWireRemoval { .. } => "simple_wire_removal",
         EffectRenderOp::SpatialGrain { .. } => "spatial_grain",
