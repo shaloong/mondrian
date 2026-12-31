@@ -105,6 +105,7 @@ pub(crate) struct EffectSpatialGpu {
     particle_system: std::sync::OnceLock<crate::particle_system_gpu::ParticleGpu>,
     point_trails: std::sync::OnceLock<crate::point_trails_gpu::PointTrailsGpu>,
     data_plane: std::sync::OnceLock<crate::data_plane_gpu::DataPlaneGpu>,
+    ambient_occlusion: std::sync::OnceLock<crate::ambient_occlusion_gpu::AmbientOcclusionGpu>,
     field_depth: std::sync::OnceLock<crate::field_depth_gpu::FieldDepthGpu>,
     motion_warp: std::sync::OnceLock<crate::motion_warp_gpu::MotionWarpGpu>,
     detail_preserving_upscale:
@@ -177,6 +178,7 @@ impl EffectSpatialGpu {
             glass: std::sync::OnceLock::new(),
             light_rays: std::sync::OnceLock::new(),
             data_plane: std::sync::OnceLock::new(),
+            ambient_occlusion: std::sync::OnceLock::new(),
             field_depth: std::sync::OnceLock::new(),
             camera_lens_blur: std::sync::OnceLock::new(),
             surfaces: Default::default(),
@@ -1862,6 +1864,7 @@ impl EffectSpatialGpu {
                 | EffectGpuSpatialPass::Equalize { .. }
                 | EffectGpuSpatialPass::MultiIdMatte { .. }
                 | EffectGpuSpatialPass::DataMatte { .. }
+                | EffectGpuSpatialPass::AmbientOcclusion { .. }
                 | EffectGpuSpatialPass::ChannelExtract { .. }
                 | EffectGpuSpatialPass::FieldDepth { .. }
                 | EffectGpuSpatialPass::PointTrails { .. }
@@ -2050,7 +2053,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::DetailPreservingUpscale { .. } => Ok(1),
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
-            EffectGpuSpatialPass::MultiIdMatte { .. } | EffectGpuSpatialPass::DataMatte { .. } | EffectGpuSpatialPass::ChannelExtract { .. } | EffectGpuSpatialPass::FieldDepth { .. } => Ok(0),
+            EffectGpuSpatialPass::MultiIdMatte { .. } | EffectGpuSpatialPass::DataMatte { .. } | EffectGpuSpatialPass::AmbientOcclusion { .. } | EffectGpuSpatialPass::ChannelExtract { .. } | EffectGpuSpatialPass::FieldDepth { .. } => Ok(0),
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
             EffectGpuSpatialPass::CropZoom { .. } => Ok(0),
             EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
@@ -2595,6 +2598,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::VectorBlur { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::MultiIdMatte { .. }
             | EffectGpuSpatialPass::DataMatte { .. }
+            | EffectGpuSpatialPass::AmbientOcclusion { .. }
             | EffectGpuSpatialPass::ChannelExtract { .. }
             | EffectGpuSpatialPass::FieldDepth { .. }
             | EffectGpuSpatialPass::CameraLensBlur { auxiliary: Some(_), .. }
@@ -3584,6 +3588,10 @@ impl EffectSpatialGpu {
             | DataPlaneOperation::Extract(_) => self
                 .data_plane
                 .get_or_init(|| crate::data_plane_gpu::DataPlaneGpu::new(device))
+                .record(device, encoder, source, auxiliary, destination, grade),
+            DataPlaneOperation::Occlusion(grade) => self
+                .ambient_occlusion
+                .get_or_init(|| crate::ambient_occlusion_gpu::AmbientOcclusionGpu::new(device))
                 .record(device, encoder, source, auxiliary, destination, grade),
             DataPlaneOperation::FieldDepth(grade) => self
                 .field_depth

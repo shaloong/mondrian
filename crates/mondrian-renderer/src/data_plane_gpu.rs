@@ -19,6 +19,9 @@ pub(crate) fn plan(
     extent: EffectFrameExtent,
 ) -> Result<ResourcePlan, EffectSpatialGpuError> {
     let filter = match grade.into() {
+        DataPlaneOperation::Occlusion(grade) => {
+            return crate::ambient_occlusion_gpu::plan(grade, extent)
+        }
         DataPlaneOperation::FieldDepth(grade) => {
             return crate::field_depth_gpu::plan(grade, extent)
         }
@@ -108,7 +111,9 @@ impl DataPlaneGpu {
             DataPlaneOperation::MultiId(g) => (g.gpu_controls(), 4),
             DataPlaneOperation::Matte(g) => (g.gpu_controls(), 0),
             DataPlaneOperation::Extract(g) => (g.gpu_controls(), 3),
-            DataPlaneOperation::FieldDepth(_) => return Err(DataMatteError::InvalidGrid.into()),
+            DataPlaneOperation::Occlusion(_) | DataPlaneOperation::FieldDepth(_) => {
+                return Err(DataMatteError::InvalidGrid.into())
+            }
         };
         let (width, height) = (source.width(), source.height());
         let resources = plan(grade, EffectFrameExtent::new(width, height))?;

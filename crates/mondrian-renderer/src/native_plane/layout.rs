@@ -6,7 +6,7 @@ type Names = &'static [&'static str];
 
 fn layouts(kind: PlaneKind) -> &'static [Names] {
     match kind {
-        PlaneKind::MultiId { .. } => &[],
+        PlaneKind::MultiId { .. } | PlaneKind::Occlusion(_) => &[],
         PlaneKind::Depth | PlaneKind::FogDepth => &[&["Z"]],
         PlaneKind::Coverage => &[&["Coverage"]],
         PlaneKind::TextureUv => &[&["U", "V"], &["UV.X", "UV.Y"]],

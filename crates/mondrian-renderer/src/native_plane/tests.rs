@@ -1,3 +1,4 @@
+mod occlusion;
 use tempfile::TempDir;
 
 use super::*;
@@ -24,8 +25,19 @@ fn original(channels: Vec<Channel<'_>>) -> (TempDir, NativePlaneSource) {
 }
 
 fn with_attributes(
-    mut channels: Vec<Channel<'_>>,
+    channels: Vec<Channel<'_>>,
     metadata: &[(&str, &str)],
+) -> (TempDir, NativePlaneSource) {
+    with_metadata(channels, |file| {
+        for &(key, value) in metadata {
+            attribute(file, key, "string", value.as_bytes());
+        }
+    })
+}
+
+fn with_metadata(
+    mut channels: Vec<Channel<'_>>,
+    append: impl FnOnce(&mut Vec<u8>),
 ) -> (TempDir, NativePlaneSource) {
     for name in ["A", "B", "G", "R"] {
         channels.push(floats(name, [1.0; 8]));
@@ -42,9 +54,7 @@ fn with_attributes(
     list.push(0);
 
     let mut file = vec![0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0];
-    for &(key, value) in metadata {
-        attribute(&mut file, key, "string", value.as_bytes());
-    }
+    append(&mut file);
     attribute(&mut file, "channels", "chlist", &list);
     attribute(&mut file, "compression", "compression", &[0]);
     let bounds =

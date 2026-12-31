@@ -216,6 +216,52 @@ fn spatial_chain_multi_id_matte_combines_weighted_selection_without_hidden_fallb
     );
 }
 
+#[test]
+fn spatial_chain_ambient_occlusion_integrates_original_rays_in_bounded_tiles() {
+    use mondrian_effects::ambient_occlusion::{
+        camera::{Camera, CameraRequest, Eye, Intrinsics},
+        AmbientOcclusionGrade, Kernel, Settings,
+    };
+    let intrinsics = Intrinsics::new(86., 72., 46.25, 19.875).unwrap();
+    let grades = [
+        (Kernel::Uniform, true, 2000),
+        (Kernel::Near, false, 4096),
+        (Kernel::Near, true, 37),
+    ]
+    .map(|(kernel, composite, samples)| {
+        DataPlaneOperation::Occlusion(
+            AmbientOcclusionGrade::new(Settings {
+                camera: CameraRequest {
+                    camera: Camera::Manual(intrinsics),
+                    eye: Eye::Default,
+                    composite,
+                },
+                kernel,
+                radius: 3.,
+                samples,
+                gamma: if composite { 1. } else { 1.8 },
+                lift: 0.03,
+                tint: [1., 0.2, 1.],
+            })
+            .unwrap(),
+        )
+    });
+    check_data_plane(
+        |index| {
+            let (x, y) = (index % 86, index / 86);
+            let z = if index % 131 == 0 {
+                f32::INFINITY
+            } else if (x / 8 + y / 7) % 2 == 0 {
+                9.
+            } else {
+                10. + (x as f32) * 0.0005
+            };
+            intrinsics.sample(x, y, z)
+        },
+        &grades,
+    );
+}
+
 fn check_data_plane(sample: impl Fn(u32) -> [f32; 4], grades: &[DataPlaneOperation]) {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("hardware required for data matte");
@@ -294,6 +340,7 @@ fn check_data_plane(sample: impl Fn(u32) -> [f32; 4], grades: &[DataPlaneOperati
         let aux = builder.append_external_input(0, format, EffectColorDomainContract::SCENE_LINEAR);
         let op = match grade {
             DataPlaneOperation::Extract(grade) => EffectRenderOp::ChannelExtract { grade },
+            DataPlaneOperation::Occlusion(grade) => EffectRenderOp::AmbientOcclusion { grade },
             DataPlaneOperation::MultiId(grade) => EffectRenderOp::MultiIdMatte {
                 grade,
                 selection: std::sync::Arc::new(multi_id_selection()),

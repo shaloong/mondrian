@@ -468,6 +468,7 @@ fn estimate_ns(
                         | EffectGpuSpatialPass::MultiIdMatte { .. }
                         | EffectGpuSpatialPass::DataMatte { .. }
                         | EffectGpuSpatialPass::ChannelExtract { .. }
+                        | EffectGpuSpatialPass::AmbientOcclusion { .. }
                         | EffectGpuSpatialPass::FieldDepth { .. }
                         | EffectGpuSpatialPass::CameraLensBlur { .. }
                         | EffectGpuSpatialPass::SurfaceMap { .. }
@@ -523,6 +524,9 @@ fn three_way_color_taps(grade: &mondrian_effects::ThreeWayColorGrade) -> f64 {
 
 /// Per-pixel GPU cost of one texture pass of this kernel.
 fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::AmbientOcclusion { grade, .. } = pass {
+        return 3.0 + f64::from(grade.settings().samples) * 0.7;
+    }
     if let EffectGpuSpatialPass::FieldDepth { grade, .. } = pass {
         // Input taps sample a depth and color pair. Coarse taps read two
         // compact buffers. Count the bounded aperture footprint only once.
@@ -918,6 +922,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::AmbientOcclusion { grade, .. } = pass {
+        return f64::from(grade.estimated_cost());
+    }
     if let EffectGpuSpatialPass::FieldDepth { grade, .. } = pass {
         return 10. * f64::from(grade.estimated_cost()) / f64::from(1 + grade.coarse_levels());
     }

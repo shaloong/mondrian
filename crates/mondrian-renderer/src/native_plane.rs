@@ -4,6 +4,7 @@
 //! and alpha association. The four output lanes are data, not RGBA color.
 
 mod layout;
+mod projection;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +39,10 @@ pub enum NativePlaneError {
     Media(#[from] PlaneError),
     #[error("native planes require the original single-frame video stream at index 0")]
     Stream,
+    #[error("cannot composite another eye's occlusion over the default view")]
+    EyeMismatch,
+    #[error(transparent)]
+    Projection(#[from] mondrian_effects::ambient_occlusion::camera::ProjectionError),
     #[error("missing native {0} channel")]
     Missing(&'static str),
     #[error("ambiguous native {0} channel")]
@@ -61,6 +66,11 @@ enum PlaneInput {
         indices: Vec<usize>,
     },
     Weighted(IdSelection),
+    Projected {
+        catalog: PlaneCatalog,
+        index: usize,
+        intrinsics: mondrian_effects::ambient_occlusion::camera::Intrinsics,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -122,9 +132,15 @@ impl NativePlaneSource {
             if list.is_some() {
                 return Err(PlaneError::Selection.into());
             }
-            let indices = layout::select(catalog.channels(), kind, self.encoded)?;
-            let bytes = catalog.working_set_bytes(&indices)?;
-            (PlaneInput::Channels { catalog, indices }, bytes)
+            if let PlaneKind::Occlusion(request) = kind {
+                let (index, intrinsics) = projection::select(&catalog, request, self.encoded)?;
+                let bytes = catalog.working_set_bytes(&[index])?;
+                (PlaneInput::Projected { catalog, index, intrinsics }, bytes)
+            } else {
+                let indices = layout::select(catalog.channels(), kind, self.encoded)?;
+                let bytes = catalog.working_set_bytes(&indices)?;
+                (PlaneInput::Channels { catalog, indices }, bytes)
+            }
         };
         let working_set_bytes = conversion_budget(self.encoded, decode_bytes)?;
         Ok(NativePlanePlan {
@@ -188,27 +204,48 @@ impl NativePlanePlan {
         &self,
         mut canceled: impl FnMut() -> bool,
     ) -> Result<Vec<[f32; 4]>, NativePlaneError> {
-        let (data, samples) = match &self.input {
-            PlaneInput::Channels { catalog, indices } => (
-                catalog.channels()[indices[0]].data_window,
-                catalog.decode(&self.source.path, indices, self.decode_bytes, &mut canceled)?,
-            ),
-            PlaneInput::Weighted(selected) => (
-                selected.data_window(),
-                vec![PlaneSamples::Float(selected.decode(
+        let output = match &self.input {
+            PlaneInput::Projected { catalog, index, intrinsics } => {
+                let values = catalog.decode(
+                    &self.source.path,
+                    &[*index],
+                    self.decode_bytes,
+                    &mut canceled,
+                )?;
+                projection::pack(
+                    *intrinsics,
+                    catalog.channels()[*index].data_window,
+                    self.source.encoded,
+                    &values,
+                    &mut canceled,
+                )?
+            }
+            PlaneInput::Channels { catalog, indices } => {
+                let samples =
+                    catalog.decode(&self.source.path, indices, self.decode_bytes, &mut canceled)?;
+                project(
+                    catalog.channels()[indices[0]].data_window,
+                    self.kind,
+                    self.source.encoded,
+                    &samples,
+                    &mut canceled,
+                )?
+            }
+            PlaneInput::Weighted(selected) => {
+                let sample = PlaneSamples::Float(selected.decode(
                     &self.source.path,
                     self.decode_bytes,
                     &mut canceled,
-                )?)],
-            ),
+                )?);
+                project(
+                    selected.data_window(),
+                    self.kind,
+                    self.source.encoded,
+                    &[sample],
+                    &mut canceled,
+                )?
+            }
         };
-        let output = project(
-            data,
-            self.kind,
-            self.source.encoded,
-            &samples,
-            &mut canceled,
-        )?;
         if canceled() {
             return Err(PlaneError::Cancelled.into());
         }
