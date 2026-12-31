@@ -17,6 +17,8 @@ const SHADER: &str = concat!(
     "\n",
     include_str!("shatter.wgsl"),
     "\n",
+    include_str!("picture_sampling.wgsl"),
+    "\n",
     include_str!("surface_scene.wgsl"),
     "\n",
     include_str!("shatter_resolve.wgsl"),

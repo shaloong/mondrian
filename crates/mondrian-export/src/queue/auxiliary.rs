@@ -1753,6 +1753,58 @@ mod tests {
     }
 
     #[test]
+    fn export_foam_replays_independent_timed_sources_and_non_monotone_frames() {
+        let kind = EffectType::Foam;
+        let mut node = instantiate_effect_node(kind.clone()).unwrap();
+        let mut children = Vec::new();
+        for (n, (role, color)) in [
+            ("texture_layer", Color::WHITE),
+            ("environment", Color::from_hex(0xff0000)),
+            ("flow_map", Color::BLACK),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut child = Sequence::new(role);
+            child.settings.resolution = Resolution { width: 11 + n as u32, height: 13 };
+            child.video_tracks[0].add_clip(solid(color, TimelineTime::ZERO)).unwrap();
+            node.set_static_value_by_parameter(
+                &kind.parameter_id(role).unwrap(),
+                PropertyValue::VisualSource(VisualSourceReference::Sequence {
+                    sequence_id: child.id,
+                    retime: mondrian_core::VisualSourceRetime {
+                        time_offset: TimelineTime::new(n as i64, 30).unwrap(),
+                        ..Default::default()
+                    },
+                }),
+            )
+            .unwrap();
+            children.push(child);
+        }
+        for (key, value) in [
+            ("position", PropertyValue::Vec2([8., 8.].into())),
+            ("reflection", PropertyValue::Float(0.8)),
+            ("composite_size", PropertyValue::Float(5.)),
+            ("speed", PropertyValue::Float(1.)),
+        ] {
+            node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let mut timeline = snapshot_with_effect(node);
+        timeline.sequences = children;
+        timeline.sequence.settings.frame_rate = mondrian_core::Rational::new(30, 1);
+        let mut session = ExportVisualRenderSession::default();
+        let mut draw =
+            |frame| render_float_auxiliary_delivery(&timeline, frame, &mut session, false);
+        let first = draw(4);
+        let later = draw(11);
+        assert_eq!(first.len(), 16 * 16 * 4);
+        assert!(first.chunks_exact(4).any(|p| p[0] > 0.01));
+        assert_ne!(first, later);
+        assert_eq!(first, draw(4));
+    }
+
+    #[test]
     fn export_caustics_selects_the_first_active_sequence_light_at_the_delivery_time() {
         use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
         let kind = EffectType::Caustics;

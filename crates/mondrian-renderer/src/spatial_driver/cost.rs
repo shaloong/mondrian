@@ -478,6 +478,7 @@ fn estimate_ns(
                         | EffectGpuSpatialPass::Caustics { .. }
                         | EffectGpuSpatialPass::CardDance { .. }
                         | EffectGpuSpatialPass::Shatter { .. }
+                        | EffectGpuSpatialPass::Foam { .. }
                         | EffectGpuSpatialPass::TimeDisplacement { .. }
                         | EffectGpuSpatialPass::Fog3D { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
@@ -904,6 +905,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             _ => 1.5,
         },
         "caustics" => 3.5,
+        "foam" => 2.4,
         "card_dance" => 6.0,
         "shatter" => 14.0,
         "video_collage" => 2.0,
@@ -1159,6 +1161,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
             _ => 4.0,
         },
         "caustics" => 28.0,
+        "foam" => 21.0,
         "card_dance" => 45.0,
         "shatter" => 180.0,
         "video_collage" => 12.0,

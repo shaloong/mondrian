@@ -89,6 +89,7 @@ pub(crate) fn plan(
         EffectGpuSpatialPass::Caustics { .. } => crate::caustics_gpu::plan(pass, extent),
         EffectGpuSpatialPass::CardDance { .. } => crate::card_dance_gpu::plan(pass, extent),
         EffectGpuSpatialPass::Shatter { .. } => crate::shatter_gpu::plan(pass, extent),
+        EffectGpuSpatialPass::Foam { .. } => crate::foam_gpu::plan(pass, extent),
         EffectGpuSpatialPass::TimeDisplacement { .. } => {
             crate::time_displacement_gpu::result::plan(pass, extent)
         }
@@ -103,6 +104,7 @@ pub(crate) struct MultiSourceGpu {
     caustics: OnceLock<crate::caustics_gpu::CausticsGpu>,
     card_dance: OnceLock<crate::card_dance_gpu::CardDanceGpu>,
     shatter: OnceLock<crate::shatter_gpu::ShatterGpu>,
+    foam: OnceLock<crate::foam_gpu::FoamGpu>,
     time_displacement: OnceLock<crate::time_displacement_gpu::result::Publish>,
     fog: OnceLock<crate::fog3d_gpu::Fog3DGpu>,
     collage: OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
@@ -158,6 +160,9 @@ impl MultiSourceGpu {
                 .shatter
                 .get_or_init(|| crate::shatter_gpu::ShatterGpu::new(job.device))
                 .record(job),
+            EffectGpuSpatialPass::Foam { .. } => {
+                self.foam.get_or_init(|| crate::foam_gpu::FoamGpu::new(job.device)).record(job)
+            }
             EffectGpuSpatialPass::VideoCollage { .. } => self
                 .collage
                 .get_or_init(|| crate::video_collage_gpu::VideoCollageGpu::new(job.device))

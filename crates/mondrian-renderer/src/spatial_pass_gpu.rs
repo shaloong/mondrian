@@ -79,6 +79,8 @@ pub(crate) enum EffectSpatialGpuError {
     #[error(transparent)]
     Shatter(#[from] mondrian_effects::ShatterError),
     #[error(transparent)]
+    Foam(#[from] mondrian_effects::FoamError),
+    #[error(transparent)]
     Fog3D(#[from] mondrian_effects::fog3d::Fog3DError),
     #[error(transparent)]
     Caustics(#[from] mondrian_effects::CausticsError),
@@ -1877,6 +1879,7 @@ impl EffectSpatialGpu {
                 | EffectGpuSpatialPass::Caustics { .. }
                 | EffectGpuSpatialPass::CardDance { .. }
                 | EffectGpuSpatialPass::Shatter { .. }
+                | EffectGpuSpatialPass::Foam { .. }
                 | EffectGpuSpatialPass::TimeDisplacement { .. }
                 | EffectGpuSpatialPass::Fog3D { .. }
                 | EffectGpuSpatialPass::PaintBucket { .. }
@@ -2073,7 +2076,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
             EffectGpuSpatialPass::Caustics { .. } => Ok(0),
-            EffectGpuSpatialPass::Shatter { .. } | EffectGpuSpatialPass::CardDance { .. } | EffectGpuSpatialPass::TimeDisplacement { .. }
+            EffectGpuSpatialPass::Shatter { .. } | EffectGpuSpatialPass::Foam { .. } | EffectGpuSpatialPass::CardDance { .. } | EffectGpuSpatialPass::TimeDisplacement { .. }
             | EffectGpuSpatialPass::Fog3D { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
@@ -2570,6 +2573,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Caustics { .. }
             | EffectGpuSpatialPass::CardDance { .. }
             | EffectGpuSpatialPass::Shatter { .. }
+            | EffectGpuSpatialPass::Foam { .. }
             | EffectGpuSpatialPass::TimeDisplacement { .. }
             | EffectGpuSpatialPass::Fog3D { .. }
             | EffectGpuSpatialPass::VideoCollage { .. } => {

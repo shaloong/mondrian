@@ -340,6 +340,37 @@ fn caustics_preview_samples_three_timed_roles_without_swapping_the_sky_and_surfa
 }
 
 #[test]
+fn foam_preview_samples_texture_reflection_and_flow_at_their_own_times() {
+    use mondrian_core::Color;
+    let render = |sky| {
+        render_three_sequence_ports(
+            EffectType::Foam,
+            ["texture_layer", "environment", "flow_map"],
+            [Color::WHITE, sky, Color::BLACK],
+            [
+                ("position", PropertyValue::Vec2([1.5, 0.5].into())),
+                ("producer_x", PropertyValue::Float(0.)),
+                ("producer_y", PropertyValue::Float(0.)),
+                ("wobble", PropertyValue::Float(0.)),
+                ("size", PropertyValue::Float(4.)),
+                ("variation", PropertyValue::Float(0.)),
+                ("texture", PropertyValue::Enum("solid".into())),
+                ("composite_size", PropertyValue::Float(50.)),
+                ("reflection", PropertyValue::Float(1.)),
+                ("reflection_mix", PropertyValue::Float(1.)),
+            ],
+        )
+    };
+    let red = render(Color::from_hex(0xff0000));
+    let blue = render(Color::from_hex(0x0000ff));
+    assert_eq!(red.len(), 3);
+    assert_eq!(blue.len(), 3);
+    assert!(red[1][0] > blue[1][0] + 0.1, "{red:?} vs {blue:?}");
+    assert!(blue[1][2] > red[1][2] + 0.1, "{red:?} vs {blue:?}");
+    assert!(red.iter().chain(&blue).all(|p| (p[3] - 1.).abs() < 1e-6));
+}
+
+#[test]
 fn card_dance_preview_samples_the_back_and_scales_it_with_a_second_gradient() {
     use mondrian_core::Color;
     let output = render_three_sequence_ports(
