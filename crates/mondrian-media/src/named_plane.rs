@@ -6,6 +6,9 @@
 
 mod decode;
 mod header;
+mod weighted;
+
+pub use weighted::{IdLayer, IdSelection, IdSelector};
 
 #[cfg(test)]
 mod tests;

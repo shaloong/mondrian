@@ -36,6 +36,16 @@ pub(super) fn working_set_bytes(catalog: &Catalog, indices: &[usize]) -> Result<
         output = output.checked_add(size.area() * 4).ok_or(PlaneError::Limit("output size"))?;
     }
 
+    block_working_set(catalog, indices, output)
+}
+
+// The regular reader retains all requested samples. Streaming reductions
+// account for just their accumulated output but decode the same native blocks.
+pub(super) fn block_working_set(
+    catalog: &Catalog,
+    indices: &[usize],
+    output: usize,
+) -> Result<usize, PlaneError> {
     let mut scratch = 0;
     let mut expanded = 0u64;
     for (part, header) in catalog.metadata.headers.iter().enumerate() {
@@ -74,8 +84,7 @@ pub(super) fn read(
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<PlaneSamples>, PlaneError> {
     let mut outputs = Vec::with_capacity(indices.len());
-    let mut routes = vec![None; catalog.channels.len()];
-    for (output, &index) in indices.iter().enumerate() {
+    for &index in indices {
         if cancelled() {
             return Err(PlaneError::Cancelled);
         }
@@ -85,6 +94,31 @@ pub(super) fn read(
             PlaneKind::F16 | PlaneKind::F32 => PlaneSamples::Float(allocate(len)?),
             PlaneKind::U32 => PlaneSamples::Uint(allocate(len)?),
         });
+    }
+    read_blocks(
+        file,
+        catalog,
+        indices,
+        cancelled,
+        |header, block, destinations, _| copy_channels(header, block, destinations, &mut outputs),
+    )?;
+    Ok(outputs)
+}
+
+pub(super) fn read_blocks<C: FnMut() -> bool>(
+    file: &mut File,
+    catalog: &Catalog,
+    indices: &[usize],
+    cancelled: &mut C,
+    mut visit: impl FnMut(
+        &Header,
+        UncompressedBlock,
+        &[Option<usize>],
+        &mut C,
+    ) -> Result<(), PlaneError>,
+) -> Result<(), PlaneError> {
+    let mut routes = vec![None; catalog.channels.len()];
+    for (output, &index) in indices.iter().enumerate() {
         routes[index] = Some(output);
     }
 
@@ -124,16 +158,16 @@ pub(super) fn read(
             let (chunk, bytes) = read_chunk(&mut reader, catalog, part, ordinal)?;
             end = start.checked_add(bytes).ok_or(PlaneError::Invalid("block end"))?;
             let block = UncompressedBlock::decompress_chunk(chunk, &catalog.metadata, true)?;
-            copy_channels(header, block, destinations, &mut outputs)?;
+            visit(header, block, destinations, cancelled)?;
         }
     }
     if cancelled() {
         return Err(PlaneError::Cancelled);
     }
-    Ok(outputs)
+    Ok(())
 }
 
-fn allocate<T: Default + Copy>(len: usize) -> Result<Vec<T>, PlaneError> {
+pub(super) fn allocate<T: Default + Copy>(len: usize) -> Result<Vec<T>, PlaneError> {
     let mut data = Vec::new();
     data.try_reserve_exact(len).map_err(|_| PlaneError::Limit("plane allocation"))?;
     data.resize(len, T::default());
