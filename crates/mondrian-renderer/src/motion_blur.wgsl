@@ -41,8 +41,15 @@ fn integrate_shutter(@builtin(global_invocation_id) id:vec3u){
     }else if (atomicLoad(&stopped)&branch)==0u && exposure.flags.x!=0u {
         let near=textureLoad(origin_frame,vec2i(p),0);
         let far=textureLoad(endpoint_frame,vec2i(p),0);
-        let forward=flow_warp(0u,0u,p,near,endpoint_frame,exposure.color.xyz).motion;
-        let backward=flow_warp(0u,1u,p,far,origin_frame,exposure.color.xyz).motion;
+        var forward=vec4f(0.,0.,0.,1.);
+        var backward=forward;
+        if all(p>=exposure.bounds.xy) && all(p<exposure.bounds.zw) {
+            let tolerance_squared=bitcast<f32>(exposure.warp.x);
+            forward=checked_warp(0u,0u,p,near,endpoint_frame,exposure.color.xyz,tolerance_squared).motion;
+            if exposure.warp.y==0u {
+                backward=checked_warp(0u,1u,p,far,origin_frame,exposure.color.xyz,tolerance_squared).motion;
+            }
+        }
         for(var i=0u;i<exposure.flags.x;i++){
             let t=exposure.phases[i/4u][i%4u];
             if t==1. {
@@ -55,8 +62,9 @@ fn integrate_shutter(@builtin(global_invocation_id) id:vec3u){
                 let motion=select(forward,backward,k==1u);
                 if motion.w!=0. {continue;}
                 let offset=select(t,1.-t,k==1u);
-                let loc=vec2f(p)-vec2f(rounded(offset*motion.x),rounded(offset*motion.y));
+                var loc=vec2f(p)-vec2f(rounded(offset*motion.x),rounded(offset*motion.y));
                 if any(loc<vec2f(0.)) || any(loc>vec2f(dense.header.xy-vec2u(1u))) {continue;}
+                if exposure.warp.z!=0u {loc=floor(loc+vec2f(0.5));}
                 var pixel=vec4f(0.);
                 if k==0u {pixel=flow_sample(origin_frame,loc);}
                 else {pixel=flow_sample(endpoint_frame,loc);}

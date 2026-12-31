@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use wgpu::util::DeviceExt;
 
 const LABEL: &str = "mondrian.motion-window";
-type Controls = [[u32; 4]; 6];
+type Controls = [[u32; 4]; 8];
 const _: () = assert!(SAMPLES_PER_PASS == 16);
 // The common shutter shader still has a MotionField binding for linear
 // segments. It accesses neither the header nor the nodes on those segments.
@@ -218,7 +218,8 @@ impl MotionGpu {
                 } else {
                     temp.as_ref()?
                 };
-                let mut data: Controls = [[0; 4]; 6];
+                let mut data = Controls::default();
+                data[6..].copy_from_slice(&grade.projection_controls([size.width, size.height]));
                 data[0] = [
                     batch.len() as u32,
                     1 << u32::from(segment.from < segment.to),

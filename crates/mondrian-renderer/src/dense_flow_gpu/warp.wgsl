@@ -93,6 +93,10 @@ fn flow_rejected(reason:f32) -> MotionSample {
 }
 
 fn flow_warp(slot:u32,k:u32,p:vec2u,source:vec4f,opposite:texture_2d<f32>,coeff:vec3f) -> MotionSample {
+    return checked_warp(slot,k,p,source,opposite,coeff,1.);
+}
+
+fn checked_warp(slot:u32,k:u32,p:vec2u,source:vec4f,opposite:texture_2d<f32>,coeff:vec3f,tolerance_squared:f32) -> MotionSample {
     let info=flow_header(slot);
     if info.w!=0u {return flow_rejected(select(5.,1.,info.w==1u));}
     if any(p>=info.xy) {return flow_rejected(2.);}
@@ -111,7 +115,7 @@ fn flow_warp(slot:u32,k:u32,p:vec2u,source:vec4f,opposite:texture_2d<f32>,coeff:
     let err=start.xy+reverse.xy;
     let e2=rounded(err.x*err.x)+rounded(err.y*err.y);
     let d2=rounded(start.x*start.x)+rounded(start.y*start.y);
-    let limit=1.+rounded(0.0009*d2);
+    let limit=tolerance_squared+rounded(0.0009*d2);
     if e2>=limit {return flow_rejected(4.);}
     let confidence=rounded(min(start.z,reverse.z)*(1.-divide(e2,limit)))*(1.-f32(residual)/64.);
     if confidence<0.025 {return flow_rejected(4.);}

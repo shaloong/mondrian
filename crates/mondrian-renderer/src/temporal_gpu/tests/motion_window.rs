@@ -291,6 +291,8 @@ fn device_timewarp_interpolates_the_selected_pair_for_both_solvers() {
         ("translation_lk", 20.25, false),
         ("pyramidal", 20.25, true),
         ("translation_lk", 31.75, false),
+        ("pyramidal", 3.5, false),
+        ("translation_lk", 20.25, false),
     ]
     .into_iter()
     .enumerate()
@@ -306,6 +308,24 @@ fn device_timewarp_interpolates_the_selected_pair_for_both_solvers() {
             effect
                 .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
                 .unwrap();
+        }
+        if case >= 4 {
+            for (key, value) in [
+                ("one_sided", PropertyValue::Bool(case == 4)),
+                ("warp_left", PropertyValue::Float(23.)),
+                ("warp_right", PropertyValue::Float(90.)),
+                ("warp_bottom", PropertyValue::Float(11.)),
+                ("warp_top", PropertyValue::Float(80.)),
+                (
+                    "error_threshold",
+                    PropertyValue::Float(if case == 4 { 1.25 } else { 0.75 }),
+                ),
+                ("warp_filter", PropertyValue::Enum("nearest".into())),
+            ] {
+                effect
+                    .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                    .unwrap();
+            }
         }
         if case == 1 || case == 3 {
             for key in ["red_weight", "green_weight", "blue_weight"] {
