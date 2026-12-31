@@ -41,6 +41,7 @@ fn inspector_analysis_projects_distinct_start_cancel_and_pending_states() {
         EffectType::Stabilizer,
         EffectType::PlanarTracker,
         EffectType::RollingShutterRepair,
+        EffectType::SphericalStabilizer,
         EffectType::AutoReframe,
     ] {
         let mut model = inspector(kind.clone());

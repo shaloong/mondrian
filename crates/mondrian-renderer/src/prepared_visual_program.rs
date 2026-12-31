@@ -221,7 +221,9 @@ fn validate_clip_analysis_records(
     // source schedule. Baked meshes have no source dependency.
     for effect in clip.effects.iter().filter(|effect| effect.is_enabled) {
         let evidence = match effect.effect_type {
-            EffectType::RollingShutterRepair | EffectType::AutoReframe => {
+            EffectType::RollingShutterRepair
+            | EffectType::SphericalStabilizer
+            | EffectType::AutoReframe => {
                 let Some(record) =
                     ClipAnalysisRecord::from_effect(effect).map_err(|e| e.to_string())?
                 else {

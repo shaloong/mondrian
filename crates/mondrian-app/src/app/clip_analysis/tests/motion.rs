@@ -54,6 +54,7 @@ fn clip_analysis_runs_all_motion_kinds_through_the_same_cancel_publish_and_undo_
         EffectType::AutoReframe,
         EffectType::PlanarTracker,
         EffectType::RollingShutterRepair,
+        EffectType::SphericalStabilizer,
     ] {
         let mut f = motion_fixture(kind.clone());
         let (source, effect) = (f.source, f.tracker);

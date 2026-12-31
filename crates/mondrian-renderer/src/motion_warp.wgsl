@@ -74,6 +74,7 @@ fn source_position(p: vec2f, size: vec2f) -> vec2f {
         return c.projection.xy + normal2(p*c.projection.zw);
     }
     let uv = vec2f(divide(center.x,size.x),divide(center.y,size.y));
+    if c.header.x == 4. {return sphere_position(uv,size);}
     if c.header.x == 1. {
         let scale = c.header.yz-1.;
         let grid = normal2(uv*scale);
@@ -104,10 +105,14 @@ fn interpolate(a: vec4f, b: vec4f, t: f32) -> vec4f {
 }
 fn filtered(p: vec2f, size: vec2f) -> vec4f {
     if any(p < vec2f(-0.5)) || any(p > size-0.5) {return vec4f(0.);}
-    let index = clamp(p,vec2f(0.),size-1.);
-    let lo = vec2i(floor(index));
-    let hi = min(lo+vec2i(1),vec2i(size)-vec2i(1));
+    let wrap = c.header.x == 4.;
+    var index = clamp(p,vec2f(0.),size-1.);
+    if wrap { index.x = p.x; }
+    var lo = vec2i(floor(index));
     let t = index-vec2f(lo);
+    if lo.x < 0 { lo.x = i32(size.x)-1; }
+    var hi = min(lo+vec2i(1),vec2i(size)-vec2i(1));
+    if wrap && lo.x+1 == i32(size.x) { hi.x = 0; }
     let a = interpolate(associated(lo),associated(vec2i(hi.x,lo.y)),t.x);
     let b = interpolate(associated(vec2i(lo.x,hi.y)),associated(hi),t.x);
     let v = interpolate(a,b,t.y);

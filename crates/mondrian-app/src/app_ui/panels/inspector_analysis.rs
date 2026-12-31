@@ -73,6 +73,7 @@ impl InspectorAnalysis {
             }
             EffectType::PlanarTracker
             | EffectType::RollingShutterRepair
+            | EffectType::SphericalStabilizer
             | EffectType::AutoReframe => {
                 let status = state.motion_analysis_status(clip.id, effect)?;
                 let baked = mondrian_effects::tracking::baked_mesh::BakedMesh::is_baked(effect);

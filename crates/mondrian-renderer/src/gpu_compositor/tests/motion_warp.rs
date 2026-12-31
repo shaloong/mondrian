@@ -67,6 +67,43 @@ async fn spatial_chain_motion_warp_auto_reframe_matches_crop_and_fractional_edge
     .await;
 }
 
+#[tokio::test]
+async fn spatial_chain_motion_warp_spherical_stabilizer_wraps_the_seam_and_poles() {
+    use mondrian_effects::motion_warp::SphericalCrop;
+    let turn = |yaw: f64, pitch: f64, crop| {
+        let (s, c) = yaw.sin_cos();
+        let (t, r) = pitch.sin_cos();
+        MotionWarpGrade::sphere([[c, s * t, s * r], [0., r, -t], [-s, c * t, c * r]], crop).unwrap()
+    };
+    check_maps([
+        (
+            "sphere-wrap",
+            4097,
+            35,
+            turn(0.171, 0., SphericalCrop::None),
+        ),
+        (
+            "sphere-pole",
+            411,
+            211,
+            turn(-1.42, std::f64::consts::FRAC_PI_2, SphericalCrop::None),
+        ),
+        (
+            "sphere-auto",
+            319,
+            167,
+            turn(2.85, 0.23, SphericalCrop::Automatic),
+        ),
+        (
+            "sphere-fixed",
+            91,
+            151,
+            turn(0.03, -0.57, SphericalCrop::Fixed),
+        ),
+    ])
+    .await;
+}
+
 async fn check_maps(cases: impl IntoIterator<Item = (&'static str, u32, u32, MotionWarpGrade)>) {
     let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
         .await

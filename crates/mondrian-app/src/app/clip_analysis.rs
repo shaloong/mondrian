@@ -50,6 +50,7 @@ pub(super) enum Kind {
     Points,
     Planar,
     Rolling,
+    Spherical,
     Reframe,
 }
 
@@ -60,6 +61,7 @@ impl Kind {
             Self::Points => EffectType::PointTracker,
             Self::Planar => EffectType::PlanarTracker,
             Self::Rolling => EffectType::RollingShutterRepair,
+            Self::Spherical => EffectType::SphericalStabilizer,
             Self::Reframe => EffectType::AutoReframe,
         }
     }
@@ -70,6 +72,7 @@ impl Kind {
             Self::Points => "mondrian-point-tracking",
             Self::Planar => "mondrian-planar-tracking",
             Self::Rolling => "mondrian-rolling-shutter",
+            Self::Spherical => "mondrian-spherical-stabilization",
             Self::Reframe => "mondrian-reframe",
         }
     }
@@ -80,6 +83,7 @@ impl Kind {
             Self::Points => "保存点跟踪分析",
             Self::Planar => "保存平面跟踪分析",
             Self::Rolling => "保存果冻效应修复分析",
+            Self::Spherical => "保存球面稳定分析",
             Self::Reframe => "保存自动改幅分析",
         }
     }
@@ -280,7 +284,7 @@ impl AppState {
         let capture = match target.kind {
             Kind::Stabilization => Capture::Stabilization(input.stabilization_capture()?),
             Kind::Points => Capture::Points(Box::new(input.point_capture()?)),
-            Kind::Planar | Kind::Rolling | Kind::Reframe => {
+            Kind::Planar | Kind::Rolling | Kind::Spherical | Kind::Reframe => {
                 Capture::Motion(Box::new(input.motion_capture()?))
             }
         };

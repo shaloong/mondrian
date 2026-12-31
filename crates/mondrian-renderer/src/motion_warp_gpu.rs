@@ -19,6 +19,8 @@ impl MotionWarpGpu {
             concat!(
                 include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
                 "\n",
+                include_str!("motion_sphere.wgsl"),
+                "\n",
                 include_str!("motion_warp.wgsl")
             ),
             ["resample"],

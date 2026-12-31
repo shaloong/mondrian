@@ -12,6 +12,7 @@ impl Kind {
         match effect {
             EffectType::PlanarTracker => Some(Self::Planar),
             EffectType::RollingShutterRepair => Some(Self::Rolling),
+            EffectType::SphericalStabilizer => Some(Self::Spherical),
             EffectType::AutoReframe => Some(Self::Reframe),
             _ => None,
         }
