@@ -4761,6 +4761,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Calculations { .. } => "calculations",
         EffectRenderOp::SetChannels { .. } => "set_channels",
         EffectRenderOp::AnaglyphStereo { .. } => "anaglyph_stereo",
+        EffectRenderOp::MultiIdMatte { .. } => "multi_id_matte",
         EffectRenderOp::DataMatte { .. } => "data_matte",
         EffectRenderOp::ChannelExtract { .. } => "channel_extract",
         EffectRenderOp::FieldDepth { .. } => "field_depth",

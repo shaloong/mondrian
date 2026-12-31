@@ -6768,6 +6768,25 @@ parameter-mondrian-effect-builtin-depth-matte-feather-description = 控制阈值
 parameter-mondrian-effect-builtin-depth-matte-invert-label = 反转遮罩
 parameter-mondrian-effect-builtin-depth-matte-invert-description = 选择阈值远侧。缺失深度的像素保持透明。
 
+effect-multi-id-matte = 多对象 ID 遮罩
+parameter-mondrian-effect-builtin-multi-id-matte-mode-label = 模式
+parameter-mondrian-effect-multi-id-matte-mode-object = 对象
+parameter-mondrian-effect-multi-id-matte-mode-material = 材质
+parameter-mondrian-effect-builtin-multi-id-matte-id-list-label = ID 列表
+parameter-mondrian-effect-builtin-multi-id-matte-id-list-description = 用逗号或换行分隔名称及八位十六进制 ID。名称含逗号或形似 ID 时请用双引号。留空保留原图。
+parameter-mondrian-effect-builtin-multi-id-matte-channel-label = 输出通道
+parameter-mondrian-effect-builtin-multi-id-matte-channel-description = RGBA 按遮罩限制原图不透明度。选择红、绿或蓝可仅将遮罩写入该分量。
+parameter-mondrian-effect-multi-id-matte-channel-rgba = RGBA
+parameter-mondrian-effect-multi-id-matte-channel-red = 红
+parameter-mondrian-effect-multi-id-matte-channel-green = 绿
+parameter-mondrian-effect-multi-id-matte-channel-blue = 蓝
+parameter-mondrian-effect-builtin-multi-id-matte-preserve-edges-label = 保留边缘
+parameter-mondrian-effect-builtin-multi-id-matte-preserve-edges-description = 保留原片半透明覆盖率。关闭时，覆盖率达到一半即选中。
+parameter-mondrian-effect-builtin-multi-id-matte-show-matte-label = 显示遮罩
+parameter-mondrian-effect-builtin-multi-id-matte-show-matte-description = 以不透明灰度图显示选区。
+parameter-mondrian-effect-builtin-multi-id-matte-edge-expansion-label = 边缘扩边
+parameter-mondrian-effect-builtin-multi-id-matte-edge-expansion-description = 按像素扩展选区。负值收缩选区。
+
 effect-id-matte = ID 遮罩
 parameter-mondrian-effect-builtin-id-matte-channel-label = ID 通道
 parameter-mondrian-effect-id-matte-channel-object = 对象 ID

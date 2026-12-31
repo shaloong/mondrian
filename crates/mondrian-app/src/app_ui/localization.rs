@@ -1330,7 +1330,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6392;
+    const EXPECTED_MESSAGE_COUNT: usize = 6410;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2515,7 +2515,7 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 205);
+        assert_eq!(registered.len(), 206);
         assert_eq!(universe, registered);
         assert!(universe.contains("builtin.spherical_stabilizer"));
         assert!(universe.contains("builtin.depth_matte"));
@@ -2523,6 +2523,7 @@ mod tests {
         assert!(universe.contains("builtin.field_depth"));
         assert!(universe.contains("builtin.channel_extract"));
         assert!(universe.contains("builtin.fog_3d"));
+        assert!(universe.contains("builtin.multi_id_matte"));
         assert!(universe.contains("builtin.card_dance"));
         assert!(universe.contains("builtin.caustics"));
         assert!(universe.contains("builtin.depth_blur"));
@@ -2676,6 +2677,19 @@ mod tests {
         let en = Localizer::new(AppUiLocale::EnUs).unwrap();
         for (kind, title, english_title, controls) in [
             (
+                EffectType::MultiIdMatte,
+                "多对象 ID 遮罩",
+                "Multi-ID Matte",
+                &[
+                    ("mode", "模式", "Mode"),
+                    ("id_list", "ID 列表", "ID List"),
+                    ("channel", "输出通道", "Output Channel"),
+                    ("preserve_edges", "保留边缘", "Preserve Edges"),
+                    ("show_matte", "显示遮罩", "Show Matte"),
+                    ("edge_expansion", "边缘扩边", "Edge Expansion"),
+                ][..],
+            ),
+            (
                 EffectType::Fog3D,
                 "雾 3D",
                 "Fog 3D",
@@ -2738,6 +2752,18 @@ mod tests {
                 assert_eq!(en.parameter_text(label, "missing"), english);
                 assert_eq!(en.parameter_group_text(label, "通道"), "Channel");
             }
+        }
+        for (key, chinese, english) in [
+            ("mode.object", "对象", "Object"),
+            ("mode.material", "材质", "Material"),
+            ("channel.rgba", "RGBA", "RGBA"),
+            ("channel.red", "红", "Red"),
+            ("channel.green", "绿", "Green"),
+            ("channel.blue", "蓝", "Blue"),
+        ] {
+            let address = format!("mondrian.effect.multi_id_matte.{key}");
+            assert_eq!(zh.parameter_text(&address, "missing"), chinese);
+            assert_eq!(en.parameter_text(&address, "missing"), english);
         }
         for (key, chinese, english) in [
             ("depth", "深度", "Depth"),

@@ -394,6 +394,8 @@ pub enum EffectType {
     ChannelExtract,
     /// Composite atmospheric fog using native depth and an optional gradient.
     Fog3D,
+    /// Combine weighted object or material ranks from the original media.
+    MultiIdMatte,
 }
 
 mod catalog;

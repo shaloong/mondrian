@@ -836,7 +836,9 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
-        EffectRenderOp::DataMatte { .. } | EffectRenderOp::ChannelExtract { .. } => {
+        EffectRenderOp::MultiIdMatte { .. }
+        | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::ChannelExtract { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: crate::execution::effect_render_op_name(op),
                 parameter: "requires_float32",
@@ -1732,6 +1734,7 @@ pub(crate) fn apply_render_op_f32(
 /// Scratch bytes owned by a CPU kernel in addition to its full raster slots.
 pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, height: u32) -> usize {
     match op {
+        EffectRenderOp::MultiIdMatte { grade, .. } => grade.scratch_bytes(width, height),
         EffectRenderOp::DataMatte { grade } => {
             usize::try_from(grade.scratch_bytes(width)).unwrap_or(usize::MAX)
         }
@@ -2044,7 +2047,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // The kernel snapshots the primary so resampled taps never read a
         // rewritten pixel: exactly one frame of scratch.
         EffectRenderOp::AnaglyphStereo { .. } => 1,
-        EffectRenderOp::DataMatte { .. } | EffectRenderOp::ChannelExtract { .. } => 0,
+        EffectRenderOp::MultiIdMatte { .. }
+        | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::ChannelExtract { .. } => 0,
         EffectRenderOp::CleanPlate { .. } => 0,
         // The kernel stages the whole source picture so the clamped disc taps
         // read an unmodified frame: exactly one frame of scratch.
@@ -3363,7 +3368,9 @@ fn apply_render_op_f32_region_impl<E>(
         // The blend reads a second raster, so the unary dispatch cannot lower
         // it; the auxiliary path owns the kernel.
         EffectRenderOp::Blend { .. } => Ok(false),
-        EffectRenderOp::DataMatte { .. } | EffectRenderOp::ChannelExtract { .. } => Ok(false),
+        EffectRenderOp::MultiIdMatte { .. }
+        | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::ChannelExtract { .. } => Ok(false),
         EffectRenderOp::CleanPlate { .. } => Ok(false),
         // Compound arithmetic reads a second raster, so the unary dispatch
         // cannot lower it; the auxiliary path owns the kernel.

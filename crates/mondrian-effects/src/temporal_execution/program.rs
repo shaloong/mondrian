@@ -303,6 +303,7 @@ impl TemporalProgramBuilder<'_> {
                             | crate::EffectRenderOp::Fill { .. }
                             | crate::EffectRenderOp::VectorBlur { .. }
                             | crate::EffectRenderOp::CameraLensBlur { .. }
+                            | crate::EffectRenderOp::MultiIdMatte { .. }
                             | crate::EffectRenderOp::DataMatte { .. }
                             | crate::EffectRenderOp::ChannelExtract { .. }
                             | crate::EffectRenderOp::FieldDepth { .. }

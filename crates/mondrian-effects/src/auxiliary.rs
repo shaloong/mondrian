@@ -420,6 +420,7 @@ pub const fn render_op_auxiliary_scratch_frames(op: &EffectRenderOp) -> usize {
             | EffectRenderOp::Glass { .. }
             | EffectRenderOp::VectorBlur { .. }
             | EffectRenderOp::CameraLensBlur { .. }
+            | EffectRenderOp::MultiIdMatte { .. }
             | EffectRenderOp::DataMatte { .. }
             | EffectRenderOp::ChannelExtract { .. }
             | EffectRenderOp::FieldDepth { .. }
@@ -458,6 +459,7 @@ pub(crate) fn supports_auxiliary_f32(op: &EffectRenderOp) -> bool {
             | EffectRenderOp::Glass { .. }
             | EffectRenderOp::VectorBlur { .. }
             | EffectRenderOp::CameraLensBlur { .. }
+            | EffectRenderOp::MultiIdMatte { .. }
             | EffectRenderOp::DataMatte { .. }
             | EffectRenderOp::ChannelExtract { .. }
             | EffectRenderOp::FieldDepth { .. }
@@ -488,6 +490,15 @@ pub(crate) fn apply_auxiliary_effect_f32<E>(
     }
     if let EffectRenderOp::ChannelExtract { grade } = op {
         return crate::data_plane::extract::apply_controlled(
+            primary,
+            crate::adjustment::EffectRasterRegion::full_frame(width, height),
+            frame,
+            *grade,
+            checkpoint,
+        );
+    }
+    if let EffectRenderOp::MultiIdMatte { grade, .. } = op {
+        return crate::data_plane::multi_id::apply(
             primary,
             crate::adjustment::EffectRasterRegion::full_frame(width, height),
             frame,
@@ -583,6 +594,9 @@ pub(crate) fn apply_auxiliary_effect_f32_region<E>(
         return crate::data_plane::extract::apply_controlled(
             primary, region, frame, *grade, checkpoint,
         );
+    }
+    if let EffectRenderOp::MultiIdMatte { grade, .. } = op {
+        return crate::data_plane::multi_id::apply(primary, region, frame, *grade, checkpoint);
     }
     if let EffectRenderOp::DataMatte { grade } = op {
         return crate::data_plane::apply_data_matte_auxiliary_region_controlled(

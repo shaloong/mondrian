@@ -5,7 +5,7 @@ use crate::{
 };
 use mondrian_core::{ColorFrameAlpha, ImageSampling};
 
-fn plane(width: u32, height: u32, pixels: &[[f32; 4]]) -> AuxiliaryFloatFrame<'_> {
+pub(super) fn plane(width: u32, height: u32, pixels: &[[f32; 4]]) -> AuxiliaryFloatFrame<'_> {
     AuxiliaryFloatFrame::new(
         EffectFloatFrameView::new(
             EffectFrameExtent::new(width, height),
@@ -36,7 +36,7 @@ fn channel_extract_preserves_original_keys_and_refuses_mixed_selection_types() {
         (PlaneKind::BackgroundRgb, [6, 0]),
         (PlaneKind::Velocity, [7, 0]),
     ] {
-        assert_eq!(kind.identity_bytes(), tag);
+        assert_eq!(kind.identity_bytes().collect::<Vec<_>>(), tag);
         assert!(ids.insert(tag));
         assert_eq!(
             DataMatteGrade::id(kind, 0, 0., false).is_ok(),

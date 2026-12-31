@@ -3251,7 +3251,8 @@ fn hash_effect_operation_shape(
                 | EffectRenderOp::VectorBlur { .. }
                 | EffectRenderOp::CameraLensBlur { .. }
                 | EffectRenderOp::DepthBlur { .. }
-                | EffectRenderOp::DataMatte { .. }
+                | EffectRenderOp::MultiIdMatte { .. }
+                | crate::EffectRenderOp::DataMatte { .. }
                 | EffectRenderOp::ChannelExtract { .. }
                 | EffectRenderOp::FieldDepth { .. }
                 | EffectRenderOp::SurfaceMap { .. }
@@ -4813,7 +4814,8 @@ fn execute_cpu_dag_prefix(
                 op:
                     op @ (EffectRenderOp::DisplacementMap { .. }
                     | EffectRenderOp::CompoundBlur { .. }
-                    | EffectRenderOp::DataMatte { .. }
+                    | EffectRenderOp::MultiIdMatte { .. }
+                    | crate::EffectRenderOp::DataMatte { .. }
                     | EffectRenderOp::ChannelExtract { .. }
                     | EffectRenderOp::FieldDepth { .. }
                     | EffectRenderOp::Texturize { .. }),
@@ -5791,7 +5793,7 @@ fn prepare_gpu_suffix(
                                         pass,
                                     }
                                 }
-                                crate::EffectGpuSpatialPass::DataMatte { .. } | crate::EffectGpuSpatialPass::ChannelExtract { .. } | crate::EffectGpuSpatialPass::FieldDepth { .. } => {
+                                crate::EffectGpuSpatialPass::MultiIdMatte { .. } | crate::EffectGpuSpatialPass::DataMatte { .. } | crate::EffectGpuSpatialPass::ChannelExtract { .. } | crate::EffectGpuSpatialPass::FieldDepth { .. } => {
                                     PreparedHeterogeneousGpuDispatch::DataPlane {
                                         node: *node_id,
                                         input: *input,
@@ -6421,6 +6423,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::SetChannels { .. }
             | crate::EffectRenderOp::AnaglyphStereo { .. }
             | crate::EffectRenderOp::CleanPlate { .. }
+            | crate::EffectRenderOp::MultiIdMatte { .. }
             | crate::EffectRenderOp::DataMatte { .. }
             | crate::EffectRenderOp::ChannelExtract { .. }
             | crate::EffectRenderOp::FieldDepth { .. }

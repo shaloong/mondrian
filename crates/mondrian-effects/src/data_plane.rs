@@ -3,6 +3,7 @@
 pub(crate) mod depth_range;
 pub mod extract;
 mod filter;
+pub mod multi_id;
 pub use extract::{channel_extract_frame_f32, ChannelExtractError, ChannelExtractGrade};
 #[cfg(test)]
 mod tests;
@@ -30,13 +31,17 @@ pub enum PlaneKind {
     Velocity,
     /// Raw depth with an explicit positive infinity code for atmosphere.
     FogDepth,
+    MultiId {
+        mode: multi_id::IdMode,
+        selection: [u8; 32],
+    },
 }
 
 impl PlaneKind {
     /// Persisted preview and export discriminants. Keep the original Z and
     /// ID tokens stable and independent of Rust's enum representation.
-    pub const fn identity_bytes(self) -> [u8; 2] {
-        match self {
+    pub fn identity_bytes(self) -> impl Iterator<Item = u8> {
+        let tag = match self {
             Self::Depth => [0, 0],
             Self::ObjectId { coverage } => [1, coverage as u8],
             Self::MaterialId { coverage } => [2, coverage as u8],
@@ -46,7 +51,14 @@ impl PlaneKind {
             Self::BackgroundRgb => [6, 0],
             Self::Velocity => [7, 0],
             Self::FogDepth => [8, 0],
-        }
+            Self::MultiId { mode, .. } => [9, u8::from(mode == multi_id::IdMode::Material)],
+        };
+        let digest = if let Self::MultiId { selection, .. } = self {
+            Some(selection)
+        } else {
+            None
+        };
+        tag.into_iter().chain(digest.into_iter().flatten())
     }
 }
 
@@ -268,7 +280,8 @@ impl DataMatteGrade {
                     | PlaneKind::Coverage
                     | PlaneKind::BackgroundRgb
                     | PlaneKind::Velocity
-                    | PlaneKind::FogDepth => return None,
+                    | PlaneKind::FogDepth
+                    | PlaneKind::MultiId { .. } => return None,
                 };
                 if coverage && !(0.0..=1.0).contains(&z) {
                     return None;
@@ -290,6 +303,7 @@ impl DataMatteGrade {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DataPlaneOperation {
     Matte(DataMatteGrade),
+    MultiId(multi_id::MultiIdMatteGrade),
     Extract(ChannelExtractGrade),
     FieldDepth(crate::field_depth::FieldDepthGrade),
 }
@@ -310,6 +324,7 @@ impl DataPlaneOperation {
     pub const fn plane(self) -> PlaneKind {
         match self {
             Self::Matte(grade) => grade.plane(),
+            Self::MultiId(grade) => grade.plane(),
             Self::Extract(grade) => grade.plane(),
             Self::FieldDepth(_) => PlaneKind::Depth,
         }

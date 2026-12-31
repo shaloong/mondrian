@@ -1854,6 +1854,11 @@ pub enum EffectRenderOp {
     Fog3D {
         grade: crate::fog3d::Fog3DGrade,
     },
+    /// Weighted ID selection. Keep the canonical request only on the graph.
+    MultiIdMatte {
+        grade: crate::data_plane::multi_id::MultiIdMatteGrade,
+        selection: std::sync::Arc<crate::data_plane::multi_id::MultiIdList>,
+    },
     /// Select coverage from a typed original-media plane.
     DataMatte {
         grade: crate::data_plane::DataMatteGrade,
@@ -2573,6 +2578,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Fog3D { grade } => formatter.debug_struct("Fog3D").field("grade", grade).finish(),
             Self::ChannelExtract { grade } => {
                 formatter.debug_struct("ChannelExtract").field("grade", grade).finish()
+            }
+            Self::MultiIdMatte { grade, .. } => {
+                formatter.debug_struct("MultiIdMatte").field("grade", grade).finish()
             }
             Self::DataMatte { grade } => {
                 formatter.debug_struct("DataMatte").field("grade", grade).finish()
@@ -3372,6 +3380,7 @@ impl EffectRenderOp {
             EffectRenderOp::Paint { grade } => grade.estimated_cost(),
             EffectRenderOp::Liquify { grade } => grade.estimated_cost(),
             EffectRenderOp::FilmDamage { grade } => 1 + u32::from(grade.has_blur()),
+            EffectRenderOp::MultiIdMatte { grade, .. } => grade.estimated_cost(),
             EffectRenderOp::DataMatte { grade } => grade.estimated_cost(),
             EffectRenderOp::ChannelExtract { grade } => grade.estimated_cost(),
             EffectRenderOp::Fog3D { .. } => 16,
@@ -5327,7 +5336,7 @@ fn define_builtin_property(
     }
     if matches!(
         (effect_type, parameter),
-        (EffectType::IdMatte, "use_coverage")
+        (EffectType::IdMatte, "use_coverage") | (EffectType::MultiIdMatte, "id_list")
     ) {
         descriptor = descriptor
             .with_animatable(false)
@@ -5399,7 +5408,8 @@ fn define_builtin_enum_property(
             .with_animatable(false);
     if matches!(
         (effect_type, parameter),
-        (EffectType::VideoCollage, "playback")
+        (EffectType::MultiIdMatte, "mode")
+            | (EffectType::VideoCollage, "playback")
             | (EffectType::IdMatte | EffectType::ChannelExtract, "channel")
     ) {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
@@ -6629,7 +6639,9 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::CameraLensBlur, "rotation") => ParameterUnit::Degrees,
         (EffectType::CameraLensBlur, "roundness" | "saturation" | "gain") => ParameterUnit::Percent,
         (EffectType::CameraLensBlur, "focal_distance" | "threshold") => ParameterUnit::Normalized,
-        (EffectType::IdMatte, "feather") => ParameterUnit::Pixels,
+        (EffectType::MultiIdMatte, "edge_expansion") | (EffectType::IdMatte, "feather") => {
+            ParameterUnit::Pixels
+        }
         (EffectType::FieldDepth, "max_radius") => ParameterUnit::Pixels,
         (EffectType::DepthBlur, "radius_x" | "radius_y") => ParameterUnit::Pixels,
         (EffectType::DepthBlur, "focal_point" | "depth_of_field") => ParameterUnit::Normalized,
@@ -7596,6 +7608,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::CameraLensBlur
         | EffectType::DepthMatte
         | EffectType::IdMatte
+        | EffectType::MultiIdMatte
         | EffectType::ChannelExtract
         | EffectType::Fog3D
         | EffectType::DepthBlur

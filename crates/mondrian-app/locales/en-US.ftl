@@ -6840,6 +6840,25 @@ parameter-mondrian-effect-builtin-depth-matte-feather-description = Width of the
 parameter-mondrian-effect-builtin-depth-matte-invert-label = Invert Matte
 parameter-mondrian-effect-builtin-depth-matte-invert-description = Select the far side of the threshold. Missing depth samples remain transparent.
 
+effect-multi-id-matte = Multi-ID Matte
+parameter-mondrian-effect-builtin-multi-id-matte-mode-label = Mode
+parameter-mondrian-effect-multi-id-matte-mode-object = Object
+parameter-mondrian-effect-multi-id-matte-mode-material = Material
+parameter-mondrian-effect-builtin-multi-id-matte-id-list-label = ID List
+parameter-mondrian-effect-builtin-multi-id-matte-id-list-description = Separate names and eight-digit hex IDs with commas or line breaks. Quote names containing commas or resembling IDs. Leave blank to keep the original image.
+parameter-mondrian-effect-builtin-multi-id-matte-channel-label = Output Channel
+parameter-mondrian-effect-builtin-multi-id-matte-channel-description = RGBA limits the original opacity to the matte. Red, Green or Blue writes the matte into just that component.
+parameter-mondrian-effect-multi-id-matte-channel-rgba = RGBA
+parameter-mondrian-effect-multi-id-matte-channel-red = Red
+parameter-mondrian-effect-multi-id-matte-channel-green = Green
+parameter-mondrian-effect-multi-id-matte-channel-blue = Blue
+parameter-mondrian-effect-builtin-multi-id-matte-preserve-edges-label = Preserve Edges
+parameter-mondrian-effect-builtin-multi-id-matte-preserve-edges-description = Keep partial coverage from the source. When off, select pixels with at least half coverage.
+parameter-mondrian-effect-builtin-multi-id-matte-show-matte-label = Show Matte
+parameter-mondrian-effect-builtin-multi-id-matte-show-matte-description = Display the selection as an opaque grayscale image.
+parameter-mondrian-effect-builtin-multi-id-matte-edge-expansion-label = Edge Expansion
+parameter-mondrian-effect-builtin-multi-id-matte-edge-expansion-description = Expand the selection in pixels. Negative values shrink it.
+
 effect-id-matte = ID Matte
 parameter-mondrian-effect-builtin-id-matte-channel-label = ID Channel
 parameter-mondrian-effect-id-matte-channel-object = Object ID

@@ -830,6 +830,7 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
         EffectRenderOp::Qualifier { qualifier } => qualifier.retained_bytes_estimate(),
         EffectRenderOp::QualifierKeyer { keyer } => keyer.retained_bytes_estimate(),
         EffectRenderOp::HdrGrading { grade } => grade.retained_bytes_estimate(),
+        EffectRenderOp::MultiIdMatte { selection, .. } => selection.retained_bytes(),
         EffectRenderOp::MotionWarp { grade } => grade.retained_bytes(),
         EffectRenderOp::PointTrails { grade } => grade.retained_bytes(),
         EffectRenderOp::Glass { lighting: Some(lighting), .. } => lighting.retained_bytes(),
@@ -1194,7 +1195,11 @@ pub struct CompiledEffectGraph {
     image_scale_requirement: crate::EffectImageScaleRequirement,
 }
 
-enum StageAuxiliary {
+enum StageAuxiliary<'a> {
+    Weighted(
+        crate::data_plane::PlaneKind,
+        &'a std::sync::Arc<crate::data_plane::multi_id::MultiIdList>,
+    ),
     Plate(crate::clean_plate::CleanPlateGrade),
     Plane(crate::data_plane::PlaneKind),
 }
@@ -1819,12 +1824,29 @@ impl CompiledEffectGraph {
         slot: u32,
     ) -> Option<(&CompiledEffectStageBinding, crate::data_plane::PlaneKind)> {
         match self.stage_auxiliary(slot)? {
-            (stage, StageAuxiliary::Plane(kind)) => Some((stage, kind)),
+            (stage, StageAuxiliary::Plane(kind) | StageAuxiliary::Weighted(kind, _)) => {
+                Some((stage, kind))
+            }
             _ => None,
         }
     }
 
-    fn stage_auxiliary(&self, slot: u32) -> Option<(&CompiledEffectStageBinding, StageAuxiliary)> {
+    /// Only the worker that binds the original file needs these names. The
+    /// portable key already contains the canonical selection fingerprint.
+    pub fn multi_id_selection(
+        &self,
+        slot: u32,
+    ) -> Option<&std::sync::Arc<crate::data_plane::multi_id::MultiIdList>> {
+        match self.stage_auxiliary(slot)? {
+            (_, StageAuxiliary::Weighted(_, selection)) => Some(selection),
+            _ => None,
+        }
+    }
+
+    fn stage_auxiliary(
+        &self,
+        slot: u32,
+    ) -> Option<(&CompiledEffectStageBinding, StageAuxiliary<'_>)> {
         let owns = |source| {
             matches!(self.graph.node(source).map(|node| &node.kind),
             Some(EffectGraphNodeKind::ExternalInput { slot:candidate,.. }) if *candidate==slot)
@@ -1834,6 +1856,9 @@ impl CompiledEffectGraph {
                 EffectGraphNodeKind::AuxiliaryEffect { auxiliary, op, .. } if owns(*auxiliary) => {
                     match op {
                         EffectRenderOp::CleanPlate { grade } => StageAuxiliary::Plate(*grade),
+                        EffectRenderOp::MultiIdMatte { grade, selection } => {
+                            StageAuxiliary::Weighted(grade.plane(), selection)
+                        }
                         EffectRenderOp::DataMatte { grade } => StageAuxiliary::Plane(grade.plane()),
                         EffectRenderOp::ChannelExtract { grade } => {
                             StageAuxiliary::Plane(grade.plane())
@@ -1886,7 +1911,8 @@ impl CompiledEffectGraph {
                             ..
                         }
                         | EffectGraphNodeKind::AuxiliaryEffect {
-                            op: EffectRenderOp::DataMatte { .. }
+                            op: EffectRenderOp::MultiIdMatte { .. }
+                                | EffectRenderOp::DataMatte { .. }
                                 | EffectRenderOp::ChannelExtract { .. }
                                 | EffectRenderOp::FieldDepth { .. },
                             ..
@@ -3503,6 +3529,18 @@ impl EffectGraphBuilderState {
         )
     }
 
+    pub(crate) fn append_multi_id_matte(
+        &mut self,
+        grade: crate::data_plane::multi_id::MultiIdMatteGrade,
+        selection: crate::data_plane::multi_id::MultiIdList,
+    ) -> Result<(), crate::EffectGraphBuildError> {
+        self.append_stage_auxiliary(
+            EffectRenderOp::MultiIdMatte { grade, selection: std::sync::Arc::new(selection) },
+            AuxiliaryRole::Map,
+            grade.sampling(),
+        )
+    }
+
     pub(crate) fn append_data_matte(
         &mut self,
         grade: crate::data_plane::DataMatteGrade,
@@ -4320,6 +4358,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::DepthBlur { .. }
+        | EffectRenderOp::MultiIdMatte { .. }
         | EffectRenderOp::DataMatte { .. }
         | EffectRenderOp::ChannelExtract { .. }
         | EffectRenderOp::FieldDepth { .. }
@@ -5262,7 +5301,8 @@ fn compile_node_alpha_contracts(
                 }
                 | EffectGraphNodeKind::AuxiliaryEffect {
                     op:
-                        EffectRenderOp::DataMatte { .. }
+                        EffectRenderOp::MultiIdMatte { .. }
+                        | EffectRenderOp::DataMatte { .. }
                         | EffectRenderOp::ChannelExtract { .. }
                         | EffectRenderOp::FieldDepth { .. },
                     ..
@@ -5403,6 +5443,7 @@ fn auxiliary_slot_declarations(
             EffectGraphNodeKind::UnaryEffect {
                 op:
                     EffectRenderOp::DepthBlur { .. }
+                    | EffectRenderOp::MultiIdMatte { .. }
                     | EffectRenderOp::DataMatte { .. }
                     | EffectRenderOp::ChannelExtract { .. }
                     | EffectRenderOp::FieldDepth { .. },
@@ -5411,6 +5452,7 @@ fn auxiliary_slot_declarations(
             | EffectGraphNodeKind::DomainEffect {
                 op:
                     EffectRenderOp::DepthBlur { .. }
+                    | EffectRenderOp::MultiIdMatte { .. }
                     | EffectRenderOp::DataMatte { .. }
                     | EffectRenderOp::ChannelExtract { .. }
                     | EffectRenderOp::FieldDepth { .. },
@@ -5454,6 +5496,12 @@ fn auxiliary_slot_declarations(
                         Some((AuxiliaryRole::Layer, crate::clean_plate::PLATE_SAMPLING))
                     }
                     EffectRenderOp::ChannelExtract { grade } => {
+                        Some((AuxiliaryRole::Map, grade.sampling()))
+                    }
+                    EffectRenderOp::MultiIdMatte { grade, selection } => {
+                        if !grade.matches(selection) {
+                            return Err(EffectGraphError::InvalidAuxiliaryFormat { node: node.id });
+                        }
                         Some((AuxiliaryRole::Map, grade.sampling()))
                     }
                     EffectRenderOp::DataMatte { grade } => {

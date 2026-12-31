@@ -244,6 +244,7 @@ operation_tags! {
     FieldDepth => (214, 212),
     ChannelExtract => (215, 213),
     Fog3D => (216, 214),
+    MultiIdMatte => (217, 215),
 }
 
 impl SignatureTag {
@@ -1414,6 +1415,7 @@ impl EffectRenderOp {
             EffectRenderOp::CardDance { grade } => grade.hash_state(state),
             EffectRenderOp::PointTrails { grade } => grade.hash_state(state),
             EffectRenderOp::MotionWarp { grade } => grade.hash_state(state),
+            EffectRenderOp::MultiIdMatte { grade, .. } => grade.hash(state),
             EffectRenderOp::DataMatte { grade } => grade.hash(state),
             EffectRenderOp::ChannelExtract { grade } => grade.hash(state),
             EffectRenderOp::Fog3D { grade } => grade.hash(state),

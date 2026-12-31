@@ -263,6 +263,7 @@ builtin_catalog! {
     FieldDepth => ("field_depth", "场深度", ["模糊与锐化"]),
     ChannelExtract => ("channel_extract", "3D 通道提取", ["通道"]),
     Fog3D => ("fog_3d", "雾 3D", ["通道"]),
+    MultiIdMatte => ("multi_id_matte", "多对象 ID 遮罩", ["通道"]),
 }
 
 impl EffectType {
@@ -282,6 +283,7 @@ impl EffectType {
                 | Self::FieldDepth
                 | Self::ChannelExtract
                 | Self::Fog3D
+                | Self::MultiIdMatte
         )
     }
 

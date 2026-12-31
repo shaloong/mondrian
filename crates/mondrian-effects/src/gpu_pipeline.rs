@@ -653,6 +653,11 @@ pub enum EffectGpuSpatialPass {
         grade: crate::data_plane::ChannelExtractGrade,
         external_slot: Option<u32>,
     },
+    /// Combine and reshape the selected original ID coverage.
+    MultiIdMatte {
+        grade: crate::data_plane::multi_id::MultiIdMatteGrade,
+        external_slot: Option<u32>,
+    },
     /// Select coverage from an original-media data plane.
     DataMatte {
         grade: crate::data_plane::DataMatteGrade,
@@ -742,6 +747,9 @@ impl EffectGpuSpatialPass {
     pub fn data_plane(&self) -> Option<(crate::data_plane::DataPlaneOperation, Option<u32>)> {
         use crate::data_plane::DataPlaneOperation;
         match self {
+            Self::MultiIdMatte { grade, external_slot } => {
+                Some((DataPlaneOperation::MultiId(*grade), *external_slot))
+            }
             Self::DataMatte { grade, external_slot } => {
                 Some((DataPlaneOperation::Matte(*grade), *external_slot))
             }
@@ -789,6 +797,7 @@ impl EffectGpuSpatialPass {
             | Self::CompoundArithmetic { external_slot, .. }
             | Self::Calculations { external_slot, .. }
             | Self::SetChannels { external_slot, .. }
+            | Self::MultiIdMatte { external_slot, .. }
             | Self::DataMatte { external_slot, .. }
             | Self::ChannelExtract { external_slot, .. }
             | Self::FieldDepth { external_slot, .. }
@@ -947,6 +956,7 @@ impl EffectGpuSpatialPass {
             Self::Glass { .. } => "glass",
             Self::VectorBlur { .. } => "vector_blur",
             Self::LightRays { .. } => "light_rays",
+            Self::MultiIdMatte { .. } => "multi_id_matte",
             Self::DataMatte { .. } => "data_matte",
             Self::ChannelExtract { .. } => "channel_extract",
             Self::FieldDepth { .. } => "field_depth",
@@ -1117,6 +1127,7 @@ impl EffectGpuSpatialPass {
             Self::Calculations { .. } => 0,
             Self::SetChannels { .. } | Self::OcioColorSpaceTransform { .. } => 0,
             Self::AnaglyphStereo { .. } => u32::MAX,
+            Self::MultiIdMatte { grade, .. } => grade.required_input_halo_pixels(),
             Self::DataMatte { grade, .. } => grade.required_input_halo_pixels(),
             Self::ChannelExtract { grade, .. } => grade.required_input_halo_pixels(),
             Self::FieldDepth { .. } => u32::MAX,
@@ -1285,6 +1296,7 @@ impl EffectGpuSpatialPass {
             Self::Calculations { .. } => 0,
             Self::SetChannels { .. } => 0,
             Self::AnaglyphStereo { .. } => u32::MAX,
+            Self::MultiIdMatte { grade, .. } => grade.required_input_halo_pixels(),
             Self::DataMatte { grade, .. } => grade.required_input_halo_pixels(),
             Self::ChannelExtract { grade, .. } => grade.required_input_halo_pixels(),
             Self::FieldDepth { .. } => u32::MAX,
@@ -1391,6 +1403,11 @@ pub(crate) fn lower_auxiliary_spatial_pass(
             if sampling == grade.sampling() =>
         {
             Some(EffectGpuSpatialPass::ChannelExtract { grade: *grade, external_slot })
+        }
+        (EffectRenderOp::MultiIdMatte { grade, selection }, crate::AuxiliaryRole::Map)
+            if sampling == grade.sampling() && grade.matches(selection) =>
+        {
+            Some(EffectGpuSpatialPass::MultiIdMatte { grade: *grade, external_slot })
         }
         (EffectRenderOp::DataMatte { grade }, crate::AuxiliaryRole::Map)
             if sampling == grade.sampling() =>
@@ -2377,6 +2394,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }),
         EffectRenderOp::DisplacementMap { .. } => None,
         EffectRenderOp::ChannelExtract { .. }
+        | EffectRenderOp::MultiIdMatte { .. }
         | EffectRenderOp::DataMatte { .. }
         | EffectRenderOp::FieldDepth { .. } => None,
         EffectRenderOp::DepthBlur { .. } => None,

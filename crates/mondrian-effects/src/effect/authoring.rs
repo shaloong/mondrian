@@ -21,6 +21,7 @@ mod keyers;
 mod layer_operations;
 mod lights;
 mod mattes;
+mod multi_id_matte;
 mod paint_and_stroke;
 mod remaps;
 mod restoration;
@@ -181,6 +182,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::KeyCleaner => &mattes::KEY_CLEANER,
         EffectType::SetMatte => &mattes::SET_MATTE,
         EffectType::DepthMatte => &mattes::DEPTH_MATTE,
+        EffectType::MultiIdMatte => &multi_id_matte::MULTI_ID_MATTE,
         EffectType::IdMatte => &mattes::ID_MATTE,
         EffectType::ChannelExtract => &channel_extract::CHANNEL_EXTRACT,
         EffectType::Fog3D => &fog3d::FOG_3D,
