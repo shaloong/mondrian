@@ -77,19 +77,29 @@ pub enum IntegrationError<E> {
     InvalidWindow,
 }
 
-/// A fractional position between two actual stage inputs. Exact frame
-/// positions are lowered as direct samples and never allocate a flow field.
+/// A shutter over the time-mapped input. Only actual source instants enter
+/// the window. All samples of a given adjacent pair reuse one motion solve.
 #[derive(Clone, Debug)]
 pub struct InterpolationGrade {
     window: MotionWindow,
-    phase: f32,
-    algorithm: crate::dense_flow::FlowAlgorithm,
+    segments: Box<[ExposureSegment]>,
+    samples: u32,
+    algorithm: Option<crate::dense_flow::FlowAlgorithm>,
+    smoothing: crate::dense_flow::FlowSmoothing,
     detail: u8,
     space: mondrian_core::WorkingColorSpace,
     weights: [f32; 3],
 }
 
+#[derive(Clone, Debug)]
+struct ExposureSegment {
+    from: usize,
+    to: usize,
+    phases: Box<[f32]>,
+}
+
 impl InterpolationGrade {
+    #[cfg(test)]
     pub(crate) fn new(
         shifts: [TimelineTime; 2],
         phase: f32,
@@ -99,10 +109,47 @@ impl InterpolationGrade {
         weights: [f32; 3],
     ) -> Self {
         debug_assert!(shifts[0] < shifts[1] && phase > 0. && phase < 1.);
+        Self::from_samples(
+            &[(shifts[0], Some(shifts[1]), phase)],
+            Some(algorithm),
+            detail,
+            space,
+            weights,
+            crate::dense_flow::FlowSmoothing::default(),
+        )
+    }
+
+    pub(crate) fn from_samples(
+        samples: &[(TimelineTime, Option<TimelineTime>, f32)],
+        algorithm: Option<crate::dense_flow::FlowAlgorithm>,
+        detail: u8,
+        space: mondrian_core::WorkingColorSpace,
+        weights: [f32; 3],
+        smoothing: crate::dense_flow::FlowSmoothing,
+    ) -> Self {
+        let mut groups = std::collections::BTreeMap::<_, Vec<f32>>::new();
+        let mut shifts = Vec::with_capacity(2 * samples.len());
+        for &(from, next, phase) in samples {
+            let to = next.unwrap_or(from);
+            shifts.extend([from, to]);
+            groups.entry((from, to)).or_default().push(phase);
+        }
+        shifts.sort_unstable();
+        shifts.dedup();
+        let segments = groups
+            .into_iter()
+            .map(|((from, to), phases)| ExposureSegment {
+                from: shifts.binary_search(&from).expect("group start is a window member"),
+                to: shifts.binary_search(&to).expect("group end is a window member"),
+                phases: phases.into_boxed_slice(),
+            })
+            .collect();
         Self {
-            window: MotionWindow { shifts: Box::new(shifts), current: 0 },
-            phase,
+            window: MotionWindow { shifts: shifts.into_boxed_slice(), current: 0 },
+            segments,
+            samples: samples.len() as u32,
             algorithm,
+            smoothing,
             detail,
             space,
             weights,
@@ -111,13 +158,28 @@ impl InterpolationGrade {
     pub fn window(&self) -> &MotionWindow {
         &self.window
     }
-    pub fn phase(&self) -> f32 {
-        self.phase
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+    pub(crate) fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + size_of_val(self.window.shifts())
+            + size_of_val(&*self.segments)
+            + self.samples as usize * size_of::<f32>()
     }
     pub(crate) fn hash_controls(&self, state: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         self.window.hash(state);
-        self.phase.to_bits().hash(state);
+        self.samples.hash(state);
+        self.smoothing.hash(state);
+        for segment in &self.segments {
+            segment.from.hash(state);
+            segment.to.hash(state);
+            segment.phases.len().hash(state);
+            for phase in &segment.phases {
+                phase.to_bits().hash(state);
+            }
+        }
         self.detail.hash(state);
         self.space.hash(state);
         self.weights.map(f32::to_bits).hash(state);
@@ -125,7 +187,13 @@ impl InterpolationGrade {
     }
     pub(crate) fn estimated_cost(&self) -> u32 {
         let spacing = 2 + (100 - u32::from(self.detail)) * 6 / 95;
-        128 + 1000 / (spacing * spacing)
+        let solves = self
+            .segments
+            .iter()
+            .filter(|s| self.algorithm.is_some() && s.from != s.to)
+            .count() as u32;
+        solves * (128 + (1000 + 10 * self.smoothing.iterations()) / (spacing * spacing))
+            + 8 * self.samples
     }
 }
 
@@ -161,6 +229,19 @@ pub struct Pair<'a> {
     pub to: usize,
     pub phases: &'a [f32],
     pub decay: f32,
+}
+
+impl Pair<'_> {
+    /// A linear exposure depends only on total endpoint weights.
+    /// Collapse repeated samples once, outside every pixel and dispatch.
+    pub fn linear_weights(&self, cut: bool) -> [f32; 2] {
+        let end = if cut {
+            self.phases.iter().filter(|&&p| p >= 0.5).count() as f64
+        } else {
+            self.phases.iter().map(|&p| f64::from(p)).sum::<f64>()
+        };
+        [(self.phases.len() as f64 - end) as f32, end as f32]
+    }
 }
 
 impl<'a> MotionFilter<'a> {
@@ -206,13 +287,33 @@ impl<'a> MotionFilter<'a> {
         let algorithm = match self {
             Self::Blur(g) => g.algorithm(),
             Self::Deblur(g) => g.algorithm(),
-            Self::Interpolate(g) => g.algorithm,
+            Self::Interpolate(g) => g.algorithm.unwrap_or_default(),
         };
-        FlowPlan::with_algorithm(extent, self.detail(), algorithm)
+        let plan = FlowPlan::with_algorithm(extent, self.detail(), algorithm)?;
+        Ok(match self {
+            Self::Interpolate(g) => plan.with_smoothing(g.smoothing),
+            _ => plan,
+        })
+    }
+    pub fn needs_flow(self, pair: &Pair<'_>) -> bool {
+        pair.from != pair.to && !matches!(self, Self::Interpolate(g) if g.algorithm.is_none())
+    }
+    pub fn uses_flow(self) -> bool {
+        self.pairs().any(|pair| self.needs_flow(&pair))
     }
     pub fn scratch_bytes(self, extent: [u32; 2]) -> Result<u64, FlowError> {
-        let p = self.flow_plan(extent)?;
-        Ok(p.peak_bytes() + u64::from(extent[0]) * u64::from(extent[1]) * 16)
+        let field = if self.uses_flow() {
+            self.flow_plan(extent)?.peak_bytes()
+        } else {
+            0
+        };
+        if extent.contains(&0) {
+            return Err(FlowError::InvalidExtent);
+        }
+        (u64::from(extent[0]) * u64::from(extent[1]))
+            .checked_mul(16)
+            .and_then(|n| n.checked_add(field))
+            .ok_or(FlowError::InvalidExtent)
     }
     /// Nearest to farthest, first past then future. Exposure walks adjacent
     /// segments. Reconstruction always registers directly to the center to
@@ -220,7 +321,11 @@ impl<'a> MotionFilter<'a> {
     pub fn pairs(self) -> impl ExactSizeIterator<Item = Pair<'a>> {
         let window = self.window();
         let current = window.current();
-        (0..window.shifts().len() - 1).map(move |i| match self {
+        let count = match self {
+            Self::Interpolate(g) => g.segments.len(),
+            _ => window.shifts().len() - 1,
+        };
+        (0..count).map(move |i| match self {
             Self::Blur(g) => {
                 let segment = &g.segments()[i];
                 Pair {
@@ -231,9 +336,9 @@ impl<'a> MotionFilter<'a> {
                 }
             }
             Self::Interpolate(g) => Pair {
-                from: 0,
-                to: 1,
-                phases: std::slice::from_ref(&g.phase),
+                from: g.segments[i].from,
+                to: g.segments[i].to,
+                phases: &g.segments[i].phases,
                 decay: 1.,
             },
             Self::Deblur(_) => {
@@ -255,12 +360,13 @@ impl<'a> MotionFilter<'a> {
         mut checkpoint: impl FnMut() -> Result<(), E>,
     ) -> Result<Vec<Pixel>, IntegrationError<E>> {
         use IntegrationError::{Analysis, Checkpoint, InvalidWindow};
-        let plan = self.flow_plan(extent).map_err(Analysis)?;
-        let required = plan.peak_bytes() + u64::from(extent[0]) * u64::from(extent[1]) * 16;
+        let plan =
+            self.uses_flow().then(|| self.flow_plan(extent)).transpose().map_err(Analysis)?;
+        let required = self.scratch_bytes(extent).map_err(Analysis)?;
         if budget < required {
             return Err(Analysis(FlowError::Budget { required, available: budget }));
         }
-        let len = extent[0] as usize * extent[1] as usize;
+        let len = (extent[0] as usize).checked_mul(extent[1] as usize).ok_or(InvalidWindow)?;
         if frames.len() != self.window().shifts().len() || frames.iter().any(|f| f.len() != len) {
             return Err(InvalidWindow);
         }
@@ -280,29 +386,51 @@ impl<'a> MotionFilter<'a> {
             }
             let mut cancel = None;
             let endpoint = frames[segment.to];
-            let flow = plan.estimate(
-                frames[segment.from],
-                endpoint,
-                self.luma(),
-                plan.peak_bytes(),
-                || {
-                    cancel = checkpoint().err();
-                    cancel.is_some()
-                },
-            );
+            let origin = frames[segment.from];
+            if !self.needs_flow(&segment) {
+                accumulate_linear(
+                    &mut delta,
+                    current,
+                    origin,
+                    endpoint,
+                    segment.linear_weights(false),
+                    &mut checkpoint,
+                )?;
+                continue;
+            }
+            let plan = plan.as_ref().ok_or(InvalidWindow)?;
+            let flow = plan.estimate(origin, endpoint, self.luma(), plan.peak_bytes(), || {
+                cancel = checkpoint().err();
+                cancel.is_some()
+            });
             if let Some(e) = cancel {
                 return Err(Checkpoint(e));
             }
             let pair = flow.map_err(Analysis)?;
             if pair.is_cut() {
                 if let Self::Interpolate(g) = self {
-                    let nearest = frames[usize::from(g.phase >= 0.5)];
-                    for (dst, src) in delta.chunks_mut(4096).zip(nearest.chunks(4096)) {
+                    if g.samples == 1 {
+                        let nearest = if segment.phases[0] >= 0.5 {
+                            endpoint
+                        } else {
+                            origin
+                        };
+                        for (dst, src) in delta.chunks_mut(4096).zip(nearest.chunks(4096)) {
+                            checkpoint().map_err(Checkpoint)?;
+                            dst.copy_from_slice(src);
+                        }
                         checkpoint().map_err(Checkpoint)?;
-                        dst.copy_from_slice(src);
+                        return Ok(delta);
                     }
-                    checkpoint().map_err(Checkpoint)?;
-                    return Ok(delta);
+                    accumulate_linear(
+                        &mut delta,
+                        current,
+                        origin,
+                        endpoint,
+                        segment.linear_weights(true),
+                        &mut checkpoint,
+                    )?;
+                    continue;
                 }
                 stopped[side] = true;
                 continue;
@@ -322,7 +450,8 @@ impl<'a> MotionFilter<'a> {
                         segment.phases,
                         crate::motion_blur::associated(current[i]),
                         endpoint[i],
-                        matches!(self, Self::Interpolate(_)),
+                        matches!(self, Self::Interpolate(_))
+                            .then(|| crate::motion_blur::associated(origin[i])),
                         pixel,
                     ),
                     Self::Deblur(grade) => {
@@ -349,14 +478,39 @@ impl<'a> MotionFilter<'a> {
                         .map_err(Analysis)?
                 }
                 Self::Deblur(grade) => grade.resolve(current[i], *pixel),
-                Self::Interpolate(_) => {
-                    crate::motion_blur::resolve(current[i], *pixel, 1).map_err(Analysis)?
+                Self::Interpolate(g) => {
+                    crate::motion_blur::resolve(current[i], *pixel, g.samples).map_err(Analysis)?
                 }
             };
         }
         checkpoint().map_err(Checkpoint)?;
         Ok(delta)
     }
+}
+
+/// Exact and frame-mixed taps never require optical flow. Across a cut
+/// each tap selects its nearest endpoint before exposure integration.
+fn accumulate_linear<E>(
+    delta: &mut [Pixel],
+    current: &[Pixel],
+    origin: &[Pixel],
+    endpoint: &[Pixel],
+    [low, high]: [f32; 2],
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), IntegrationError<E>> {
+    use crate::motion_blur::associated;
+    for (i, pixel) in delta.iter_mut().enumerate() {
+        if i % 256 == 0 {
+            checkpoint().map_err(IntegrationError::Checkpoint)?;
+        }
+        let base = associated(current[i]);
+        let a = associated(origin[i]);
+        let b = associated(endpoint[i]);
+        for k in 0..4 {
+            pixel[k] += (a[k] - base[k]) * low + (b[k] - base[k]) * high;
+        }
+    }
+    Ok(())
 }
 
 impl crate::EffectRenderOp {

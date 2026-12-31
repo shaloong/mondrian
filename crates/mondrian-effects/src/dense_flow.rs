@@ -7,6 +7,8 @@
 mod guide;
 mod matching;
 mod sample;
+mod smoothing;
+pub use smoothing::FlowSmoothing;
 #[cfg(test)]
 mod tests;
 
@@ -158,6 +160,7 @@ impl Level {
 /// output, allocator bookkeeping and fixed-size stack locals.
 #[derive(Clone, Copy, Debug)]
 pub struct FlowPlan {
+    smoothing: FlowSmoothing,
     levels: [Level; MAX_LEVELS],
     depth: usize,
     cells: usize,
@@ -244,7 +247,24 @@ impl FlowPlan {
         }
         let peak =
             2 * cells as u64 * size_of::<Guide>() as u64 + nodes as u64 * size_of::<Node>() as u64;
-        Ok(Self { levels, depth, cells, peak, work })
+        Ok(Self {
+            smoothing: FlowSmoothing::default(),
+            levels,
+            depth,
+            cells,
+            peak,
+            work,
+        })
+    }
+
+    /// Apply the same regularizer to either solver's final grid.
+    pub fn with_smoothing(mut self, smoothing: FlowSmoothing) -> Self {
+        self.smoothing = smoothing;
+        self
+    }
+
+    pub fn smoothing(&self) -> FlowSmoothing {
+        self.smoothing
     }
 
     pub fn peak_bytes(&self) -> u64 {
@@ -255,7 +275,7 @@ impl FlowPlan {
     }
     /// Upper bound on matching and local refinement taps for both directions.
     pub fn work_units(&self) -> u64 {
-        self.work
+        self.work + 2 * self.levels[0].len() as u64 * 5 * u64::from(self.smoothing.iterations())
     }
 
     /// The cancellation callback is polled between bounded groups of pixels
@@ -317,6 +337,11 @@ impl FlowPlan {
         }
         check(&mut canceled)?;
         let cut = guide::is_cut(&hist_a, &hist_b, &fields, &mut canceled)?;
+        if !cut {
+            for (nodes, camera) in fields.iter_mut().zip(dominant) {
+                self.smoothing.apply(base, nodes, camera, &mut canceled)?;
+            }
+        }
         check(&mut canceled)?;
         Ok(FlowPair {
             level: base,

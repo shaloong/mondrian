@@ -227,7 +227,7 @@ pub(super) fn integrate(
     phases: &[f32],
     base: Pixel,
     end: Pixel,
-    interpolate: bool,
+    origin: Option<Pixel>,
     accum: &mut Pixel,
 ) {
     let projected = |direction| pair.motion(direction, p).ok();
@@ -262,11 +262,14 @@ pub(super) fn integrate(
         }
         // Retiming has no privileged center: for missing confidence use
         // associated frame mixing, not a frozen copy of the lower frame.
-        if interpolate && weight < 0.25 {
-            let factor = (0.25 - weight) * phase;
+        if let Some(near) = origin
+            && weight < 0.25
+        {
+            let missing = 0.25 - weight;
             let far = associated(end);
             for k in 0..4 {
-                weighted[k] += (far[k] - base[k]) * factor;
+                weighted[k] += (near[k] - base[k]) * (missing * (1. - phase))
+                    + (far[k] - base[k]) * (missing * phase);
             }
         }
         // Fade a single poorly supported observation into the center rather

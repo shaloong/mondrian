@@ -78,6 +78,87 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
         );
     }
     super::flow::define(properties, &EffectType::Timewarp, GROUP);
+    for (key, label, value, lo, hi, step) in [
+        (
+            "global_smoothing",
+            "全局平滑度",
+            PropertyValue::Float(500.),
+            -5000.,
+            5000.,
+            1.,
+        ),
+        (
+            "local_smoothing",
+            "局部平滑度",
+            PropertyValue::Float(500.),
+            -5000.,
+            5000.,
+            1.,
+        ),
+        (
+            "smoothing_iterations",
+            "平滑迭代",
+            PropertyValue::Int(5),
+            1.,
+            300.,
+            1.,
+        ),
+        (
+            "shutter_control",
+            "快门控制（1 居中，2 尾随）",
+            PropertyValue::Int(2),
+            1.,
+            2.,
+            1.,
+        ),
+        (
+            "shutter_angle",
+            "快门角度",
+            PropertyValue::Float(180.),
+            0.,
+            5000.,
+            0.1,
+        ),
+        (
+            "shutter_phase",
+            "快门相位",
+            PropertyValue::Float(0.),
+            -5000.,
+            5000.,
+            0.1,
+        ),
+        (
+            "shutter_samples",
+            "快门采样",
+            PropertyValue::Int(5),
+            1.,
+            1000.,
+            1.,
+        ),
+    ] {
+        define_builtin_property(
+            properties,
+            &EffectType::Timewarp,
+            key,
+            GROUP,
+            label,
+            value,
+            Some(lo),
+            Some(hi),
+            Some(step),
+        );
+    }
+    define_builtin_property(
+        properties,
+        &EffectType::Timewarp,
+        "motion_blur",
+        GROUP,
+        "启用运动模糊",
+        PropertyValue::Bool(false),
+        None,
+        None,
+        None,
+    );
     for (key, label, default) in WEIGHTS {
         define_builtin_property(
             properties,
@@ -119,9 +200,73 @@ enum Method {
     Motion(crate::dense_flow::FlowAlgorithm),
 }
 
-pub(crate) fn uses_motion(effect: &EffectNode) -> bool {
+pub(crate) fn requires_full_frame(effect: &EffectNode) -> bool {
     let id = builtin_parameter_id(&EffectType::Timewarp, "method");
+    let blur = builtin_parameter_id(&EffectType::Timewarp, "motion_blur");
     effect.evaluate_enum_parameter(&id, TimelineTime::ZERO).as_deref() == Some("pixel_motion")
+        || crate::auto_correct::parameter_is_animated(effect, &blur)
+        || matches!(
+            effect.evaluate_parameter(&blur, TimelineTime::ZERO),
+            Some(PropertyValue::Bool(true))
+        )
+}
+
+fn integer(
+    effect: &EffectNode,
+    time: TimelineTime,
+    key: &str,
+    default: i64,
+) -> Result<i64, EffectGraphBuildError> {
+    let id = builtin_parameter_id(&EffectType::Timewarp, key);
+    match effect.evaluate_parameter(&id, time) {
+        Some(PropertyValue::Int(v)) => Ok(v),
+        None => Ok(default),
+        _ => Err(invalid(effect, format!("expected integer {key}"))),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Exposure {
+    samples: i64,
+    angle: f64,
+    control: i64,
+    phase: f64,
+}
+
+impl Exposure {
+    fn read(effect: &EffectNode, time: TimelineTime) -> Result<Self, EffectGraphBuildError> {
+        let id = |key| builtin_parameter_id(&EffectType::Timewarp, key);
+        let instant = Self { samples: 1, angle: 0., control: 1, phase: 0. };
+        match effect.evaluate_parameter(&id("motion_blur"), time) {
+            None | Some(PropertyValue::Bool(false)) => return Ok(instant),
+            Some(PropertyValue::Bool(true)) => {}
+            _ => return Err(invalid(effect, "invalid motion blur toggle")),
+        }
+        let angle = f64::from(effect.evaluate_f32_parameter(&id("shutter_angle"), time, 180.));
+        let phase = f64::from(effect.evaluate_f32_parameter(&id("shutter_phase"), time, 0.));
+        let samples = integer(effect, time, "shutter_samples", 5)?;
+        let control = integer(effect, time, "shutter_control", 2)?;
+        if !(1..=1000).contains(&samples)
+            || !(1..=2).contains(&control)
+            || !(0.0..=5000.).contains(&angle)
+            || !(-5000.0..=5000.).contains(&phase)
+        {
+            return Err(invalid(effect, "invalid timewarp shutter"));
+        }
+        // A one-tap trailing shutter still samples its midpoint.
+        if angle == 0. {
+            return Ok(Self { phase, ..instant });
+        }
+        Ok(Self { samples, angle, control, phase })
+    }
+
+    /// Midpoint quadrature on the output grid. Positive phase moves the
+    /// exposure forward in output time, including during reverse retiming.
+    fn offset(self, i: i64) -> f64 {
+        self.phase / 360.
+            + self.angle * (2 * i + 1 - self.control * self.samples) as f64
+                / (720. * self.samples as f64)
+    }
 }
 
 fn selection(effect: &EffectNode) -> Result<(Method, bool), EffectGraphBuildError> {
@@ -156,20 +301,35 @@ pub(crate) fn source_window(
         &EffectType::Timewarp,
         if use_speed { "speed" } else { "source_frame" },
     );
-    let animated = crate::auto_correct::parameter_is_animated(effect, &id);
+    let animated = crate::auto_correct::parameter_is_animated(effect, &id)
+        || [
+            "motion_blur",
+            "shutter_angle",
+            "shutter_phase",
+            "shutter_control",
+            "shutter_samples",
+        ]
+        .into_iter()
+        .any(|key| {
+            crate::auto_correct::parameter_is_animated(
+                effect,
+                &builtin_parameter_id(&EffectType::Timewarp, key),
+            )
+        });
+    let shutter = Exposure::read(effect, TimelineTime::ZERO)?;
     let value = effect.evaluate_f32_parameter(
         &id,
         TimelineTime::ZERO,
         if use_speed { DEFAULT_SPEED } else { 0. },
     );
-    if use_speed && !animated && value == 100. {
+    if use_speed && !animated && value == 100. && shutter.samples == 1 && shutter.offset(0) == 0. {
         return Ok(None);
     }
     let grid = frame.available_range();
     let (first, last) = selected.unwrap_or((grid.start, grid.start));
-    let project = |time| {
+    let project = |time, offset| {
         let position = if use_speed {
-            source_position_from_speed(effect, frame, time, None, value)?
+            source_position_from_speed(effect, frame, time, None, value, offset)?
         } else {
             f64::from(value)
         };
@@ -187,9 +347,9 @@ pub(crate) fn source_window(
         .map_err(|error| invalid(effect, error))?;
         return Ok(Some((grid.start, end)));
     }
-    let a = project(first)?;
-    let b = if use_speed && last != first {
-        project(last)?
+    let a = project(first, shutter.offset(0))?;
+    let b = if use_speed {
+        project(last, shutter.offset(shutter.samples - 1))?
     } else {
         a
     };
@@ -201,12 +361,13 @@ pub(super) fn prepare(
 ) -> Result<PreparedEffectEvaluator, EffectGraphBuildError> {
     let (method, use_speed) = selection(effect)?;
     let speed = builtin_parameter_id(&EffectType::Timewarp, "speed");
+    let source_frame = builtin_parameter_id(&EffectType::Timewarp, "source_frame");
+    let animated_id = if use_speed { &speed } else { &source_frame };
     let curve = effect
         .properties
         .iter()
         .find_map(|(_, property)| {
-            (use_speed
-                && property.descriptor.parameter_id() == &speed
+            (property.descriptor.parameter_id() == animated_id
                 && property.is_enabled()
                 && property.is_animated())
             .then_some(property)
@@ -215,22 +376,61 @@ pub(super) fn prepare(
         .transpose()
         .map_err(|error| invalid(effect, error))?;
     let retained_bytes = curve.as_ref().map_or(0, PreparedPropertyQuery::retained_bytes_estimate);
-    let source_frame = builtin_parameter_id(&EffectType::Timewarp, "source_frame");
     Ok(
         PreparedEffectEvaluator::new(Arc::new(move |effect, context, graph| {
-            let source_position = if use_speed {
-                let constant = effect.evaluate_f32_parameter(&speed, context.time, DEFAULT_SPEED);
-                if curve.is_none() && constant == 100.0 {
-                    return Ok(());
-                }
-                let frame = context
-                    .frame_context
-                    .ok_or_else(|| invalid(effect, "Timewarp requires an owner frame grid"))?;
-                source_position_from_speed(effect, frame, context.time, curve.as_ref(), constant)?
-            } else {
-                f64::from(effect.evaluate_f32_parameter(&source_frame, context.time, 0.0))
+            let exposure = Exposure::read(effect, context.time)?;
+            let constant = effect.evaluate_f32_parameter(&speed, context.time, DEFAULT_SPEED);
+            if use_speed
+                && curve.is_none()
+                && constant == 100.0
+                && exposure.samples == 1
+                && exposure.offset(0) == 0.
+            {
+                return Ok(());
+            }
+            let frame = context
+                .frame_context
+                .ok_or_else(|| invalid(effect, "Timewarp requires an owner frame grid"))?;
+            let source = effect.evaluate_f32_parameter(&source_frame, context.time, 0.0);
+            let mut samples = Vec::with_capacity(exposure.samples as usize);
+            let shift = |time: TimelineTime| {
+                time.checked_sub(context.time).map_err(|error| invalid(effect, error))
             };
-            append_sample(effect, context, graph, source_position, method)
+            for i in 0..exposure.samples {
+                let offset = exposure.offset(i);
+                let position = if use_speed {
+                    source_position_from_speed(
+                        effect,
+                        frame,
+                        context.time,
+                        curve.as_ref(),
+                        constant,
+                        offset,
+                    )?
+                } else if let Some(query) = &curve {
+                    let at = AutomationQueryTime::new(
+                        context.time.to_f64() + offset / frame.frame_rate().to_f64(),
+                    )
+                    .map_err(|error| invalid(effect, error))?;
+                    f64::from(
+                        query
+                            .evaluate(at)
+                            .map_err(|error| invalid(effect, error))?
+                            .as_f32()
+                            .ok_or_else(|| {
+                                invalid(effect, "Timewarp source frame is not numeric")
+                            })?,
+                    )
+                } else {
+                    f64::from(source)
+                };
+                let (first, next, weight) = source_samples(effect, frame, position, method)?;
+                samples.push((shift(first)?, next.map(shift).transpose()?, weight));
+                if !use_speed && curve.is_none() {
+                    break;
+                }
+            }
+            append_samples(effect, context, graph, &samples, method)
         }))
         .with_retained_resource_bytes(retained_bytes),
     )
@@ -242,11 +442,12 @@ fn source_position_from_speed(
     time: TimelineTime,
     curve: Option<&PreparedPropertyQuery>,
     speed: f32,
+    offset: f64,
 ) -> Result<f64, EffectGraphBuildError> {
     let range = frame.available_range();
     let fps = frame.frame_rate();
     let elapsed = time.distance_from_f64(range.start);
-    let half_frame = 0.5 / fps.to_f64();
+    let half_frame = (0.5 + offset) / fps.to_f64();
     let (initial_speed, integral) = if let Some(curve) = curve {
         let at = |time| AutomationQueryTime::new(time).map_err(|error| invalid(effect, error));
         let start = at(range.start.to_f64())?;
@@ -343,42 +544,52 @@ fn source_samples(
     Ok((first, following, weight))
 }
 
-fn append_sample(
+fn append_samples(
     effect: &EffectNode,
     context: EffectEvalContext,
     graph: &mut EffectGraphBuilderState,
-    position: f64,
+    samples: &[(TimelineTime, Option<TimelineTime>, f32)],
     method: Method,
 ) -> Result<(), EffectGraphBuildError> {
-    let frame = context
-        .frame_context
-        .ok_or_else(|| invalid(effect, "Timewarp requires an owner frame grid"))?;
-    let (first, following, weight) = source_samples(effect, frame, position, method)?;
-    let offset =
-        |time: TimelineTime| time.checked_sub(context.time).map_err(|error| invalid(effect, error));
-    let first = offset(first)?;
-    let following = following.map(offset).transpose()?;
-    if let (Method::Motion(algorithm), Some(next)) = (method, following) {
-        let id = builtin_parameter_id(&EffectType::Timewarp, "vector_detail");
-        let detail = match effect.evaluate_parameter(&id, context.time) {
-            Some(PropertyValue::Int(n @ 5..=100)) => n as u8,
-            None => 20,
-            _ => return Err(invalid(effect, "invalid motion vector detail")),
-        };
-        let grade = crate::motion_window::InterpolationGrade::new(
-            [first, next],
-            weight,
-            algorithm,
-            detail,
-            context.working_color_space,
-            guide_weights(effect, context),
-        );
-        graph.append_unary(EffectRenderOp::MotionInterpolate { grade: Arc::new(grade) });
+    let (first, following, weight) = samples[0];
+    let repeated = samples.iter().all(|v| *v == samples[0]);
+    if repeated && (following.is_none() || !matches!(method, Method::Motion(_))) {
+        if !first.is_zero() || following.is_some() {
+            graph.append_unary(EffectRenderOp::TemporalFrameResample { first, following, weight });
+        }
         return Ok(());
     }
-    if !first.is_zero() || following.is_some() {
-        graph.append_unary(EffectRenderOp::TemporalFrameResample { first, following, weight });
-    }
+    let (algorithm, detail, smoothing) = if let Method::Motion(algorithm) = method {
+        let detail = integer(effect, context.time, "vector_detail", 20)?;
+        if !(5..=100).contains(&detail) {
+            return Err(invalid(effect, "invalid motion vector detail"));
+        }
+        let smooth = |key| {
+            effect.evaluate_f32_parameter(
+                &builtin_parameter_id(&EffectType::Timewarp, key),
+                context.time,
+                500.,
+            )
+        };
+        let smoothing = crate::dense_flow::FlowSmoothing::new(
+            smooth("global_smoothing"),
+            smooth("local_smoothing"),
+            integer(effect, context.time, "smoothing_iterations", 5)?,
+        )
+        .ok_or_else(|| invalid(effect, "invalid vector smoothing controls"))?;
+        (Some(algorithm), detail as u8, smoothing)
+    } else {
+        (None, 20, Default::default())
+    };
+    let grade = crate::motion_window::InterpolationGrade::from_samples(
+        if repeated { &samples[..1] } else { samples },
+        algorithm,
+        detail,
+        context.working_color_space,
+        guide_weights(effect, context),
+        smoothing,
+    );
+    graph.append_unary(EffectRenderOp::MotionInterpolate { grade: Arc::new(grade) });
     Ok(())
 }
 
@@ -447,6 +658,158 @@ mod tests {
             ExecutionCancellationToken::new(),
         );
         prepare_temporal_frame_execution(program, &request, |_| Ok(1)).unwrap()
+    }
+
+    #[test]
+    fn timewarp_trailing_single_tap_uses_the_same_midpoint_in_audit_and_execution() {
+        let effect = authored(&[
+            ("speed", PropertyValue::Float(100.)),
+            ("motion_blur", PropertyValue::Bool(true)),
+            ("shutter_control", PropertyValue::Int(2)),
+            ("shutter_angle", PropertyValue::Float(720.)),
+            ("shutter_samples", PropertyValue::Int(1)),
+        ]);
+        let program = program(
+            std::slice::from_ref(&effect),
+            Rational::FPS_25,
+            TimelineTime::ZERO,
+        );
+        let expected = TimelineTime::new(24, 25).unwrap();
+        assert_eq!(
+            source_window(
+                &effect,
+                program.frame_context().unwrap(),
+                Some((TimelineTime::ONE, TimelineTime::ONE))
+            )
+            .unwrap(),
+            Some((expected, expected))
+        );
+        let execution = frozen(&program, TimelineTime::ONE);
+        assert_eq!(
+            execution
+                .demands()
+                .requests()
+                .iter()
+                .map(|request| request.time())
+                .collect::<Vec<_>>(),
+            [expected]
+        );
+    }
+
+    #[test]
+    fn timewarp_shutter_maps_each_output_tap_before_requesting_real_source_pairs() {
+        let at = |i| TimelineTime::new(i, 25).unwrap();
+        for (speed, first) in [(100., 19), (-100., 27)] {
+            let effect = authored(&[
+                ("method", PropertyValue::Enum("pixel_motion".into())),
+                ("speed", PropertyValue::Float(speed)),
+                ("motion_blur", PropertyValue::Bool(true)),
+                ("shutter_control", PropertyValue::Int(1)),
+                ("shutter_angle", PropertyValue::Float(720.)),
+                ("shutter_phase", PropertyValue::Float(180.)),
+                ("shutter_samples", PropertyValue::Int(4)),
+                ("smoothing_iterations", PropertyValue::Int(8)),
+            ]);
+            let program = program(std::slice::from_ref(&effect), Rational::FPS_25, at(0));
+            let frame = program.frame_context().unwrap();
+            assert_eq!(
+                source_window(&effect, frame, Some((at(20), at(20)))).unwrap(),
+                Some((at(first), at(first + 3)))
+            );
+            let execution = frozen(&program, at(20));
+            let mut times: Vec<_> =
+                execution.demands().requests().iter().map(|r| r.time()).collect();
+            times.sort();
+            assert_eq!(
+                times,
+                [at(first), at(first + 1), at(first + 2), at(first + 3)]
+            );
+            let gpu = execution.plan_gpu_execution().unwrap();
+            let TemporalGpuStepOperation::Motion { inputs, grade } = gpu.steps()[0].operation()
+            else {
+                panic!("one integrated exposure expected")
+            };
+            assert_eq!(inputs.len(), 4);
+            let filter = grade.filter();
+            assert_eq!(
+                filter.flow_plan([6, 4]).unwrap().smoothing().iterations(),
+                8
+            );
+            let pairs: Vec<_> = filter.pairs().map(|p| (p.from, p.to, p.phases.len())).collect();
+            assert_eq!(pairs, [(0, 1, 1), (1, 2, 2), (2, 3, 1)]);
+        }
+    }
+
+    #[test]
+    fn timewarp_animated_source_shutter_integrates_coverage_and_coalesces_owner_edges() {
+        let at = |i| TimelineTime::new(i, 25).unwrap();
+        let mut effect = authored(&[
+            ("adjust_by", PropertyValue::Enum("source_frame".into())),
+            ("motion_blur", PropertyValue::Bool(true)),
+            ("shutter_control", PropertyValue::Int(1)),
+            ("shutter_angle", PropertyValue::Float(900.)),
+            ("shutter_samples", PropertyValue::Int(5)),
+        ]);
+        for (time, value) in [(at(0), 0.), (at(10), 10.)] {
+            effect
+                .properties
+                .set_keyframe(
+                    &EffectType::Timewarp.property_path("source_frame"),
+                    Keyframe::linear(time, PropertyValue::Float(value)),
+                )
+                .unwrap();
+        }
+        let execution = frozen(&program(&[effect], Rational::FPS_25, at(0)), at(0));
+        let gpu = execution.plan_gpu_execution().unwrap();
+        let TemporalGpuStepOperation::Motion { inputs, grade } = gpu.steps()[0].operation() else {
+            panic!("motion exposure expected")
+        };
+        assert_eq!(inputs.len(), 2);
+        let filter = grade.filter();
+        assert!(!filter.uses_flow());
+        assert_eq!(filter.scratch_bytes([1, 1]).unwrap(), 16);
+        assert_eq!(filter.scratch_bytes([16_385, 1]).unwrap(), 16_385 * 16);
+        assert!(filter.scratch_bytes([0, 1]).is_err());
+        assert!(filter.scratch_bytes([u32::MAX, u32::MAX]).is_err());
+        let frames: [&[[f32; 4]]; 2] = [&[[55., 0., 0., 0.]], &[[0., 2., 0., 1.]]];
+        let result = filter.frame([1, 1], &frames, 16, || Ok::<_, ()>(())).unwrap();
+        // Three clamped samples, one half-frame, one fully visible.
+        assert_eq!(result[0], [0., 2., 0., 0.3]);
+        assert!(filter.frame([1, 1], &frames, 15, || Ok::<_, ()>(())).is_err());
+    }
+
+    #[test]
+    fn timewarp_shutter_speed_ramp_integrates_at_each_subframe() {
+        let mut effect = authored(&[
+            ("motion_blur", PropertyValue::Bool(true)),
+            ("shutter_control", PropertyValue::Int(1)),
+            ("shutter_angle", PropertyValue::Float(720.)),
+            ("shutter_samples", PropertyValue::Int(2)),
+        ]);
+        for (time, speed) in [
+            (TimelineTime::ZERO, 0.),
+            (TimelineTime::new(2, 1).unwrap(), 100.),
+        ] {
+            effect
+                .properties
+                .set_keyframe(
+                    &EffectType::Timewarp.property_path("speed"),
+                    Keyframe::linear(time, PropertyValue::Float(speed)),
+                )
+                .unwrap();
+        }
+        let execution = frozen(
+            &program(&[effect], Rational::new(4, 1), TimelineTime::ZERO),
+            TimelineTime::ONE,
+        );
+        let gpu = execution.plan_gpu_execution().unwrap();
+        let TemporalGpuStepOperation::Motion { grade, .. } = gpu.steps()[0].operation() else {
+            panic!("ramp samples must not be replaced by a center estimate")
+        };
+        let phases: Vec<_> =
+            grade.filter().pairs().flat_map(|s| s.phases.iter().copied()).collect();
+        // Integrated speed gives t² - 1/2 at t = 1 and 5/4 seconds.
+        assert_eq!(phases, [0.5, 0.0625]);
     }
 
     #[test]

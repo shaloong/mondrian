@@ -837,7 +837,7 @@ fn specialize_builtin_definition(
             ..contract
         },
         crate::EffectType::Timewarp => EffectExecutionContract {
-            roi_propagation: if crate::effect::timewarp::uses_motion(effect) {
+            roi_propagation: if crate::effect::timewarp::requires_full_frame(effect) {
                 crate::EffectRoiPropagation::FullFrame
             } else {
                 contract.roi_propagation

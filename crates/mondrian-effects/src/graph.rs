@@ -870,6 +870,7 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
         EffectRenderOp::HdrGrading { grade } => grade.retained_bytes_estimate(),
         EffectRenderOp::MultiIdMatte { selection, .. } => selection.retained_bytes(),
         EffectRenderOp::MotionWarp { grade } => grade.retained_bytes(),
+        EffectRenderOp::MotionInterpolate { grade } => grade.retained_bytes(),
         EffectRenderOp::PointTrails { grade } => grade.retained_bytes(),
         EffectRenderOp::Glass { lighting: Some(lighting), .. } => lighting.retained_bytes(),
         EffectRenderOp::ParticleSystem { particles, paths, .. } => {
