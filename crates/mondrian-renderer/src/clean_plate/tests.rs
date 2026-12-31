@@ -12,6 +12,8 @@ use mondrian_effects::{
 };
 use mondrian_timeline::{Clip, Sequence};
 
+mod occlusion;
+
 const WORKING: WorkingColorSpace = WorkingColorSpace::LinearRec709;
 static ENGINE: ColorEngine = ColorEngine::mondrian_standard();
 

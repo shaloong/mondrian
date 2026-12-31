@@ -130,6 +130,51 @@ fn export_clean_plate_replays_independent_clip_prefix_roots() {
     assert_eq!(output.rgba_f32().data, vec![[1.0, 0.0, 1.0, 1.0]; 8]);
 }
 
+fn tracked_foreground(
+    grid: mondrian_core::Rational,
+    bounds: [(f32, f32); 3],
+) -> mondrian_core::mask_data::MaskComponent {
+    use mondrian_core::mask_data::{
+        MaskComponent, MaskEvaluation, MaskParticipation, MaskShape, MaskTrackingDirection,
+        MaskTrackingModel, MaskTrackingRecipe,
+    };
+    use mondrian_core::{FramePosition, TimelineTime};
+    let shape =
+        |(x, width)| MaskShape::Rectangle { x, y: 0., width, height: 1., corner_radius: 0. };
+    let mut mask = MaskComponent::new(
+        "Tracked".into(),
+        MaskEvaluation { shape: shape(bounds[0]), ..Default::default() },
+    );
+    mask.participation = MaskParticipation::EffectOnly;
+    let times =
+        [0, 1, 2].map(|i| TimelineTime::from_frame_position(FramePosition::new(i, grid)).unwrap());
+    let recipe = MaskTrackingRecipe {
+        id: mondrian_core::TrackingId::new(),
+        model: MaskTrackingModel::ObjectTranslation,
+        direction: MaskTrackingDirection::Forward,
+        anchor_time: times[0],
+        range_start: times[0],
+        range_end: times[2],
+        settings: Default::default(),
+        source_fingerprint: mondrian_core::MediaFileFingerprint {
+            len: Some(1024),
+            modified_secs: Some(7),
+            modified_nanos: Some(11),
+            object_identity: Some(mondrian_core::MediaFileObjectIdentity::Windows {
+                volume_serial_number: 13,
+                file_id: [17; 16],
+            }),
+            change_stamp: Some(mondrian_core::MediaFileChangeStamp::WindowsFileTime(19)),
+        },
+        video_stream_index: 0,
+        mean_inlier_ratio: 0.9,
+        minimum_observed_inlier_ratio: 0.8,
+    };
+    mask.apply_tracking_result(recipe, times.into_iter().zip(bounds.map(shape)).collect())
+        .unwrap();
+    mask
+}
+
 #[test]
 fn export_clean_plate_materializes_a_frozen_nested_window_in_the_production_adapter() {
     use mondrian_effects::{instantiate_effect_node, EffectType};
@@ -155,6 +200,28 @@ fn export_clean_plate_materializes_a_frozen_nested_window_in_the_production_adap
     let mut clip = Clip::new_nested_sequence(child.id, tt(0, grid), tt(3, grid), None).unwrap();
     let mut untreated = parent.clone();
     untreated.video_tracks[0].add_clip(clip.clone()).unwrap();
+    let mut removal = parent.clone();
+    let mut tracked = clip.clone();
+    tracked.add_mask_component(tracked_foreground(
+        grid,
+        [(0., 0.75), (0., 0.75), (0.25, 0.75)],
+    ));
+    let removal_kind = EffectType::ObjectRemoval;
+    let mut removal_effect = instantiate_effect_node(removal_kind.clone()).unwrap();
+    removal_effect
+        .set_static_value_by_parameter(
+            &removal_kind.parameter_id("blend_soften").unwrap(),
+            mondrian_core::PropertyValue::Float(0.),
+        )
+        .unwrap();
+    removal_effect
+        .set_static_value_by_parameter(
+            &removal_kind.parameter_id("alignment").unwrap(),
+            mondrian_core::PropertyValue::Enum("frozen".into()),
+        )
+        .unwrap();
+    tracked.add_effect_node(removal_effect);
+    removal.video_tracks[0].add_clip(tracked).unwrap();
     let kind = EffectType::CleanPlate;
     let mut effect = instantiate_effect_node(kind.clone()).unwrap();
     effect
@@ -238,6 +305,30 @@ fn export_clean_plate_materializes_a_frozen_nested_window_in_the_production_adap
         "the late source picture must be replaced"
     );
     assert!(session.frozen_auxiliary.is_empty());
+
+    // The tracked target covers the left three quarters of frames 0/1,
+    // then moves one quarter to the right. The overlap has no evidence.
+    let mut removal = TimelineExportSnapshot::unprepared(
+        timeline.color_environment.clone(),
+        removal,
+        timeline.sequences.clone(),
+        HashMap::new(),
+        TimelineExportRange::EntireSequence,
+    );
+    let mut removal_session = captured_visual_session_for_test(&mut removal);
+    removal_session.resource_policy.opportunistic_gpu_acceleration = false;
+    let mut restored = Vec::new();
+    render(&removal, &mut removal_session, 2, &mut restored).unwrap();
+    assert_eq!(restored.len(), cpu.len());
+    for (i, pixel) in restored.chunks_exact(4).enumerate() {
+        let original = if i % 32 >= 24 {
+            &expected
+        } else {
+            &untreated_late
+        };
+        assert_eq!(pixel, &original[i * 4..i * 4 + 4], "pixel {i}");
+    }
+    assert!(removal_session.frozen_auxiliary.is_empty());
 
     session.resource_policy.opportunistic_gpu_acceleration = true;
     session

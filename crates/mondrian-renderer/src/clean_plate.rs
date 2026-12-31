@@ -42,6 +42,9 @@ pub enum CleanPlateAlignment<'a> {
 pub struct PreparedCleanPlateInputs {
     inputs: Vec<PreparedCleanPlateInput>,
     tracking_grid: Option<CleanPlateGrid>,
+    // Only an Object Removal stage with tracked foreground needs an
+    // unaligned current picture if every reference is occluded.
+    fallback: Option<PreparedClipEffectInputSample>,
 }
 
 #[derive(Debug)]
@@ -364,8 +367,20 @@ impl PreparedCleanPlateInputs {
                     exact_clip_input(program, placement, stage, execution_grid, reference.time)?;
                 Ok(PreparedCleanPlateInput { reference, input })
             })
-            .collect::<Result<_, CleanPlateCaptureError>>()?;
-        Ok(Self { inputs, tracking_grid })
+            .collect::<Result<Vec<_>, CleanPlateCaptureError>>()?;
+        let fallback = if inputs.first().is_some_and(|i| i.input.clean_plate_occlusion().is_some())
+        {
+            Some(exact_clip_input(
+                program,
+                placement,
+                stage,
+                execution_grid,
+                placement.clip_time,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self { inputs, tracking_grid, fallback })
     }
 
     /// Execution consumes these references in fixed author order.

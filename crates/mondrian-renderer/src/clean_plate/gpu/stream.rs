@@ -4,9 +4,7 @@ use mondrian_effects::clean_plate::{CleanPlateAlignedFrame, CleanPlateReprojecti
 use mondrian_effects::{EffectFrameExtent, EffectPixelRoi};
 
 use super::{read_band, CleanPlateGpu, POLL_INTERVAL, WORKGROUP_SIZE};
-use crate::clean_plate::capture::{
-    blank_pixels, checkpoint, working_output, CaptureLayout, PIXEL_BYTES,
-};
+use crate::clean_plate::capture::{blank_pixels, checkpoint, CaptureLayout, PIXEL_BYTES};
 use crate::clean_plate::{
     CleanPlateCaptureError, CleanPlateCaptureGrant, CleanPlateGrid, PreparedCleanPlateInputs,
 };
@@ -37,7 +35,7 @@ impl CleanPlateGpu {
         edge_extension: f32,
         mut grant: CleanPlateCaptureGrant,
         gpu_bytes: u64,
-        resolve: impl FnMut(
+        mut resolve: impl FnMut(
             &PreparedClipEffectInputSample,
             &mut EffectProcessorControl<'_>,
         ) -> Result<CpuColorFrame, String>,
@@ -50,6 +48,9 @@ impl CleanPlateGpu {
             CleanPlateSampling::Median => unreachable!("median replays the reference stack"),
         };
         let references = inputs.references().len();
+        grant = inputs.reserve_occlusion(grid, grant, false)?;
+        let tracked = inputs.fallback.is_some();
+        let state_stride = PIXEL_BYTES as u64 + 4 * u64::from(tracked);
         let projections = inputs.projections(grid, edge_extension)?;
         let limits = self.context.device.limits();
         let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
@@ -63,7 +64,10 @@ impl CleanPlateGpu {
         }
 
         let row_bytes = width * PIXEL_BYTES as u64;
-        let accumulator_bytes = row_bytes * height;
+        let accumulator_bytes = width
+            .checked_mul(height)
+            .and_then(|v| v.checked_mul(state_stride))
+            .ok_or(CleanPlateCaptureError::Size)?;
         let scratch_rows =
             gpu_bytes.saturating_sub(accumulator_bytes + 2 * UNIFORM_BYTES) / row_bytes;
         let binding_rows = binding / row_bytes;
@@ -84,7 +88,8 @@ impl CleanPlateGpu {
         } else {
             binding_rows.saturating_sub(halo)
         };
-        let pixels = width * gpu_rows.min(source_rows).min(height);
+        let output_rows = binding / (width * state_stride);
+        let pixels = width * gpu_rows.min(source_rows).min(height).min(output_rows);
         grant.band_pixels = grant
             .band_pixels
             .min(usize::try_from(pixels.min(dispatch)).unwrap_or(usize::MAX));
@@ -109,12 +114,12 @@ impl CleanPlateGpu {
             return Err(CleanPlateCaptureError::ActiveBudget);
         }
 
-        let resources = StreamBuffers::new(self, &layout, source_bytes, band_bytes);
+        let resources = StreamBuffers::new(self, &layout, source_bytes, band_bytes, state_stride);
         let mut pending = None;
         inputs.visit_sources(
             grid,
             projections,
-            resolve,
+            &mut resolve,
             |reference, projection, source, control| {
                 for ((band, _), part) in layout.bands().zip(&resources.parts) {
                     checkpoint(control)?;
@@ -130,9 +135,14 @@ impl CleanPlateGpu {
                         band,
                         roi.map(|(roi, _)| roi),
                         projection,
-                        [references as u32, reference as u32, mode, 0],
+                        [
+                            references as u32,
+                            reference as u32,
+                            mode,
+                            u32::from(tracked),
+                        ],
                     );
-                    pending = Some(resources.record(self, part, settings, roi)?);
+                    pending = Some(resources.record(self, part, settings, roi, control)?);
                 }
                 Ok(())
             },
@@ -156,11 +166,11 @@ impl CleanPlateGpu {
                 &resources.readback,
                 submission,
                 &mut output[indices],
+                tracked,
                 control,
             )?;
         }
-        checkpoint(control)?;
-        Ok(working_output(grid, output))
+        inputs.finish_capture(grid, output, resolve, control)
     }
 }
 
@@ -201,6 +211,7 @@ impl StreamBuffers {
         layout: &CaptureLayout,
         source_bytes: u64,
         band_bytes: u64,
+        state_stride: u64,
     ) -> Self {
         use wgpu::BufferUsages as Use;
         let device = &gpu.context.device;
@@ -219,7 +230,7 @@ impl StreamBuffers {
             .bands()
             .map(|(_, indices)| {
                 let output = buffer(
-                    indices.len() as u64 * PIXEL_BYTES as u64,
+                    indices.len() as u64 * state_stride,
                     Use::STORAGE | Use::COPY_SRC,
                 );
                 let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -243,6 +254,7 @@ impl StreamBuffers {
         part: &StreamPart,
         settings: StreamUniform,
         source: Option<(EffectPixelRoi, &CleanPlateAlignedFrame<'_>)>,
+        control: &mut EffectProcessorControl<'_>,
     ) -> Result<wgpu::SubmissionIndex, CleanPlateCaptureError> {
         let queue = &gpu.context.queue;
         if let Some((roi, source)) = source {
@@ -253,12 +265,36 @@ impl StreamBuffers {
             let mut upload = queue.write_buffer_with(&self.input, 0, size).ok_or_else(|| {
                 CleanPlateCaptureError::GpuExecution("could not allocate reference staging".into())
             })?;
+            // The active grant always reserves at least one host pixel row.
+            // Patch the upload only, never the source's shared storage.
+            let mut staging = if source.occlusion().is_some() {
+                blank_pixels(roi.width() as usize)?
+            } else {
+                Vec::new()
+            };
             for row in 0..roi.height() as usize {
+                if row.is_multiple_of(16) {
+                    checkpoint(control)?;
+                }
                 let start = (roi.y() as usize + row) * stride + roi.x() as usize;
                 let offset = row * row_bytes;
-                upload.slice(offset..offset + row_bytes).copy_from_slice(bytemuck::cast_slice(
-                    &source.source_pixels()[start..start + roi.width() as usize],
-                ));
+                let range = start..start + roi.width() as usize;
+                let samples = &source.source_pixels()[range.clone()];
+                let values = if let Some(mask) = source.occlusion() {
+                    for ((dst, src), alpha) in staging.iter_mut().zip(samples).zip(&mask[range]) {
+                        *dst = if *alpha > 0. {
+                            mondrian_effects::clean_plate::CLEAN_PLATE_MISSING
+                        } else {
+                            *src
+                        };
+                    }
+                    staging.as_slice()
+                } else {
+                    samples
+                };
+                upload
+                    .slice(offset..offset + row_bytes)
+                    .copy_from_slice(bytemuck::cast_slice(values));
             }
         }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&settings));

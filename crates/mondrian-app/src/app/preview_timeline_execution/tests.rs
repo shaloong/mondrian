@@ -322,11 +322,102 @@ fn preview_clean_plate_matches_gpu_through_production_viewer() {
 }
 
 fn clean_plate_preview_plan() -> (SequenceId, Resolution, ResolvedPreviewPlan) {
+    preview_plate_plan(false, 0.5)
+}
+
+fn tracked_foreground(
+    grid: mondrian_core::Rational,
+    bounds: [(f32, f32); 3],
+) -> mondrian_core::mask_data::MaskComponent {
+    use mondrian_core::mask_data::{
+        MaskComponent, MaskEvaluation, MaskParticipation, MaskShape, MaskTrackingDirection,
+        MaskTrackingModel, MaskTrackingRecipe,
+    };
+    use mondrian_core::{FramePosition, TimelineTime};
+    let shape =
+        |(x, width)| MaskShape::Rectangle { x, y: 0., width, height: 1., corner_radius: 0. };
+    let mut mask = MaskComponent::new(
+        "Tracked".into(),
+        MaskEvaluation { shape: shape(bounds[0]), ..Default::default() },
+    );
+    mask.participation = MaskParticipation::EffectOnly;
+    let times =
+        [0, 1, 2].map(|i| TimelineTime::from_frame_position(FramePosition::new(i, grid)).unwrap());
+    let recipe = MaskTrackingRecipe {
+        id: mondrian_core::TrackingId::new(),
+        model: MaskTrackingModel::ObjectTranslation,
+        direction: MaskTrackingDirection::Forward,
+        anchor_time: times[0],
+        range_start: times[0],
+        range_end: times[2],
+        settings: Default::default(),
+        source_fingerprint: mondrian_core::MediaFileFingerprint {
+            len: Some(1024),
+            modified_secs: Some(7),
+            modified_nanos: Some(11),
+            object_identity: Some(mondrian_core::MediaFileObjectIdentity::Windows {
+                volume_serial_number: 13,
+                file_id: [17; 16],
+            }),
+            change_stamp: Some(mondrian_core::MediaFileChangeStamp::WindowsFileTime(19)),
+        },
+        video_stream_index: 0,
+        mean_inlier_ratio: 0.9,
+        minimum_observed_inlier_ratio: 0.8,
+    };
+    mask.apply_tracking_result(recipe, times.into_iter().zip(bounds.map(shape)).collect())
+        .unwrap();
+    mask
+}
+
+#[test]
+fn preview_clean_plate_rejects_tracked_foreground_inside_nested_sequence() {
+    // The rightmost quarter reveals green on both historical references.
+    // Full runtime quality still honors the child's own preview scale.
+    // A 4-wide child has three red texels and one green texel. In the
+    // 8-wide parent, x=5 and 6 land at source indices 2.25 and 2.75.
+    for (scale, child_size, green_weights) in [
+        (1., (8, 6), [0., 0., 0., 0., 0., 0., 1., 1.]),
+        (0.5, (4, 3), [0., 0., 0., 0., 0., 0.25, 0.75, 1.]),
+    ] {
+        let (_, resolution, plan) = preview_plate_plan(true, scale);
+        let [layer] = plan.elements.as_slice() else {
+            panic!("expected exactly one nested layer");
+        };
+        let ResolvedPreviewElement::Media { frame, .. } = layer.without_auxiliary() else {
+            panic!("expected exactly one nested media layer");
+        };
+        assert_eq!((frame.width(), frame.height()), child_size);
+        let result = composite_resolved_preview_working(
+            resolution.width,
+            resolution.height,
+            &plan.elements,
+            &plan.color_context,
+            plan.sampling,
+            &mut TimelineCompositeScratch::default(),
+            &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+        )
+        .unwrap();
+        let raster = result.frame.rgba_f32();
+        assert_eq!((raster.width, raster.height), (8, 6));
+        assert_eq!(raster.data.len(), 48);
+        let expected: [[f32; 4]; 8] = green_weights.map(|g| [1. - g, g, 0., 1.]);
+        for (y, row) in raster.data.chunks_exact(8).enumerate() {
+            assert_eq!(row, &expected, "child preview scale {scale}, row {y}");
+        }
+    }
+}
+
+fn preview_plate_plan(
+    tracked: bool,
+    child_scale: f32,
+) -> (SequenceId, Resolution, ResolvedPreviewPlan) {
     use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
 
     let mut child = Sequence::new("Preview Clean Plate source");
     let resolution = Resolution { width: 8, height: 6 };
     child.settings.resolution = resolution;
+    child.settings.preview.resolution_scale = child_scale;
     let grid = child.time_base();
     for (start, duration, color) in [
         (0, 2, Color::from_rgba8(0, 255, 0, 255)),
@@ -342,10 +433,33 @@ fn clean_plate_preview_plan() -> (SequenceId, Resolution, ResolvedPreviewPlan) {
     let mut parent = Sequence::new("Preview Clean Plate consumer");
     parent.settings.resolution = resolution;
     let mut nested = Clip::new_nested_sequence(child.id, tt(0, grid), tt(3, grid), None).unwrap();
-    let mut plate = EffectNode::with_defaults(EffectType::CleanPlate);
+    let kind = if tracked {
+        EffectType::ObjectRemoval
+    } else {
+        EffectType::CleanPlate
+    };
+    let mut plate = EffectNode::with_defaults(kind.clone());
+    if tracked {
+        nested.add_mask_component(tracked_foreground(
+            grid,
+            [(0., 0.75), (0., 0.75), (0.25, 0.75)],
+        ));
+        plate
+            .set_static_value_by_parameter(
+                &kind.parameter_id("blend_soften").unwrap(),
+                mondrian_core::PropertyValue::Float(0.),
+            )
+            .unwrap();
+        plate
+            .set_static_value_by_parameter(
+                &kind.parameter_id("sampling").unwrap(),
+                mondrian_core::PropertyValue::Enum("average".into()),
+            )
+            .unwrap();
+    }
     plate
         .set_static_value_by_parameter(
-            &EffectType::CleanPlate.parameter_id("alignment").unwrap(),
+            &kind.parameter_id("alignment").unwrap(),
             mondrian_core::PropertyValue::Enum("frozen".into()),
         )
         .unwrap();

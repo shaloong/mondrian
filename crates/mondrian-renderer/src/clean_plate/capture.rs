@@ -5,8 +5,9 @@ use mondrian_core::{
     WorkingRgbaF32Frame,
 };
 use mondrian_effects::clean_plate::{
-    accumulate_clean_plate_band_f32, reduce_clean_plate_band_f32, CleanPlateAlignedFrame,
-    CleanPlateError, CleanPlateReprojection, CleanPlateSampling, CLEAN_PLATE_MAX_REFERENCES,
+    accumulate_clean_plate_band_f32, accumulate_visible_band_f32, reduce_clean_plate_band_f32,
+    CleanPlateAlignedFrame, CleanPlateError, CleanPlateReprojection, CleanPlateSampling,
+    CLEAN_PLATE_MAX_REFERENCES,
 };
 use mondrian_effects::{EffectFrameExtent, EffectPixelRoi, EffectProcessorControl};
 use mondrian_timeline::visual_schedule::AuxiliaryClipAdmissionError;
@@ -159,11 +160,91 @@ impl CaptureLayout {
 }
 
 impl PreparedCleanPlateInputs {
-    /// Capture each prepared entering picture at most once and reduce it at the
+    /// Reserve a single source-grid matte and its maximum geometry/stripe.
+    /// Streaming CPU accumulation counts visible samples in a byte plane.
+    /// Device counts are charged separately to the device grant.
+    pub(super) fn reserve_occlusion(
+        &self,
+        grid: CleanPlateGrid,
+        mut grant: CleanPlateCaptureGrant,
+        cpu_counts: bool,
+    ) -> Result<CleanPlateCaptureGrant, CleanPlateCaptureError> {
+        if let Some(current) = &self.fallback {
+            let masks =
+                current.clean_plate_occlusion().ok_or(CleanPlateCaptureError::StaleDemand)?;
+            let counts = if cpu_counts {
+                (grid.extent.width() as usize)
+                    .checked_mul(grid.extent.height() as usize)
+                    .ok_or(CleanPlateCaptureError::Size)?
+            } else {
+                0
+            };
+            grant.active_bytes = grant
+                .active_bytes
+                .checked_sub(masks.workspace_bytes(grid.extent)?)
+                .and_then(|n| n.checked_sub(counts))
+                .ok_or(CleanPlateCaptureError::ActiveBudget)?;
+        }
+        Ok(grant)
+    }
+
+    /// Unknown pixels must never become black or transparent holes. Resolve
+    /// the exact entering value only if needed and only after all historical
+    /// input leases are gone. Never expose missing markers to the compositor.
+    pub(super) fn finish_capture(
+        &self,
+        grid: CleanPlateGrid,
+        mut output: Vec<[f32; 4]>,
+        mut resolve: impl FnMut(
+            &PreparedClipEffectInputSample,
+            &mut EffectProcessorControl<'_>,
+        ) -> Result<CpuColorFrame, String>,
+        control: &mut EffectProcessorControl<'_>,
+    ) -> Result<CpuColorFrame, CleanPlateCaptureError> {
+        checkpoint(control)?;
+        if let Some(current) = &self.fallback {
+            let mut missing = false;
+            for band in output.chunks(4096) {
+                checkpoint(control)?;
+                if band.iter().any(|pixel| pixel[3] < 0.) {
+                    missing = true;
+                    break;
+                }
+            }
+            if !missing {
+                return Ok(working_output(grid, output));
+            }
+            let time = current.sample().placement().clip_time;
+            let frame = resolve(current, control);
+            checkpoint(control)?;
+            let frame = frame.map_err(|reason| CleanPlateCaptureError::Resolve { time, reason })?;
+            if frame.rgba_f32().color_space != grid.working_color_space {
+                return Err(CleanPlateCaptureError::WorkingSpace(time));
+            }
+            let aligned = CleanPlateReprojection::new(grid.extent, grid.sampling, [0.; 2], 0.)?
+                .bind_frame_f32(
+                    crate::timeline_composite::working_float_view(frame.rgba_f32()),
+                    control,
+                )?;
+            for (band, source) in output.chunks_mut(4096).zip(aligned.source_pixels().chunks(4096))
+            {
+                checkpoint(control)?;
+                for (pixel, current) in band.iter_mut().zip(source) {
+                    if pixel[3] < 0. {
+                        *pixel = *current;
+                    }
+                }
+            }
+        }
+        Ok(working_output(grid, output))
+    }
+
+    /// Capture each historical reference once and reduce it at the
     /// established actual grid. The caller supplies the existing host prefix
     /// resolver and attempt-owned backing. Average and Maximum require no
     /// backing. The finished frame becomes available only after every band
-    /// succeeds, including all replay reads for Median.
+    /// succeeds, including all replay reads for Median. For tracked foregrounds
+    /// the resolver can also be asked for the current entering frame once.
     #[allow(clippy::too_many_arguments)]
     pub fn capture_cpu<B: Read + Write + Seek>(
         &self,
@@ -198,7 +279,7 @@ impl PreparedCleanPlateInputs {
         edge_extension: f32,
         grant: CleanPlateCaptureGrant,
         open_backing: impl FnOnce(u64) -> io::Result<B>,
-        resolve: impl FnMut(
+        mut resolve: impl FnMut(
             &PreparedClipEffectInputSample,
             &mut EffectProcessorControl<'_>,
         ) -> Result<CpuColorFrame, String>,
@@ -211,6 +292,9 @@ impl PreparedCleanPlateInputs {
     ) -> Result<CpuColorFrame, CleanPlateCaptureError> {
         checkpoint(control)?;
         let count = self.inputs.len();
+        let cpu_counts =
+            self.fallback.is_some() && count > 1 && sampling != CleanPlateSampling::Median;
+        let grant = self.reserve_occlusion(grid, grant, cpu_counts)?;
         let layout = CaptureLayout::new(grid.extent, count, sampling, grant)?;
         let projections = self.projections(grid, edge_extension)?;
         let mut backing = if layout.median {
@@ -221,11 +305,16 @@ impl PreparedCleanPlateInputs {
             None
         };
         let mut output = blank_pixels(layout.frame_pixels)?;
+        let mut counts = Vec::new();
+        if cpu_counts {
+            counts.try_reserve_exact(layout.frame_pixels)?;
+            counts.resize(layout.frame_pixels, 0u8);
+        }
         let mut aligned = blank_pixels(layout.band_pixels())?;
         self.visit_sources(
             grid,
             projections,
-            resolve,
+            &mut resolve,
             |index, _, source, control| {
                 for (band, indices) in layout.bands() {
                     let aligned = &mut aligned[..indices.len()];
@@ -233,12 +322,25 @@ impl PreparedCleanPlateInputs {
                         source.write_band_f32(band, aligned, control)?;
                     } else {
                         checkpoint(control)?;
-                        aligned.fill([0.0; 4]);
+                        aligned.fill(if self.fallback.is_some() {
+                            mondrian_effects::clean_plate::CLEAN_PLATE_MISSING
+                        } else {
+                            [0.; 4]
+                        });
                     }
                     if let Some(backing) = &mut backing {
                         backing.write_all(bytemuck::cast_slice(aligned))?;
                     } else if count == 1 {
                         output[indices].copy_from_slice(aligned);
+                    } else if cpu_counts {
+                        accumulate_visible_band_f32(
+                            aligned,
+                            sampling,
+                            &mut output[indices.clone()],
+                            &mut counts[indices],
+                            index + 1 == count,
+                            control,
+                        )?;
                     } else {
                         accumulate_clean_plate_band_f32(
                             index,
@@ -269,8 +371,7 @@ impl PreparedCleanPlateInputs {
                 reduce_median(stack, &mut output[indices], control)?;
             }
         }
-        checkpoint(control)?;
-        Ok(working_output(grid, output))
+        self.finish_capture(grid, output, resolve, control)
     }
 
     pub(super) fn projections(
@@ -313,30 +414,37 @@ impl PreparedCleanPlateInputs {
             self.references().zip(projections).enumerate()
         {
             checkpoint(control)?;
-            let stored = if projection.source_roi(grid.extent.full_frame_roi())?.is_some() {
-                let source = resolve(input, control);
-                checkpoint(control)?;
-                let frame = source.map_err(|reason| CleanPlateCaptureError::Resolve {
-                    time: reference.time,
-                    reason,
-                })?;
-                if frame.rgba_f32().color_space != grid.working_color_space {
-                    return Err(CleanPlateCaptureError::WorkingSpace(reference.time));
-                }
-                Some(frame)
+            if projection.source_roi(grid.extent.full_frame_roi())?.is_none() {
+                visit(index, projection, None, control)?;
+                continue;
+            }
+            let occlusion = if let Some(current) = &self.fallback {
+                let target =
+                    current.clean_plate_occlusion().ok_or(CleanPlateCaptureError::StaleDemand)?;
+                let Some(mask) = target.coverage(reference.time, grid.extent, control)? else {
+                    visit(index, projection, None, control)?;
+                    continue;
+                };
+                Some(mask)
             } else {
                 None
             };
-            let source = stored
-                .as_ref()
-                .map(|frame| {
-                    projection.bind_frame_f32(
-                        crate::timeline_composite::working_float_view(frame.rgba_f32()),
-                        control,
-                    )
-                })
-                .transpose()?;
-            visit(index, projection, source.as_ref(), control)?;
+            let source = resolve(input, control);
+            checkpoint(control)?;
+            let frame = source.map_err(|reason| CleanPlateCaptureError::Resolve {
+                time: reference.time,
+                reason,
+            })?;
+            if frame.rgba_f32().color_space != grid.working_color_space {
+                return Err(CleanPlateCaptureError::WorkingSpace(reference.time));
+            }
+            let source = projection
+                .bind_frame_f32(
+                    crate::timeline_composite::working_float_view(frame.rgba_f32()),
+                    control,
+                )?
+                .with_occlusion(occlusion.as_deref())?;
+            visit(index, projection, Some(&source), control)?;
         }
         Ok(())
     }

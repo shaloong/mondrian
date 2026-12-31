@@ -68,7 +68,8 @@ impl CleanPlateGpu {
         Self { context, median, streaming }
     }
 
-    /// Capture the Clip inputs once. Median replays band stacks from backing.
+    /// Capture historical references once. Median replays bands from backing.
+    /// Pixels lacking evidence may require one additional current input.
     /// Average and Maximum reproject and accumulate on the device without
     /// backing, and read each output band after the entire window is complete.
     /// CPU active/spill and GPU buffers use separate grants.
@@ -128,7 +129,14 @@ impl CleanPlateGpu {
             |samples, output, control| {
                 let resources =
                     buffers.get_or_insert_with(|| self.buffers(samples.len(), output.len()));
-                self.reduce(resources, samples, references, output, control)
+                self.reduce(
+                    resources,
+                    samples,
+                    references,
+                    output,
+                    inputs.fallback.is_some(),
+                    control,
+                )
             },
             control,
         )
@@ -171,6 +179,7 @@ impl CleanPlateGpu {
         samples: &[[f32; 4]],
         references: usize,
         output: &mut [[f32; 4]],
+        allow_missing: bool,
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<(), CleanPlateCaptureError> {
         checkpoint(control)?;
@@ -194,7 +203,14 @@ impl CleanPlateGpu {
         }
         encoder.copy_buffer_to_buffer(&buffers.output, 0, &buffers.readback, 0, result_bytes);
         let submission = queue.submit(std::iter::once(encoder.finish()));
-        read_band(device, &buffers.readback, submission, output, control)
+        read_band(
+            device,
+            &buffers.readback,
+            submission,
+            output,
+            allow_missing,
+            control,
+        )
     }
 }
 
@@ -203,6 +219,7 @@ fn read_band(
     buffer: &wgpu::Buffer,
     submission: wgpu::SubmissionIndex,
     output: &mut [[f32; 4]],
+    allow_missing: bool,
     control: &mut EffectProcessorControl<'_>,
 ) -> Result<(), CleanPlateCaptureError> {
     let slice = buffer.slice(..(output.len() * PIXEL_BYTES) as u64);
@@ -238,6 +255,9 @@ fn read_band(
         bytemuck::try_cast_slice(&mapped).map_err(|error| failed(error.to_string()))?;
     if pixels.len() != output.len()
         || pixels.iter().any(|pixel| {
+            if allow_missing && *pixel == mondrian_effects::clean_plate::CLEAN_PLATE_MISSING {
+                return false;
+            }
             !pixel.iter().all(|value| value.is_finite()) || !(0.0..=1.0).contains(&pixel[3])
         })
     {

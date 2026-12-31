@@ -62,12 +62,21 @@ fn reduce_band(@builtin(global_invocation_id) id: vec3<u32>) {
     var values: array<f32, 200>;
     var result = vec4(0.0);
     for (var channel = 0u; channel < 4u; channel += 1u) {
+        var visible = 0u;
         for (var reference = 0u; reference < settings.references; reference += 1u) {
             let sample = samples[reference * settings.pixels + id.x];
+            if sample.a < 0.0 {
+                continue;
+            }
             let associated = vec4(sample.rgb * sample.a, sample.a);
-            values[reference] = associated[channel];
+            values[visible] = associated[channel];
+            visible += 1u;
         }
-        result[channel] = select_middle(&values, settings.references);
+        if visible == 0u {
+            plate[id.x] = vec4(0.0, 0.0, 0.0, -1.0);
+            return;
+        }
+        result[channel] = select_middle(&values, visible);
     }
     if result.a <= 0.0 {
         plate[id.x] = vec4(0.0);

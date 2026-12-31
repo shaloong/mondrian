@@ -616,6 +616,12 @@ impl PreparedClipEffectInputSample {
         })
     }
 
+    pub(crate) fn clean_plate_occlusion(
+        &self,
+    ) -> Option<mondrian_effects::clean_plate::CleanPlateOcclusion<'_>> {
+        self.input.clean_plate_occlusion()
+    }
+
     /// The original picture address, source time and boundary decision.
     pub const fn sample(&self) -> &PreparedAuxiliaryClipSample {
         &self.sample
