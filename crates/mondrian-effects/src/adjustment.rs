@@ -838,6 +838,7 @@ pub(crate) fn apply_render_op(
         }
         EffectRenderOp::MultiIdMatte { .. }
         | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::AmbientOcclusion { .. }
         | EffectRenderOp::ChannelExtract { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: crate::execution::effect_render_op_name(op),
@@ -1735,6 +1736,7 @@ pub(crate) fn apply_render_op_f32(
 /// Scratch bytes owned by a CPU kernel in addition to its full raster slots.
 pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, height: u32) -> usize {
     match op {
+        EffectRenderOp::AmbientOcclusion { grade } => grade.scratch_bytes() as usize,
         EffectRenderOp::MultiIdMatte { grade, .. } => grade.scratch_bytes(width, height),
         EffectRenderOp::DataMatte { grade } => {
             usize::try_from(grade.scratch_bytes(width)).unwrap_or(usize::MAX)
@@ -2050,6 +2052,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::AnaglyphStereo { .. } => 1,
         EffectRenderOp::MultiIdMatte { .. }
         | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::AmbientOcclusion { .. }
         | EffectRenderOp::ChannelExtract { .. } => 0,
         EffectRenderOp::CleanPlate { .. } => 0,
         // The kernel stages the whole source picture so the clamped disc taps
@@ -3372,6 +3375,7 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::Blend { .. } => Ok(false),
         EffectRenderOp::MultiIdMatte { .. }
         | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::AmbientOcclusion { .. }
         | EffectRenderOp::ChannelExtract { .. } => Ok(false),
         EffectRenderOp::CleanPlate { .. } => Ok(false),
         // Compound arithmetic reads a second raster, so the unary dispatch

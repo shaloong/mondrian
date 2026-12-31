@@ -398,6 +398,8 @@ pub enum EffectType {
     Fog3D,
     /// Combine weighted object or material ranks from the original media.
     MultiIdMatte,
+    /// Reconstruct the camera surface and integrate hemispherical visibility.
+    AmbientOcclusion,
 }
 
 mod catalog;

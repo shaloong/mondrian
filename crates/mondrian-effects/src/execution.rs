@@ -4766,6 +4766,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::MultiIdMatte { .. } => "multi_id_matte",
         EffectRenderOp::DataMatte { .. } => "data_matte",
         EffectRenderOp::ChannelExtract { .. } => "channel_extract",
+        EffectRenderOp::AmbientOcclusion { .. } => "ambient_occlusion",
         EffectRenderOp::FieldDepth { .. } => "field_depth",
         EffectRenderOp::CleanPlate { .. } => "clean_plate",
         EffectRenderOp::CompoundBlur { .. } => "compound_blur",

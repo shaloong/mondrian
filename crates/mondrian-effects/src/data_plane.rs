@@ -31,6 +31,7 @@ pub enum PlaneKind {
     Velocity,
     /// Raw depth with an explicit positive infinity code for atmosphere.
     FogDepth,
+    Occlusion(crate::ambient_occlusion::camera::CameraRequest),
     MultiId {
         mode: multi_id::IdMode,
         selection: [u8; 32],
@@ -51,12 +52,13 @@ impl PlaneKind {
             Self::BackgroundRgb => [6, 0],
             Self::Velocity => [7, 0],
             Self::FogDepth => [8, 0],
+            Self::Occlusion(_) => [10, 0],
             Self::MultiId { mode, .. } => [9, u8::from(mode == multi_id::IdMode::Material)],
         };
-        let digest = if let Self::MultiId { selection, .. } = self {
-            Some(selection)
-        } else {
-            None
+        let digest = match self {
+            Self::MultiId { selection, .. } => Some(selection),
+            Self::Occlusion(request) => Some(request.identity()),
+            _ => None,
         };
         tag.into_iter().chain(digest.into_iter().flatten())
     }
@@ -281,6 +283,7 @@ impl DataMatteGrade {
                     | PlaneKind::BackgroundRgb
                     | PlaneKind::Velocity
                     | PlaneKind::FogDepth
+                    | PlaneKind::Occlusion(_)
                     | PlaneKind::MultiId { .. } => return None,
                 };
                 if coverage && !(0.0..=1.0).contains(&z) {
@@ -303,6 +306,7 @@ impl DataMatteGrade {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DataPlaneOperation {
     Matte(DataMatteGrade),
+    Occlusion(crate::ambient_occlusion::AmbientOcclusionGrade),
     MultiId(multi_id::MultiIdMatteGrade),
     Extract(ChannelExtractGrade),
     FieldDepth(crate::field_depth::FieldDepthGrade),
@@ -325,6 +329,7 @@ impl DataPlaneOperation {
         match self {
             Self::Matte(grade) => grade.plane(),
             Self::MultiId(grade) => grade.plane(),
+            Self::Occlusion(grade) => grade.plane(),
             Self::Extract(grade) => grade.plane(),
             Self::FieldDepth(_) => PlaneKind::Depth,
         }

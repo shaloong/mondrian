@@ -40,7 +40,10 @@ impl ChannelExtractGrade {
         clamp: bool,
         invert: bool,
     ) -> Result<Self, ChannelExtractError> {
-        if matches!(plane, PlaneKind::FogDepth | PlaneKind::MultiId { .. }) {
+        if matches!(
+            plane,
+            PlaneKind::FogDepth | PlaneKind::Occlusion(_) | PlaneKind::MultiId { .. }
+        ) {
             return Err(ChannelExtractError::InvalidPlane);
         }
         if !black.is_finite() || !white.is_finite() {
@@ -82,7 +85,9 @@ impl ChannelExtractGrade {
     pub fn gpu_controls(self) -> [[u32; 4]; 2] {
         let channel = match self.plane {
             PlaneKind::Depth | PlaneKind::FogDepth => 0,
-            PlaneKind::MultiId { .. } => unreachable!("weighted IDs are not color channels"),
+            PlaneKind::MultiId { .. } | PlaneKind::Occlusion(_) => {
+                unreachable!("derived data cannot be extracted")
+            }
             PlaneKind::TextureUv => 1,
             PlaneKind::SurfaceNormal => 2,
             PlaneKind::Coverage => 3,

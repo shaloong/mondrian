@@ -202,6 +202,9 @@ fn bounded_header(file: &mut File) -> Result<Vec<u8>, PlaneError> {
 fn valid_layout_attribute(key: &[u8], kind: &[u8], size: usize) -> bool {
     match key {
         b"channels" => kind == b"chlist",
+        b"view" => kind == b"string" && (1..=255).contains(&size),
+        b"multiView" => kind == b"stringvector" && (5..=16576).contains(&size),
+        b"worldToCamera" | b"worldToNDC" => kind == b"m44f" && size == 64,
         b"dataWindow" | b"displayWindow" => kind == b"box2i" && size == 16,
         b"pixelAspectRatio" => kind == b"float" && size == 4,
         b"name" | b"type" => kind == b"string" && size <= 255,

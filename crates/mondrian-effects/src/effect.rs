@@ -1851,6 +1851,10 @@ pub enum EffectRenderOp {
     FilmDamage {
         grade: Arc<crate::film_damage::FilmDamage>,
     },
+    /// Integrate visibility in the depth camera's coordinate system.
+    AmbientOcclusion {
+        grade: crate::ambient_occlusion::AmbientOcclusionGrade,
+    },
     /// Interpret a typed original-media plane as color, without color conversion.
     ChannelExtract {
         grade: crate::data_plane::ChannelExtractGrade,
@@ -2584,6 +2588,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Fog3D { grade } => formatter.debug_struct("Fog3D").field("grade", grade).finish(),
             Self::ChannelExtract { grade } => {
                 formatter.debug_struct("ChannelExtract").field("grade", grade).finish()
+            }
+            Self::AmbientOcclusion { grade } => {
+                formatter.debug_struct("AmbientOcclusion").field("grade", grade).finish()
             }
             Self::MultiIdMatte { grade, .. } => {
                 formatter.debug_struct("MultiIdMatte").field("grade", grade).finish()
@@ -3389,6 +3396,7 @@ impl EffectRenderOp {
             EffectRenderOp::MultiIdMatte { grade, .. } => grade.estimated_cost(),
             EffectRenderOp::DataMatte { grade } => grade.estimated_cost(),
             EffectRenderOp::ChannelExtract { grade } => grade.estimated_cost(),
+            EffectRenderOp::AmbientOcclusion { grade } => grade.estimated_cost(),
             EffectRenderOp::Fog3D { .. } => 16,
             EffectRenderOp::FieldDepth { grade } => grade.estimated_cost(),
             EffectRenderOp::CleanPlate { .. } => 1,
@@ -5343,7 +5351,11 @@ fn define_builtin_property(
     }
     if matches!(
         (effect_type, parameter),
-        (EffectType::IdMatte, "use_coverage") | (EffectType::MultiIdMatte, "id_list")
+        (
+            EffectType::AmbientOcclusion,
+            "focal_x" | "focal_y" | "center_x" | "center_y"
+        ) | (EffectType::IdMatte, "use_coverage")
+            | (EffectType::MultiIdMatte, "id_list")
     ) {
         descriptor = descriptor
             .with_animatable(false)
@@ -5415,7 +5427,8 @@ fn define_builtin_enum_property(
             .with_animatable(false);
     if matches!(
         (effect_type, parameter),
-        (EffectType::MultiIdMatte, "mode")
+        (EffectType::AmbientOcclusion, "camera" | "eye" | "output")
+            | (EffectType::MultiIdMatte, "mode")
             | (EffectType::VideoCollage, "playback")
             | (EffectType::IdMatte | EffectType::ChannelExtract, "channel")
     ) {
@@ -6648,6 +6661,9 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::CameraLensBlur, "rotation") => ParameterUnit::Degrees,
         (EffectType::CameraLensBlur, "roundness" | "saturation" | "gain") => ParameterUnit::Percent,
         (EffectType::CameraLensBlur, "focal_distance" | "threshold") => ParameterUnit::Normalized,
+        (EffectType::AmbientOcclusion, "focal_x" | "focal_y" | "center_x" | "center_y") => {
+            ParameterUnit::Pixels
+        }
         (EffectType::MultiIdMatte, "edge_expansion") | (EffectType::IdMatte, "feather") => {
             ParameterUnit::Pixels
         }
@@ -7619,6 +7635,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::IdMatte
         | EffectType::MultiIdMatte
         | EffectType::ChannelExtract
+        | EffectType::AmbientOcclusion
         | EffectType::Fog3D
         | EffectType::DepthBlur
         | EffectType::FieldDepth

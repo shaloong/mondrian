@@ -1863,6 +1863,9 @@ impl CompiledEffectGraph {
                         EffectRenderOp::ChannelExtract { grade } => {
                             StageAuxiliary::Plane(grade.plane())
                         }
+                        EffectRenderOp::AmbientOcclusion { grade } => {
+                            StageAuxiliary::Plane(grade.plane())
+                        }
                         EffectRenderOp::FieldDepth { .. } => {
                             StageAuxiliary::Plane(crate::data_plane::PlaneKind::Depth)
                         }
@@ -1913,6 +1916,7 @@ impl CompiledEffectGraph {
                         | EffectGraphNodeKind::AuxiliaryEffect {
                             op: EffectRenderOp::MultiIdMatte { .. }
                                 | EffectRenderOp::DataMatte { .. }
+                                | EffectRenderOp::AmbientOcclusion { .. }
                                 | EffectRenderOp::ChannelExtract { .. }
                                 | EffectRenderOp::FieldDepth { .. },
                             ..
@@ -3531,6 +3535,17 @@ impl EffectGraphBuilderState {
         )
     }
 
+    pub(crate) fn append_ambient_occlusion(
+        &mut self,
+        grade: crate::ambient_occlusion::AmbientOcclusionGrade,
+    ) -> Result<(), crate::EffectGraphBuildError> {
+        self.append_stage_auxiliary(
+            EffectRenderOp::AmbientOcclusion { grade },
+            AuxiliaryRole::Map,
+            grade.sampling(),
+        )
+    }
+
     pub(crate) fn append_multi_id_matte(
         &mut self,
         grade: crate::data_plane::multi_id::MultiIdMatteGrade,
@@ -4362,6 +4377,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::DepthBlur { .. }
         | EffectRenderOp::MultiIdMatte { .. }
         | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::AmbientOcclusion { .. }
         | EffectRenderOp::ChannelExtract { .. }
         | EffectRenderOp::FieldDepth { .. }
         | EffectRenderOp::SurfaceMap { .. }
@@ -5312,6 +5328,7 @@ fn compile_node_alpha_contracts(
                     op:
                         EffectRenderOp::MultiIdMatte { .. }
                         | EffectRenderOp::DataMatte { .. }
+                        | EffectRenderOp::AmbientOcclusion { .. }
                         | EffectRenderOp::ChannelExtract { .. }
                         | EffectRenderOp::FieldDepth { .. },
                     ..
@@ -5454,6 +5471,7 @@ fn auxiliary_slot_declarations(
                     EffectRenderOp::DepthBlur { .. }
                     | EffectRenderOp::MultiIdMatte { .. }
                     | EffectRenderOp::DataMatte { .. }
+                    | EffectRenderOp::AmbientOcclusion { .. }
                     | EffectRenderOp::ChannelExtract { .. }
                     | EffectRenderOp::FieldDepth { .. },
                 ..
@@ -5463,6 +5481,7 @@ fn auxiliary_slot_declarations(
                     EffectRenderOp::DepthBlur { .. }
                     | EffectRenderOp::MultiIdMatte { .. }
                     | EffectRenderOp::DataMatte { .. }
+                    | EffectRenderOp::AmbientOcclusion { .. }
                     | EffectRenderOp::ChannelExtract { .. }
                     | EffectRenderOp::FieldDepth { .. },
                 ..
@@ -5505,6 +5524,9 @@ fn auxiliary_slot_declarations(
                         Some((AuxiliaryRole::Layer, crate::clean_plate::PLATE_SAMPLING))
                     }
                     EffectRenderOp::ChannelExtract { grade } => {
+                        Some((AuxiliaryRole::Map, grade.sampling()))
+                    }
+                    EffectRenderOp::AmbientOcclusion { grade } => {
                         Some((AuxiliaryRole::Map, grade.sampling()))
                     }
                     EffectRenderOp::MultiIdMatte { grade, selection } => {

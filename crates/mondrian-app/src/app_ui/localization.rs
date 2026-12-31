@@ -1331,7 +1331,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6416;
+    const EXPECTED_MESSAGE_COUNT: usize = 6456;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2516,13 +2516,14 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 207);
+        assert_eq!(registered.len(), 208);
         assert_eq!(universe, registered);
         assert!(universe.contains("builtin.spherical_stabilizer"));
         assert!(universe.contains("builtin.depth_matte"));
         assert!(universe.contains("builtin.id_matte"));
         assert!(universe.contains("builtin.field_depth"));
         assert!(universe.contains("builtin.channel_extract"));
+        assert!(universe.contains("builtin.ambient_occlusion"));
         assert!(universe.contains("builtin.fog_3d"));
         assert!(universe.contains("builtin.multi_id_matte"));
         assert!(universe.contains("builtin.card_dance"));
@@ -2706,6 +2707,28 @@ mod tests {
                 ][..],
             ),
             (
+                EffectType::AmbientOcclusion,
+                "环境光遮蔽",
+                "Ambient Occlusion",
+                &[
+                    ("camera", "相机投影", "Camera Projection"),
+                    ("eye", "视角", "Eye"),
+                    ("focal_x", "手动水平焦距", "Manual Focal Length X"),
+                    ("focal_y", "手动垂直焦距", "Manual Focal Length Y"),
+                    ("center_x", "手动主点 X", "Manual Principal Point X"),
+                    ("center_y", "手动主点 Y", "Manual Principal Point Y"),
+                    ("kernel", "采样分布", "Sample Distribution"),
+                    ("radius", "遮蔽半径", "Occlusion Radius"),
+                    ("samples", "采样数量", "Samples"),
+                    ("gamma", "伽马", "Gamma"),
+                    ("lift", "提升", "Lift"),
+                    ("tint_red", "红色遮蔽强度", "Red Occlusion Strength"),
+                    ("tint_green", "绿色遮蔽强度", "Green Occlusion Strength"),
+                    ("tint_blue", "蓝色遮蔽强度", "Blue Occlusion Strength"),
+                    ("output", "输出模式", "Output Mode"),
+                ][..],
+            ),
+            (
                 EffectType::ChannelExtract,
                 "3D 通道提取",
                 "3D Channel Extract",
@@ -2753,6 +2776,56 @@ mod tests {
                 assert_eq!(en.parameter_text(label, "missing"), english);
                 assert_eq!(en.parameter_group_text(label, "通道"), "Channel");
             }
+        }
+        for (address, chinese, english) in [
+            (
+                "mondrian.effect.ambient_occlusion.camera.file",
+                "原片矩阵",
+                "File Matrices",
+            ),
+            (
+                "mondrian.effect.ambient_occlusion.camera.manual",
+                "手动内参",
+                "Manual Intrinsics",
+            ),
+            (
+                "mondrian.effect.ambient_occlusion.eye.default",
+                "默认视角",
+                "Default View",
+            ),
+            (
+                "mondrian.effect.ambient_occlusion.eye.left",
+                "左眼",
+                "Left Eye",
+            ),
+            (
+                "mondrian.effect.ambient_occlusion.eye.right",
+                "右眼",
+                "Right Eye",
+            ),
+            (
+                "mondrian.effect.ambient_occlusion.kernel.uniform",
+                "均匀",
+                "Uniform",
+            ),
+            (
+                "mondrian.effect.ambient_occlusion.kernel.near",
+                "靠近中心",
+                "Center Weighted",
+            ),
+            (
+                "mondrian.effect.ambient_occlusion.output.multiply",
+                "叠加到原片",
+                "Multiply over Source",
+            ),
+            (
+                "mondrian.effect.ambient_occlusion.output.visibility",
+                "可见度图",
+                "Visibility Map",
+            ),
+        ] {
+            assert_eq!(zh.parameter_text(address, "missing"), chinese);
+            assert_eq!(en.parameter_text(address, "missing"), english);
         }
         for (key, chinese, english) in [
             ("mode.object", "对象", "Object"),

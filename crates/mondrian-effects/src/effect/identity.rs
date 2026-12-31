@@ -246,6 +246,7 @@ operation_tags! {
     Fog3D => (216, 214),
     MultiIdMatte => (217, 215),
     MotionBlur => (218, 216),
+    AmbientOcclusion => (219, 217),
 }
 
 impl SignatureTag {
@@ -1420,6 +1421,7 @@ impl EffectRenderOp {
             EffectRenderOp::MultiIdMatte { grade, .. } => grade.hash(state),
             EffectRenderOp::DataMatte { grade } => grade.hash(state),
             EffectRenderOp::ChannelExtract { grade } => grade.hash(state),
+            EffectRenderOp::AmbientOcclusion { grade } => grade.hash(state),
             EffectRenderOp::Fog3D { grade } => grade.hash(state),
             EffectRenderOp::FieldDepth { grade } => grade.hash(state),
             EffectRenderOp::VideoCollage { grade } => {

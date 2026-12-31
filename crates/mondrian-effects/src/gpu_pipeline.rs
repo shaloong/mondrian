@@ -648,6 +648,11 @@ pub enum EffectGpuSpatialPass {
         grade: Arc<crate::advanced_lightning::AdvancedLightningGrade>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Original camera rays and positive Z, independent of the working RGB.
+    AmbientOcclusion {
+        grade: crate::ambient_occlusion::AmbientOcclusionGrade,
+        external_slot: Option<u32>,
+    },
     /// Visualize a typed original-media channel on the primary grid.
     ChannelExtract {
         grade: crate::data_plane::ChannelExtractGrade,
@@ -756,6 +761,9 @@ impl EffectGpuSpatialPass {
             Self::ChannelExtract { grade, external_slot } => {
                 Some((DataPlaneOperation::Extract(*grade), *external_slot))
             }
+            Self::AmbientOcclusion { grade, external_slot } => {
+                Some((DataPlaneOperation::Occlusion(*grade), *external_slot))
+            }
             Self::FieldDepth { grade, external_slot } => {
                 Some((DataPlaneOperation::FieldDepth(*grade), *external_slot))
             }
@@ -800,6 +808,7 @@ impl EffectGpuSpatialPass {
             | Self::MultiIdMatte { external_slot, .. }
             | Self::DataMatte { external_slot, .. }
             | Self::ChannelExtract { external_slot, .. }
+            | Self::AmbientOcclusion { external_slot, .. }
             | Self::FieldDepth { external_slot, .. }
             | Self::AnaglyphStereo { external_slot, .. }
             | Self::CompoundBlur { external_slot, .. }
@@ -959,6 +968,7 @@ impl EffectGpuSpatialPass {
             Self::MultiIdMatte { .. } => "multi_id_matte",
             Self::DataMatte { .. } => "data_matte",
             Self::ChannelExtract { .. } => "channel_extract",
+            Self::AmbientOcclusion { .. } => "ambient_occlusion",
             Self::FieldDepth { .. } => "field_depth",
             Self::CameraLensBlur { .. } => "camera_lens_blur",
             Self::AdvancedLightning { .. } => "advanced_lightning",
@@ -1130,6 +1140,7 @@ impl EffectGpuSpatialPass {
             Self::MultiIdMatte { grade, .. } => grade.required_input_halo_pixels(),
             Self::DataMatte { grade, .. } => grade.required_input_halo_pixels(),
             Self::ChannelExtract { grade, .. } => grade.required_input_halo_pixels(),
+            Self::AmbientOcclusion { .. } => 0,
             Self::FieldDepth { .. } => u32::MAX,
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
@@ -1299,6 +1310,7 @@ impl EffectGpuSpatialPass {
             Self::MultiIdMatte { grade, .. } => grade.required_input_halo_pixels(),
             Self::DataMatte { grade, .. } => grade.required_input_halo_pixels(),
             Self::ChannelExtract { grade, .. } => grade.required_input_halo_pixels(),
+            Self::AmbientOcclusion { .. } => 0,
             Self::FieldDepth { .. } => u32::MAX,
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
@@ -1403,6 +1415,11 @@ pub(crate) fn lower_auxiliary_spatial_pass(
             if sampling == grade.sampling() =>
         {
             Some(EffectGpuSpatialPass::ChannelExtract { grade: *grade, external_slot })
+        }
+        (EffectRenderOp::AmbientOcclusion { grade }, crate::AuxiliaryRole::Map)
+            if sampling == grade.sampling() =>
+        {
+            Some(EffectGpuSpatialPass::AmbientOcclusion { grade: *grade, external_slot })
         }
         (EffectRenderOp::MultiIdMatte { grade, selection }, crate::AuxiliaryRole::Map)
             if sampling == grade.sampling() && grade.matches(selection) =>
@@ -2393,7 +2410,8 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             output_matte: false,
         }),
         EffectRenderOp::DisplacementMap { .. } => None,
-        EffectRenderOp::ChannelExtract { .. }
+        EffectRenderOp::AmbientOcclusion { .. }
+        | EffectRenderOp::ChannelExtract { .. }
         | EffectRenderOp::MultiIdMatte { .. }
         | EffectRenderOp::DataMatte { .. }
         | EffectRenderOp::FieldDepth { .. } => None,

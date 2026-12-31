@@ -55,6 +55,7 @@ pub use displacement_map::{
     DISPLACEMENT_MAP_MAX_PIXELS,
 };
 pub mod advanced_lightning;
+pub mod ambient_occlusion;
 pub mod camera_lens_blur;
 pub mod clean_plate;
 mod color_profile_converter;
@@ -81,7 +82,7 @@ mod scene_lighting;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 207;
+const EXPECTED_BUILTIN_COUNT: usize = 208;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,

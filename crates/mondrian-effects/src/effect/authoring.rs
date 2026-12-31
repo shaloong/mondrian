@@ -6,6 +6,7 @@
 //! The core catalog owns stable keys, categories and order. The execution
 //! contract in the parent module owns topology and backend requirements.
 
+mod ambient_occlusion;
 mod blurs;
 mod channel_extract;
 mod channels;
@@ -185,6 +186,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::MultiIdMatte => &multi_id_matte::MULTI_ID_MATTE,
         EffectType::IdMatte => &mattes::ID_MATTE,
         EffectType::ChannelExtract => &channel_extract::CHANNEL_EXTRACT,
+        EffectType::AmbientOcclusion => &ambient_occlusion::AMBIENT_OCCLUSION,
         EffectType::Fog3D => &fog3d::FOG_3D,
         EffectType::FieldDepth => &mattes::FIELD_DEPTH,
         EffectType::CleanPlate => &mattes::CLEAN_PLATE,

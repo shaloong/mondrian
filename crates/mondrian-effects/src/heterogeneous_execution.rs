@@ -3254,6 +3254,7 @@ fn hash_effect_operation_shape(
                 | EffectRenderOp::MultiIdMatte { .. }
                 | crate::EffectRenderOp::DataMatte { .. }
                 | EffectRenderOp::ChannelExtract { .. }
+                | EffectRenderOp::AmbientOcclusion { .. }
                 | EffectRenderOp::FieldDepth { .. }
                 | EffectRenderOp::SurfaceMap { .. }
                 | EffectRenderOp::LightingEffects { .. }),
@@ -4817,6 +4818,7 @@ fn execute_cpu_dag_prefix(
                     | EffectRenderOp::MultiIdMatte { .. }
                     | crate::EffectRenderOp::DataMatte { .. }
                     | EffectRenderOp::ChannelExtract { .. }
+                    | EffectRenderOp::AmbientOcclusion { .. }
                     | EffectRenderOp::FieldDepth { .. }
                     | EffectRenderOp::Texturize { .. }),
                 role: crate::AuxiliaryRole::Map,
@@ -5793,7 +5795,7 @@ fn prepare_gpu_suffix(
                                         pass,
                                     }
                                 }
-                                crate::EffectGpuSpatialPass::MultiIdMatte { .. } | crate::EffectGpuSpatialPass::DataMatte { .. } | crate::EffectGpuSpatialPass::ChannelExtract { .. } | crate::EffectGpuSpatialPass::FieldDepth { .. } => {
+                                crate::EffectGpuSpatialPass::MultiIdMatte { .. } | crate::EffectGpuSpatialPass::DataMatte { .. } | crate::EffectGpuSpatialPass::AmbientOcclusion { .. } | crate::EffectGpuSpatialPass::ChannelExtract { .. } | crate::EffectGpuSpatialPass::FieldDepth { .. } => {
                                     PreparedHeterogeneousGpuDispatch::DataPlane {
                                         node: *node_id,
                                         input: *input,
@@ -6426,6 +6428,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::MultiIdMatte { .. }
             | crate::EffectRenderOp::DataMatte { .. }
             | crate::EffectRenderOp::ChannelExtract { .. }
+            | crate::EffectRenderOp::AmbientOcclusion { .. }
             | crate::EffectRenderOp::FieldDepth { .. }
             | crate::EffectRenderOp::CompoundBlur { .. }
             | crate::EffectRenderOp::Texturize { .. }

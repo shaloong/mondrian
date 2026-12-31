@@ -333,6 +333,7 @@ impl TemporalProgramBuilder<'_> {
                             | crate::EffectRenderOp::MultiIdMatte { .. }
                             | crate::EffectRenderOp::DataMatte { .. }
                             | crate::EffectRenderOp::ChannelExtract { .. }
+                            | crate::EffectRenderOp::AmbientOcclusion { .. }
                             | crate::EffectRenderOp::FieldDepth { .. }
                             | crate::EffectRenderOp::DepthBlur { .. }
                             | crate::EffectRenderOp::SurfaceMap { .. }

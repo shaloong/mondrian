@@ -72,7 +72,9 @@ fn channel_extract_binds_all_typed_planes_and_authors_coverage_over_transparency
         assert_eq!(grade.plane(), kind);
         let (raw, expected) = match kind {
             PlaneKind::MultiId { .. } => panic!("unexpected weighted ID stream"),
-            PlaneKind::FogDepth => panic!("unexpected fog plane"),
+            PlaneKind::FogDepth | PlaneKind::Occlusion(_) => {
+                panic!("unexpected derived depth plane")
+            }
             PlaneKind::Depth => ([1250., 0., 0., 1.], Some([0.75, 0.75, 0.75, 1.])),
             PlaneKind::ObjectId { .. } => ([7., 1., 1., 1.], None),
             PlaneKind::MaterialId { .. } => ([7., 0., 1., 1.], None),

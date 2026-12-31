@@ -5,6 +5,8 @@
 //! are implied by a channel's name.
 
 mod decode;
+mod projection;
+pub use projection::{PlaneProjection, PlaneViews};
 mod header;
 mod weighted;
 
