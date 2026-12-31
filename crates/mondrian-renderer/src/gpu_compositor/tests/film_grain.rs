@@ -6,6 +6,110 @@ use mondrian_effects::{
 };
 
 #[test]
+fn spatial_chain_film_grain_matches_a_bound_native_sample_on_a_smaller_grid() {
+    use mondrian_core::{
+        ColorFrameAlpha, ExecutionCancellationToken, ImageSampling, MediaFileFingerprint,
+        PropertyValue, SourceSampleTarget, TimelineTime, WorkingColorSpace,
+    };
+    use mondrian_effects::{
+        compile_clip_effect_graph, film_grain_frame_f32,
+        grain_calibration::{calibrate_grain, GrainCalibrationObservation, GrainSamplePicture},
+        instantiate_effect_node, EffectColorDomain, EffectFloatFrameView, EffectGraphNodeKind,
+        EffectType, EffectValueFormat, EffectWorkingPrecision,
+    };
+    let mut effect = instantiate_effect_node(EffectType::Grain).unwrap();
+    effect
+        .set_static_value_by_parameter(
+            &EffectType::Grain.parameter_id("source_match").unwrap(),
+            PropertyValue::Float(85.0),
+        )
+        .unwrap();
+    let graph = compile_clip_effect_graph(
+        &[effect],
+        &[],
+        TimelineTime::ZERO,
+        WorkingColorSpace::LinearRec709,
+    )
+    .unwrap();
+    let mut pixels = vec![[0.5, 0.45, 0.42, 1.0]; 128 * 96];
+    let simulated = FilmGrainGrade::new(
+        FilmGrainParameters {
+            blend_mode: FilmGrainBlendMode::Add,
+            grain_size: 1.5,
+            intensity: 2.5,
+            red_strength: 1.5,
+            blue_size: 1.2,
+            ..Default::default()
+        },
+        0.0,
+    )
+    .unwrap();
+    film_grain_frame_f32(&mut pixels, 128, 96, &simulated).unwrap();
+    let extent = EffectFrameExtent::new(128, 96);
+    let frame = EffectFloatFrameView::new(
+        extent,
+        EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        ),
+        ImageSampling::UNIT_SQUARE,
+        &pixels,
+    );
+    let bound = graph
+        .bind_grain_calibration_from_media(
+            |request| {
+                let profile = calibrate_grain(
+                    frame,
+                    request.settings(),
+                    &ExecutionCancellationToken::new(),
+                )
+                .unwrap()
+                .unwrap();
+                Ok(Some(GrainCalibrationObservation {
+                    picture: GrainSamplePicture {
+                        target: SourceSampleTarget::covering(TimelineTime::ZERO),
+                        fingerprint: MediaFileFingerprint::default(),
+                        video_stream_index: 0,
+                        extent,
+                        sampling: ImageSampling::UNIT_SQUARE,
+                    },
+                    profile: Some(std::sync::Arc::new(profile)),
+                }))
+            },
+            |_| panic!(),
+        )
+        .unwrap();
+    let op = bound
+        .graph()
+        .nodes
+        .iter()
+        .find_map(|node| match &node.kind {
+            EffectGraphNodeKind::UnaryEffect {
+                op: op @ EffectRenderOp::FilmGrain { .. }, ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: op @ EffectRenderOp::FilmGrain { .. }, ..
+            } => Some(op.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+        .expect("GPU required for calibrated Film Grain");
+    super::spatial_parity::compare(
+        &context,
+        EffectFrameExtent::new(73, 39),
+        op,
+        1,
+        true,
+        |dci| {
+            assert_eq!(dci.spatial_passes, 1);
+            assert_eq!(dci.scratch_bytes, 150_272);
+        },
+    );
+}
+
+#[test]
 fn spatial_chain_film_grain_matches_the_frozen_lattice_at_high_coordinates() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for Film Grain");

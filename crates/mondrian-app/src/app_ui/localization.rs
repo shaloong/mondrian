@@ -1308,7 +1308,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6899;
+    const EXPECTED_MESSAGE_COUNT: usize = 6901;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -4635,8 +4635,8 @@ mod tests {
             .expect("Grain definition");
         assert_eq!(
             effect.properties.iter().count(),
-            49,
-            "31 lattice, 11 matte and 7 preset and preview controls"
+            51,
+            "31 lattice, 11 matte, 7 preset and preview and 2 source controls"
         );
 
         assert_eq!(
@@ -4693,14 +4693,17 @@ mod tests {
             ("matte_source", "蒙版图层", "Mask Layer"),
             ("matte_channel", "蒙版模式", "Masking Mode"),
             ("matte_size", "如果蒙版大小不同", "If Mask Size Differs"),
+            ("source_match", "匹配原片颗粒", "Match Source Grain"),
+            ("sample_frame", "原片采样帧", "Source Sample Frame"),
         ];
-        assert_eq!(labels.len(), 42);
+        assert_eq!(labels.len(), 44);
         let mut label_keys = BTreeSet::new();
         for (parameter, zh_label, en_label) in labels {
             assert!(
                 mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS.contains(&parameter)
-                    || mondrian_effects::FILM_GRAIN_STAGE_C_PARAMETER_IDS.contains(&parameter),
-                "{parameter} is a declared Stage-A/B/C id"
+                    || mondrian_effects::FILM_GRAIN_STAGE_C_PARAMETER_IDS.contains(&parameter)
+                    || matches!(parameter, "source_match" | "sample_frame"),
+                "{parameter} is a declared grain id"
             );
             let address = format!("mondrian.effect.builtin.grain.{parameter}.label");
             assert_eq!(
@@ -4799,7 +4802,11 @@ mod tests {
                 "{parameter} display name"
             );
         }
-        assert_eq!(label_keys.len(), 49, "42 Stage-A/B/C + 7 Stage D label ids");
+        assert_eq!(
+            label_keys.len(),
+            51,
+            "42 Stage-A/B/C + 7 Stage D + 2 source label ids"
+        );
         assert_eq!(
             builtin_parameter_group_message_id("颗粒预览区域"),
             Some("parameter-group-grain-preview")
@@ -5035,15 +5042,15 @@ mod tests {
             "five blend + sixteen Stage C + fourteen preset + two view option ids"
         );
 
-        // Both catalogs carry the 87 Stage A/B/C/D FLM-01 keys (49 labels +
+        // Both catalogs carry the 89 FLM-01 keys (51 labels +
         // 37 options and the preview region group).
         let mut new_keys = label_keys;
         new_keys.extend(option_keys);
         new_keys.insert("parameter-group-grain-preview".to_owned());
         assert_eq!(
             new_keys.len(),
-            87,
-            "49 labels + 5 blend + 16 Stage C + 16 Stage D options + 1 preview group"
+            89,
+            "51 labels + 5 blend + 16 Stage C + 16 Stage D options + 1 preview group"
         );
         for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
             assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");

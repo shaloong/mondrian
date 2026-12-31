@@ -179,6 +179,12 @@ enum GrainTestView {
     Final,
     Preview,
     Samples,
+    MatchedGrain,
+}
+
+#[test]
+fn fixed_media_calibration_matches_film_grain_on_forward_and_reversed_clips() {
+    verify_grain_export(false, None, false, GrainTestView::MatchedGrain);
 }
 
 fn verify_grain_export(
@@ -189,6 +195,7 @@ fn verify_grain_export(
 ) {
     let preview_window = view == GrainTestView::Preview;
     let samples = view == GrainTestView::Samples;
+    let matched = view == GrainTestView::MatchedGrain;
     use mondrian_core::VisualSourceReference;
     use mondrian_effects::{
         grain_calibration::{calibrate_grain, GrainCalibrationRequest, GrainCalibrationSettings},
@@ -513,7 +520,9 @@ fn verify_grain_export(
     let halo = spatial.halo().max(qualifiers.as_ref().map_or(0, |(grades, _)| {
         grades.iter().map(|grade| grade.input_halo()).max().unwrap_or(0)
     }));
-    let kind = if authored_denoise {
+    let kind = if matched {
+        EffectType::Grain
+    } else if authored_denoise {
         EffectType::Denoise
     } else {
         EffectType::External(format!(
@@ -560,7 +569,7 @@ fn verify_grain_export(
             .with_parameter_id(parameter.clone()),
         );
     }
-    if !authored_denoise {
+    if !authored_denoise && !matched {
         register_effect_definition(definition.with_branching_graph_builder(Arc::new(
             move |effect, _, graph| {
                 let entering = graph.current_output();
@@ -640,6 +649,18 @@ fn verify_grain_export(
         .unwrap();
     for (clip, detail_radius, reverse) in [(&mut forward, 3.0, false), (&mut reverse, 0.05, true)] {
         let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+        if matched {
+            use mondrian_core::PropertyValue;
+            for (key, value) in [
+                ("sample_frame", PropertyValue::Int(4)),
+                ("source_match", PropertyValue::Float(100.0)),
+                ("blend_mode", PropertyValue::Enum("add".into())),
+            ] {
+                effect
+                    .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                    .unwrap();
+            }
+        }
         if authored_denoise {
             use mondrian_core::{Color, PropertyValue};
             let options = protection.expect("authored fixture covers output protection");
@@ -744,6 +765,18 @@ fn verify_grain_export(
         working.unwrap()
     };
     let gpu = verify_gpu.then(GpuVisualExecutionGuard::activate);
+    if matched {
+        let original = first_decode.as_ref().unwrap().cpu_frame().unwrap();
+        let rendered = render(&mut session, 4, false);
+        let output = rendered.rgba_f32();
+        let input = original.rgba_f32();
+        assert!(output
+            .data
+            .iter()
+            .zip(input.data.iter())
+            .any(|(a, b)| (a[0] - b[0]).abs() > 1.0e-4));
+        assert!(output.data.iter().zip(input.data.iter()).all(|(a, b)| a[3] == b[3]));
+    }
     let mut fixed_sample_pixels = None;
     for frame in [0, 8, 12, 3, 19] {
         let rendered = render(&mut session, frame, false);

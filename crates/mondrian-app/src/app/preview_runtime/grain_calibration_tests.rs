@@ -146,6 +146,19 @@ fn verify_production_preview_grain_calibration(verify_viewer_gpu: bool) {
     dual.add_effect_node(make_denoise());
     dual.add_effect_node(collage);
     sequence.video_tracks[0].add_clip(dual).unwrap();
+    let mut matched = Clip::new(asset_id, TimelineTime::new(84, 25).unwrap(), duration).unwrap();
+    matched.media_interpretation_mut().unwrap().color_space_override = Some(ColorSpace::Rec709);
+    let mut grain = instantiate_effect_node(EffectType::Grain).unwrap();
+    for (key, value) in [
+        ("sample_frame", PropertyValue::Int(4)),
+        ("source_match", PropertyValue::Float(100.0)),
+    ] {
+        grain
+            .set_static_value_by_parameter(&EffectType::Grain.parameter_id(key).unwrap(), value)
+            .unwrap();
+    }
+    matched.add_effect_node(grain);
+    sequence.video_tracks[0].add_clip(matched).unwrap();
     let mut state = AppState::new();
     pin_standard_execution_resources(&mut state);
     state.test_set_asset_library(Some(library));
@@ -194,16 +207,21 @@ fn verify_production_preview_grain_calibration(verify_viewer_gpu: bool) {
             preparation,
         )
     };
-    assert!(matches!(
-        resolve(0, 16, None),
-        PreviewTimelineResolution::Pending {
-            dependency: PreviewTimelinePendingDependency::Media {
-                asset_id: pending,
-                wait: PreviewTimelineMediaWait::Producer,
-            },
-            preparation: None,
-        } if pending == asset_id
-    ));
+    let initial = resolve(0, 16, None);
+    assert!(
+        matches!(
+            &initial,
+            PreviewTimelineResolution::Pending {
+                dependency: PreviewTimelinePendingDependency::Media {
+                    asset_id: pending,
+                    wait: PreviewTimelineMediaWait::Producer,
+                },
+                preparation: None,
+            } if *pending == asset_id
+        ),
+        "expected the fixed source producer, got {initial:?}"
+    );
+    drop(initial);
 
     let resolve_ready = |frame, extent| {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -394,6 +412,21 @@ fn verify_production_preview_grain_calibration(verify_viewer_gpu: bool) {
         matches!(missing, PreviewTimelineResolution::Unavailable { ref reason } if reason.to_string().contains("requires admitted source frame 999")),
         "{missing:?}"
     );
+
+    // A fixed measurement must be frozen even on the non-temporal path.
+    let matched = resolve_ready(87, 16);
+    let [crate::app::preview_viewer_plan::ResolvedPreviewElement::Media { effect_graph, .. }] =
+        matched.plan.elements.as_slice()
+    else {
+        panic!("expected source-matched media");
+    };
+    assert_eq!(effect_graph.grain_calibration_requests().count(), 0);
+    assert!(effect_graph.graph().nodes.iter().any(|node| matches!(
+        &node.kind,
+        mondrian_effects::EffectGraphNodeKind::UnaryEffect {op:mondrian_effects::EffectRenderOp::FilmGrain {grade},..}
+        | mondrian_effects::EffectGraphNodeKind::DomainEffect {op:mondrian_effects::EffectRenderOp::FilmGrain {grade},..} if !grade.is_identity()
+    )));
+    drop(matched);
 
     let authoring = snapshot.authoring().unwrap();
     let (generation_key, width, height, display_color_space) = runtime

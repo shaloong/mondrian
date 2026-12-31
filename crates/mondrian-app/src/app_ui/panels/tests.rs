@@ -8722,6 +8722,7 @@ fn inspector_shows_stored_film_grain_controls_without_inventing_missing_rows() {
         .iter()
         .copied()
         .chain(stage_c_labels)
+        .chain(["匹配原片颗粒", "原片采样帧"])
         .chain(stage_d_labels)
         .collect::<Vec<_>>();
 
@@ -8740,7 +8741,7 @@ fn inspector_shows_stored_film_grain_controls_without_inventing_missing_rows() {
     for (index, property) in fresh.properties.iter().enumerate() {
         assert_eq!(
             property.group_label.as_deref(),
-            Some(if index < 43 {
+            Some(if index < 45 {
                 "颗粒"
             } else {
                 "颗粒预览区域"
@@ -8783,7 +8784,7 @@ fn inspector_shows_stored_film_grain_controls_without_inventing_missing_rows() {
         Some("颗粒"),
         "tint colour stays under the same group"
     );
-    assert_eq!(fresh.properties.len(), 49);
+    assert_eq!(fresh.properties.len(), 51);
     assert_eq!(fresh.properties[31].label, "数量");
     assert_eq!(fresh.properties[31].value, PropertyValue::Float(0.0));
     assert_eq!(fresh.properties[32].label, "结合匹配和蒙版使用");
@@ -8845,53 +8846,55 @@ fn inspector_shows_stored_film_grain_controls_without_inventing_missing_rows() {
     assert_eq!(fresh.properties[41].enum_labels["center"], "居中");
     assert_eq!(fresh.properties[41].enum_labels["stretch"], "拉伸以适合");
 
+    assert_eq!(fresh.properties[42].value, PropertyValue::Float(0.0));
+    assert_eq!(fresh.properties[43].value, PropertyValue::Int(0));
     // Stage D rows: `preset` under 颗粒, the six viewer-only controls under
     // 颗粒预览区域, with the authored defaults and localized enum captions.
-    assert_eq!(fresh.properties[42].label, "预设");
+    assert_eq!(fresh.properties[44].label, "预设");
     assert_eq!(
-        fresh.properties[42].value,
+        fresh.properties[44].value,
         PropertyValue::Enum("none".to_owned())
     );
-    assert_eq!(fresh.properties[42].group_label.as_deref(), Some("颗粒"));
-    assert_eq!(fresh.properties[42].enum_labels.len(), 14);
-    assert_eq!(fresh.properties[42].enum_labels["none"], "无");
+    assert_eq!(fresh.properties[44].group_label.as_deref(), Some("颗粒"));
+    assert_eq!(fresh.properties[44].enum_labels.len(), 14);
+    assert_eq!(fresh.properties[44].enum_labels["none"], "无");
     assert_eq!(
-        fresh.properties[42].enum_labels["eastman_color_neg_ii_100t_5247"],
+        fresh.properties[44].enum_labels["eastman_color_neg_ii_100t_5247"],
         "Eastman Color Neg II 100T (5247)"
     );
     assert_eq!(
-        fresh.properties[42].enum_labels["kodak_vision_500t_5279"],
+        fresh.properties[44].enum_labels["kodak_vision_500t_5279"],
         "Kodak Vision 500T (5279)"
     );
-    assert_eq!(fresh.properties[43].label, "查看模式");
+    assert_eq!(fresh.properties[45].label, "查看模式");
     assert_eq!(
-        fresh.properties[43].value,
+        fresh.properties[45].value,
         PropertyValue::Enum("final".to_owned())
     );
     assert_eq!(
-        fresh.properties[43].group_label.as_deref(),
+        fresh.properties[45].group_label.as_deref(),
         Some("颗粒预览区域")
     );
-    assert_eq!(fresh.properties[43].enum_labels.len(), 2);
-    assert_eq!(fresh.properties[43].enum_labels["final"], "最终输出");
-    assert_eq!(fresh.properties[43].enum_labels["preview"], "预览");
-    assert_eq!(fresh.properties[44].label, "预览中心");
+    assert_eq!(fresh.properties[45].enum_labels.len(), 2);
+    assert_eq!(fresh.properties[45].enum_labels["final"], "最终输出");
+    assert_eq!(fresh.properties[45].enum_labels["preview"], "预览");
+    assert_eq!(fresh.properties[46].label, "预览中心");
     assert_eq!(
-        fresh.properties[44].value,
+        fresh.properties[46].value,
         PropertyValue::Vec2(glam::Vec2::new(128.0, 128.0))
     );
-    assert_eq!(fresh.properties[45].label, "宽度");
-    assert_eq!(fresh.properties[45].value, PropertyValue::Float(200.0));
-    assert_eq!(fresh.properties[46].label, "高度");
-    assert_eq!(fresh.properties[46].value, PropertyValue::Float(200.0));
-    assert_eq!(fresh.properties[47].label, "显示方框");
-    assert_eq!(fresh.properties[47].value, PropertyValue::Bool(true));
-    assert_eq!(fresh.properties[48].label, "方框颜色");
+    assert_eq!(fresh.properties[47].label, "宽度");
+    assert_eq!(fresh.properties[47].value, PropertyValue::Float(200.0));
+    assert_eq!(fresh.properties[48].label, "高度");
+    assert_eq!(fresh.properties[48].value, PropertyValue::Float(200.0));
+    assert_eq!(fresh.properties[49].label, "显示方框");
+    assert_eq!(fresh.properties[49].value, PropertyValue::Bool(true));
+    assert_eq!(fresh.properties[50].label, "方框颜色");
     assert_eq!(
-        fresh.properties[48].value,
+        fresh.properties[50].value,
         PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
     );
-    for (index, property) in fresh.properties.iter().enumerate().skip(43) {
+    for (index, property) in fresh.properties.iter().enumerate().skip(45) {
         assert_eq!(
             property.group_label.as_deref(),
             Some("颗粒预览区域"),
@@ -8912,7 +8915,10 @@ fn inspector_shows_stored_film_grain_controls_without_inventing_missing_rows() {
             .iter_mut()
             .find(|effect| effect.id == effect_id)
             .expect("Grain effect");
-        for parameter in mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS {
+        for parameter in mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS
+            .into_iter()
+            .chain(["source_match", "sample_frame"])
+        {
             let expected = EffectType::Grain.parameter_id(parameter).expect("Stage D parameter id");
             let stored_path = effect
                 .properties
@@ -9098,10 +9104,11 @@ fn inspector_shows_stored_film_grain_controls_without_inventing_missing_rows() {
         .iter_mut()
         .find(|effect| effect.id == third_id)
         .expect("third Grain");
-    for parameter in mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS
-        .into_iter()
-        .chain(["blend_amount"])
-    {
+    for parameter in mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS.into_iter().chain([
+        "source_match",
+        "sample_frame",
+        "blend_amount",
+    ]) {
         let expected = EffectType::Grain.parameter_id(parameter).expect("malformed Stage C id");
         let stored_path = third
             .properties

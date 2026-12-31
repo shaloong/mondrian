@@ -1799,6 +1799,9 @@ fn lower_flat_clip(
         && !matches!(&ac.content, ClipContent::AdjustmentLayer { .. })
         && !effects.requires_source_image(placement, &effect_graph)?
         && !effect_graph.uses_source_grid_observation()
+        // A fixed original-frame calibration also owns media even when the
+        // current picture has been replaced by a generator upstream.
+        && effect_graph.grain_calibration_requests().next().is_none()
         && effect_graph.execution_envelope().aggregate().temporal_input
             == mondrian_effects::EffectTemporalInputExtent::CURRENT_FRAME
     {
