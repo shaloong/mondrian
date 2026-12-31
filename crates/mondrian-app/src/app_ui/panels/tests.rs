@@ -18673,7 +18673,7 @@ mod channel_matrix_editor_tests {
     }
 
     #[test]
-    fn channel_matrix_projection_is_fail_closed_and_covers_legacy_bags() {
+    fn channel_matrix_projection_checks_weights_without_synthesizing_scalar_properties() {
         let localizer = chinese_localizer();
 
         // A missing weight hides only the table; every scalar row remains.
@@ -18721,44 +18721,42 @@ mod channel_matrix_editor_tests {
         assert!(mistyped_model.effects[0].channel_matrix.is_none());
         assert_eq!(mistyped_model.effects[0].properties.len(), 14);
 
-        // Legacy serialized Channel Mixer bags predate the `inverse` descriptor.
-        // Loading them re-adds inverse=false in core; the app table still
-        // projects over the unchanged twelve weights and shows the scalar rows.
-        let mut legacy: EffectNode =
+        let mut partial: EffectNode =
             mondrian_effects::EffectNodeExt::with_defaults(EffectType::ChannelMixer);
-        let inverse_path = legacy.effect_type.property_path("inverse");
-        assert!(legacy.properties.remove_property(&inverse_path).is_some());
-        let legacy_json = serde_json::to_value(&legacy).expect("legacy JSON");
-        let restored: EffectNode = serde_json::from_value(legacy_json).expect("legacy load");
-        let (legacy_state, _, legacy_effect) = effect_fixture(restored);
-        let legacy_model = InspectorPanelModel::from_app_state(&legacy_state, &localizer);
-        let legacy_projected = legacy_model
+        let inverse_path = partial.effect_type.property_path("inverse");
+        assert!(partial.properties.remove_property(&inverse_path).is_some());
+        let partial_json = serde_json::to_value(&partial).expect("partial JSON");
+        let restored: EffectNode = serde_json::from_value(partial_json).expect("partial load");
+        assert_eq!(restored, partial);
+        let (partial_state, _, partial_effect) = effect_fixture(restored);
+        let partial_model = InspectorPanelModel::from_app_state(&partial_state, &localizer);
+        let partial_projected = partial_model
             .effects
             .iter()
-            .find(|effect| effect.effect_id == legacy_effect)
-            .expect("legacy effect");
-        assert_eq!(legacy_projected.properties.len(), 14);
-        let legacy_matrix = legacy_projected
+            .find(|effect| effect.effect_id == partial_effect)
+            .expect("partial effect");
+        assert_eq!(partial_projected.properties.len(), 13);
+        let partial_matrix = partial_projected
             .channel_matrix
             .as_ref()
-            .expect("legacy Channel Mixer still projects a matrix");
-        assert_eq!(legacy_matrix.cells[0].value, 100.0);
-        assert_eq!(legacy_matrix.cells[5].value, 100.0);
-        assert_eq!(legacy_matrix.cells[10].value, 100.0);
-        // The projected legacy bag is namespaced on placement and never writes
-        // a second matrix representation into the effect.
+            .expect("partial Channel Mixer still projects a matrix");
+        assert_eq!(partial_matrix.cells[0].value, 100.0);
+        assert_eq!(partial_matrix.cells[5].value, 100.0);
+        assert_eq!(partial_matrix.cells[10].value, 100.0);
+        // The twelve authored weights are independent of the missing switch.
+        // Projection must not add it or write a second matrix representation.
         let serialized = serde_json::to_value(
-            legacy_state
+            partial_state
                 .active_sequence()
                 .expect("sequence")
-                .find_clip(legacy_model.selected_clip.expect("selected clip").clip_id)
+                .find_clip(partial_model.selected_clip.expect("selected clip").clip_id)
                 .expect("clip")
                 .effects
                 .iter()
-                .find(|effect| effect.id == legacy_effect)
-                .expect("placed legacy effect"),
+                .find(|effect| effect.id == partial_effect)
+                .expect("placed partial effect"),
         )
-        .expect("serialize placed legacy effect");
+        .expect("serialize placed partial effect");
         assert!(serialized["properties"].get("matrix").is_none());
         assert!(serialized.get("matrix").is_none());
     }

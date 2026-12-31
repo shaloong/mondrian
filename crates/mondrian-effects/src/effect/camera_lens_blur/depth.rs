@@ -9,7 +9,7 @@ pub(crate) const DEPTH_SOURCE_KEYS: [&str; 3] =
     ["depth_source", "source_z_focus", "source_z_width"];
 
 /// The non-animated topology switch controls both source collection and
-/// lowering. Legacy descriptors have no switch and retain the image path.
+/// lowering. Schema validation requires an explicit choice before execution.
 pub(crate) fn uses_source_z(effect: &EffectNode) -> bool {
     effect.effect_type == EffectType::DepthBlur
         && effect

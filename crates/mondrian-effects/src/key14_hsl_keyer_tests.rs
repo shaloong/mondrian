@@ -911,7 +911,7 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
         assert_invalid_author(&error, parameter);
     }
 
-    // A partial legacy bag is rejected against the frozen 19-key contract.
+    // Truncated subsets must identify the missing fields in the current schema.
     let legacy = legacy_node();
     for parameter in ["hue_center", "samples", "invert", "matte_preview"] {
         let partial = remove_parameter(&legacy, parameter);

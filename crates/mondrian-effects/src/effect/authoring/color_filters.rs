@@ -147,7 +147,17 @@ pub(super) static CHANNEL_MIXER: Builtin = Builtin {
             None,
             None,
         );
-        properties.define(EffectNode::channel_mixer_inverse_descriptor());
+        define_builtin_property(
+            properties,
+            effect_type,
+            "inverse",
+            "通道混合器",
+            "反向",
+            PropertyValue::Bool(false),
+            None,
+            None,
+            None,
+        );
     },
     factory: Factory::Frame(|effect_type| {
         let weights = [
@@ -178,8 +188,7 @@ pub(super) static CHANNEL_MIXER: Builtin = Builtin {
             }
             let read_toggle = |id, name| match effect.evaluate_parameter(id, context.time) {
                 Some(PropertyValue::Bool(value)) => Ok(value),
-                None => Ok(false),
-                Some(_) => Err(EffectGraphBuildError::InvalidAuthorState {
+                _ => Err(EffectGraphBuildError::InvalidAuthorState {
                     effect_key: effect.effect_type.key(),
                     effect_id: effect.id,
                     reason: format!("channel mixer {name} must be a boolean"),

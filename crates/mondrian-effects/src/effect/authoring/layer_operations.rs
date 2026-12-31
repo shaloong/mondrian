@@ -18,13 +18,13 @@ pub(super) static CHANNEL_COMBINER: Builtin = Builtin {
         define_builtin_property(
             properties,
             effect_type,
-            "source_layer",
+            "second_layer_source",
             "第二图层",
-            "旧版源图层槽位",
-            PropertyValue::Int(6),
-            Some(1.0),
-            Some(19.0),
-            Some(1.0),
+            "源图层",
+            PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Unbound),
+            None,
+            None,
+            None,
         );
         for (parameter, name, default, channels) in [
             (
@@ -83,11 +83,9 @@ pub(super) static CHANNEL_COMBINER: Builtin = Builtin {
             Some(1.0),
             Some(0.01),
         );
-        properties.define(EffectNode::channel_combiner_second_layer_source_descriptor());
     },
     factory: Factory::Frame(|effect_type| {
         let use_second_layer_id = builtin_parameter_id(effect_type, "use_second_layer");
-        let source_layer_id = builtin_parameter_id(effect_type, "source_layer");
         let second_layer_source_id = builtin_parameter_id(effect_type, "second_layer_source");
         let from_id = builtin_parameter_id(effect_type, "from");
         let to_id = builtin_parameter_id(effect_type, "to");
@@ -99,32 +97,13 @@ pub(super) static CHANNEL_COMBINER: Builtin = Builtin {
                 effect_id: effect.id,
                 reason,
             };
-            let use_second_layer =
-                match effect.evaluate_parameter(&use_second_layer_id, context.time) {
-                    Some(PropertyValue::Bool(value)) => value,
-                    Some(_) => {
-                        return Err(invalid(
-                            crate::ChannelCombinerError::SecondLayer.to_string(),
-                        ));
-                    }
-                    None => false,
-                };
-            // Keep validating legacy values. An ordinal never identifies a
-            // source in the current project.
-            let source_layer = match effect.evaluate_parameter(&source_layer_id, context.time) {
-                Some(PropertyValue::Int(value)) => value,
-                Some(_) => {
-                    return Err(invalid(
-                        crate::ChannelCombinerError::SourceLayer.to_string(),
-                    ));
-                }
-                None => 6,
-            };
-            if !(1..=19).contains(&source_layer) {
+            let Some(PropertyValue::Bool(use_second_layer)) =
+                effect.evaluate_parameter(&use_second_layer_id, context.time)
+            else {
                 return Err(invalid(
-                    crate::ChannelCombinerError::SourceLayer.to_string(),
+                    crate::ChannelCombinerError::SecondLayer.to_string(),
                 ));
-            }
+            };
             let source = effect
                 .evaluate_enum_parameter(&from_id, context.time)
                 .and_then(|key| {
@@ -145,17 +124,15 @@ pub(super) static CHANNEL_COMBINER: Builtin = Builtin {
                 .ok_or_else(|| {
                     invalid(crate::ChannelCombinerError::DestinationChannel.to_string())
                 })?;
-            let invert = match effect.evaluate_parameter(&invert_id, context.time) {
-                Some(PropertyValue::Bool(value)) => value,
-                Some(_) => false,
-                None => false,
+            let Some(PropertyValue::Bool(invert)) =
+                effect.evaluate_parameter(&invert_id, context.time)
+            else {
+                return Err(invalid("channel combiner invert must be a boolean".into()));
             };
-            let solid_alpha = match effect.evaluate_parameter(&solid_alpha_id, context.time) {
-                Some(PropertyValue::Float(value)) => value,
-                Some(_) => {
-                    return Err(invalid(crate::ChannelCombinerError::SolidAlpha.to_string()));
-                }
-                None => 0.0,
+            let Some(PropertyValue::Float(solid_alpha)) =
+                effect.evaluate_parameter(&solid_alpha_id, context.time)
+            else {
+                return Err(invalid(crate::ChannelCombinerError::SolidAlpha.to_string()));
             };
             let grade = crate::ChannelCombinerGrade::new(
                 source,

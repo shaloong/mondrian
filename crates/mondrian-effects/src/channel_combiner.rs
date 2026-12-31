@@ -396,8 +396,6 @@ pub enum ChannelCombinerError {
     DestinationChannel,
     /// The second-layer toggle is malformed.
     SecondLayer,
-    /// `源图层` is outside `1..=19`.
-    SourceLayer,
     /// `纯色 Alpha` is not a finite number in `[0, 1]`.
     SolidAlpha,
     /// A luminance coefficient is not finite.
@@ -412,7 +410,6 @@ impl std::fmt::Display for ChannelCombinerError {
             Self::SourceChannel => "源通道编号必须落在 1..=19",
             Self::DestinationChannel => "目标通道编号必须落在 1..=17",
             Self::SecondLayer => "「使用第二图层」必须是布尔值",
-            Self::SourceLayer => "源图层必须落在 1..=19",
             Self::SolidAlpha => "纯色 Alpha 必须是 [0,1] 内的有限数",
             Self::Coefficients => "亮度系数必须是有限数",
             Self::Incompatible => "源集合与目标集合无法配对（派生目标要求单一源）",
@@ -981,7 +978,6 @@ mod tests {
             ChannelCombinerError::SourceChannel,
             ChannelCombinerError::DestinationChannel,
             ChannelCombinerError::SecondLayer,
-            ChannelCombinerError::SourceLayer,
             ChannelCombinerError::SolidAlpha,
             ChannelCombinerError::Coefficients,
             ChannelCombinerError::Incompatible,

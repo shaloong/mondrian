@@ -851,12 +851,10 @@ fn channel_mixer_defaults_compile_to_identity() {
 }
 
 #[test]
-fn channel_mixer_inverts_an_authored_affine_matrix_and_migrates_old_nodes() {
+fn channel_mixer_inverts_an_authored_affine_matrix_after_round_trip() {
     let kind = EffectType::ChannelMixer;
-    let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+    let effect = instantiate_effect_node(kind.clone()).unwrap();
     let inverse = kind.parameter_id("inverse").unwrap();
-    let inverse_path = kind.property_path("inverse");
-    assert!(effect.properties.remove_property(&inverse_path).is_some());
     let wire = serde_json::to_string(&effect).unwrap();
     let mut effect: EffectNode = serde_json::from_str(&wire).unwrap();
     assert_eq!(
@@ -10016,19 +10014,19 @@ fn glow_defaults_compile_to_the_documented_operation() {
 }
 
 #[test]
-fn legacy_glow_restores_the_color_menu_and_retains_authored_values() {
+fn glow_preserves_the_authored_menu_and_values_on_round_trip() {
     let kind = EffectType::Glow;
     let based_on = kind.parameter_id("based_on").unwrap();
     for on_clip in [false, true] {
         let mut effect = author_glow(&[("threshold", PropertyValue::Float(90.0))]);
-        assert!(effect.properties.remove_property(&kind.property_path("based_on")).is_some());
         if on_clip {
             effect.instantiate_for_clip("发光".to_owned());
         }
         let wire = serde_json::to_string(&effect).unwrap();
         let mut restored: EffectNode = serde_json::from_str(&wire).unwrap();
+        assert_eq!(restored, effect);
         let graph = build_effect_render_graph(&[restored.clone()], tt(0), TEST_WORKING_SPACE)
-            .expect("legacy Glow still compiles");
+            .expect("complete Glow compiles");
         let grade = glow_op(&graph).unwrap();
         assert_eq!(grade.based_on(), crate::GlowBasedOn::Color);
         assert_eq!(grade.threshold(), 90.0);
@@ -10043,6 +10041,34 @@ fn legacy_glow_restores_the_color_menu_and_retains_authored_values() {
             glow_op(&graph).unwrap().based_on(),
             crate::GlowBasedOn::Alpha
         );
+    }
+}
+
+#[test]
+fn effect_round_trip_never_repairs_missing_parameters_before_validation() {
+    for (kind, name) in [
+        (EffectType::Glow, "based_on"),
+        (EffectType::ChannelMixer, "inverse"),
+        (EffectType::ChannelCombiner, "second_layer_source"),
+    ] {
+        for on_clip in [false, true] {
+            let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+            assert!(effect.properties.remove_property(&kind.property_path(name)).is_some());
+            if on_clip {
+                effect.instantiate_for_clip(kind.key());
+            }
+            let restored: EffectNode =
+                serde_json::from_value(serde_json::to_value(&effect).unwrap()).unwrap();
+            assert_eq!(restored, effect);
+            assert!(
+                matches!(
+                    build_effect_render_graph(&[restored], tt(0), TEST_WORKING_SPACE),
+                    Err(EffectGraphBuildError::InvalidAuthorState { effect_id, reason, .. })
+                        if effect_id == effect.id && reason.contains("missing") && reason.contains(name)
+                ),
+                "{kind:?}, placed={on_clip}"
+            );
+        }
     }
 }
 
@@ -17510,12 +17536,11 @@ fn channel_combiner_g2_default_properties_and_options_match_the_design() {
     let properties = default_properties_for(effect_type.clone());
     let expected = [
         ("use_second_layer", "使用第二图层", "第二图层"),
-        ("source_layer", "旧版源图层槽位", "第二图层"),
+        ("second_layer_source", "源图层", "第二图层"),
         ("from", "自", "通道合成器"),
         ("to", "至", "通道合成器"),
         ("invert", "反转", "通道合成器"),
         ("solid_alpha", "纯色 Alpha", "通道合成器"),
-        ("second_layer_source", "源图层", "第二图层"),
     ];
     assert_eq!(properties.iter().count(), expected.len());
     for (order, (parameter, name, group)) in expected.iter().enumerate() {
@@ -17647,42 +17672,23 @@ fn channel_combiner_g5_second_layer_fails_closed() {
 }
 
 #[test]
-fn channel_combiner_g6_source_layer_is_validated_but_inert() {
-    let one = compile_channel_combiner(&[("source_layer", PropertyValue::Int(1))])
-        .expect("the source layer one compiles");
-    let nine = compile_channel_combiner(&[("source_layer", PropertyValue::Int(9))])
-        .expect("the source layer nine compiles");
-    assert_eq!(channel_combiner_effect_nodes(&one), 1);
-    assert_eq!(channel_combiner_effect_nodes(&nine), 1);
-    let one_grade = channel_combiner_op(&one).expect("the grade is present");
-    let nine_grade = channel_combiner_op(&nine).expect("the grade is present");
-    assert_eq!(one_grade, nine_grade);
-    assert_eq!(one_grade.gpu_controls(), nine_grade.gpu_controls());
-    for value in [0_i64, 20_i64] {
-        let tampered = tampered_channel_combiner(
-            &[],
-            "channel_combiner.source_layer",
-            serde_json::json!({"Int": value}),
-        );
-        let error = compile_clip_effect_graph(
-            std::slice::from_ref(&tampered),
-            &[],
-            tt(0),
-            TEST_WORKING_SPACE,
+fn channel_combiner_g6_rejects_ordinal_slots_even_when_the_typed_source_exists() {
+    let kind = EffectType::ChannelCombiner;
+    for value in [0, 1, 9, 19, 20] {
+        let mut effect = author_channel_combiner(&[]);
+        let descriptor = mondrian_core::automation::PropertyDescriptor::new(
+            kind.property_path("source_layer"),
+            "Ordinal",
+            PropertyValue::Int(value),
         )
-        .expect_err("an out-of-range source layer is an invalid author state");
-        assert!(matches!(
-            error,
-            EffectGraphBuildError::InvalidAuthorState { .. }
-        ));
-        // Bypassing the persisted-value contract reaches the builder's own
-        // `源图层` rejection.
-        let error = build_channel_combiner_directly(&tampered)
-            .expect_err("the builder rejects an out-of-range source layer");
+        .with_parameter_id(kind.parameter_id("source_layer").unwrap());
+        effect.define_property(descriptor);
+        let error = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE)
+            .expect_err("an ordinal is not a visual source");
         let reason = channel_combiner_invalid_reason(error);
         assert!(
-            reason.contains("源图层"),
-            "the reason should name the source layer: {reason}"
+            reason.contains("unexpected") && reason.contains("source_layer"),
+            "{reason}"
         );
     }
 }

@@ -5,7 +5,7 @@
 //! effect data types without depending on the full effect evaluation engine.
 
 use crate::automation::{
-    ParameterEnumOption, ParameterResourceReference, PropertyBag, PropertyDescriptor, PropertyValue,
+    ParameterResourceReference, PropertyBag, PropertyDescriptor, PropertyValue,
 };
 use crate::types::{EffectId, MaskId};
 use crate::{ParameterId, TimelineTime};
@@ -427,7 +427,9 @@ mod catalog;
 /// The struct holds identity (id, type), animatable properties, and opaque
 /// JSON params. Effect evaluation is performed by `mondrian-effects`, not by
 /// methods on this struct.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Deserialization preserves the stored data exactly. The effect registry
+/// owns all defaults and validates the complete authoring schema at preparation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectNode {
     pub id: EffectId,
     pub effect_type: EffectType,
@@ -436,104 +438,7 @@ pub struct EffectNode {
     pub is_enabled: bool,
 }
 
-impl<'de> Deserialize<'de> for EffectNode {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename = "EffectNode")]
-        struct StoredEffectNode {
-            #[serde(default)]
-            id: EffectId,
-            effect_type: EffectType,
-            #[serde(default)]
-            properties: PropertyBag,
-            #[serde(default)]
-            params: serde_json::Value,
-            is_enabled: bool,
-        }
-
-        let StoredEffectNode { id, effect_type, properties, params, is_enabled } =
-            StoredEffectNode::deserialize(deserializer)?;
-        let mut effect = Self { id, effect_type, properties, params, is_enabled };
-        let added_property = match effect.effect_type {
-            EffectType::ChannelCombiner => Some((
-                Self::channel_combiner_second_layer_source_descriptor(),
-                "source_layer",
-            )),
-            EffectType::ChannelMixer => {
-                Some((Self::channel_mixer_inverse_descriptor(), "monochrome"))
-            }
-            EffectType::Glow => Some((Self::glow_based_on_descriptor(), "threshold")),
-            _ => None,
-        };
-        if let Some((mut descriptor, anchor)) = added_property {
-            let legacy_path = effect.effect_type.property_path(anchor);
-            let namespaced_legacy = namespaced_effect_path(id, &legacy_path);
-            if effect.properties.property(&namespaced_legacy).is_some() {
-                descriptor.path = namespaced_effect_path(id, &descriptor.path);
-            }
-            if (effect.properties.property(&legacy_path).is_some()
-                || effect.properties.property(&namespaced_legacy).is_some())
-                && !effect.properties.iter().any(|(_, property)| {
-                    property.descriptor.parameter_id() == descriptor.parameter_id()
-                })
-            {
-                effect.define_property(descriptor);
-            }
-        }
-        Ok(effect)
-    }
-}
-
 impl EffectNode {
-    /// Glow input channel shared by the definition and legacy project loading.
-    pub fn glow_based_on_descriptor() -> PropertyDescriptor {
-        let effect_type = EffectType::Glow;
-        let parameter = "based_on";
-        let mut descriptor = PropertyDescriptor::new(
-            effect_type.property_path(parameter),
-            "发光基于",
-            PropertyValue::Enum("color".to_owned()),
-        )
-        .with_parameter_id(effect_type.parameter_id(parameter).expect("built-in parameter id"))
-        .with_enum_options(vec![
-            ParameterEnumOption::new("color", "颜色通道", "mondrian.effect.glow.based_on.color"),
-            ParameterEnumOption::new("alpha", "Alpha 通道", "mondrian.effect.glow.based_on.alpha"),
-        ])
-        .with_animatable(false);
-        descriptor.ui_metadata.group_name = Some("发光".to_owned());
-        descriptor.ui_metadata.display_order = Some(12);
-        descriptor
-    }
-
-    /// Inverse affine transform control shared by the definition and project loading.
-    pub fn channel_mixer_inverse_descriptor() -> PropertyDescriptor {
-        let effect_type = EffectType::ChannelMixer;
-        let mut descriptor = PropertyDescriptor::new(
-            effect_type.property_path("inverse"),
-            "反向",
-            PropertyValue::Bool(false),
-        )
-        .with_parameter_id(effect_type.parameter_id("inverse").expect("built-in parameter id"));
-        descriptor.ui_metadata.group_name = Some("通道混合器".to_owned());
-        descriptor.ui_metadata.display_order = Some(13);
-        descriptor
-    }
-
-    /// Static source field shared by the definition and legacy Channel Combiner loading.
-    pub fn channel_combiner_second_layer_source_descriptor() -> PropertyDescriptor {
-        let effect_type = EffectType::ChannelCombiner;
-        let parameter = "second_layer_source";
-        let mut descriptor = PropertyDescriptor::new(
-            effect_type.property_path(parameter),
-            "源图层",
-            PropertyValue::VisualSource(crate::VisualSourceReference::Unbound),
-        )
-        .with_parameter_id(effect_type.parameter_id(parameter).expect("built-in parameter id"));
-        descriptor.ui_metadata.group_name = Some("第二图层".to_owned());
-        descriptor.ui_metadata.display_order = Some(6);
-        descriptor
-    }
-
     /// Create a new effect node with an empty property bag.
     ///
     /// Product authoring must use the fallible `instantiate_effect_node()`

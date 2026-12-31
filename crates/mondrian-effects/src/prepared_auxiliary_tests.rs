@@ -274,28 +274,22 @@ fn channel_combiner_reads_same_named_channels_from_the_second_layer() {
 }
 
 #[test]
-fn channel_combiner_legacy_clip_restores_an_editable_unbound_source() {
+fn channel_combiner_unbound_source_survives_placement_and_remains_editable() {
     let kind = EffectType::ChannelCombiner;
     let mut effect = instantiate_effect_node(kind.clone()).unwrap();
     let toggle = kind.parameter_id("use_second_layer").unwrap();
-    let legacy = kind.parameter_id("source_layer").unwrap();
     let source = kind.parameter_id("second_layer_source").unwrap();
     effect
         .set_static_value_by_parameter(&toggle, PropertyValue::Bool(true))
         .unwrap();
-    effect.set_static_value_by_parameter(&legacy, PropertyValue::Int(9)).unwrap();
     effect.instantiate_for_clip("Channel Combiner".into());
     let path = mondrian_core::effect_data::namespaced_effect_path(
         effect.id,
         &kind.property_path("second_layer_source"),
     );
-    let mut old = serde_json::to_value(&effect).unwrap();
-    assert!(old["properties"]["properties"].as_object_mut().unwrap().remove(&path).is_some());
-    let mut restored: EffectNode = serde_json::from_value(old).unwrap();
-    assert_eq!(
-        restored.evaluate_parameter(&legacy, TimelineTime::ZERO),
-        Some(PropertyValue::Int(9))
-    );
+    let mut restored: EffectNode =
+        serde_json::from_value(serde_json::to_value(&effect).unwrap()).unwrap();
+    assert_eq!(effect, restored);
     assert_eq!(
         restored.evaluate_visual_source_parameter(&source),
         Some(VisualSourceReference::Unbound),

@@ -366,7 +366,26 @@ pub(super) static GLOW: Builtin = Builtin {
                 None,
             );
         }
-        properties.define(EffectNode::glow_based_on_descriptor());
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "based_on",
+            "发光",
+            "发光基于",
+            "color",
+            vec![
+                ParameterEnumOption::new(
+                    "color",
+                    "颜色通道",
+                    "mondrian.effect.glow.based_on.color",
+                ),
+                ParameterEnumOption::new(
+                    "alpha",
+                    "Alpha 通道",
+                    "mondrian.effect.glow.based_on.alpha",
+                ),
+            ],
+        );
     },
     factory: Factory::Frame(|effect_type| {
         let based_on_id = builtin_parameter_id(effect_type, "based_on");
@@ -384,10 +403,9 @@ pub(super) static GLOW: Builtin = Builtin {
         let dimensions_id = builtin_parameter_id(effect_type, "dimensions");
         Arc::new(move |effect, context, graph| {
             let based_on = match effect.evaluate_parameter(&based_on_id, context.time) {
-                None => Some(crate::GlowBasedOn::Color),
                 Some(PropertyValue::Enum(key)) => crate::GlowBasedOn::from_key(&key)
                     .filter(|mode| *mode != crate::GlowBasedOn::ColorAndAlpha),
-                Some(_) => None,
+                _ => None,
             }
             .ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
