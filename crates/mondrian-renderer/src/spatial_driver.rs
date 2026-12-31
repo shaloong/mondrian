@@ -712,6 +712,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                 } else if let EffectGpuSpatialPass::ParticleSystem {
                     particles,
                     blend,
+                    paths,
                     sampling,
                     texture,
                 } = pass
@@ -723,12 +724,14 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     let sampling = sampling.ok_or_else(|| {
                         reject("actual source image sampling was not bound".into())
                     })?;
-                    let raster = mondrian_effects::particle_system::ParticleRaster::prepare(
-                        particles,
-                        input_extent,
-                        sampling,
-                    )
-                    .map_err(|error| reject(error.to_string()))?;
+                    let raster =
+                        mondrian_effects::particle_system::ParticleRaster::prepare_with_paths(
+                            particles,
+                            input_extent,
+                            sampling,
+                            paths.clone(),
+                        )
+                        .map_err(|error| reject(error.to_string()))?;
                     let limits = wgpu::Limits::default();
                     let index_limit =
                         limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
@@ -739,7 +742,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         index_limit
                     };
                     let checkpoint = || Ok::<_, std::convert::Infallible>(());
-                    let index = if texture.is_some() {
+                    let index = if texture.is_some() && raster.wave_image().is_none() {
                         raster.textured_tile_index(index_limit, checkpoint)
                     } else {
                         raster.tile_index(index_limit, checkpoint)

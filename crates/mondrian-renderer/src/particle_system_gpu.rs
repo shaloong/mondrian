@@ -1,11 +1,13 @@
 //! Float32 particle compositing on a birth-ordered, actual-grid tile index.
 
 use crate::{gpu_command::GpuCommandEncoder, spatial_pass_gpu::EffectSpatialGpuError};
+use mondrian_effects::particle_system::wave_image::{ImageContour, EDGES, WORK_BYTES};
 use mondrian_effects::{
     particle_system::{ParticleBlend, ParticleRaster, ParticleTileIndex, PARTICLE_TILE_SIZE},
     EffectFrameExtent,
 };
 use wgpu::util::DeviceExt as _;
+mod image;
 
 // The ordinary emitter and brush retain their 3-cell/48-byte records.
 // A wave adds one cell for its folded edge, width and profile. A shared
@@ -36,6 +38,7 @@ pub(crate) struct ParticleGpuLayout {
     blend: ParticleBlend,
     cpu_coverage_pixels: u64,
     textured: bool,
+    image: Option<ImageContour>,
 }
 
 impl ParticleGpuLayout {
@@ -58,6 +61,7 @@ impl ParticleGpuLayout {
                 .len()
                 .checked_mul(stride)
                 .and_then(|n| n.checked_add(samples.len()))
+                .and_then(|n| n.checked_add(raster.wave_segments().len()))
                 .ok_or(EffectSpatialGpuError::UnsupportedPass(
                     "particle_record_count",
                 ))?;
@@ -82,13 +86,21 @@ impl ParticleGpuLayout {
                         p.orientation[0],
                         p.orientation[1],
                         p.wave.map_or(scale[0], |w| w.half_angle),
-                        scale[1],
+                        if wave {
+                            p.path[1] as f32 * if p.reflected { -1. } else { 1. }
+                        } else {
+                            scale[1]
+                        },
                     ],
                     p.color,
                 ]);
                 if let Some(w) = p.wave {
                     records.push([
-                        p.wave_edge[0],
+                        if p.path[1] == 0 {
+                            p.wave_edge[0]
+                        } else {
+                            p.path[0] as f32
+                        },
                         p.wave_edge[1],
                         w.half_width,
                         f32::from(w.profile as u8),
@@ -96,6 +108,7 @@ impl ParticleGpuLayout {
                 }
             }
             records.extend_from_slice(samples);
+            records.extend_from_slice(raster.wave_segments());
         }
         let cpu_coverage_pixels = raster
             .particles()
@@ -108,11 +121,12 @@ impl ParticleGpuLayout {
             antialias_radius: raster.antialias_radius(),
             records,
             count,
-            quality,
+            quality: quality * raster.wave_distance_cost(),
             index,
             blend,
             cpu_coverage_pixels,
             textured,
+            image: raster.wave_image(),
         })
     }
 
@@ -133,6 +147,11 @@ impl ParticleGpuLayout {
         } else {
             self.storage_bytes().into_iter().sum::<u64>()
                 + std::mem::size_of::<ParticleUniform>() as u64
+                + if self.image.is_some() {
+                    WORK_BYTES + size_of::<image::Controls>() as u64
+                } else {
+                    0
+                }
                 + if self.textured {
                     std::mem::size_of::<[Cell; 2]>() as u64
                 } else {
@@ -160,6 +179,13 @@ impl ParticleGpuLayout {
         let binding_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         let uniform_bytes = std::mem::size_of::<ParticleUniform>() as u64;
         if limits.max_storage_buffers_per_shader_stage < 2
+            || (self.image.is_some()
+                && (WORK_BYTES > binding_limit
+                    || size_of::<image::Controls>() as u64
+                        > limits.max_uniform_buffer_binding_size
+                    || limits.max_compute_invocations_per_workgroup < 64
+                    || limits.max_compute_workgroup_size_x < 8
+                    || limits.max_compute_workgroup_size_y < 8))
             || uniform_bytes > limits.max_uniform_buffer_binding_size
             || uniform_bytes > limits.max_buffer_size
             || self.storage_bytes().iter().any(|&bytes| bytes > binding_limit)
@@ -173,6 +199,7 @@ impl ParticleGpuLayout {
 }
 
 pub(crate) struct ParticleGpu {
+    image: std::sync::OnceLock<image::ImageTrace>,
     pipeline: wgpu::RenderPipeline,
     bindings: wgpu::BindGroupLayout,
 }
@@ -261,7 +288,11 @@ impl ParticleGpu {
             multiview_mask: None,
             cache: None,
         });
-        Self { pipeline, bindings }
+        Self {
+            pipeline,
+            bindings,
+            image: std::sync::OnceLock::new(),
+        }
     }
 
     pub(crate) fn record(
@@ -354,6 +385,22 @@ impl ParticleGpu {
         );
         let input = source.create_view(&Default::default());
         let picture = texture.map(|t| t.texture.create_view(&Default::default()));
+        if let (Some(settings), Some(picture), Some(input)) =
+            (layout.image, picture.as_ref(), texture)
+            && layout.count > 0
+        {
+            let base = layout.records.len().checked_sub(EDGES).ok_or(
+                EffectSpatialGpuError::UnsupportedPass("wave_contour_storage"),
+            )?;
+            let cells = settings.cells(
+                [input.texture.width(), input.texture.height()],
+                input.transform,
+                base as u32,
+            );
+            self.image
+                .get_or_init(|| image::ImageTrace::new(device))
+                .record(device, encoder, picture, &records, &cells);
+        }
         let output = destination.create_view(&Default::default());
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mondrian.particle-system.bind-group"),

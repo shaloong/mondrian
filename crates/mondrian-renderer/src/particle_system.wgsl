@@ -94,6 +94,38 @@ fn stroke_sample(profile: u32, d: f32, h: f32, aa: f32) -> f32 {
     return min(1.0, (hi - lo) / (2.0 * aa)) * clamp(stroke_opacity(profile, z), 0.0, 1.0);
 }
 
+// Curves use a folded sector. A full custom loop instead uses an
+// even-odd test so the signed stroke still works at concave corners.
+fn wave_path_distance(point: vec2f, radius: f32, angle: f32, start: u32, count: u32) -> f32 {
+    if angle == 0.0 && particles[start].x > 1.5 { return 1.0e20; }
+    if radius == 0.0 { return length(point); }
+    var p = point;
+    if angle > 0.0 && any(point != vec2f(0.0)) {
+        let period = 2.0 * angle;
+        let sector = round(atan2(p.y, p.x) / period) * period;
+        let axis = vec2f(cos(sector), sin(sector));
+        p = vec2f(dot(axis, p), abs(axis.x * p.y - axis.y * p.x));
+    }
+    var best = 3.4028234e38;
+    var inside = false;
+    for (var i = 0u; i < count; i++) {
+        let segment = particles[start + i] * radius;
+        let a = segment.xy;
+        let b = segment.zw;
+        let edge = b - a;
+        let delta = p - a;
+        let t = clamp(dot(delta, edge) / max(dot(edge, edge), 1.17549435e-38), 0.0, 1.0);
+        let q = delta - t * edge;
+        let d = dot(q, q);
+        let left = edge.x * delta.y > edge.y * delta.x;
+        if angle == 0.0 {
+            if ((a.y > p.y) != (b.y > p.y)) && (left == (b.y > a.y)) { inside = !inside; }
+        } else if d < best { inside = left; }
+        best = min(best, d);
+    }
+    return select(sqrt(best), -sqrt(best), inside);
+}
+
 fn wave_coverage(p: Particle, stroke: vec4f, center: vec2f) -> f32 {
     let delta = (center - p.center_radius.xy) * controls.physical_per_sample;
     let quality = u32(p.center_radius.w);
@@ -103,7 +135,15 @@ fn wave_coverage(p: Particle, stroke: vec4f, center: vec2f) -> f32 {
         let pos = delta + cell.xy;
         let rotated = vec2f(dot(p.orientation.xy, pos),
                             p.orientation.x * pos.y - p.orientation.y * pos.x);
-        let distance = wave_distance(rotated, p.center_radius.z, p.orientation.z, stroke.xy);
+        var distance = 0.0;
+        if p.orientation.w == 0.0 {
+            distance = wave_distance(rotated, p.center_radius.z, p.orientation.z, stroke.xy);
+        } else {
+            let path_point = vec2f(rotated.x, select(rotated.y, -rotated.y, p.orientation.w < 0.0));
+            let path_start = 4u * controls.particle_count + quality + u32(stroke.x);
+            distance = wave_path_distance(path_point, p.center_radius.z, p.orientation.z,
+                path_start, u32(abs(p.orientation.w)));
+        }
         coverage += stroke_sample(u32(stroke.w), distance, stroke.z, cell.z);
     }
     return coverage / f32(quality);
