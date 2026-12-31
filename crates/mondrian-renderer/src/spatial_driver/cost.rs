@@ -472,6 +472,7 @@ fn estimate_ns(
                         | EffectGpuSpatialPass::AmbientOcclusion { .. }
                         | EffectGpuSpatialPass::FieldDepth { .. }
                         | EffectGpuSpatialPass::CameraLensBlur { .. }
+                        | EffectGpuSpatialPass::EnvironmentMap { .. }
                         | EffectGpuSpatialPass::SurfaceMap { .. }
                         | EffectGpuSpatialPass::LightingEffects { .. }
                         | EffectGpuSpatialPass::Caustics { .. }
@@ -886,6 +887,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "time_displacement" => 1.0,
         "fog_3d" => 8.0,
         "camera_lens_blur" => 120.0,
+        "environment_map" => 22.0,
         "surface_map" => 82.0,
         "lighting_effects" => 30.0,
         "paint" => 35.0,
@@ -1141,6 +1143,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "time_displacement" => 4.0,
         "fog_3d" => 48.0,
         "camera_lens_blur" => 600.0,
+        "environment_map" => 105.0,
         "surface_map" => 520.0,
         "lighting_effects" => 170.0,
         "paint" => 180.0,

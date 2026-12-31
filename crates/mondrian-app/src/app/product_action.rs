@@ -2911,6 +2911,9 @@ pub struct SequenceUpdateSettingsPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_lights:
         Option<mondrian_core::AuthoringList<mondrian_timeline::scene_light::SceneLight>>,
+    /// Only replace camera data if explicitly edited in this draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_camera: Option<mondrian_timeline::scene_camera::SceneCamera>,
 }
 
 /// Replace the complete constant reference owned by one stable Sequence.
@@ -4019,7 +4022,11 @@ impl<'a> ProductActionAvailability<'a> {
                             || payload
                                 .scene_lights
                                 .as_ref()
-                                .is_some_and(|lights| lights != &sequence.scene_lights))
+                                .is_some_and(|lights| lights != &sequence.scene_lights)
+                            || payload
+                                .scene_camera
+                                .as_ref()
+                                .is_some_and(|camera| camera != &sequence.scene_camera))
                 })
             }
             SequenceProductAction::SetMusicalTimeReference(payload) => {
@@ -5195,6 +5202,7 @@ mod tests {
                     name: "Updated".to_owned(),
                     settings: SequenceSettings::default(),
                     scene_lights: None,
+                    scene_camera: None,
                 },
             ))),
         ];
@@ -6322,6 +6330,7 @@ mod tests {
                 name: second.name.clone(),
                 settings: second.settings.clone(),
                 scene_lights: None,
+                scene_camera: None,
             },
         )));
         assert!(!state.product_action_availability().allows(&unchanged));
@@ -6331,6 +6340,7 @@ mod tests {
                 name: "Renamed".to_owned(),
                 settings: second.settings.clone(),
                 scene_lights: None,
+                scene_camera: None,
             },
         )));
         assert!(state.product_action_availability().allows(&changed));

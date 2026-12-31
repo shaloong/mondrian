@@ -36,6 +36,8 @@ use crate::app_ui::icons::AppIcon;
 use crate::app_ui::localization::{AppUiLocale, Localizer};
 use crate::app_ui::preview_scale::preview_scale_percent_label;
 
+mod camera;
+use camera::{CameraDraft, CameraEditor};
 mod lighting;
 use lighting::SceneLightEditor;
 
@@ -51,6 +53,7 @@ pub struct AppUiSequenceSettingsDraft {
     scene_lights: AuthoringList<SceneLight>,
     selected_light: Option<SceneLightId>,
     scene_lights_changed: bool,
+    camera: CameraDraft,
     /// Read-only Project engine used to validate this Sequence draft.
     pub project_color_environment: mondrian_core::ProjectColorEnvironment,
 }
@@ -76,6 +79,7 @@ impl AppUiSequenceSettingsDraft {
             scene_lights: sequence.scene_lights.clone(),
             selected_light: sequence.scene_lights.first().map(|light| light.id),
             scene_lights_changed: false,
+            camera: CameraDraft::new(sequence),
             project_color_environment: project_color_environment.clone(),
         }
     }
@@ -199,6 +203,7 @@ impl AppUiSequenceSettingsDraft {
                 self.settings.preview.cache_enabled = enabled;
             }
             SequenceSettingsDraftUpdatePayload::SceneLight(edit) => self.edit_scene_light(edit),
+            SequenceSettingsDraftUpdatePayload::SceneCamera(edit) => self.camera.edit(edit),
         }
     }
 
@@ -209,6 +214,7 @@ impl AppUiSequenceSettingsDraft {
             name: self.name.trim().to_owned(),
             settings: self.settings,
             scene_lights: self.scene_lights_changed.then_some(self.scene_lights),
+            scene_camera: self.camera.into_edit(),
         }
     }
 }
@@ -328,7 +334,13 @@ const DELIVERY_BIT_DEPTH_OPTIONS: [DeliveryBitDepth; 3] = [
 ];
 
 impl SequenceSettingsTabPayload {
-    const ALL: [Self; 4] = [Self::Format, Self::Color, Self::Preview, Self::Lighting];
+    const ALL: [Self; 5] = [
+        Self::Format,
+        Self::Color,
+        Self::Preview,
+        Self::Lighting,
+        Self::Camera,
+    ];
 
     fn label(self, localizer: Option<&Localizer>) -> String {
         let (id, fallback) = match self {
@@ -336,6 +348,7 @@ impl SequenceSettingsTabPayload {
             Self::Color => ("sequence-tab-color", "色彩"),
             Self::Preview => ("sequence-tab-preview", "预览"),
             Self::Lighting => ("sequence-tab-lighting", "灯光"),
+            Self::Camera => ("sequence-tab-camera", "相机"),
         };
         sequence_text(localizer, id, fallback)
     }
@@ -1191,6 +1204,7 @@ pub struct SequenceSettingsDialog {
     preview_scale_slider: Slider,
     preview_cache_checkbox: Checkbox,
     lighting: SceneLightEditor,
+    camera: CameraEditor,
     error_label: Label,
     cancel_button: Button,
     apply_button: Button,
@@ -1212,7 +1226,7 @@ impl SequenceSettingsDialog {
             .with_padding(0.0, 0.0);
         let description_label = Label::new(text(
             "sequence-settings-description",
-            "调整活动序列的格式、色彩、预览和灯光。",
+            "调整活动序列的格式、色彩、预览、灯光和相机。",
         ))
         .muted()
         .with_font_size(LABEL_FONT_SIZE)
@@ -1303,6 +1317,7 @@ impl SequenceSettingsDialog {
         let preview_scale_slider = preview_scale_slider_for(&draft);
         let preview_cache_checkbox = preview_cache_checkbox_for(&draft, localizer.as_ref());
         let lighting = SceneLightEditor::new(&draft, localizer.as_ref());
+        let camera = CameraEditor::new(&draft.camera, localizer.as_ref());
         let cancel_text = text("sequence-cancel", "取消");
         let apply_text = text("sequence-apply", "应用");
         Self {
@@ -1355,6 +1370,7 @@ impl SequenceSettingsDialog {
             preview_scale_slider,
             preview_cache_checkbox,
             lighting,
+            camera,
             error_label: Label::new("")
                 .with_semantic_color(LabelColor::Destructive)
                 .with_font_size(LABEL_FONT_SIZE)
@@ -1372,6 +1388,21 @@ impl SequenceSettingsDialog {
 
     /// Apply one shell-local update and rebuild controls whose labels changed.
     pub fn apply_update(&mut self, update: SequenceSettingsDraftUpdatePayload) {
+        if let SequenceSettingsDraftUpdatePayload::SceneCamera(edit) = update {
+            use crate::app::ui_actions::SceneCameraDraftEdit;
+            self.draft.camera.edit(edit);
+            self.error_label.set_text(String::new());
+            if matches!(
+                edit,
+                SceneCameraDraftEdit::ToggleKey | SceneCameraDraftEdit::Reset
+            ) {
+                self.camera = CameraEditor::new(&self.draft.camera, self.localizer.as_ref());
+                if self.bounds.width > 0. && self.bounds.height > 0. {
+                    self.layout(self.bounds);
+                }
+            }
+            return;
+        }
         if let SequenceSettingsDraftUpdatePayload::SceneLight(edit) = update {
             let rename = matches!(edit, SceneLightDraftEdit::Name(..));
             let rebuild = matches!(
@@ -1528,11 +1559,14 @@ impl Widget for SequenceSettingsDialog {
             content.width,
             LABEL_FONT_SIZE * 3.0,
         ));
+        let tabs = self.tab_buttons.len() as f32;
+        let tab_width =
+            ((content.width - (tabs - 1.) * ROW_GAP) / tabs).clamp(0., TAB_BUTTON_WIDTH);
         for (index, button) in self.tab_buttons.iter_mut().enumerate() {
             button.layout(Rect::new(
-                content.x + index as f32 * (TAB_BUTTON_WIDTH + ROW_GAP),
+                content.x + index as f32 * (tab_width + ROW_GAP),
                 content.y + TAB_Y,
-                TAB_BUTTON_WIDTH,
+                tab_width,
                 TAB_BUTTON_HEIGHT,
             ));
         }
@@ -1754,6 +1788,12 @@ impl Widget for SequenceSettingsDialog {
                     DROPDOWN_HEIGHT,
                 ));
             }
+            SequenceSettingsTabPayload::Camera => self.camera.layout(Rect::new(
+                content.x,
+                content.y + 122.,
+                content.width,
+                (content.height - 210.).max(0.),
+            )),
             SequenceSettingsTabPayload::Lighting => self.lighting.layout(Rect::new(
                 content.x,
                 content.y + 122.0,
@@ -1867,6 +1907,7 @@ impl Widget for SequenceSettingsDialog {
                 }
             }
             SequenceSettingsTabPayload::Lighting => return self.lighting.event(event, ctx),
+            SequenceSettingsTabPayload::Camera => return self.camera.event(event, ctx),
         }
         EventResult::Ignored
     }
@@ -1925,6 +1966,7 @@ impl Widget for SequenceSettingsDialog {
                 self.preview_scale_slider.paint(ctx);
             }
             SequenceSettingsTabPayload::Lighting => self.lighting.paint(ctx),
+            SequenceSettingsTabPayload::Camera => self.camera.paint(ctx),
         }
         self.error_label.paint(ctx);
         self.cancel_button.paint(ctx);
@@ -1936,7 +1978,7 @@ impl Widget for SequenceSettingsDialog {
     }
 
     fn child_count(&self) -> usize {
-        44
+        46
     }
 
     fn child(&self, index: usize) -> Option<&dyn Widget> {
@@ -1985,6 +2027,8 @@ impl Widget for SequenceSettingsDialog {
             40 => Some(&self.output_tone_map_policy_dropdown),
             41 => Some(&self.error_label),
             42 => self.tab_buttons.get(3).map(|button| button as &dyn Widget),
+            44 => self.tab_buttons.get(4).map(|button| button as &dyn Widget),
+            45 if self.active_tab == SequenceSettingsTabPayload::Camera => Some(&self.camera),
             43 if self.active_tab == SequenceSettingsTabPayload::Lighting => Some(&self.lighting),
             _ => None,
         }
@@ -2036,6 +2080,8 @@ impl Widget for SequenceSettingsDialog {
             40 => Some(&mut self.output_tone_map_policy_dropdown),
             41 => Some(&mut self.error_label),
             42 => self.tab_buttons.get_mut(3).map(|button| button as &mut dyn Widget),
+            44 => self.tab_buttons.get_mut(4).map(|button| button as &mut dyn Widget),
+            45 if self.active_tab == SequenceSettingsTabPayload::Camera => Some(&mut self.camera),
             43 if self.active_tab == SequenceSettingsTabPayload::Lighting => {
                 Some(&mut self.lighting)
             }

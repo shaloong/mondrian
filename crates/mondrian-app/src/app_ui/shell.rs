@@ -3890,6 +3890,7 @@ impl AppUiAppRoot {
                         sequence,
                         &self.project_color_environment,
                     )
+                    .at_camera_frame(self.models.timeline.playhead_frame)
                 });
                 if let Some(draft) = draft {
                     self.show_modal(ShellModal::sequence_settings_with_locale(

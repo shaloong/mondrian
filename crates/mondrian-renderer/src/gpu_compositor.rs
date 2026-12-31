@@ -2233,7 +2233,12 @@ impl GpuFrameCompositor {
                                 pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
-                    } else if let EffectGpuSpatialPass::SurfaceMap {
+                    } else if let EffectGpuSpatialPass::EnvironmentMap {
+                        auxiliary,
+                        external_slot,
+                        ..
+                    }
+                    | EffectGpuSpatialPass::SurfaceMap {
                         auxiliary,
                         external_slot,
                         ..
@@ -2961,6 +2966,7 @@ impl GpuFrameCompositor {
                     pass,
                     EffectGpuSpatialPass::VectorBlur { .. }
                         | EffectGpuSpatialPass::CameraLensBlur { .. }
+                        | EffectGpuSpatialPass::EnvironmentMap { .. }
                         | EffectGpuSpatialPass::SurfaceMap { .. }
                         | EffectGpuSpatialPass::LightingEffects { .. }
                 );
@@ -3072,10 +3078,13 @@ impl GpuFrameCompositor {
             )
         } else if matches!(
             pass,
-            EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. }
+            EffectGpuSpatialPass::EnvironmentMap { .. }
+                | EffectGpuSpatialPass::SurfaceMap { .. }
+                | EffectGpuSpatialPass::LightingEffects { .. }
         ) {
             let mut bound = pass.clone();
             if let EffectGpuSpatialPass::LightingEffects { sampling: value, .. }
+            | EffectGpuSpatialPass::EnvironmentMap { sampling: value, .. }
             | EffectGpuSpatialPass::SurfaceMap { sampling: value, .. } = &mut bound
             {
                 *value = Some(sampling);
@@ -6441,6 +6450,7 @@ mod tests {
     mod directional_blur;
     mod drop_shadow;
     mod emboss;
+    mod environment_map;
     mod equalize;
     mod eyedropper_fill;
     mod film_grain;
@@ -21201,6 +21211,7 @@ colorspaces:
                     | mondrian_effects::EffectRenderOp::VectorBlur { .. }
                     | mondrian_effects::EffectRenderOp::CameraLensBlur { .. }
                     | mondrian_effects::EffectRenderOp::DepthBlur { .. }
+                    | mondrian_effects::EffectRenderOp::EnvironmentMap { .. }
                     | mondrian_effects::EffectRenderOp::SurfaceMap { .. }
                     | mondrian_effects::EffectRenderOp::LightingEffects { .. }
             );

@@ -390,17 +390,26 @@ impl AppState {
         name: impl Into<String>,
         settings: mondrian_timeline::sequence::SequenceSettings,
     ) -> mondrian_core::Result<()> {
-        self.apply_sequence_settings_draft(sequence_id, name, settings, None)
+        self.apply_sequence_settings_draft(super::product_action::SequenceUpdateSettingsPayload {
+            sequence_id,
+            name: name.into(),
+            settings,
+            scene_lights: None,
+            scene_camera: None,
+        })
     }
 
     pub(super) fn apply_sequence_settings_draft(
         &mut self,
-        sequence_id: SequenceId,
-        name: impl Into<String>,
-        settings: mondrian_timeline::sequence::SequenceSettings,
-        lights: Option<mondrian_core::AuthoringList<mondrian_timeline::scene_light::SceneLight>>,
+        payload: super::product_action::SequenceUpdateSettingsPayload,
     ) -> mondrian_core::Result<()> {
-        let name = name.into();
+        let super::product_action::SequenceUpdateSettingsPayload {
+            sequence_id,
+            name,
+            settings,
+            scene_lights: lights,
+            scene_camera,
+        } = payload;
         let name = name.trim();
         if name.is_empty() {
             return Err(mondrian_core::MondrianError::WorkflowStepFailed {
@@ -416,6 +425,9 @@ impl AppState {
         }
         self.commit_sequence_edit(sequence_id, "修改序列设置", move |sequence| {
             sequence.name = name;
+            if let Some(camera) = scene_camera {
+                sequence.scene_camera = camera;
+            }
             if let Some(lights) = lights {
                 sequence.scene_lights = lights;
             }

@@ -11,10 +11,10 @@ use crate::app::product_action::{
     AssetSetInterpretationPayload, AssetSetProxyModePayload, AssetTargetPayload, ClipProductAction,
     ExportDraftEdit, ExportProductAction, ParameterValueWrite, ProductAction,
     ProjectCreateWithSettingsPayload, ProjectProductAction, ProjectRecoverFromAutosavePayload,
-    SequenceProductAction, SequenceUpdateSettingsPayload, TimelineClipSelectionModePayload,
-    TimelineProductAction, TrackAddKind, TrackAuthorControl, TrackEditPolicyControl,
-    TrackProductAction, VideoTransitionProductAction, VideoTransitionTargetPayload,
-    ViewerProductAction, VisualEffectProductAction, VisualEffectSetParameterValuePayload,
+    SequenceProductAction, TimelineClipSelectionModePayload, TimelineProductAction, TrackAddKind,
+    TrackAuthorControl, TrackEditPolicyControl, TrackProductAction, VideoTransitionProductAction,
+    VideoTransitionTargetPayload, ViewerProductAction, VisualEffectProductAction,
+    VisualEffectSetParameterValuePayload,
 };
 #[cfg(test)]
 use crate::app::product_action::{
@@ -1983,9 +1983,7 @@ impl AppState {
             }
             SequenceProductAction::Delete(payload) => self.delete_sequence(payload.sequence_id),
             SequenceProductAction::UpdateSettings(payload) => {
-                let SequenceUpdateSettingsPayload { sequence_id, name, settings, scene_lights } =
-                    *payload;
-                self.apply_sequence_settings_draft(sequence_id, name, settings, scene_lights)
+                self.apply_sequence_settings_draft(*payload)
             }
             SequenceProductAction::SetMusicalTimeReference(payload) => self.commit_sequence_edit(
                 payload.sequence_id,
@@ -3661,6 +3659,7 @@ mod tests {
                     name: "Final Cut".to_owned(),
                     settings: settings.clone(),
                     scene_lights: None,
+                    scene_camera: None,
                 },
             ))
             .expect("update sequence settings");
@@ -3693,6 +3692,7 @@ mod tests {
             name: sequence.name,
             settings: sequence.settings,
             scene_lights: Some(vec![light.clone()].into()),
+            scene_camera: None,
         });
         state.dispatch_action(change).unwrap();
         assert_eq!(
@@ -3728,6 +3728,7 @@ mod tests {
                     name: "Should Not Stick".to_owned(),
                     settings: invalid_settings,
                     scene_lights: None,
+                    scene_camera: None,
                 },
             ))
             .expect_err("invalid settings should fail");
@@ -3760,6 +3761,7 @@ mod tests {
                     name: "Must Not Stick".to_owned(),
                     settings,
                     scene_lights: None,
+                    scene_camera: None,
                 },
             ))
             .expect_err("Custom OCIO working mismatch must fail before mutation");
@@ -3789,6 +3791,7 @@ mod tests {
                     name: "changed".to_owned(),
                     settings,
                     scene_lights: None,
+                    scene_camera: None,
                 },
             ))
             .expect_err("Standard working mismatch must fail before mutation");

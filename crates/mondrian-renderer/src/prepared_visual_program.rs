@@ -439,6 +439,30 @@ pub fn prepared_visual_author_fingerprint(
     hasher.update(b"mondrian.prepared-visual-author-fingerprint.v6");
     hasher.update((canonical.len() as u64).to_le_bytes());
     hasher.update(canonical);
+    // Preserve existing identity for legacy sequences. A long camera solve
+    // must not require a second, fully serialized copy of the sample list.
+    if !sequence.scene_camera.is_default() {
+        struct CameraDigest<'a>(&'a mut Sha256);
+        impl std::io::Write for CameraDigest<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        hasher.update(b"mondrian.active-camera.v1");
+        let mut writer = std::io::BufWriter::new(CameraDigest(&mut hasher));
+        serde_json::to_writer(&mut writer, &sequence.scene_camera).map_err(|error| {
+            PreparedVisualAuthorFingerprintError {
+                sequence_id: sequence.id,
+                reason: error.to_string(),
+            }
+        })?;
+        // CameraDigest is infallible. Drop flushes the final buffered bytes.
+        drop(writer);
+    }
     Ok(hasher.finalize().into())
 }
 
@@ -757,6 +781,7 @@ pub struct PreparedVisualProgram {
     timeline_grade: PreparedTimelineGrade,
     timeline_grade_definition: Option<GradeDefinitionId>,
     scene_lights: AuthoringList<SceneLight>,
+    scene_camera: mondrian_timeline::scene_camera::SceneCamera,
     transitions: HashMap<VideoTransitionId, PreparedVisualTransition>,
     diagnostics: PreparedVisualProgramDiagnostics,
     retained_bytes_estimate: usize,
@@ -1172,6 +1197,7 @@ impl PreparedVisualProgram {
             timeline_grade,
             timeline_grade_definition: sequence.timeline_grade,
             scene_lights: sequence.scene_lights.clone(),
+            scene_camera: sequence.scene_camera.clone(),
             transitions,
             diagnostics: PreparedVisualProgramDiagnostics {
                 sequence_id: sequence.id,
@@ -1185,6 +1211,22 @@ impl PreparedVisualProgram {
             },
             retained_bytes_estimate,
             auxiliary_source_view_retained_bytes: 0,
+        })
+    }
+
+    /// Freeze the angular projection at this Sequence time. Object positions
+    /// and ground-plane estimates have no parallax at infinity.
+    pub(crate) fn scene_camera_at(
+        &self,
+        time: TimelineTime,
+    ) -> Result<mondrian_effects::environment_map::EnvironmentCamera> {
+        let sample = self.scene_camera.sample_at(time);
+        mondrian_effects::environment_map::EnvironmentCamera::from_world_from_camera(
+            sample.world_from_camera(),
+            sample.horizontal_fov,
+        )
+        .ok_or_else(|| MondrianError::EffectGraphEvaluationFailed {
+            reason: format!("Invalid camera at {time:?}"),
         })
     }
 
@@ -2780,6 +2822,7 @@ fn prepared_visual_program_retained_bytes_estimate(
         .collect(&sequence.video_tracks)
         .and_then(|()| author.collect(&sequence.video_transitions))
         .and_then(|()| author.collect(&sequence.scene_lights))
+        .and_then(|()| author.collect(&sequence.scene_camera))
         .map_or(usize::MAX, |()| {
             usize::try_from(author.finish().total_bytes()).unwrap_or(usize::MAX)
         });

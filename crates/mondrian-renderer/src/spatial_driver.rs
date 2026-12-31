@@ -663,12 +663,16 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     | EffectGpuSpatialPass::Flip { .. } => {
                         Some(EffectSpatialGpu::SPATIAL_UNIFORM_BYTES)
                     }
-                    EffectGpuSpatialPass::SurfaceMap { sampling: None, .. }
+                    EffectGpuSpatialPass::EnvironmentMap { sampling: None, .. }
+                    | EffectGpuSpatialPass::SurfaceMap { sampling: None, .. }
                     | EffectGpuSpatialPass::LightingEffects { sampling: None, .. } => {
                         return Err(GpuSpatialChainBlocker::UnsupportedPass {
                             pass: pass.name(),
                             detail: "mapped surface requires image sampling".into(),
                         });
+                    }
+                    EffectGpuSpatialPass::EnvironmentMap { .. } => {
+                        Some(crate::mapped_surface_gpu::ENVIRONMENT_MAP_CONTROL_BYTES)
                     }
                     EffectGpuSpatialPass::SurfaceMap { .. } => {
                         Some(crate::mapped_surface_gpu::SURFACE_MAP_CONTROL_BYTES)

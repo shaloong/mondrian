@@ -3005,6 +3005,88 @@ mod tests {
     }
 
     #[test]
+    fn environment_map_freezes_each_camera_sample_in_sequence_time() {
+        use mondrian_timeline::scene_camera::CameraPose;
+        let mut sequence = Sequence::new("Animated environment");
+        sequence.settings.frame_rate = Rational::new(30, 1);
+        let mut clip = Clip::new_solid_color(
+            AssetId::new(),
+            Color::WHITE,
+            TimelineTime::ONE,
+            TimelineTime::new(4, 1).unwrap(),
+        )
+        .unwrap();
+        clip.add_effect_node(EffectNode::with_defaults(EffectType::EnvironmentMap));
+        clip.add_effect_node(temporal_effect(TimelineTime::new(1, 2).unwrap()));
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        sequence
+            .scene_camera
+            .set_manual_pose(Some(TimelineTime::ONE), CameraPose::default())
+            .unwrap();
+        sequence
+            .scene_camera
+            .set_manual_pose(
+                Some(TimelineTime::new(2, 1).unwrap()),
+                CameraPose { yaw: 90., ..Default::default() },
+            )
+            .unwrap();
+        let fingerprint =
+            crate::prepared_visual_program::prepared_visual_author_fingerprint(&sequence).unwrap();
+        let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+        sequence.scene_camera = Default::default();
+        assert_ne!(
+            fingerprint,
+            crate::prepared_visual_program::prepared_visual_author_fingerprint(&sequence).unwrap()
+        );
+        let grid = sequence.time_base();
+        let snapshot = |request| {
+            let plan = evaluate_prepared_visual_program(&program, request).unwrap();
+            let [TimelineRenderPlanElement::SolidColor(solid)] = plan.elements.as_slice() else {
+                panic!("expected solid")
+            };
+            assert!(solid.effect_graph.requires_scene_camera());
+            solid.clone()
+        };
+        let current = snapshot(crate::TimelineEvaluationRequest::export(
+            FramePosition::new(60, grid),
+        ));
+        let previous = snapshot(crate::TimelineEvaluationRequest::preview(
+            FramePosition::new(45, grid),
+            0.5,
+        ));
+        assert_ne!(
+            current.effect_graph.semantic_fingerprint(),
+            previous.effect_graph.semantic_fingerprint()
+        );
+        let target = mondrian_core::Resolution { width: 16, height: 9 };
+        let sampling = program.materialization_contract().image_sampling(target).unwrap();
+        let extent = EffectFrameExtent::new(target.width, target.height);
+        let request = EffectTemporalExecutionRequest::new(
+            66,
+            EffectExecutionContinuity::Continuous,
+            current.placement.clip_time,
+            extent,
+            sampling,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        )
+        .with_output_frame_seed(current.frame_seed);
+        let mut session = EffectExecutionSession::default();
+        for owner in [None, Some(&mut session)] {
+            let prepared = program
+                .prepare_clip_temporal_program(current.placement, &request, grid, owner)
+                .unwrap();
+            for solid in [&current, &previous] {
+                let graph = prepared.graph_at(solid.placement.clip_time).unwrap();
+                assert_eq!(
+                    graph.semantic_fingerprint(),
+                    solid.effect_graph.semantic_fingerprint()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn scene_lighting_freezes_temporal_caustics_per_tap_with_or_without_residency() {
         use mondrian_core::automation::PropertyValue;
         use mondrian_core::{

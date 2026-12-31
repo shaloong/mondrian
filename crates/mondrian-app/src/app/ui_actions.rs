@@ -590,6 +590,17 @@ pub enum ProjectSettingsDraftUpdatePayload {
     ColorEngine(ColorEngine),
 }
 
+/// Changes stay in the settings draft until the user applies the dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SceneCameraDraftEdit {
+    Yaw(f64),
+    Pitch(f64),
+    Roll(f64),
+    HorizontalFov(f64),
+    ToggleKey,
+    Reset,
+}
+
 /// One mutation to the shell-local sequence-settings draft.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SequenceSettingsDraftUpdatePayload {
@@ -645,6 +656,7 @@ pub enum SequenceSettingsDraftUpdatePayload {
     PreviewCacheEnabled(bool),
     /// Edit one composition light in the uncommitted Sequence settings draft.
     SceneLight(SceneLightDraftEdit),
+    SceneCamera(SceneCameraDraftEdit),
 }
 
 /// Section selected in the app UI sequence settings dialog.
@@ -658,6 +670,8 @@ pub enum SequenceSettingsTabPayload {
     Preview,
     /// Sequence-owned lights consumed by visual effects.
     Lighting,
+    /// Sequence-owned active perspective camera.
+    Camera,
 }
 
 /// Build an action that selects a clip in the active timeline.

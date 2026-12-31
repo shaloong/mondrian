@@ -1092,7 +1092,7 @@ impl FrameSceneLighting {
         clip_time: TimelineTime,
         graph: Arc<CompiledEffectGraph>,
     ) -> Result<Arc<CompiledEffectGraph>> {
-        if !graph.requires_scene_lighting() {
+        if !graph.requires_scene_lighting() && !graph.requires_scene_camera() {
             return Ok(graph);
         }
         let schedule = program.schedule();
@@ -1131,8 +1131,13 @@ impl FrameSceneLighting {
         graph: &Arc<CompiledEffectGraph>,
         time: TimelineTime,
     ) -> Result<Arc<CompiledEffectGraph>> {
+        let graph = if graph.requires_scene_camera() {
+            graph.bind_scene_camera(program.scene_camera_at(time)?)
+        } else {
+            Arc::clone(graph)
+        };
         if !graph.requires_scene_lighting() {
-            return Ok(Arc::clone(graph));
+            return Ok(graph);
         }
         if self.0.as_ref().is_none_or(|(cached_time, _)| *cached_time != time) {
             let samples = program.scene_lights_at(time)?;

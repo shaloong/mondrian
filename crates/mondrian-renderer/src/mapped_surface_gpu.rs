@@ -17,12 +17,14 @@ pub(crate) struct SurfaceInputs<'a> {
     pub(crate) map: Option<(&'a wgpu::Texture, [f32; 6])>,
 }
 
+pub(crate) const ENVIRONMENT_MAP_CONTROL_BYTES: u64 = 5 * 16;
 pub(crate) const SURFACE_MAP_CONTROL_BYTES: u64 = 10 * 16;
 
 #[derive(Default)]
 pub(crate) struct SurfacePipelines {
     lighting: OnceLock<DualTexturePass>,
     projection: OnceLock<DualTexturePass>,
+    environment: OnceLock<DualTexturePass>,
 }
 
 impl SurfacePipelines {
@@ -41,6 +43,7 @@ impl SurfacePipelines {
         )?;
         let (sampling, auxiliary) = match pass {
             EffectGpuSpatialPass::LightingEffects { sampling, auxiliary, .. }
+            | EffectGpuSpatialPass::EnvironmentMap { sampling, auxiliary, .. }
             | EffectGpuSpatialPass::SurfaceMap { sampling, auxiliary, .. } => {
                 (*sampling, *auxiliary)
             }
@@ -67,7 +70,7 @@ impl SurfacePipelines {
                 "surface_texture_format",
             ));
         }
-        let (lighting, projection);
+        let (lighting, projection, environment);
         let (pipeline, controls): (&DualTexturePass, &[u8]) = match pass {
             EffectGpuSpatialPass::LightingEffects { grade, .. } => {
                 let bump = grid.map(|(transform, policy)| LightingBumpGrid { policy, transform });
@@ -85,6 +88,33 @@ impl SurfacePipelines {
                         )
                     }),
                     bytemuck::cast_slice(&lighting),
+                )
+            }
+            EffectGpuSpatialPass::EnvironmentMap { grade, .. } => {
+                if !grade.accepts_map([texture.width(), texture.height()]) {
+                    return Err(EffectSpatialGpuError::UnsupportedPass(
+                        "environment_layout_mismatch",
+                    ));
+                }
+                environment = grade.gpu_controls(bounds, sampling, grid.is_some());
+                (
+                    self.environment.get_or_init(|| {
+                        DualTexturePass::new(
+                            device,
+                            label,
+                            concat!(
+                                include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
+                                "\n",
+                                include_str!("spatial_pass_gpu/vr_sampling.wgsl"),
+                                "\n",
+                                include_str!("environment_map.wgsl")
+                            ),
+                            "fs_main",
+                            FORMAT,
+                            ENVIRONMENT_MAP_CONTROL_BYTES,
+                        )
+                    }),
+                    bytemuck::cast_slice(&environment),
                 )
             }
             EffectGpuSpatialPass::SurfaceMap { grade, .. } => {

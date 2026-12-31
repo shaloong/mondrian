@@ -2057,7 +2057,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::MultiIdMatte { .. } | EffectGpuSpatialPass::DataMatte { .. } | EffectGpuSpatialPass::AmbientOcclusion { .. } | EffectGpuSpatialPass::ChannelExtract { .. } | EffectGpuSpatialPass::FieldDepth { .. } => Ok(0),
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
             EffectGpuSpatialPass::CropZoom { .. } => Ok(0),
-            EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
+            EffectGpuSpatialPass::EnvironmentMap { .. } | EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
             EffectGpuSpatialPass::PixelPolly { .. } => Ok(0),
             EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
@@ -2472,7 +2472,8 @@ impl EffectSpatialGpu {
                 )?;
                 return Ok(output.clone());
             }
-            EffectGpuSpatialPass::SurfaceMap { auxiliary: None, .. }
+            EffectGpuSpatialPass::EnvironmentMap { auxiliary: None, .. }
+            | EffectGpuSpatialPass::SurfaceMap { auxiliary: None, .. }
             | EffectGpuSpatialPass::LightingEffects { auxiliary: None, .. } => {
                 let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 self.record_mapped_surface(
@@ -2605,6 +2606,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::ChannelExtract { .. }
             | EffectGpuSpatialPass::FieldDepth { .. }
             | EffectGpuSpatialPass::CameraLensBlur { auxiliary: Some(_), .. }
+            | EffectGpuSpatialPass::EnvironmentMap { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::SurfaceMap { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::LightingEffects { auxiliary: Some(_), .. } => {
                 return Err(EffectSpatialGpuError::MissingAuxiliaryInput);
