@@ -1507,6 +1507,7 @@ impl CompiledEffectGraph {
                 | EffectGraphNodeKind::DomainEffect { op, .. } => match op {
                     EffectRenderOp::TemporalGrain { grade } => grade.calibration(),
                     EffectRenderOp::SpatialGrain { grade } => grade.calibration(),
+                    EffectRenderOp::FilmGrain { grade } => grade.calibration(),
                     _ => None,
                 },
                 EffectGraphNodeKind::GrainSampleBoxes { placement, .. } => placement.request(),
@@ -1618,6 +1619,19 @@ impl CompiledEffectGraph {
                         *grade = grade
                             .bind_calibration(sigma.unwrap_or([0.0; 3]))
                             .map_err(|error| error.to_string())?;
+                    }
+                }
+                EffectRenderOp::FilmGrain { grade } => {
+                    if let Some((sigma, observation)) =
+                        grade.calibration().and_then(|key| profiles.get(&key))
+                    {
+                        if sigma.is_some() && observation.is_none() {
+                            return Err(
+                                "source grain matching requires a measured texture profile"
+                                    .to_owned(),
+                            );
+                        }
+                        grade.bind_calibration(observation.as_ref())?;
                     }
                 }
                 _ => {}

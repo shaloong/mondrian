@@ -1,5 +1,5 @@
 //! Film grain authoring, graph execution, hashing and independent pixel oracles.
-//! The 49 controls are validated together, including on inactive branches.
+//! The 51 controls are validated together, including on inactive branches.
 
 use std::hash::Hasher;
 
@@ -117,6 +117,7 @@ fn controls() -> impl Iterator<Item = &'static str> {
     FILM_GRAIN_V2_PARAMETER_IDS
         .into_iter()
         .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+        .chain(["source_match", "sample_frame"])
         .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS)
 }
 fn remove(effect: &EffectNode, parameter: &str) -> EffectNode {
@@ -201,6 +202,110 @@ fn point_op(graph: &EffectRenderGraph) -> Option<f32> {
 
 fn node_grade(effect: &EffectNode) -> FilmGrainGrade {
     film_grain_op(&build(effect).expect("fresh v2 node compiles")).expect("Film Grain op")
+}
+
+#[test]
+fn source_matching_is_frozen_before_dispatch_and_shared_by_the_graph() {
+    use crate::grain_calibration::{
+        calibrate_grain, GrainCalibrationObservation, GrainCalibrationSettings, GrainSamplePicture,
+    };
+    use mondrian_core::{ExecutionCancellationToken, MediaFileFingerprint, SourceSampleTarget};
+    let effect = fresh_node(&[
+        ("sample_frame", PropertyValue::Int(6)),
+        ("source_match", float(100.0)),
+        ("blend_mode", menu("add")),
+    ]);
+    let graph = compile_clip_effect_graph(&[effect.clone(), effect], &[], tt(2), WS).unwrap();
+    assert_eq!(graph.grain_calibration_requests().count(), 2);
+    assert!(crate::lower_effect_graph_to_gpu_pipeline(&graph).is_err());
+    assert!(graph.bind_grain_calibration(|_| Ok(Some([0.1; 3])), |_| Ok(true)).is_err());
+    let mut pixel = [[0.5; 4]];
+    assert_eq!(
+        crate::film_grain_frame_f32(&mut pixel, 1, 1, &film_grain_op(graph.graph()).unwrap()),
+        Err(FilmGrainError::UnboundCalibration)
+    );
+    assert_eq!(pixel, [[0.5; 4]]);
+    let silent = graph.bind_grain_calibration_from_media(|_| Ok(None), |_| panic!()).unwrap();
+    assert!(film_grain_op(silent.graph()).unwrap().is_identity());
+    let extent = EffectFrameExtent::new(128, 128);
+    let picture = GrainSamplePicture {
+        target: SourceSampleTarget::covering(tt(6)),
+        fingerprint: MediaFileFingerprint::default(),
+        video_stream_index: 0,
+        extent,
+        sampling: ImageSampling::UNIT_SQUARE,
+    };
+    let bind = |amount, picture| {
+        let mut source = vec![[0.4, 0.5, 0.6, 1.0]; 128 * 128];
+        let synthetic = FilmGrainGrade::new(
+            FilmGrainParameters {
+                intensity: amount,
+                grain_size: 2.0,
+                blend_mode: FilmGrainBlendMode::Add,
+                ..Default::default()
+            },
+            0.0,
+        )
+        .unwrap();
+        crate::film_grain_frame_f32(&mut source, 128, 128, &synthetic).unwrap();
+        let profile = calibrate_grain(
+            EffectFloatFrameView::new(
+                extent,
+                EffectValueFormat::new(
+                    EffectWorkingPrecision::Float32,
+                    EffectColorDomain::SceneLinearRgb,
+                    ColorFrameAlpha::StraightCoverage,
+                ),
+                ImageSampling::UNIT_SQUARE,
+                &source,
+            ),
+            GrainCalibrationSettings::DEFAULT,
+            &ExecutionCancellationToken::new(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut calls = 0;
+        let result = graph.bind_grain_calibration_from_media(
+            |request| {
+                calls += 1;
+                assert_eq!(request.frame_index(), 6);
+                assert_eq!(request.settings(), GrainCalibrationSettings::DEFAULT);
+                Ok(Some(GrainCalibrationObservation {
+                    picture,
+                    profile: Some(std::sync::Arc::new(profile.clone())),
+                }))
+            },
+            |_| panic!(),
+        );
+        assert_eq!(calls, 1);
+        result
+    };
+    assert!(bind(
+        1.0,
+        GrainSamplePicture { extent: EffectFrameExtent::new(64, 64), ..picture }
+    )
+    .is_err());
+    let flat = bind(0.0, picture).unwrap();
+    assert!(film_grain_op(flat.graph()).unwrap().is_identity());
+    let bound = bind(2.0, picture).unwrap();
+    assert_eq!(bound.grain_calibration_requests().count(), 0);
+    assert_ne!(bound.semantic_fingerprint(), graph.semantic_fingerprint());
+    assert_ne!(
+        bound.semantic_fingerprint(),
+        bind(3.0, picture).unwrap().semantic_fingerprint()
+    );
+    assert_eq!(
+        bound.semantic_fingerprint(),
+        bind(2.0, picture).unwrap().semantic_fingerprint()
+    );
+    assert!(crate::lower_effect_graph_to_gpu_pipeline(&bound).is_ok());
+    let grade = film_grain_op(bound.graph()).unwrap();
+    let mut pixels = vec![[0.5; 4]; 128 * 128];
+    crate::film_grain_frame_f32(&mut pixels, 128, 128, &grade).unwrap();
+    let rms =
+        (pixels.iter().map(|p| (p[0] - 0.5).powi(2)).sum::<f32>() / pixels.len() as f32).sqrt();
+    assert!((0.018..0.045).contains(&rms), "measured source RMS {rms}");
+    assert!(pixels.iter().all(|p| p[3] == 0.5));
 }
 
 /// Recorder for the exact bytes written by `hash_signature`.
@@ -368,10 +473,10 @@ fn default_parameters() -> FilmGrainParameters {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn film_grain_schema_has_exactly_49_controls_in_order() {
+fn film_grain_schema_has_exactly_51_controls_in_order() {
     let fresh = EffectNode::with_defaults(EffectType::Grain);
     let ordered = default_grouped_schema();
-    let mut expected_order = Vec::with_capacity(49);
+    let mut expected_order = Vec::with_capacity(51);
     let labels = [
         ("intensity", "强度"),
         ("grain_size", "颗粒大小"),
@@ -420,6 +525,8 @@ fn film_grain_schema_has_exactly_49_controls_in_order() {
         expected_order.push((parameter.to_owned(), label.to_owned(), "颗粒".to_owned()));
     }
     for (parameter, label, group) in [
+        ("source_match", "匹配原片颗粒", "颗粒"),
+        ("sample_frame", "原片采样帧", "颗粒"),
         ("preset", "预设", "颗粒"),
         ("view", "查看模式", "颗粒预览区域"),
         ("preview_center", "预览中心", "颗粒预览区域"),
@@ -432,17 +539,17 @@ fn film_grain_schema_has_exactly_49_controls_in_order() {
     }
     assert_eq!(
         ordered, expected_order,
-        "31 grain controls, 11 matte controls, 7 preset and preview controls"
+        "31 grain controls, 11 matte controls, 7 preset and preview and 2 source controls"
     );
-    assert_eq!(ordered.len(), 49);
-    assert_eq!(fresh.properties.iter().count(), 49);
+    assert_eq!(ordered.len(), 51);
+    assert_eq!(fresh.properties.iter().count(), 51);
     assert_eq!(
         instantiate_effect_node(EffectType::Grain)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        49
+        51
     );
 
     // No synonym/placeholder keys for the Stage D or Stage C controls: the
@@ -1078,7 +1185,15 @@ fn film_grain_schema_has_exactly_49_controls_in_order() {
     assert_eq!(row("preview_width").unit, ParameterUnit::Pixels);
     assert_eq!(row("preview_height").unit, ParameterUnit::Pixels);
 
-    assert_eq!(controls().count(), 49);
+    let source = row("source_match");
+    assert!(source.is_animatable);
+    assert_eq!(source.unit, ParameterUnit::Percent);
+    assert_eq!(source.default_value, float(0.0));
+    let sample = row("sample_frame");
+    assert!(!sample.is_animatable);
+    assert_eq!(sample.unit, ParameterUnit::Frames);
+    assert_eq!(sample.default_value, PropertyValue::Int(0));
+    assert_eq!(controls().count(), 51);
     assert_eq!(
         EffectType::Grain.key(),
         "builtin.grain",
@@ -1224,6 +1339,7 @@ fn partial_grain_subsets_are_rejected_after_reopening_and_placement() {
         (&FILM_GRAIN_V2_PARAMETER_IDS[..], 33),
         (&FILM_GRAIN_STAGE_C_PARAMETER_IDS[..], 44),
         (&FILM_GRAIN_STAGE_D_PARAMETER_IDS[..], 51),
+        (&["source_match", "sample_frame"][..], 53),
     ] {
         for &name in block {
             staged
@@ -1238,7 +1354,7 @@ fn partial_grain_subsets_are_rejected_after_reopening_and_placement() {
             let err = build(variant).unwrap_err();
             invalid(&err, ".amount");
             invalid(&err, ".size");
-            if count < 49 {
+            if count < 51 {
                 invalid(&err, "preset");
             }
         }
@@ -1370,7 +1486,7 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     // Persistence keeps every authored control and the same compiled output.
     let serialized = serde_json::to_value(&fresh).expect("serialize fresh");
     let bag = serialized["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 49);
+    assert_eq!(bag.len(), 51);
     for parameter in controls() {
         assert!(
             bag.contains_key(&path(parameter)),
@@ -1379,7 +1495,7 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     }
     let reopened: EffectNode =
         serde_json::from_value(serialized).expect("deserialize fresh v2 node");
-    assert_eq!(reopened.properties.iter().count(), 49);
+    assert_eq!(reopened.properties.iter().count(), 51);
     assert_eq!(node_grade(&reopened), FilmGrainGrade::default());
     assert_eq!(signature(&reopened), signature(&fresh));
     assert_eq!(run_frame(&reopened, &pixels, width, height, tt(0)), actual);
@@ -1462,6 +1578,26 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
     let base = fresh_node(&[]);
     let invalid_cases: &[(&str, serde_json::Value, &str)] = &[
         // Wrong stored value types.
+        (
+            "source_match",
+            serde_json::json!({"Bool": true}),
+            "source_match",
+        ),
+        (
+            "sample_frame",
+            serde_json::json!({"Bool": true}),
+            "sample_frame",
+        ),
+        (
+            "source_match",
+            serde_json::json!({"Float": 100.5}),
+            "source_match",
+        ),
+        (
+            "sample_frame",
+            serde_json::json!({"Int": -1}),
+            "sample_frame",
+        ),
         ("intensity", serde_json::json!({"Bool": true}), "intensity"),
         ("grain_size", serde_json::json!({"Enum": "x"}), "grain_size"),
         ("softness", serde_json::json!({"Int": 3}), "softness"),
@@ -2675,7 +2811,7 @@ fn placement_namespacing_keeps_evaluation_and_rejects_missing_controls() {
             && !stored_path.starts_with("effect.grain.")),
         "clip placement must namespace authoring paths"
     );
-    assert_eq!(fresh.properties.iter().count(), 49);
+    assert_eq!(fresh.properties.iter().count(), 51);
     let definition = effect_definition(&EffectType::Grain).expect("definition");
     crate::prepared::validate_effect_schema_in_project(&fresh, &definition, None)
         .expect("placed fresh node validates");

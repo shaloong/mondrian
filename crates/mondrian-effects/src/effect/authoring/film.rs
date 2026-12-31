@@ -670,6 +670,28 @@ pub(super) static GRAIN: Builtin = Builtin {
                 })
                 .collect(),
         );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "source_match",
+            "颗粒",
+            "匹配原片颗粒",
+            PropertyValue::Float(0.0),
+            Some(0.0),
+            Some(100.0),
+            Some(0.1),
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "sample_frame",
+            "颗粒",
+            "原片采样帧",
+            PropertyValue::Int(0),
+            Some(0.0),
+            Some(100_000.0),
+            Some(1.0),
+        );
         // FLM-01 Stage D: the clean-room preset menu stays under the
         // existing 颗粒 group; the six viewer-preview controls live in
         // their own 颗粒预览区域 group. The preset is a real stored menu

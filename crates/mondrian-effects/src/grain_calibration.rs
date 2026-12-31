@@ -9,6 +9,9 @@ use mondrian_core::{
     SourceSampleTarget,
 };
 
+mod texture;
+pub use texture::GrainTextureProfile;
+
 const MAX_AXIS_SAMPLES: usize = 16;
 const MAX_WINDOWS: usize = 10;
 const MIN_VALID_BLOCKS: usize = 16;
@@ -106,6 +109,8 @@ pub struct GrainCalibrationWindow {
 pub struct GrainNoiseProfile {
     /// Standard deviations in scene-linear RGB.
     pub sigma: [f32; 3],
+    /// Multiscale residuals from the same accepted windows, for synthesis.
+    pub texture: GrainTextureProfile,
     /// Accepted windows in rank order, with deterministic spatial ties.
     pub windows: Box<[GrainCalibrationWindow]>,
     /// Number of usable non-overlapping 2×2 blocks across those windows.
@@ -466,10 +471,12 @@ pub fn calibrate_grain(
         };
         (median / NORMAL_MEDIAN_ABS) as f32
     });
+    let texture = texture::measure(frame, &windows, sigma, checkpoint)?;
     checkpoint()?;
     Ok(
         sigma.into_iter().all(f32::is_finite).then(|| GrainNoiseProfile {
             sigma,
+            texture,
             windows: windows.into_boxed_slice(),
             valid_blocks,
         }),
@@ -518,10 +525,12 @@ impl BandMoments {
     }
 }
 
+fn usable_sample(pixel: &[f32; 4], alpha: ColorFrameAlpha) -> bool {
+    pixel[3] >= 0.5 && alpha.admits_alpha(pixel[3]) && pixel[..3].iter().all(|v| v.is_finite())
+}
+
 fn block_bands(pixels: [[f32; 4]; 4], alpha: ColorFrameAlpha) -> Option<[f64; 9]> {
-    if !pixels.iter().all(|pixel| {
-        pixel[3] >= 0.5 && alpha.admits_alpha(pixel[3]) && pixel[..3].iter().all(|v| v.is_finite())
-    }) {
+    if !pixels.iter().all(|pixel| usable_sample(pixel, alpha)) {
         return None;
     }
     let mut bands = [0.0; 9];
@@ -626,6 +635,16 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(profile.valid_blocks, 2048);
+        assert_eq!(
+            profile.texture.extent(),
+            EffectFrameExtent::new(width, height)
+        );
+        assert_eq!(profile.texture.residuals().len(), 4);
+        for residual in profile.texture.residuals() {
+            for (&measured, expected) in residual.iter().zip(sigma) {
+                assert!((measured / expected - 1.0).abs() < 0.15);
+            }
+        }
         assert!(profile.windows.iter().all(|window| window.origin[0] >= 192));
         for (measured, expected) in profile.sigma.into_iter().zip(sigma) {
             assert!((measured / expected - 1.0).abs() < 0.10);

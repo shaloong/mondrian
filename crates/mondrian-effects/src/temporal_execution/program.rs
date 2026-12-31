@@ -373,6 +373,11 @@ impl TemporalProgramBuilder<'_> {
                     self.add_use(input_address)?;
                 }
                 let reads = match op {
+                    crate::EffectRenderOp::FilmGrain { grade } if grade.calibration().is_some() => {
+                        return Err(EffectTemporalExecutionError::InvalidTemporalOperation {
+                            reason: "film grain requires a bound source calibration",
+                        });
+                    }
                     crate::EffectRenderOp::SpatialGrain { grade }
                         if grade.calibration().is_some() =>
                     {

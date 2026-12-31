@@ -1,4 +1,4 @@
-//! Film grain presets and preview regions share the same 49-property schema.
+//! Film grain presets and preview regions share the same 51-property schema.
 //! The neutral preset leaves the base lattice unchanged. Final view ignores
 //! valid preview controls. Preview view composites the window after matte mix.
 
@@ -561,9 +561,9 @@ fn grid_pixels(width: u32, height: u32) -> Vec<[f32; 4]> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn stage_d_schema_is_the_full_49_row_contract_in_exact_order() {
+fn stage_d_schema_is_the_full_51_row_contract_in_exact_order() {
     let fresh = EffectNode::with_defaults(EffectType::Grain);
-    assert_eq!(fresh.properties.iter().count(), 49);
+    assert_eq!(fresh.properties.iter().count(), 51);
     let mut ordered = fresh.properties.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|(_, property)| {
         property.descriptor.ui_metadata.display_order.unwrap_or(u32::MAX)
@@ -585,8 +585,9 @@ fn stage_d_schema_is_the_full_49_row_contract_in_exact_order() {
     let ids = FILM_GRAIN_V2_PARAMETER_IDS
         .into_iter()
         .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+        .chain(["source_match", "sample_frame"])
         .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS);
-    assert_eq!(keys_in_order.len(), 49);
+    assert_eq!(keys_in_order.len(), 51);
     assert!(keys_in_order.iter().map(String::as_str).eq(ids));
 
     let row = |parameter: &str| {
@@ -955,11 +956,12 @@ fn stage_d_neutral_preset_and_final_view_have_no_pixel_or_hash_cost() {
     );
     let serialized = serde_json::to_value(&fresh).expect("serialize fresh Stage D");
     let bag = serialized["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 49);
+    assert_eq!(bag.len(), 51);
     for parameter in FILM_GRAIN_V2_PARAMETER_IDS
         .into_iter()
         .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
         .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS)
+        .chain(["source_match", "sample_frame"])
     {
         assert!(
             bag.contains_key(&path(parameter)),
@@ -968,7 +970,7 @@ fn stage_d_neutral_preset_and_final_view_have_no_pixel_or_hash_cost() {
     }
     let reopened: EffectNode =
         serde_json::from_value(serialized).expect("deserialize fresh Stage D node");
-    assert_eq!(reopened.properties.iter().count(), 49);
+    assert_eq!(reopened.properties.iter().count(), 51);
     assert_eq!(node_grade(&reopened), FilmGrainGrade::default());
     assert_eq!(signature(&reopened), signature(&fresh));
     assert_eq!(
@@ -2525,7 +2527,7 @@ fn stage_d_placement_namespacing_keeps_validation_and_values() {
             && !stored_path.starts_with("effect.grain.")),
         "clip placement must namespace the Stage D authoring paths"
     );
-    assert_eq!(placed.properties.iter().count(), 49);
+    assert_eq!(placed.properties.iter().count(), 51);
     schema(&placed).expect("placed fresh Stage-D node validates");
     let parsed = film_grain_stage_d_from_node(&placed, tt(0)).unwrap();
     assert_eq!(parsed.preset, FilmGrainPreset::KodakVision800t5289);

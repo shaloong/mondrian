@@ -4212,8 +4212,7 @@ fn apply_render_op_f32_region_impl<E>(
                 region,
                 *grade,
                 checkpoint,
-            )?;
-            Ok(true)
+            )
         }
         EffectRenderOp::Highlight { grade } => {
             crate::highlight::apply_highlight_f32_controlled(

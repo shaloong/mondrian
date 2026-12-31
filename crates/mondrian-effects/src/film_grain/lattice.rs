@@ -32,7 +32,12 @@ impl FilmGrainLattice {
     /// `salt_eff[c] = base_salt[c].wrapping_add(pattern_salt)`.
     /// `none` takes the exact neutral fast path: `size_gain == 1` is not
     /// multiplied and `pattern_salt == 0` is not added.
+    #[cfg(test)]
     pub(super) fn for_grade(grade: &FilmGrainGrade) -> Self {
+        Self::for_grid(grade, [1.0; 2])
+    }
+
+    pub(super) fn for_grid(grade: &FilmGrainGrade, extent: [f32; 2]) -> Self {
         let p = &grade.parameters;
         let preset = grade.preset;
         let profile = preset.profile();
@@ -57,6 +62,17 @@ impl FilmGrainLattice {
             let factor = channel_sizes[channel];
             scale_x[channel] = base * aspect * factor;
             scale_y[channel] = base * factor / aspect;
+        }
+        if let SourceMatch::Bound { mix, native, period, .. } = grade.source_match
+            && !native.contains(&0)
+        {
+            // At neutral size the manual period is 2 px. Retain authored
+            // aspect, preset and channel trims on the measured baseline.
+            for c in 0..3 {
+                let ratio = |axis: usize| 0.5 * period[c] * extent[axis] / native[axis] as f32;
+                scale_x[c] *= (1.0 - mix) + mix * ratio(0);
+                scale_y[c] *= (1.0 - mix) + mix * ratio(1);
+            }
         }
         let base_salts = if p.monochrome {
             [NOISE_SALT_LUMINANCE; 3]
@@ -84,7 +100,13 @@ impl FilmGrainLattice {
             } else {
                 strengths[c] * profile.strength_gain[c]
             };
-            FILM_GRAIN_DEPTH * intensity * gain
+            let depth = if let SourceMatch::Bound { mix, rms, .. } = grade.source_match {
+                let measured = source_match::amplitude(scale_x[c], scale_y[c], p.softness, rms[c]);
+                FILM_GRAIN_DEPTH * (1.0 - mix) + mix * measured
+            } else {
+                FILM_GRAIN_DEPTH
+            };
+            depth * intensity * gain
         });
         let mean = (p.tint_color[0] + p.tint_color[1] + p.tint_color[2]) / 3.0;
         Self {
@@ -186,7 +208,7 @@ impl FilmGrainGrade {
     #[must_use]
     pub fn gpu_words(&self, width: u32, height: u32, origin: [i32; 2]) -> Vec<u32> {
         let p = self.parameters();
-        let lattice = FilmGrainLattice::for_grade(self);
+        let lattice = FilmGrainLattice::for_grid(self, [width as f32, height as f32]);
         let mode = u32::from(p.blend_mode.as_u8());
         let mut words = Vec::with_capacity((self.gpu_upload_bytes(width, height) / 4) as usize);
         words.extend([
@@ -228,6 +250,38 @@ impl FilmGrainGrade {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matched_period_is_projected_per_axis_and_uses_the_same_device_table() {
+        let grade = FilmGrainGrade {
+            source_match: SourceMatch::Bound {
+                mix: 1.0,
+                native: [256, 128],
+                rms: [0.01, 0.02, 0.03],
+                period: [2.0, 3.0, 4.0],
+            },
+            ..Default::default()
+        };
+        let lattice = FilmGrainLattice::for_grid(&grade, [128.0, 32.0]);
+        assert_eq!(lattice.scale_x, [1.0, 1.5, 2.0]);
+        assert_eq!(lattice.scale_y, [0.5, 0.75, 1.0]);
+        let words = grade.gpu_words(128, 32, [0, 0]);
+        assert_eq!(words[HEADER_WORDS + 9 * 6], 9);
+        assert_eq!(words[HEADER_WORDS + 128 * 6 + 9 * 6], 19);
+        let mut pixels = vec![[0.51, 0.49, 0.52, 1.0]; 128 * 32];
+        let mut roi = pixels[..6].to_vec();
+        film_grain_frame_f32(&mut pixels, 128, 32, &grade).unwrap();
+        let region = crate::adjustment::EffectRasterRegion::new(128, 32, 20, 10, 3, 2);
+        assert!(apply_film_grain_f32_region_controlled(
+            &mut roi,
+            region,
+            grade,
+            &mut || Ok::<_, ()>(())
+        )
+        .unwrap());
+        assert_eq!(roi[..3], pixels[10 * 128 + 20..10 * 128 + 23]);
+        assert_eq!(roi[3..], pixels[11 * 128 + 20..11 * 128 + 23]);
+    }
 
     #[test]
     fn film_grain_packet_uses_frozen_negative_time_and_absolute_f32_cell_coordinates() {

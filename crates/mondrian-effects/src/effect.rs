@@ -5458,6 +5458,7 @@ fn define_builtin_property(
         descriptor = descriptor.with_animatable(false);
     }
     if clip_motion::static_control(effect_type, parameter)
+        || (*effect_type == EffectType::Grain && parameter == "sample_frame")
         || (*effect_type == EffectType::ColorWheel && parameter == "split_view")
     {
         descriptor = descriptor.with_animatable(false);
@@ -6121,7 +6122,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             "texture" | "solid_cleanup" | "motion_sensitivity" | "detail_threshold"
             | "match_tolerance" | "match_softness",
         ) => ParameterUnit::Normalized,
-        (EffectType::Grain, "blend_amount") => ParameterUnit::Percent,
+        (EffectType::Grain, "blend_amount" | "source_match") => ParameterUnit::Percent,
+        (EffectType::Grain, "sample_frame") => ParameterUnit::Frames,
         (EffectType::Grain, "matte_blur") => ParameterUnit::Pixels,
         (EffectType::Grain, "preview_center" | "preview_width" | "preview_height") => {
             ParameterUnit::Pixels

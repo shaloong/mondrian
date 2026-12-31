@@ -35,8 +35,8 @@
 //!   `MatteMix`, which is the same observation path as Denoise/RES-01. The
 //!   region never changes Final Output pixels and adds no history read.
 //!
-//! The definition has 49 required controls, including the eleven matte
-//! controls and seven preset and preview controls. The lattice operation
+//! The definition has 51 required controls, including eleven matte controls,
+//! seven preset and preview controls and two fixed-source matching controls. The lattice operation
 //! [`crate::EffectRenderOp::FilmGrain`] (hash/shape tag 197) is
 //! CPU/GPU Float32, PixelLocal, cost 2, zero frame-owned scratch and has no
 //! temporal reads. Fresh default nodes are non-identity.
@@ -912,6 +912,9 @@ impl Default for FilmGrainStageD {
 /// Why Film Grain v2 controls or a frame could not be accepted.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FilmGrainError {
+    /// Matching needs the original media picture before rendering.
+    #[error("Film Grain requires a bound source calibration")]
+    UnboundCalibration,
     /// The parameter is NaN or infinite.
     #[error("Film Grain parameter `{parameter}` must be finite")]
     NonFinite {
@@ -993,15 +996,15 @@ fn validate_parameter(
     Ok(canonical_zero(value))
 }
 
-/// A validated, canonical Film Grain Stage-A/B grade compiled for one frame.
-///
-/// Besides the canonical 31 parameters (with the rounded seed), it stores only
-/// the selected preset, the compiled per-frame sample indices `k`/`k+1` and the
-/// interpolation weight `w`; no raw time, RNG state or temporal history is
-/// retained.
+mod source_match;
+use source_match::SourceMatch;
+
+/// A validated Film Grain grade with compiled seed and sample indices.
+/// A bound source match retains only the measured scalars and native grid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FilmGrainGrade {
     parameters: FilmGrainParameters,
+    source_match: SourceMatch,
     preset: FilmGrainPreset,
     seed: u32,
     sample_index: i64,
@@ -1265,6 +1268,7 @@ impl FilmGrainGrade {
         let blend_weight = animation_smoothly * fraction;
 
         Ok(Self {
+            source_match: SourceMatch::Manual,
             parameters: FilmGrainParameters {
                 intensity,
                 grain_size,
@@ -1357,6 +1361,9 @@ impl FilmGrainGrade {
     /// neutral default).
     #[must_use]
     pub fn is_identity(&self) -> bool {
+        if self.source_match.is_silent() {
+            return true;
+        }
         let p = &self.parameters;
         if p.intensity <= 0.0 || (p.shadows == 0.0 && p.midtones == 0.0 && p.highlights == 0.0) {
             return true;
@@ -1455,6 +1462,7 @@ impl FilmGrainGrade {
             profile.size_gain.to_bits().hash(state);
             profile.pattern_salt.hash(state);
         }
+        self.source_match.hash_controls(state);
     }
 }
 
@@ -1555,7 +1563,18 @@ pub(crate) fn evaluate_film_grain(
     let frame_coordinate = frame_context
         .map(|frames| frames.frame_coordinate(time))
         .unwrap_or_else(|| time.to_f64() * FILM_GRAIN_FALLBACK_FRAME_RATE);
-    let grade = FilmGrainGrade::new_with_preset(parameters, preview.preset, frame_coordinate)?;
+    let mut grade = FilmGrainGrade::new_with_preset(parameters, preview.preset, frame_coordinate)?;
+    let amount = validate_parameter("source_match", number("source_match")?, 0.0, 100.0)?;
+    let frame = match value("sample_frame")? {
+        PropertyValue::Int(frame @ 0..=100_000) => frame as u32,
+        PropertyValue::Int(_) => {
+            return Err(FilmGrainError::OutOfRange { parameter: "sample_frame" })
+        }
+        _ => return Err(FilmGrainError::WrongType { parameter: "sample_frame" }),
+    };
+    if amount > 0.0 && !grade.is_identity() {
+        grade.source_match = SourceMatch::Pending { frame, mix: amount / 100.0 };
+    }
     let matte = parse_stage_c(effect, time)?;
     Ok(EvaluatedFilmGrain { grade, matte, preview })
 }
@@ -2078,10 +2097,13 @@ pub fn film_grain_frame_f32(
     if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
         return Err(FilmGrainError::FrameDimensions);
     }
+    if grade.calibration().is_some() {
+        return Err(FilmGrainError::UnboundCalibration);
+    }
     if grade.is_identity() {
         return Ok(());
     }
-    let lattice = FilmGrainLattice::for_grade(grade);
+    let lattice = FilmGrainLattice::for_grid(grade, [width as f32, height as f32]);
     for (y, scanline) in pixels.chunks_exact_mut(width).enumerate() {
         let row = lattice.row(y as f32 + 0.5);
         for (x, pixel) in scanline.iter_mut().enumerate() {
@@ -2116,10 +2138,16 @@ pub(crate) fn apply_film_grain_f32_region_controlled<E>(
     if region.width() == 0 || region.height() == 0 || !region.is_valid_for(working.len()) {
         return Ok(false);
     }
+    if grade.calibration().is_some() {
+        return Ok(false);
+    }
     if grade.is_identity() {
         return Ok(true);
     }
-    let lattice = FilmGrainLattice::for_grade(&grade);
+    let lattice = FilmGrainLattice::for_grid(
+        &grade,
+        [region.frame_width() as f32, region.frame_height() as f32],
+    );
     let width = region.width() as usize;
     let x_origin = region.x() as f32;
     let y_origin = region.y() as f32;

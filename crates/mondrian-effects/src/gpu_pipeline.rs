@@ -2287,9 +2287,10 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::ShadowHighlight { grade } => {
             Some(EffectGpuSpatialPass::ShadowHighlight { grade: *grade })
         }
-        EffectRenderOp::FilmGrain { grade } => {
-            Some(EffectGpuSpatialPass::FilmGrain { grade: Arc::new(*grade), origin: [0, 0] })
-        }
+        EffectRenderOp::FilmGrain { grade } => grade
+            .calibration()
+            .is_none()
+            .then(|| EffectGpuSpatialPass::FilmGrain { grade: Arc::new(*grade), origin: [0, 0] }),
         EffectRenderOp::Split { grade } => Some(EffectGpuSpatialPass::Split { grade: *grade }),
         EffectRenderOp::EyedropperFill { grade } => {
             Some(EffectGpuSpatialPass::EyedropperFill { grade: *grade })
