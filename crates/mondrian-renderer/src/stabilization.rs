@@ -2,20 +2,20 @@
 
 use std::path::Path;
 
+use crate::clip_motion::{AnalysisMediaInput, ClipAnalysisError};
 use mondrian_core::{
     mask_data::MaskTrackingSettings, ExecutionCancellationToken, MediaFileFingerprint, Rational,
     SourceSampleTarget, TimelineTime,
 };
+use mondrian_effects::tracking::{trajectories::MAX_TRACK_FRAMES, PointTrackingFrame};
 use mondrian_effects::{
     stabilization::{
-        StabilizationAnalysis, StabilizationAnalyzer, StabilizationError, StabilizationRecord,
-        StabilizationSource,
+        StabilizationAnalysis, StabilizationAnalyzer, StabilizationError, StabilizationMethod,
+        StabilizationRecord, StabilizationSource,
     },
     TrackingFrame,
 };
-use mondrian_media::{
-    PreviewDecodeOutcome, PreviewDecodeSessionContext, PreviewSourceColorContract,
-};
+use mondrian_media::PreviewDecodeSessionContext;
 use mondrian_timeline::Clip;
 
 /// Failure to freeze or decode an exact set of camera observations for a Clip.
@@ -33,6 +33,9 @@ pub enum ClipStabilizationError {
     /// The cost of the frozen request exceeded its owner's admission limit.
     #[error("stabilization request exceeds the admitted {0} frames")]
     FrameLimit(usize),
+    /// Shared working-space source interpretation or conversion failed.
+    #[error(transparent)]
+    Input(#[from] ClipAnalysisError),
     /// The CPU decoder did not return an analyzable image.
     #[error("stabilization could not decode frame at Clip time {time}: {reason}")]
     Decode {
@@ -61,8 +64,10 @@ impl From<GridError> for ClipStabilizationError {
 /// Immutable capture suitable for dispatch to a media analysis worker.
 #[derive(Debug)]
 pub struct ClipStabilizationCapture {
-    source: StabilizationSource,
+    input: AnalysisMediaInput,
+    rate: Rational,
     settings: MaskTrackingSettings,
+    method: StabilizationMethod,
     frames: Vec<FrameRequest>,
     end: TimelineTime,
 }
@@ -74,19 +79,23 @@ impl ClipStabilizationCapture {
     /// keeps the first fraction of the Clip covered during subframe preview or export.
     pub fn new(
         clip: &Clip,
-        source: StabilizationSource,
+        input: AnalysisMediaInput,
         frame_rate: Rational,
         settings: MaskTrackingSettings,
+        method: StabilizationMethod,
         frame_limit: usize,
     ) -> Result<Self, ClipStabilizationError> {
+        let source = input.source;
         if clip.media_asset_id() != Some(source.asset) || !source.media.authorizes_reuse() {
             return Err(StabilizationError::StaleSource.into());
         }
         settings.validate()?;
-        let frames = frame_requests(clip, frame_rate, frame_limit)?;
+        let frames = frame_requests(clip, frame_rate, frame_limit.min(MAX_TRACK_FRAMES))?;
         Ok(Self {
-            source,
+            input,
+            rate: frame_rate,
             settings,
+            method,
             frames,
             end: clip.clip_time_out()?,
         })
@@ -106,7 +115,6 @@ impl ClipStabilizationCapture {
     pub fn analyze_media(
         &self,
         path: &Path,
-        color: PreviewSourceColorContract,
         decoder: &mut PreviewDecodeSessionContext,
         cancellation: &ExecutionCancellationToken,
         progress: impl FnMut(usize, usize),
@@ -114,56 +122,52 @@ impl ClipStabilizationCapture {
         if cancellation.is_canceled() {
             return Err(StabilizationError::Canceled.into());
         }
-        if MediaFileFingerprint::capture(path) != self.source.media {
+        if MediaFileFingerprint::capture(path) != self.input.source.media {
             return Err(StabilizationError::StaleSource.into());
         }
+        let mut session = crate::RenderCpuColorExecutionSession::default();
         let record = self.analyze(
             |time, source| {
                 let request = analysis_request(
                     path,
-                    self.source,
+                    self.input.source,
                     source,
-                    color,
+                    self.input.color,
                     Some(self.settings.analysis_max_dimension),
                 );
-                let fail = |reason| ClipStabilizationError::Decode { time, reason };
-                let decode_cancel = cancellation.clone();
-                let frame = match decoder
-                    .decode_cancellable(request, move || decode_cancel.is_canceled())
-                    .map_err(|error| fail(error.to_string()))?
-                {
-                    PreviewDecodeOutcome::Frame(frame) => {
-                        TrackingFrame::from_covered_rgba8(frame.width, frame.height, frame.rgba())
-                    }
-                    PreviewDecodeOutcome::FloatFrame(frame) => {
-                        TrackingFrame::from_covered_rgba_f32(
-                            frame.width,
-                            frame.height,
-                            frame.rgba(),
-                        )
-                    }
-                    PreviewDecodeOutcome::Unorm16Frame(frame) => {
-                        let (width, height) = (frame.width, frame.height);
-                        TrackingFrame::from_covered_rgba_f32(
-                            width,
-                            height,
-                            &frame.into_normalized_f32(),
-                        )
-                    }
-                    PreviewDecodeOutcome::Canceled(_) => {
-                        return Err(StabilizationError::Canceled.into())
-                    }
-                    PreviewDecodeOutcome::CpuYuvFrame(_)
-                    | PreviewDecodeOutcome::NativeGpuFrame(_) => {
-                        return Err(fail("expected a CPU RGBA analysis frame".to_owned()));
-                    }
-                };
-                frame.map_err(|error| fail(error.to_string()))
+                let frame = self
+                    .input
+                    .decode_working(
+                        request,
+                        time,
+                        mondrian_core::ImageSampling::UNIT_SQUARE,
+                        decoder,
+                        &mut session,
+                        cancellation,
+                    )
+                    .map_err(|e| {
+                        if cancellation.is_canceled() {
+                            ClipStabilizationError::Analysis(StabilizationError::Canceled)
+                        } else {
+                            e.into()
+                        }
+                    })?
+                    .into_rgba_f32();
+                let image =
+                    PointTrackingFrame::from_working_frame(frame, || cancellation.is_canceled())
+                        .map_err(StabilizationError::from)?;
+                TrackingFrame::from_covered_rgba_f32_bounded(
+                    image.width(),
+                    image.height(),
+                    image.pixels(),
+                    self.settings.analysis_max_dimension,
+                )
+                .map_err(|error| ClipStabilizationError::Decode { time, reason: error.to_string() })
             },
             cancellation,
             progress,
         )?;
-        if MediaFileFingerprint::capture(path) != self.source.media {
+        if MediaFileFingerprint::capture(path) != self.input.source.media {
             return Err(StabilizationError::StaleSource.into());
         }
         Ok(record)
@@ -178,7 +182,7 @@ impl ClipStabilizationCapture {
         cancellation: &ExecutionCancellationToken,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<StabilizationRecord, ClipStabilizationError> {
-        let mut analyzer = StabilizationAnalyzer::new(self.settings)?;
+        let mut analyzer = StabilizationAnalyzer::with_method(self.settings, self.method)?;
         for (index, frame) in self.frames.iter().enumerate() {
             if cancellation.is_canceled() {
                 return Err(StabilizationError::Canceled.into());
@@ -191,12 +195,25 @@ impl ClipStabilizationCapture {
             return Err(StabilizationError::Canceled.into());
         }
         Ok(StabilizationRecord::new(
-            self.source,
+            self.input.source,
+            self.input.identity()?,
+            self.rate,
             self.settings,
             self.frames.iter().map(|frame| frame.source).collect(),
             analyzer.finish(self.end)?,
         )?)
     }
+}
+
+/// Recheck the worker's frozen color and media decisions before publication.
+pub fn validate_stabilization_input(
+    record: &StabilizationRecord,
+    input: &AnalysisMediaInput,
+) -> Result<(), ClipStabilizationError> {
+    if record.source() != input.source || record.input_identity() != input.identity()? {
+        return Err(StabilizationError::StaleSource.into());
+    }
+    Ok(())
 }
 
 /// Verify a frozen analysis against the current Clip and resolved media revision before use.
@@ -205,8 +222,9 @@ pub fn stabilization_analysis_for_clip<'a>(
     clip: &Clip,
     source: StabilizationSource,
     settings: MaskTrackingSettings,
+    rate: Rational,
 ) -> Result<&'a StabilizationAnalysis, ClipStabilizationError> {
-    if clip.media_asset_id() != Some(source.asset) {
+    if clip.media_asset_id() != Some(source.asset) || record.rate() != rate {
         return Err(StabilizationError::StaleSource.into());
     }
     let analysis = record.analysis_for_source(source, settings, |time| {
@@ -236,6 +254,20 @@ mod tests {
         TimelineTime::new(numerator, denominator).unwrap()
     }
 
+    fn media(source: StabilizationSource) -> AnalysisMediaInput {
+        AnalysisMediaInput {
+            source,
+            color: mondrian_media::PreviewSourceColorContract::new(
+                ColorSpace::Rec709,
+                DecodedVideoRangeContract::OverrideLimited,
+            ),
+            alpha: Default::default(),
+            engine: Default::default(),
+            working_space: mondrian_core::WorkingColorSpace::LinearRec709,
+            tone_map: false,
+        }
+    }
+
     fn fixture_source() -> StabilizationSource {
         StabilizationSource {
             asset: AssetId::new(),
@@ -259,10 +291,25 @@ mod tests {
         let settings = MaskTrackingSettings::default();
         let rate = Rational::new(10, 1);
         assert!(matches!(
-            ClipStabilizationCapture::new(&clip, source, rate, settings, 2),
+            ClipStabilizationCapture::new(
+                &clip,
+                media(source),
+                rate,
+                settings,
+                StabilizationMethod::Translation,
+                2
+            ),
             Err(ClipStabilizationError::FrameLimit(2))
         ));
-        let capture = ClipStabilizationCapture::new(&clip, source, rate, settings, 3).unwrap();
+        let capture = ClipStabilizationCapture::new(
+            &clip,
+            media(source),
+            rate,
+            settings,
+            StabilizationMethod::Translation,
+            3,
+        )
+        .unwrap();
         assert_eq!(
             capture.frames.iter().map(|frame| frame.time).collect::<Vec<_>>(),
             [TimelineTime::ZERO, time(9, 100), time(19, 100)]
@@ -304,20 +351,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decoded.len(), 3);
+        assert!(stabilization_analysis_for_clip(
+            &record,
+            &clip,
+            source,
+            settings,
+            Rational::FPS_30
+        )
+        .is_err());
+        validate_stabilization_input(&record, &media(source)).unwrap();
+        let mut changed = media(source);
+        changed.tone_map = true;
+        assert!(validate_stabilization_input(&record, &changed).is_err());
         clip.position = time(9, 1);
-        let analysis = stabilization_analysis_for_clip(&record, &clip, source, settings).unwrap();
+        let analysis =
+            stabilization_analysis_for_clip(&record, &clip, source, settings, rate).unwrap();
         assert_eq!(
             analysis.analysis_interval(),
             (TimelineTime::ZERO, time(1, 5))
         );
         clip.media_interpretation_mut().unwrap().frame_rate_override = Some(Rational::FPS_30);
         assert!(matches!(
-            stabilization_analysis_for_clip(&record, &clip, source, settings),
+            stabilization_analysis_for_clip(&record, &clip, source, settings, rate),
             Err(ClipStabilizationError::Analysis(
                 StabilizationError::StaleSource
             ))
         ));
-        let interpreted = ClipStabilizationCapture::new(&clip, source, rate, settings, 3).unwrap();
+        let interpreted = ClipStabilizationCapture::new(
+            &clip,
+            media(source),
+            rate,
+            settings,
+            StabilizationMethod::Translation,
+            3,
+        )
+        .unwrap();
         assert_ne!(interpreted.frames[0].source, decoded[0]);
         assert_eq!(
             interpreted.frames[0].source,
@@ -326,7 +394,7 @@ mod tests {
         clip.media_interpretation_mut().unwrap().frame_rate_override = None;
         clip.set_source_origin(time(103, 100)).unwrap();
         assert!(matches!(
-            stabilization_analysis_for_clip(&record, &clip, source, settings),
+            stabilization_analysis_for_clip(&record, &clip, source, settings, rate),
             Err(ClipStabilizationError::Analysis(
                 StabilizationError::StaleSource
             ))
@@ -344,29 +412,30 @@ mod tests {
             video_stream: 0,
         };
         let settings = MaskTrackingSettings { search_radius: 10, ..Default::default() };
-        let captured =
-            ClipStabilizationCapture::new(&clip, source, Rational::new(10, 1), settings, 4)
-                .unwrap();
-        let color = PreviewSourceColorContract::new(
-            ColorSpace::Rec709,
-            DecodedVideoRangeContract::OverrideLimited,
-        );
+        let captured = ClipStabilizationCapture::new(
+            &clip,
+            media(source),
+            Rational::new(10, 1),
+            settings,
+            StabilizationMethod::Translation,
+            4,
+        )
+        .unwrap();
+
         let mut decoder = PreviewDecodeSessionContext::new();
         let cancellation = ExecutionCancellationToken::new();
         let mut events = Vec::new();
         let record = captured
-            .analyze_media(
-                &path,
-                color,
-                &mut decoder,
-                &cancellation,
-                |completed, total| events.push((completed, total)),
-            )
+            .analyze_media(&path, &mut decoder, &cancellation, |completed, total| {
+                events.push((completed, total))
+            })
             .unwrap();
         assert_eq!(events, [(1, 4), (2, 4), (3, 4), (4, 4)]);
         let bytes = serde_json::to_vec(&record).unwrap();
         let reopened = serde_json::from_slice(&bytes).unwrap();
-        let analysis = stabilization_analysis_for_clip(&reopened, &clip, source, settings).unwrap();
+        let analysis =
+            stabilization_analysis_for_clip(&reopened, &clip, source, settings, Rational::FPS_10)
+                .unwrap();
         assert!(analysis.samples()[1..]
             .iter()
             .all(|sample| matches!(sample.link, StabilizationLink::Measured(_))));
@@ -387,7 +456,6 @@ mod tests {
         std::fs::write(&path, b"different media revision").unwrap();
         let stale = captured.analyze_media(
             &path,
-            color,
             &mut PreviewDecodeSessionContext::new(),
             &cancellation,
             |_, _| {},

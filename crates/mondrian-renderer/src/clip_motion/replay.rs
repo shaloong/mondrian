@@ -47,6 +47,16 @@ pub struct AnalysisEvidence {
 }
 
 impl AnalysisEvidence {
+    pub(crate) fn stabilization(
+        record: &mondrian_effects::stabilization::StabilizationRecord,
+    ) -> Self {
+        Self {
+            source: record.source(),
+            input_identity: record.input_identity(),
+            picture: None,
+            working_space: None,
+        }
+    }
     pub(super) fn new<T: MotionPayload>(
         record: &AnalysisRecord<T>,
         picture: Option<ResolvedPictureGeometry>,

@@ -28069,7 +28069,10 @@ colorspaces:
         use mondrian_effects::{
             apply_compiled_effect_graph_rgba_f32, instantiate_effect_node,
             lower_effect_graph_to_gpu_pipeline,
-            stabilization::{StabilizationAnalyzer, StabilizationRecord, StabilizationSource},
+            stabilization::{
+                StabilizationAnalyzer, StabilizationFraming, StabilizationMethod,
+                StabilizationMotion, StabilizationRecord, StabilizationSource,
+            },
             EffectFloatFrameView, EffectFrameExtent, EffectType, EffectValueFormat,
             EffectWorkingPrecision, PreparedEffectProgram, TrackingFrame,
         };
@@ -28096,6 +28099,44 @@ colorspaces:
         analyzer.push_frame(TimelineTime::ZERO, make_frame(0), false, || false).unwrap();
         analyzer.push_frame(one, make_frame(8), false, || false).unwrap();
         let analysis = analyzer.finish(TimelineTime::new(1, 15).unwrap()).unwrap();
+        // Fit perspective from a decoded pair independently of the rendering
+        // grid. The moving denominator must reach the actual device kernel.
+        let mut tracker =
+            StabilizationAnalyzer::with_method(settings, StabilizationMethod::Perspective).unwrap();
+        let texture = |amount: f64| {
+            let luma = (0..analysis_width * analysis_height)
+                .map(|i| {
+                    let x = f64::from(i % analysis_width);
+                    let y = f64::from(i / analysis_width);
+                    let w = 1. + amount * x * 0.0003;
+                    let (x, y) = (x / w, y / w);
+                    let ix = x.floor() as u32;
+                    let iy = y.floor() as u32;
+                    let hash = |a: u32, b: u32| {
+                        let bits = a.wrapping_mul(0x9e37_79b9) ^ b.wrapping_mul(0x85eb_ca6b);
+                        f64::from((bits ^ (bits >> 16)).wrapping_mul(0x7feb_352d) as u16) / 65535.
+                    };
+                    let row = |j| hash(ix, j) * (1. - x.fract()) + hash(ix + 1, j) * x.fract();
+                    (row(iy) * (1. - y.fract()) + row(iy + 1) * y.fract()) as f32
+                })
+                .collect();
+            TrackingFrame::new(analysis_width, analysis_height, luma).unwrap()
+        };
+        tracker.push_frame(TimelineTime::ZERO, texture(0.), false, || false).unwrap();
+        tracker.push_frame(one, texture(1.), false, || false).unwrap();
+        let projective = tracker.finish(TimelineTime::new(1, 15).unwrap()).unwrap();
+        let observed = projective
+            .prepare_path(
+                StabilizationMotion::Lock,
+                StabilizationFraming::ExposeEdges,
+                1.,
+                || false,
+            )
+            .unwrap()
+            .view_at(one)
+            .unwrap();
+        let x_at = |x| observed.source_position([x, 0.5]).unwrap()[0];
+        assert!((x_at(0.) + x_at(1.) - 2. * x_at(0.5)).abs() > 0.005);
         let source = StabilizationSource {
             asset: AssetId::new(),
             video_stream: 0,
@@ -28115,6 +28156,16 @@ colorspaces:
                 .map(SourceSampleTarget::covering)
                 .collect(),
             analysis,
+        )
+        .unwrap();
+        let perspective = StabilizationRecord::new(
+            source,
+            settings,
+            [TimelineTime::ZERO, one]
+                .into_iter()
+                .map(SourceSampleTarget::covering)
+                .collect(),
+            projective,
         )
         .unwrap();
         let (width, height) = (73, 51);
@@ -28145,14 +28196,16 @@ colorspaces:
             ColorFrameAlpha::StraightCoverage,
         );
         let kind = EffectType::Stabilizer;
-        for (framing, zoom, should_expose) in [
-            ("show_edges", 100.0, true),
-            ("auto_zoom", 100.0, false),
-            ("auto_zoom", 0.0, true),
+        for (model, evidence, framing, zoom, should_expose) in [
+            ("translation", &record, "show_edges", 100.0, true),
+            ("translation", &record, "auto_zoom", 100.0, false),
+            ("translation", &record, "auto_zoom", 0.0, true),
+            ("perspective", &perspective, "show_edges", 100.0, true),
         ] {
             let mut effect = instantiate_effect_node(kind.clone()).unwrap();
-            record.store_in_effect(&mut effect).unwrap();
+            evidence.store_in_effect(&mut effect).unwrap();
             for (name, value) in [
+                ("method", PropertyValue::Enum(model.to_owned())),
                 ("result", PropertyValue::Enum("lock".to_owned())),
                 ("framing", PropertyValue::Enum(framing.to_owned())),
                 ("additional_zoom", PropertyValue::Float(zoom)),

@@ -1550,18 +1550,19 @@ fn fs_corner_pin(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f3
 
 @fragment
 fn fs_stabilization_warp(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    if uniforms.params.x == 0.0 {
-        return vec4(0.0);
-    }
     let size = uniforms.size.xy;
-    let center = size * 0.5;
-    let offset = uniforms.params.yz * size;
-    let source_center = (position.xy - center) * uniforms.params.x + center + offset;
-    let epsilon = size * 1.0e-6;
-    if !(all(source_center >= -epsilon) && all(source_center <= size + epsilon)) {
+    let uv = position.xy / size - vec2(0.5);
+    let a = uniforms.params;
+    let b = uniforms.extra;
+    let w = a.w * uv.x + b.w * uv.y + uniforms.aces.x;
+    if w <= 1.0e-6 {
         return vec4(0.0);
     }
-    let p = source_center - vec2(0.5);
+    let source_uv = vec2(a.x * uv.x + a.y * uv.y + a.z, b.x * uv.x + b.y * uv.y + b.z) / w + vec2(0.5);
+    if !(all(source_uv >= vec2(-1.0e-6)) && all(source_uv <= vec2(1.0 + 1.0e-6))) {
+        return vec4(0.0);
+    }
+    let p = source_uv * size - vec2(0.5);
     return unpremultiply(sample_bilinear_premultiplied(p.x, p.y));
 }
 

@@ -3020,11 +3020,12 @@ impl EffectSpatialGpu {
                     return Ok(source.clone());
                 }
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let [a, b, x, c, d, y, p, q, w] = warp.gpu_controls();
                 let uniforms = SpatialPassUniform {
                     size: [width as f32, height as f32, 0.0, 0.0],
-                    params: warp.gpu_controls(),
-                    extra: [0.0; 4],
-                    aces: [0.0; 4],
+                    params: [a, b, x, p],
+                    extra: [c, d, y, q],
+                    aces: [w, 0., 0., 0.],
                     extra1: [0.0; 4],
                 };
                 let input = source.create_view(&wgpu::TextureViewDescriptor::default());

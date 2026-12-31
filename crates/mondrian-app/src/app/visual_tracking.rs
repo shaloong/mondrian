@@ -1722,6 +1722,47 @@ mod tests {
             .unwrap()
             .clip_execution_envelope(clip_id)
             .is_some());
+
+        use mondrian_core::{PropertyHost, PropertyMutation, PropertyValue};
+        use mondrian_effects::stabilization::StabilizationMethod;
+        state
+            .commit_sequence_edit(sequence_id, "Change stabilization model", |sequence| {
+                let author = sequence
+                    .find_clip_mut(clip_id)
+                    .unwrap()
+                    .effects
+                    .iter_mut()
+                    .find(|node| node.id == effect)
+                    .unwrap();
+                author
+                    .apply_property_mutation(PropertyMutation::SetStaticValue {
+                        path: mondrian_core::effect_data::namespaced_effect_path(
+                            effect,
+                            &EffectType::Stabilizer.property_path("method"),
+                        ),
+                        value: PropertyValue::Enum("similarity".into()),
+                    })
+                    .unwrap();
+                assert!(!StabilizationRecord::has_saved_analysis(author));
+                Ok(())
+            })
+            .unwrap();
+        state.start_clip_stabilization(clip_id, effect).unwrap();
+        assert_eq!(wait(&mut state), ClipAnalysisStatus::Saved);
+        let sequence = state.active_sequence().unwrap();
+        let author = sequence
+            .find_clip(clip_id)
+            .unwrap()
+            .effects
+            .iter()
+            .find(|node| node.id == effect)
+            .unwrap();
+        let measured = StabilizationRecord::from_effect(author).unwrap().unwrap();
+        assert_eq!(measured.method(), StabilizationMethod::Similarity);
+        assert!(PreparedVisualProgram::prepare(sequence)
+            .unwrap()
+            .clip_execution_envelope(clip_id)
+            .is_some());
     }
 
     fn wait_for_terminal(state: &mut AppState, clip_id: ClipId, mask_id: MaskId) {

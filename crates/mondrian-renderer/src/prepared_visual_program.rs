@@ -274,8 +274,11 @@ fn validate_clip_analysis_records(
             clip,
             record.source(),
             record.settings(),
+            rate,
         )
         .map_err(|error| format!("stabilization effect {}: {error}", effect.id))?;
+        AnalysisEvidence::merge(&mut proof, AnalysisEvidence::stabilization(&record))
+            .map_err(|e| format!("conflicting stabilization effect {}: {e}", effect.id))?;
     }
     Ok(proof.map(Arc::new))
 }
