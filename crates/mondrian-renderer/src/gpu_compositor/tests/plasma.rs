@@ -14,45 +14,61 @@ fn spatial_chain_plasma_authors_coverage_on_a_transparent_layer_and_matches_cpu(
         compile_clip_effect_graph(&[node], &[], mondrian_core::TimelineTime::ZERO, space).unwrap();
     let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
     let (width, height) = (367, 197);
-    let mut pixels = vec![[8., -2., 3., 0.]; (width * height) as usize];
-    let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
-        width,
-        height,
-        sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
-        color_space: space,
-        alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-        data: pixels.clone(),
-    });
-    let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
-        &context,
-        &[GpuCompositeSpatialLayer {
-            layer: spatial_test_layer(&frame),
-            spatial_plan: Some(&pipeline),
-        }],
-        width,
-        height,
-        space,
-    );
-    assert_eq!(diagnostics.spatial_effect_passes, 1);
-    assert_eq!(diagnostics.cpu_fallback_composites, 0);
-    assert!(actual.iter().any(|p| p[3] > 0.9));
-    assert!(actual.iter().any(|p| p[3] < 1e-5));
-    mondrian_effects::plasma_frame_f32(
-        width as usize,
-        height as usize,
-        &PlasmaGrade::default(),
-        &mut pixels,
+    use mondrian_core::{ImageSampling, Rational, SampleAspectRatio};
+    assert!(pipeline.requires_image_sampling());
+    assert!(crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, width, height).is_err());
+    let anamorphic = ImageSampling::new(
+        SampleAspectRatio::new(3, 2).unwrap(),
+        [Rational::new(1, 2), Rational::new(1, 1)],
     )
     .unwrap();
-    for pixel in &mut pixels {
-        *pixel = mondrian_effects::blend_rgba_f32_pixel([0.; 4], *pixel, 1., BlendMode::Normal);
+    for (sampling, ratio) in [(ImageSampling::UNIT_SQUARE, 1usize), (anamorphic, 3)] {
+        let pipeline = pipeline.with_image_sampling(sampling);
+        let mut pixels = vec![[8., -2., 3., 0.]; (width * height) as usize];
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            color_space: space,
+            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            data: pixels.clone(),
+        });
+        let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+            &context,
+            &[GpuCompositeSpatialLayer {
+                layer: spatial_test_layer(&frame),
+                spatial_plan: Some(&pipeline),
+            }],
+            width,
+            height,
+            space,
+        );
+        assert_eq!(diagnostics.spatial_effect_passes, 1);
+        assert_eq!(diagnostics.cpu_fallback_composites, 0);
+        assert!(actual.iter().any(|p| p[3] > 0.9));
+        assert!(actual.iter().any(|p| p[3] < 1e-5));
+        // A 3:1 physical footprint shares the center of every third sample
+        // in the full-resolution square-pixel oracle.
+        let mut reference = vec![[0.; 4]; pixels.len() * ratio];
+        mondrian_effects::plasma_frame_f32(
+            width as usize * ratio,
+            height as usize,
+            &PlasmaGrade::default(),
+            &mut reference,
+        )
+        .unwrap();
+        for (pixel, samples) in pixels.iter_mut().zip(reference.chunks_exact(ratio)) {
+            *pixel = samples[ratio / 2];
+        }
+        for pixel in &mut pixels {
+            *pixel = mondrian_effects::blend_rgba_f32_pixel([0.; 4], *pixel, 1., BlendMode::Normal);
+        }
+        eprintln!(
+            "plasma transparent: {:e}",
+            max_spatial_float_error(&pixels, &actual)
+        );
+        assert_spatial_chain_matches(&pixels, &actual);
     }
-    eprintln!(
-        "plasma transparent: {:e}",
-        max_spatial_float_error(&pixels, &actual)
-    );
-    assert_spatial_chain_matches(&pixels, &actual);
-
     for operation in 0..=4 {
         let mut params = PlasmaParameters {
             operation,

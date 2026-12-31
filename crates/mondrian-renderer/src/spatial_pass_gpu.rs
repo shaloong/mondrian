@@ -2902,10 +2902,11 @@ impl EffectSpatialGpu {
                 self.polar_coordinates.record(device, encoder, source, destination, &words)?;
                 return Ok(destination.clone());
             }
-            EffectGpuSpatialPass::Plasma { controls } => {
+            EffectGpuSpatialPass::Plasma { controls, sampling } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let sampling = sampling.ok_or(EffectSpatialGpuError::MissingImageSampling)?;
                 let words = controls
-                    .gpu_words(source.width(), source.height())
+                    .gpu_words(source.width(), source.height(), sampling)
                     .ok_or(EffectSpatialGpuError::UnsupportedPass("plasma_axis_layout"))?;
                 self.plasma.record(device, encoder, source, destination, &words)?;
                 return Ok(destination.clone());

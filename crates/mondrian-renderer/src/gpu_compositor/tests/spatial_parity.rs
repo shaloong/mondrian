@@ -64,7 +64,7 @@ pub(super) fn compare_compiled(
         alpha: ColorFrameAlpha::StraightCoverage,
         data: pixels.clone(),
     });
-    let pipeline = lower_effect_graph_to_gpu_pipeline(graph).unwrap();
+    let pipeline = lower_effect_graph_to_gpu_pipeline(graph).unwrap().with_image_sampling(sampling);
     let plan = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, width, height).unwrap();
     assert_eq!(plan.spatial_passes, draws);
     assert_eq!(plan.scratch_texture_request(), 0);

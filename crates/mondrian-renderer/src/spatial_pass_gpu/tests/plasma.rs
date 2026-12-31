@@ -14,7 +14,10 @@ fn gpu_plasma_matches_raw_straight_channels_including_far_periods_and_zero_cover
             .record(
                 &context.device,
                 &mut encoder,
-                &EffectGpuSpatialPass::Plasma { controls: grade.gpu_controls() },
+                &EffectGpuSpatialPass::Plasma {
+                    controls: Box::new(grade.gpu_controls()),
+                    sampling: Some(mondrian_core::ImageSampling::UNIT_SQUARE),
+                },
                 &textures[0],
                 &textures[1..],
                 width,

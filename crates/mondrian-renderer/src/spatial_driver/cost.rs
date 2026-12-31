@@ -708,7 +708,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
     if let EffectGpuSpatialPass::WaveWarp { grade } = pass {
         return 2.5 * f64::from(grade.quality().samples_per_axis()).powi(2);
     }
-    if let EffectGpuSpatialPass::Plasma { controls } = pass {
+    if let EffectGpuSpatialPass::Plasma { controls, .. } = pass {
         // Four radial profiles and a colour oscillator, without source loads.
         return 2.5 + 0.125 * f64::from(controls.echo_taps());
     }
@@ -1087,7 +1087,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
                 0.
             };
     }
-    if let EffectGpuSpatialPass::Plasma { controls } = pass {
+    if let EffectGpuSpatialPass::Plasma { controls, .. } = pass {
         return 5.0 + 0.6 * f64::from(controls.echo_taps());
     }
     if let EffectGpuSpatialPass::Flip { grade } = pass {

@@ -322,6 +322,15 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     Ok(Some(bytes))
                 };
                 let mut resolved = pass.clone();
+                if let EffectGpuSpatialPass::Plasma { controls, sampling } = &mut resolved {
+                    if sampling.is_none() {
+                        return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "Plasma requires image sampling".into(),
+                        });
+                    }
+                    **controls = controls.with_stage(primary_extent, output_bounds);
+                }
                 if let EffectGpuSpatialPass::PointTrails { grade, .. } = &mut resolved {
                     // Bind once to the original layer and the current half-pixel origin.
                     // Budget admission and direct recording must index the same tiles.
