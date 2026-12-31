@@ -714,9 +714,21 @@ impl PreparedVisualSchedule {
         source_id: ClipId,
         retime: VisualSourceRetime,
     ) -> std::result::Result<PreparedAuxiliaryClipSample, AuxiliaryClipAdmissionError> {
+        self.evaluate_auxiliary_clip_at(consumer, source_id, retime, consumer.clip_time)
+    }
+
+    /// Preserve the admitted placement, including its Transition endpoint,
+    /// while sampling a historical instant in the consumer's author clock.
+    pub fn evaluate_auxiliary_clip_at(
+        &self,
+        consumer: TimelineClipExecutionRef,
+        source_id: ClipId,
+        retime: VisualSourceRetime,
+        consumer_time: TimelineTime,
+    ) -> std::result::Result<PreparedAuxiliaryClipSample, AuxiliaryClipAdmissionError> {
         let admitted = self.admit_auxiliary_clip(consumer, source_id)?;
         let sequence_time = self
-            .clip_to_sequence_time(consumer, consumer.clip_time)
+            .clip_to_sequence_time(consumer, consumer_time)
             .map_err(AuxiliaryClipAdmissionError::InvalidConsumer)?;
         self.evaluate_admitted_auxiliary_clip(admitted, sequence_time, retime)
     }
@@ -2187,6 +2199,39 @@ mod tests {
             SourceSampleTarget::covering(tt(4))
         );
 
+        // Historical solvers sample a second clock. Never replace the owner
+        // placement or round its exact instant before applying source retime.
+        let at = tt(3).checked_add(TimelineTime::new(1, 120).unwrap()).unwrap();
+        let historical = original
+            .evaluate_auxiliary_clip_at(
+                owner,
+                source_id,
+                VisualSourceRetime {
+                    time_offset: tt(1),
+                    mode: VisualSourceBoundary::Clamp,
+                },
+                at,
+            )
+            .unwrap();
+        assert_eq!(
+            historical.time.requested_time,
+            at.checked_add(tt(1)).unwrap()
+        );
+        assert_eq!(historical.placement.clip_id, source_id);
+        assert_eq!(owner.clip_time, tt(5));
+        let before = original
+            .evaluate_auxiliary_clip_at(
+                owner,
+                source_id,
+                VisualSourceRetime {
+                    time_offset: TimelineTime::ZERO,
+                    mode: VisualSourceBoundary::Transparent,
+                },
+                TimelineTime::ZERO,
+            )
+            .unwrap();
+        assert!(before.source.is_none());
+
         let edge = VisualSourceRetime {
             time_offset: tt(5),
             mode: VisualSourceBoundary::Clamp,
@@ -2210,6 +2255,10 @@ mod tests {
         sequence.video_tracks.swap(0, 1);
         sequence.revision = sequence.revision.checked_next().unwrap();
         let moved = PreparedVisualSchedule::compile(&sequence).unwrap();
+        assert!(matches!(
+            moved.evaluate_auxiliary_clip_at(owner, source_id, VisualSourceRetime::default(), at),
+            Err(AuxiliaryClipAdmissionError::InvalidConsumer(_))
+        ));
         assert!(matches!(
             moved.admit_auxiliary_clip(owner, source_id),
             Err(AuxiliaryClipAdmissionError::InvalidConsumer(_))

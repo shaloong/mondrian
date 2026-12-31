@@ -1,6 +1,7 @@
 //! Prepare automation once. Each replay reads the original curve at each
 //! simulation tick, including after a reverse seek.
 use super::*;
+use crate::wave_world::history::{TerrainHistory, TerrainReplay, TerrainStep};
 use crate::wave_world::{
     solve::{Basin, Driver, Forces, SurfaceModel, HZ},
     WaveError, WaveWorldGrade,
@@ -9,6 +10,7 @@ use mondrian_core::{
     automation::{AutomationQueryTime, ParameterEnumOption, PreparedPropertyQuery},
     TimeScale, TimelineTime, VisualSourceReference,
 };
+use sha2::{Digest, Sha256};
 
 pub(super) static WAVE_WORLD: Builtin = Builtin {
     define,
@@ -263,6 +265,13 @@ fn define(properties: &mut PropertyBag, kind: &EffectType) {
 
 type Curves = std::collections::BTreeMap<&'static str, PreparedPropertyQuery>;
 
+struct WaveProgram {
+    curves: Arc<Curves>,
+    model: Arc<SurfaceModel>,
+    digest: [u8; 32],
+    retained_bytes: usize,
+}
+
 struct Sample<'a> {
     curves: &'a Curves,
     time: AutomationQueryTime,
@@ -341,10 +350,11 @@ impl Sample<'_> {
 }
 
 fn evaluate(
-    model: &SurfaceModel,
-    curves: &Curves,
+    program: &WaveProgram,
+    dynamic: bool,
     context: crate::EffectEvalContext,
 ) -> Result<WaveWorldGrade, WaveError> {
+    let curves = program.curves.as_ref();
     let at = |time: TimelineTime| -> Result<Sample<'_>, WaveError> {
         Ok(Sample {
             curves,
@@ -364,7 +374,9 @@ fn evaluate(
         (sample.number("resolution")? * sample.number("downsample")?).round().max(2.) as usize;
     let preroll = (sample.number("preroll")? * HZ as f32).round() as i64;
     let basin = Basin { origin, dimensions, side, preroll };
-    let heights = model.surface(basin, context.time, |time| at(time)?.forces(dimensions))?;
+    let heights = program
+        .model
+        .surface(basin, context.time, |time| at(time)?.forces(dimensions))?;
     let (ax, az) = sample.number("yaw")?.rem_euclid(360.).to_radians().sin_cos();
     let (ay, tilt) = sample.number("pitch")?.rem_euclid(360.).to_radians().sin_cos();
     let scale = if sample.option("view", "height", "light")? {
@@ -373,7 +385,7 @@ fn evaluate(
         -1.
     };
     let [r, g, b] = context.working_color_space.luminance_coefficients();
-    Ok(WaveWorldGrade::new(
+    let mut grade = WaveWorldGrade::new(
         heights,
         [
             [
@@ -391,7 +403,30 @@ fn evaluate(
             ],
             [r, g, b, 0.],
         ],
-    ))
+    );
+    if dynamic {
+        let curves = program.curves.clone();
+        grade.history = TerrainHistory::Pending(Arc::new(TerrainReplay {
+            basin,
+            now: context.time,
+            model: program.model.clone(),
+            control_digest: program.digest,
+            retained_bytes: program.retained_bytes,
+            controls: Arc::new(move |time| {
+                let sample = Sample {
+                    curves: &curves,
+                    time: AutomationQueryTime::new(time.to_f64())?,
+                };
+                Ok(TerrainStep {
+                    forces: sample.forces(dimensions)?,
+                    steepness: sample.number("steepness")?,
+                    height: sample.number("height")?,
+                    strength: sample.number("wave_strength")?,
+                })
+            }),
+        }));
+    }
+    Ok(grade)
 }
 
 fn invalid(effect: &EffectNode, error: WaveError) -> EffectGraphBuildError {
@@ -403,6 +438,8 @@ fn invalid(effect: &EffectNode, error: WaveError) -> EffectGraphBuildError {
 }
 fn prepare(effect: &EffectNode) -> Result<PreparedEffectEvaluator, EffectGraphBuildError> {
     let mut curves = Curves::new();
+    let mut digest = Sha256::new();
+    digest.update(b"mondrian.wave-terrain.v1");
     let ground = builtin_parameter_id(&EffectType::WaveWorld, "ground");
     for key in [
         "yaw",
@@ -451,6 +488,10 @@ fn prepare(effect: &EffectNode) -> Result<PreparedEffectEvaluator, EffectGraphBu
             PreparedPropertyQuery::prepare(property, TimeScale::ONE)
                 .map_err(|e| invalid(effect, e.into()))?,
         );
+        let payload = serde_json::to_vec(&(property.static_value(), property.channels()))
+            .map_err(|_| invalid(effect, WaveError::Parameter(key)))?;
+        digest.update((payload.len() as u64).to_le_bytes());
+        digest.update(payload);
     }
     let model = SurfaceModel::new();
     let retained = model.retained_bytes()
@@ -458,9 +499,18 @@ fn prepare(effect: &EffectNode) -> Result<PreparedEffectEvaluator, EffectGraphBu
             .values()
             .map(PreparedPropertyQuery::retained_bytes_estimate)
             .sum::<usize>();
+    let program = WaveProgram {
+        curves: Arc::new(curves),
+        model: Arc::new(model),
+        digest: digest.finalize().into(),
+        retained_bytes: retained,
+    };
     Ok(
         PreparedEffectEvaluator::new(Arc::new(move |effect, context, graph| {
-            let grade = evaluate(&model, &curves, context).map_err(|e| invalid(effect, e))?;
+            let dynamic = effect
+                .evaluate_visual_source_parameter(&ground)
+                .is_some_and(|v| v != VisualSourceReference::Unbound);
+            let grade = evaluate(&program, dynamic, context).map_err(|e| invalid(effect, e))?;
             let op = crate::MultiSourceEffect::WaveWorld(Arc::new(grade));
             let inputs = super::super::visual_source_ports(graph, effect, &op, [&ground])?;
             graph.append_multi_source(op, inputs);

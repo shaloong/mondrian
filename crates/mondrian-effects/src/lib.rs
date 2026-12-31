@@ -119,6 +119,7 @@ pub mod card_field;
 mod picture_sampling;
 pub mod shatter;
 mod simulation_clock;
+pub mod simulation_history;
 mod surface_scene;
 pub use card_field::{card_field_frame_f32, CardFieldError, CardFieldGrade, CardFieldSource};
 pub use shatter::{shatter_frame_f32, ShatterError, ShatterGrade, ShatterSource};

@@ -9,6 +9,7 @@ use crate::{
 };
 use mondrian_core::{mask_data::MaskComponent, types::BlendMode, MaskId, TimelineTime};
 use serde::{Deserialize, Serialize};
+mod simulation_history;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},

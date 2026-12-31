@@ -1,5 +1,6 @@
 //! Immutable simulated surface. Device and CPU evaluate the same continuous
 //! field at the output pixel centres; an optional ground is a live visual port.
+pub(crate) mod history;
 pub(crate) mod solve;
 use crate::{
     auxiliary::sample_auxiliary_associated_f32, AuxiliaryFloatFrame, AuxiliarySampling,
@@ -29,6 +30,7 @@ pub struct WaveWorldError;
 pub struct WaveWorldGrade {
     heights: Vec<f32>,
     controls: [[f32; 4]; 4],
+    pub(crate) history: history::TerrainHistory,
 }
 
 impl std::fmt::Debug for WaveWorldGrade {
@@ -41,6 +43,7 @@ impl std::fmt::Debug for WaveWorldGrade {
 
 impl Hash for WaveWorldGrade {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        self.history.hash(state);
         self.heights.len().hash(state);
         for &v in self.controls.iter().flatten().chain(&self.heights) {
             (if v == 0. { 0 } else { v.to_bits() }).hash(state);
@@ -50,11 +53,17 @@ impl Hash for WaveWorldGrade {
 
 impl WaveWorldGrade {
     pub(crate) fn new(heights: Vec<f32>, controls: [[f32; 4]; 4]) -> Self {
-        Self { heights, controls }
+        Self {
+            heights,
+            controls,
+            history: history::TerrainHistory::Procedural,
+        }
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        size_of::<Self>() + self.heights.capacity() * size_of::<f32>()
+        size_of::<Self>()
+            + self.heights.capacity() * size_of::<f32>()
+            + self.history.retained_bytes()
     }
 
     pub fn heights(&self) -> &[f32] {

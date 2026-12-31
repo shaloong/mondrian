@@ -1942,7 +1942,27 @@ impl PreparedEffectProgram {
                         property.static_value()
                         && *reference != mondrian_core::VisualSourceReference::Unbound
                     {
-                        visit(*reference, downstream, echo, window, selected);
+                        // Ground is a continuously sampled history of this
+                        // *external* source, never a history of the entering
+                        // image or another upstream effect's picture ports.
+                        let (source_window, interval) =
+                            if effect.effect_type == crate::EffectType::WaveWorld {
+                                if let Some((a, b)) = selected
+                                    && window == EffectVisualSourceWindow::Selected
+                                    && downstream.is_zero()
+                                    && echo == EffectTemporalInputExtent::CURRENT_FRAME
+                                {
+                                    let start = self
+                                        .frame_context()
+                                        .map_or(TimelineTime::ZERO, |f| f.available_range().start);
+                                    (window, Some((start.min(a.min(b)), start.max(a.max(b)))))
+                                } else {
+                                    (EffectVisualSourceWindow::ContinuousClip, selected)
+                                }
+                            } else {
+                                (window, selected)
+                            };
+                        visit(*reference, downstream, echo, source_window, interval);
                     }
                 }
                 if instance.effect.effect_type == crate::EffectType::Echo {
