@@ -3,6 +3,8 @@
 //! Extraction runs before spatial transforms, proxy scaling, color management,
 //! and alpha association. The four output lanes are data, not RGBA color.
 
+mod catalogs;
+pub use catalogs::{NativePlaneCatalogs, NativePlaneDirectory};
 mod layout;
 mod projection;
 #[cfg(test)]
@@ -97,10 +99,15 @@ impl NativePlaneSource {
         kind: PlaneKind,
         list: Option<&MultiIdList>,
     ) -> Result<NativePlanePlan, NativePlaneError> {
-        if self.video_stream != 0 {
-            return Err(NativePlaneError::Stream);
-        }
-        let catalog = PlaneCatalog::probe(&self.path, self.revision)?;
+        NativePlaneDirectory::open(self, usize::MAX)?.plan(kind, list)
+    }
+
+    fn plan_from_catalog(
+        &self,
+        catalog: PlaneCatalog,
+        kind: PlaneKind,
+        list: Option<&MultiIdList>,
+    ) -> Result<NativePlanePlan, NativePlaneError> {
         let (input, decode_bytes) = if let PlaneKind::MultiId { mode, selection } = kind {
             let list = list
                 .filter(|value| value.fingerprint() == selection)
@@ -195,7 +202,7 @@ impl NativePlanePlan {
         self.kind
     }
 
-    /// Conservative peak including the entire decoded data window and output.
+    /// Peak decode and conversion bytes, in addition to the shared directory.
     pub fn working_set_bytes(&self) -> usize {
         self.working_set_bytes
     }

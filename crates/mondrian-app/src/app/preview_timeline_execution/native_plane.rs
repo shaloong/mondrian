@@ -6,7 +6,7 @@ use super::*;
 use crate::app::preview_access_mode::MediaPreviewKey;
 use mondrian_core::ImageSampling;
 use mondrian_effects::data_plane::PlaneKind;
-use mondrian_renderer::native_plane::NativePlaneSource;
+use mondrian_renderer::native_plane::{NativePlaneCatalogs, NativePlaneSource};
 
 #[cfg(test)]
 mod tests;
@@ -177,6 +177,7 @@ pub(super) fn materialize<M, T>(
         })
         .ok_or_else(|| refused("native plane retained input size overflowed"))?;
     let mut ready = HashMap::new();
+    let mut catalogs = NativePlaneCatalogs::default();
     let deadline = node.evaluation().execution_request().cancellation().deadline();
     let client = execution
         .processor_client
@@ -202,23 +203,33 @@ pub(super) fn materialize<M, T>(
                         format!("native plane decode stopped: {reason:?}"),
                     )
                 })?;
-                let plan = original
-                    .source
-                    .plan_with_selection(kind, selection.as_deref())
+                let mut reserve = |bytes: usize, total: usize| {
+                    let active = retained
+                        .checked_add(total as u64)
+                        .ok_or_else(|| refused("native plane working set overflowed"))?;
+                    execution
+                        .scratch
+                        .borrow()
+                        .admit_cpu_active_working_set(
+                            active,
+                            TimelineCpuCompositePrecision::Float32,
+                        )
+                        .map_err(refused)?;
+                    client
+                        .reserve_auxiliary(bytes, None, deadline, execution.control)
+                        .map_err(refused)?
+                        .ok_or_else(|| refused("native plane has no original Viewer reservation"))
+                };
+                let plan = catalogs
+                    .acquire(&original.source, &mut reserve, refused)?
+                    .plan(kind, selection.as_deref())
                     .map_err(refused)?;
                 let required = plan.working_set_bytes();
-                let active = retained
-                    .checked_add(required as u64)
+                let total = catalogs
+                    .reserved_bytes()
+                    .checked_add(required)
                     .ok_or_else(|| refused("native plane working set overflowed"))?;
-                execution
-                    .scratch
-                    .borrow()
-                    .admit_cpu_active_working_set(active, TimelineCpuCompositePrecision::Float32)
-                    .map_err(refused)?;
-                let reservation = client
-                    .reserve_auxiliary(required, None, deadline, execution.control)
-                    .map_err(refused)?
-                    .ok_or_else(|| refused("native plane has no original Viewer reservation"))?;
+                let reservation = reserve(required, total)?;
                 let space = node.color_context().working_color_space();
                 let working = plan
                     .decode_frame(original.sampling, space, || {

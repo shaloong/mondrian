@@ -108,6 +108,7 @@ struct Catalog {
     revision: MediaFileFingerprint,
     metadata: MetaData,
     offset_tables_start: u64,
+    reservation_bytes: usize,
     channels: Vec<PlaneChannel>,
 }
 
@@ -117,9 +118,30 @@ struct Catalog {
 pub struct PlaneCatalog(Arc<Catalog>);
 
 impl PlaneCatalog {
-    pub fn probe(path: &Path, revision: MediaFileFingerprint) -> Result<Self, PlaneError> {
+    /// Measure the directory grant without allocating a catalog or a payload.
+    pub fn measure(path: &Path, revision: MediaFileFingerprint) -> Result<usize, PlaneError> {
         let mut file = open_source(path, revision)?;
-        let catalog = header::read(&mut file, revision)?;
+        let bytes = header::measure(&mut file)?;
+        verify_source(path, &file, revision)?;
+        Ok(bytes)
+    }
+
+    /// Directory and selection allowance shared by all plans from this catalog.
+    pub fn reservation_bytes(&self) -> usize {
+        self.0.reservation_bytes
+    }
+
+    pub fn probe(path: &Path, revision: MediaFileFingerprint) -> Result<Self, PlaneError> {
+        Self::probe_with_budget(path, revision, usize::MAX)
+    }
+
+    pub fn probe_with_budget(
+        path: &Path,
+        revision: MediaFileFingerprint,
+        budget: usize,
+    ) -> Result<Self, PlaneError> {
+        let mut file = open_source(path, revision)?;
+        let catalog = header::read(&mut file, revision, budget)?;
         verify_source(path, &file, revision)?;
         Ok(Self(Arc::new(catalog)))
     }

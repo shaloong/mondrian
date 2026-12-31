@@ -225,12 +225,29 @@ fn export_native_plane_budget_cancellation_and_changed_source_fail_before_output
         "repeated depth shares a decode"
     );
     assert!(plan.peak_bytes > plan.retained_bytes);
+    let source = original.timeline.media.values().next().unwrap();
+    let catalog =
+        mondrian_media::named_plane::PlaneCatalog::measure(&source.path, source.source_fingerprint)
+            .unwrap() as u64;
+    assert_eq!(
+        super::super::data_planes::catalog_bytes(&closure).unwrap(),
+        catalog,
+        "different selections of the same still must share one directory"
+    );
     let required = super::super::data_planes::active_bytes(&closure).unwrap();
+    assert_eq!(
+        required,
+        closure.conservative_cpu_materialization_active_bytes().unwrap()
+            + plan.peak_bytes
+            + catalog
+    );
     let mut grant = original.session.composite_scratch.cpu_working_set_diagnostics().grant;
     let full = grant;
-    grant.max_active_bytes = required - 1;
-    original.session.composite_scratch.reconfigure_cpu_working_set(grant);
-    assert!(original.prepare(0).is_err_and(|message| message.contains("native plane")));
+    for limit in [catalog - 1, required - 1] {
+        grant.max_active_bytes = limit;
+        original.session.composite_scratch.reconfigure_cpu_working_set(grant);
+        assert!(original.prepare(0).is_err_and(|message| message.contains("native plane")));
+    }
     original.session.composite_scratch.reconfigure_cpu_working_set(full);
     let cancel = ExecutionCancellationToken::new();
     cancel.cancel();

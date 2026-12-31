@@ -25,8 +25,12 @@ const MAX_EDGE: usize = 32768;
 const MAX_PIXELS: usize = 1 << 26;
 const MAX_BLOCK_BYTES: usize = 16 << 20;
 
-pub(super) fn read(file: &mut File, revision: MediaFileFingerprint) -> Result<Catalog, PlaneError> {
-    let bytes = bounded_header(file)?;
+pub(super) fn read(
+    file: &mut File,
+    revision: MediaFileFingerprint,
+    grant: usize,
+) -> Result<Catalog, PlaneError> {
+    let (bytes, reservation_bytes) = bounded_header(file, Some(grant))?;
     let offset_tables_start = bytes.len() as u64;
     let metadata = MetaData::read_from_buffered(bytes.as_slice(), true)?;
     drop(bytes);
@@ -95,7 +99,13 @@ pub(super) fn read(file: &mut File, revision: MediaFileFingerprint) -> Result<Ca
     if offset_tables_start + (chunks as u64) * 8 >= revision.len.unwrap_or_default() {
         return Err(PlaneError::Invalid("truncated offset table"));
     }
-    Ok(Catalog { revision, metadata, offset_tables_start, channels })
+    Ok(Catalog {
+        revision,
+        metadata,
+        offset_tables_start,
+        channels,
+        reservation_bytes,
+    })
 }
 
 fn name(text: &Text) -> Result<String, PlaneError> {
@@ -121,10 +131,50 @@ fn window(bounds: IntegerBounds) -> Result<PlaneWindow, PlaneError> {
     })
 }
 
+pub(super) fn measure(file: &mut File) -> Result<usize, PlaneError> {
+    Ok(bounded_header(file, None)?.1)
+}
+
+// One conservative grant per immutable directory, held across selection.
+// The base covers buffered I/O and lookup tables. Charge variable storage for
+// part records, attribute maps, encoded and copied values, expanded channel
+// and view lists, and the largest transient name and ID index. All factors
+// operate on envelopes bounded to 4 MiB, 64 parts and 4096 attributes.
+#[derive(Default)]
+struct DirectorySize {
+    attributes: usize,
+    structured: usize,
+    manifest: usize,
+}
+
+impl DirectorySize {
+    fn grant(
+        &self,
+        parts: usize,
+        encoded: usize,
+        available: Option<usize>,
+    ) -> Result<usize, PlaneError> {
+        let required = (64 << 10)
+            + parts * 8192
+            + self.attributes * 2048
+            + encoded * 4
+            + self.structured * 64
+            + self.manifest * 24;
+        if let Some(available) = available
+            && required > available
+        {
+            return Err(PlaneError::Budget { required, available });
+        }
+        Ok(required)
+    }
+}
+
 // Bound attribute envelopes before the library expands variable-length lists.
 // A byte cap alone does not bound the number of parts, or catch duplicate
 // attributes that would otherwise silently replace a channel or window.
-fn bounded_header(file: &mut File) -> Result<Vec<u8>, PlaneError> {
+// In measurement mode keep only the current pair of field names. In load
+// mode enforce the grant again before each variable-length allocation.
+fn bounded_header(file: &mut File, grant: Option<usize>) -> Result<(Vec<u8>, usize), PlaneError> {
     let mut source = BufReader::new(file).take(MAX_HEADER as u64);
     let mut bytes = vec![0; 8];
     source.read_exact(&mut bytes)?;
@@ -135,13 +185,12 @@ fn bounded_header(file: &mut File) -> Result<Vec<u8>, PlaneError> {
     if requirements.has_deep_data {
         return Err(PlaneError::Unsupported("deep samples"));
     }
-    let mut attributes = 0;
-    let mut structured_bytes = 0;
-    for _ in 0..MAX_PARTS {
+    let mut estimate = DirectorySize::default();
+    for parts in 1..=MAX_PARTS {
         let mut names = HashSet::new();
         while let Some(key) = field(&mut source, &mut bytes)? {
-            attributes += 1;
-            if attributes > MAX_ATTRIBUTES {
+            estimate.attributes += 1;
+            if estimate.attributes > MAX_ATTRIBUTES {
                 return Err(PlaneError::Limit("attribute count"));
             }
             let kind = field(&mut source, &mut bytes)?
@@ -156,14 +205,26 @@ fn bounded_header(file: &mut File) -> Result<Vec<u8>, PlaneError> {
             if !valid_layout_attribute(&key, &kind, size) {
                 return Err(PlaneError::Invalid("attribute type or size"));
             }
-            if !names.insert(key) {
-                return Err(PlaneError::Invalid("duplicate header attribute"));
+            if key.starts_with(b"cryptomatte/") && key.ends_with(b"/manifest") {
+                estimate.manifest = estimate.manifest.max(size);
             }
             if matches!(kind.as_slice(), b"chlist" | b"stringvector") {
-                structured_bytes += size;
-                if structured_bytes > 256 * 1024 {
+                estimate.structured += size;
+                if estimate.structured > 256 * 1024 {
                     return Err(PlaneError::Limit("variable-length attribute lists"));
                 }
+            }
+            if grant.is_none() {
+                let mut payload = source.by_ref().take(size as u64);
+                if std::io::copy(&mut payload, &mut std::io::sink())? != size as u64 {
+                    return Err(PlaneError::Invalid("truncated header attribute"));
+                }
+                bytes.clear();
+                continue;
+            }
+            estimate.grant(parts, MAX_HEADER - source.limit() as usize + size, grant)?;
+            if !names.insert(key) {
+                return Err(PlaneError::Invalid("duplicate header attribute"));
             }
             let start = bytes.len();
             bytes.resize(start + size, 0);
@@ -183,15 +244,16 @@ fn bounded_header(file: &mut File) -> Result<Vec<u8>, PlaneError> {
                 }
             }
         }
-        if !names.contains(b"pixelAspectRatio".as_slice()) {
+        if grant.is_some() && !names.contains(b"pixelAspectRatio".as_slice()) {
             return Err(PlaneError::Invalid("missing pixel aspect ratio"));
         }
+        let encoded = MAX_HEADER - source.limit() as usize;
         if !requirements.has_multiple_layers {
-            return Ok(bytes);
+            return Ok((bytes, estimate.grant(parts, encoded, grant)?));
         }
         if source.fill_buf()?.first() == Some(&0) {
             bytes.push(0);
-            return Ok(bytes);
+            return Ok((bytes, estimate.grant(parts, encoded + 1, grant)?));
         }
     }
     Err(PlaneError::Limit("part count"))

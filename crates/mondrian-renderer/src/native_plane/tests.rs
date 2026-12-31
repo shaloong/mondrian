@@ -1,3 +1,4 @@
+mod catalogs;
 mod occlusion;
 mod views;
 use tempfile::TempDir;

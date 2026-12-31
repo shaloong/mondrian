@@ -77,13 +77,10 @@ fn picture(
             root_target: None,
             mode: ExportPreparedVisualMode::Gpu,
         };
-        let output =
-            execute_prepared_visual_closure(&closure, &mut adapter).map_err(|e| match e {
-                PreparedVisualExecutionError::Adapter(error) => error,
-                PreparedVisualExecutionError::Structure(error) => {
-                    Error::Execution(error.to_string())
-                }
-            })?;
+        let output = adapter.execute(&closure).map_err(|e| match e {
+            PreparedVisualExecutionError::Adapter(error) => error,
+            PreparedVisualExecutionError::Structure(error) => Error::Execution(error.to_string()),
+        })?;
         let PreparedExportVisualOutput::EffectInputGpu(frame, sampling) = output else {
             return Err(Error::Execution("missing detached GPU input".to_owned()));
         };

@@ -4996,6 +4996,33 @@ impl PreparedVisualExecutionAdapter<PreparedExportNode>
 }
 
 impl ExportPreparedVisualAdapter<'_, '_, '_> {
+    /// Deduct the directories once around the entire execution, including
+    /// detached children, before the normal per-node pixel reservations.
+    fn execute(
+        &mut self,
+        closure: &PreparedExportVisualClosure,
+    ) -> Result<PreparedExportVisualOutput, PreparedVisualExecutionError<ExportPreparedVisualError>>
+    {
+        let bytes = data_planes::catalog_bytes(closure).map_err(|error| {
+            PreparedVisualExecutionError::Adapter(ExportPreparedVisualError::Execution(error))
+        })?;
+        if bytes == 0 {
+            return execute_prepared_visual_closure(closure, self);
+        }
+        auxiliary::with_cpu_reservation(self.context, bytes, |context| {
+            let mut adapter = ExportPreparedVisualAdapter {
+                context,
+                timeline: self.timeline,
+                root_target: self.root_target.take(),
+                mode: self.mode,
+            };
+            let result = execute_prepared_visual_closure(closure, &mut adapter);
+            self.root_target = adapter.root_target;
+            Ok(result)
+        })
+        .map_err(PreparedVisualExecutionError::Adapter)?
+    }
+
     fn render_node(
         &mut self,
         inputs: ExportNodeInputs<'_>,
@@ -5220,6 +5247,7 @@ fn prepare_export_visual_frame_closure(
         let program = visual_session.borrow_mut().prepare_program(sequence)?;
         PreparedVisualProgramBinding::checked(sequence, program).map_err(|error| error.to_string())
     };
+    let mut catalogs = mondrian_renderer::native_plane::NativePlaneCatalogs::default();
     let evaluate = |program: &Arc<PreparedVisualProgram>,
                     invocation: PreparedVisualFrameInvocation<'_>| {
         if cancellation.is_canceled() {
@@ -5404,6 +5432,8 @@ fn prepare_export_visual_frame_closure(
             prepared_frame.execution_plan(),
             prepared_frame.batches(),
             &timeline.media,
+            &mut catalogs,
+            &visual_session.composite_scratch,
         )?;
         Ok(PreparedVisualFrameEvaluation::new(
             prepared_frame,
@@ -5417,6 +5447,10 @@ fn prepare_export_visual_frame_closure(
         None => prepare_bound_visual_frame_closure_for_targets(request, bind_program, evaluate),
     }
     .map_err(|error| error.to_string())?;
+    if data_planes::catalog_bytes(&closure)? != catalogs.reserved_bytes() as u64 {
+        return Err("export native plane catalog ownership changed during preparation".into());
+    }
+    drop(catalogs);
     auxiliary::validate_assets(&closure, &timeline.media)?;
     let visual_session = visual_session.into_inner();
     let scratch = &visual_session.composite_scratch;
@@ -5524,10 +5558,12 @@ fn admit_ordered_export_media(
             .ok_or("ordered Export source working set overflowed")?;
         source_peak = source_peak.max(peak);
     }
+    let catalogs = data_planes::catalog_bytes(closure)?;
     let active = closure
         .conservative_cpu_materialization_active_bytes()
         .map_err(|error| error.to_string())?
-        .checked_add(source_peak)
+        .checked_add(catalogs)
+        .and_then(|total| total.checked_add(source_peak))
         .ok_or("ordered Export active working set overflowed")?;
     scratch
         .admit_cpu_active_working_set(active, TimelineCpuCompositePrecision::Float32)
@@ -5658,7 +5694,7 @@ fn execute_export_visual_frame_closure(
             root_target: Some(target.reborrow()),
             mode,
         };
-        match execute_prepared_visual_closure(closure, &mut adapter) {
+        match adapter.execute(closure) {
             Ok(PreparedExportVisualOutput::Root) => return Ok(()),
             Ok(
                 PreparedExportVisualOutput::NestedCpu(_)

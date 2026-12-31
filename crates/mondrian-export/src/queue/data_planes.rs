@@ -6,7 +6,7 @@ use super::*;
 use mondrian_core::ImageSampling;
 use mondrian_effects::{data_plane::PlaneKind, AuxiliaryRole, CompiledEffectGraph};
 use mondrian_renderer::{
-    native_plane::{NativePlanePlan, NativePlaneSource},
+    native_plane::{NativePlaneCatalogs, NativePlanePlan, NativePlaneSource},
     PreparedVisualAuxiliaryAddress, PreparedVisualAuxiliaryKey, TimelineRenderPlan,
 };
 use mondrian_timeline::PictureSourceExtent;
@@ -96,7 +96,18 @@ pub(super) fn uses_native(graph: &CompiledEffectGraph) -> bool {
         .any(|input| graph.data_plane_binding(input.slot()).is_some())
 }
 
+/// Each directory is owned by its first consumer for accounting purposes,
+/// but remains resident until all consumers in the closure have retired.
+pub(super) fn catalog_bytes(closure: &PreparedExportVisualClosure) -> Result<u64, String> {
+    closure.nodes().iter().try_fold(0u64, |total, node| {
+        total
+            .checked_add(node.evaluation().payload().planes.new_catalog_bytes)
+            .ok_or_else(|| "native plane catalog budget overflow".to_owned())
+    })
+}
+
 pub(super) fn active_bytes(closure: &PreparedExportVisualClosure) -> Result<u64, String> {
+    let catalogs = catalog_bytes(closure)?;
     let peak = closure
         .nodes()
         .iter()
@@ -106,7 +117,8 @@ pub(super) fn active_bytes(closure: &PreparedExportVisualClosure) -> Result<u64,
     closure
         .conservative_cpu_materialization_active_bytes()
         .map_err(|error| error.to_string())?
-        .checked_add(peak)
+        .checked_add(catalogs)
+        .and_then(|total| total.checked_add(peak))
         .ok_or_else(|| "native plane working set overflow".into())
 }
 
@@ -117,6 +129,7 @@ pub(super) struct Plan {
     /// Each decoder releases its private buffers before the next begins.
     pub(super) peak_bytes: u64,
     pub(super) retained_bytes: u64,
+    new_catalog_bytes: u64,
     temporal_source: [u8; 32],
 }
 
@@ -125,7 +138,10 @@ impl Plan {
         plan: &TimelineRenderPlan,
         batches: &[TimelineTemporalDemandBatch],
         dependencies: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
+        catalogs: &mut NativePlaneCatalogs<()>,
+        scratch: &TimelineCompositeScratch,
     ) -> Result<Self, String> {
+        let prior = catalogs.reserved_bytes();
         let mut result = Self::default();
         let mut index = HashMap::new();
         let mut digest = None;
@@ -168,9 +184,20 @@ impl Plan {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let source = entry.key();
-                    let decoder = source
-                        .file
-                        .plan_with_selection(
+                    let directory = catalogs.acquire(
+                        &source.file,
+                        |_, total| {
+                            scratch
+                                .admit_cpu_active_working_set(
+                                    total as u64,
+                                    TimelineCpuCompositePrecision::Float32,
+                                )
+                                .map_err(|error| format!("export native plane catalog: {error}"))
+                        },
+                        |error| format!("asset={} native plane catalog: {error}", source.asset),
+                    )?;
+                    let decoder = directory
+                        .plan(
                             source.kind,
                             graph.multi_id_selection(key.slot).map(AsRef::as_ref),
                         )
@@ -243,6 +270,7 @@ impl Plan {
                 },
             )?;
         }
+        result.new_catalog_bytes = (catalogs.reserved_bytes() - prior) as u64;
         if let Some(digest) = digest {
             result.temporal_source = digest.finalize().into();
         }

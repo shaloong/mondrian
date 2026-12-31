@@ -281,7 +281,7 @@ fn render_frozen_working_frame(
         root_target: Some(SequenceRenderTarget::Working(&mut working_frame)),
         mode: ExportPreparedVisualMode::Cpu,
     };
-    match execute_prepared_visual_closure(&closure, &mut adapter) {
+    match adapter.execute(&closure) {
         Ok(PreparedExportVisualOutput::Root) => {}
         Ok(
             PreparedExportVisualOutput::NestedCpu(_)

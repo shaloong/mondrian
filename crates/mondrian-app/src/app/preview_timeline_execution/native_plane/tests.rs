@@ -266,24 +266,28 @@ fn native_plane_preview_rejects_missing_channels_and_short_grants_and_invalidate
         PreviewTimelineResolution::Unavailable { .. }
     ));
     fixture::write_picture(&path, true);
-    let plan = NativePlaneSource {
+    let source = NativePlaneSource {
         path: path.clone(),
         revision: MediaFileFingerprint::capture(&path),
         encoded: [SIZE.width, SIZE.height],
         video_stream: 0,
+    };
+    let plan = source.plan(PlaneKind::Depth).unwrap();
+    let catalog = source.catalog_bytes().unwrap();
+    assert!(catalog > 0);
+    let required = catalog + plan.working_set_bytes();
+    for bytes in [catalog - 1, plan.working_set_bytes() - 1, required - 1] {
+        let tight = store(bytes);
+        assert!(matches!(
+            run(&path, &seq, &tight),
+            PreviewTimelineResolution::Unavailable { .. }
+        ));
+        assert_eq!(
+            tight.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+            0
+        );
     }
-    .plan(PlaneKind::Depth)
-    .unwrap();
-    let tight = store(plan.working_set_bytes() - 1);
-    assert!(matches!(
-        run(&path, &seq, &tight),
-        PreviewTimelineResolution::Unavailable { .. }
-    ));
-    assert_eq!(
-        tight.borrow().diagnostics().viewer_aggregate_reserved_bytes,
-        0
-    );
-    let exact = store(plan.working_set_bytes());
+    let exact = store(required);
     let first = run(&path, &seq, &exact);
     let PreviewTimelineResolution::Ready(first) = first else {
         panic!("{first:?}");
@@ -295,6 +299,39 @@ fn native_plane_preview_rejects_missing_channels_and_short_grants_and_invalidate
         panic!("{second:?}");
     };
     assert_ne!(first.plan.cache_key, second.plan.cache_key);
+}
+
+#[test]
+fn native_plane_preview_shares_the_directory_until_both_outputs_are_leased() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.exr");
+    fixture::write_picture(&path, true);
+    let mut seq = sequence(EffectType::DepthMatte, false);
+    let id = sequence(EffectType::IdMatte, false);
+    seq.video_tracks[0].clips[0].add_effect_node(id.video_tracks[0].clips[0].effects[0].clone());
+    let source = NativePlaneSource {
+        path: path.clone(),
+        revision: MediaFileFingerprint::capture(&path),
+        encoded: [SIZE.width, SIZE.height],
+        video_stream: 0,
+    };
+    let catalog = source.catalog_bytes().unwrap();
+    let largest = source.plan(PlaneKind::ObjectId { coverage: true }).unwrap().working_set_bytes();
+    let exact = store(catalog + SAMPLES * 16 + largest);
+    let ready = run(&path, &seq, &exact);
+    assert!(
+        matches!(&ready, PreviewTimelineResolution::Ready(_)),
+        "{ready:?}"
+    );
+    assert_eq!(
+        exact.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+        2 * SAMPLES * 16
+    );
+    drop(ready);
+    assert_eq!(
+        exact.borrow().diagnostics().viewer_aggregate_reserved_bytes,
+        0
+    );
 }
 
 #[test]
