@@ -686,6 +686,17 @@ fn record_temporal_schedule(
         return Err(TemporalGpuExecutionError::ReadbackCoverage { expected: 0, actual: 0 });
     }
     let limits = device.limits();
+    for leaf in schedule.leaves() {
+        if let TemporalGpuLeafRequest::Mask { working_bytes: required_bytes, .. } = leaf.request() {
+            let budget_bytes = crate::spatial_driver::GPU_SPATIAL_SCRATCH_BUDGET_BYTES;
+            if required_bytes > budget_bytes {
+                return Err(TemporalGpuExecutionError::SpatialScratchBudgetExceeded {
+                    required_bytes,
+                    budget_bytes,
+                });
+            }
+        }
+    }
     let mut pooled_spatial_scratch = 0u64;
     let mut per_stage_spatial_scratch = 0u64;
     let mut spatial_chains = Vec::with_capacity(schedule.steps().len());
@@ -852,7 +863,28 @@ fn record_temporal_schedule(
                 values.insert(value, resident.frame.clone());
                 continue;
             }
+            if cancellation.is_canceled() {
+                return Err(TemporalGpuExecutionError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                return Err(TemporalGpuExecutionError::DeadlineExceeded);
+            }
             let (leaf_extent, sampling, alpha, pixels) = match leaf.request() {
+                TemporalGpuLeafRequest::Mask { index, .. } => {
+                    let pixels = schedule.rasterize_mask(index, cancellation).map_err(|error| {
+                        if cancellation.is_canceled() {
+                            TemporalGpuExecutionError::Cancelled
+                        } else {
+                            TemporalGpuExecutionError::Upload(error.to_string())
+                        }
+                    })?;
+                    (
+                        extent,
+                        schedule.sampling(),
+                        ColorFrameAlpha::StraightCoverage,
+                        pixels,
+                    )
+                }
                 TemporalGpuLeafRequest::Source(request) => {
                     let mut pixels = Vec::new();
                     frames
@@ -898,22 +930,36 @@ fn record_temporal_schedule(
                     actual: pixels.len(),
                 });
             }
-            let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
-                sampling,
-                alpha,
-                width: leaf_extent.width(),
-                height: leaf_extent.height(),
-                color_space: working_color_space,
-                data: pixels,
-            });
-            let upload_plan = GpuColorFrameUploadPlan::from_cpu_color_frame(
-                ids.allocate().map_err(|error| {
-                    TemporalGpuExecutionError::ResourceTable(format!("{error:?}"))
-                })?,
-                &frame,
-                GpuColorFrameTextureFormat::Rgba32Float,
-                "temporal-gpu-leaf",
-            )
+            let id = ids
+                .allocate()
+                .map_err(|error| TemporalGpuExecutionError::ResourceTable(format!("{error:?}")))?;
+            let upload_plan = if matches!(leaf.request(), TemporalGpuLeafRequest::Mask { .. }) {
+                let mask = crate::color_frame::CpuAlphaMaskFrame::new(
+                    leaf_extent.width(),
+                    leaf_extent.height(),
+                    pixels,
+                );
+                GpuColorFrameUploadPlan::from_cpu_alpha_mask_frame(
+                    id,
+                    &mask,
+                    "temporal-mask-source",
+                )
+            } else {
+                let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+                    sampling,
+                    alpha,
+                    width: leaf_extent.width(),
+                    height: leaf_extent.height(),
+                    color_space: working_color_space,
+                    data: pixels,
+                });
+                GpuColorFrameUploadPlan::from_cpu_color_frame(
+                    id,
+                    &frame,
+                    GpuColorFrameTextureFormat::Rgba32Float,
+                    "temporal-gpu-leaf",
+                )
+            }
             .map_err(|error| TemporalGpuExecutionError::Upload(format!("{error:?}")))?;
             let uploaded =
                 GpuColorFrameUploader::upload_with_pool(device, queue, &upload_plan, resource_pool);
@@ -1390,6 +1436,7 @@ pub(crate) fn estimate_temporal_demand(
             continue; // An earlier node's retained demand already includes this texture.
         }
         let extent = match leaf.request() {
+            TemporalGpuLeafRequest::Mask { .. } => extent,
             TemporalGpuLeafRequest::Source(request) => request.frame_extent(),
             TemporalGpuLeafRequest::Auxiliary(demand) => auxiliary
                 .auxiliary_image(demand.context_time(), demand.slot())
@@ -1746,6 +1793,113 @@ mod tests {
             self.copies = self.copies.saturating_add(1);
             Ok(())
         }
+    }
+
+    #[test]
+    fn object_removal_uploads_separate_alpha_leaves_and_blends_the_resolved_plate() {
+        use mondrian_effects::{
+            MaskComponent, MaskEvaluation, MaskShape, PreparedEffectTemporalExecution,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .unwrap();
+        assert!(matches!(
+            context.adapter.get_info().device_type,
+            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+        ));
+        let mut gpu = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .unwrap();
+        let extent = EffectFrameExtent::new(73, 47);
+        let space = WorkingColorSpace::LinearRec709;
+        let cancel = ExecutionCancellationToken::new();
+        let request = EffectTemporalExecutionRequest::new(
+            1,
+            EffectExecutionContinuity::Discontinuous,
+            TimelineTime::ZERO,
+            extent,
+            ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            cancel.clone(),
+        );
+        let mask = |x| {
+            let mut region = MaskComponent::new(
+                "region".into(),
+                MaskEvaluation {
+                    shape: MaskShape::Rectangle {
+                        x,
+                        y: 0.,
+                        width: 0.25,
+                        height: 1.,
+                        corner_radius: 0.,
+                    },
+                    ..Default::default()
+                },
+            );
+            // A removal region selects plate pixels. Applying the same path
+            // as clip coverage would add two more leaves and crop the result.
+            region.participation = mondrian_core::mask_data::MaskParticipation::EffectOnly;
+            region
+        };
+        let effect = mondrian_effects::instantiate_effect_node(EffectType::ObjectRemoval).unwrap();
+        let graph = mondrian_effects::compile_clip_effect_graph(
+            &[effect],
+            &[mask(0.), mask(0.25)],
+            TimelineTime::ZERO,
+            space,
+        )
+        .unwrap();
+        let frame = PreparedEffectTemporalExecution::from_compiled(graph, &request).unwrap();
+        let schedule = frame.plan_gpu_execution().unwrap();
+        assert_eq!(
+            schedule
+                .leaves()
+                .iter()
+                .filter(|l| matches!(l.request(), TemporalGpuLeafRequest::Mask { .. }))
+                .count(),
+            2
+        );
+        assert!(schedule
+            .steps()
+            .iter()
+            .any(|s| matches!(s.operation(), TemporalGpuStepOperation::MatteFeather { .. })));
+        assert!(schedule
+            .steps()
+            .iter()
+            .any(|s| matches!(s.operation(), TemporalGpuStepOperation::MaskCombine { .. })));
+        let historical = TimelineTime::new(-1, 25).unwrap();
+        let mut picture = GradientFrames { extent, historical, copies: 0 };
+        let mut plate = GradientMatte { extent, historical, copies: 0 };
+        let cpu = EffectExecutionSession::default()
+            .execute_prepared_temporal_f32_with_auxiliary(
+                &frame,
+                &mut picture,
+                &mut plate,
+                &mut EffectProcessorControl::uncancelled(),
+            )
+            .unwrap();
+        let run = gpu
+            .execute_temporal_schedule(
+                &schedule,
+                &mut picture,
+                &mut plate,
+                space,
+                Instant::now() + Duration::from_secs(90),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(run.uploads(), 4);
+        assert_eq!(run.readbacks(), 1);
+        assert_eq!((picture.copies, plate.copies), (2, 2));
+        let pixels = run.output().tile().pixels();
+        assert!(pixels[23 * 73 + 9][1] > 0.95);
+        assert!(pixels[23 * 73 + 65][0] < 0.8);
+        assert_eq!(pixels[23 * 73 + 65][3], 1.0);
+        let diff = max_channel_difference(cpu.tile().pixels(), pixels);
+        assert!(diff <= PARITY_TOLERANCE, "object removal RGBA {diff}");
+        eprintln!("object removal RGBA {diff:.9e}");
     }
 
     fn frozen_schedule(
