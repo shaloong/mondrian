@@ -5789,7 +5789,12 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Scribble, "angle") => ParameterUnit::Degrees,
         (
             EffectType::Scribble,
-            "width" | "spacing" | "spacing_variation" | "path_overlap" | "path_overlap_variation",
+            "width"
+            | "edge_width"
+            | "spacing"
+            | "spacing_variation"
+            | "path_overlap"
+            | "path_overlap_variation",
         ) => ParameterUnit::Pixels,
         (EffectType::Scribble, "start" | "end") => ParameterUnit::Percent,
         (EffectType::WriteOn, "position" | "size") => ParameterUnit::Pixels,
@@ -6063,9 +6068,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Stroke | EffectType::MaskPathStroke, "brush_hardness" | "opacity") => {
             ParameterUnit::Normalized
         }
-        (EffectType::Stroke | EffectType::MaskPathStroke, "start" | "end" | "spacing") => {
-            ParameterUnit::Percent
-        }
+        (EffectType::MaskPathStroke, "start" | "end" | "spacing") => ParameterUnit::Percent,
         (EffectType::ContourLights, "width" | "preblur" | "tolerance") => ParameterUnit::Pixels,
         (EffectType::ContourLights, "rotation") => ParameterUnit::Degrees,
         (

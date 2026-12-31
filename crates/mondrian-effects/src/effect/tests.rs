@@ -13386,20 +13386,14 @@ fn author_stroke(parameters: &[(&str, PropertyValue)]) -> EffectNode {
 }
 
 #[test]
-fn stroke_defaults_match_the_dump() {
+fn stroke_alpha_contour_has_only_effective_brush_controls() {
     let effect_type = EffectType::Stroke;
     let properties = default_properties_for(effect_type.clone());
     let expected = [
-        ("path", "路径", ParameterUnit::Unitless),
-        ("all_masks", "所有蒙版", ParameterUnit::Unitless),
-        ("sequential_stroke", "连续描边", ParameterUnit::Unitless),
         ("color", "颜色", ParameterUnit::Unitless),
         ("brush_size", "画笔大小", ParameterUnit::Pixels),
         ("brush_hardness", "画笔硬度", ParameterUnit::Normalized),
         ("opacity", "不透明度", ParameterUnit::Normalized),
-        ("start", "起点", ParameterUnit::Percent),
-        ("end", "终点", ParameterUnit::Percent),
-        ("spacing", "间距", ParameterUnit::Percent),
         ("paint_style", "描边样式", ParameterUnit::Unitless),
     ];
     assert_eq!(properties.iter().count(), expected.len());
@@ -13515,38 +13509,19 @@ fn stroke_rejects_out_of_range_parameters() {
 }
 
 #[test]
-fn stroke_lazy_parameters_are_inert() {
+fn stroke_alpha_contour_keys_the_active_brush() {
     use std::hash::Hasher as _;
 
     let default_effect = author_stroke(&[]);
     let default_graph = build_effect_render_graph(&[default_effect], tt(0), TEST_WORKING_SPACE)
         .expect("the default stroke should compile");
     let default_grade = stroke_op(&default_graph).expect("the default parameters emit the band");
-
-    // The six path-layout parameters are part of the schema so they show
-    // up in the UI and survive serialization, but they may change neither
-    // the uniform nor the effect cache key.
-    let lazy_effect = author_stroke(&[
-        ("path", PropertyValue::Float(9.0)),
-        ("all_masks", PropertyValue::Float(1.0)),
-        ("sequential_stroke", PropertyValue::Float(0.0)),
-        ("start", PropertyValue::Float(10.0)),
-        ("end", PropertyValue::Float(90.0)),
-        ("spacing", PropertyValue::Float(33.0)),
-    ]);
-    let lazy_graph = build_effect_render_graph(&[lazy_effect], tt(0), TEST_WORKING_SPACE)
-        .expect("the lazy parameters do not change the graph");
-    let lazy_grade = stroke_op(&lazy_graph).expect("the band is still emitted");
-    assert_eq!(lazy_grade.gpu_controls(), default_grade.gpu_controls());
-
     let hash_of = |grade: crate::StrokeGrade| {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         EffectRenderOp::Stroke { grade }.hash_signature(&mut hasher);
         hasher.finish()
     };
-    assert_eq!(hash_of(lazy_grade), hash_of(default_grade));
-
-    // The same comparator does see a real edit.
+    // Brush changes must invalidate the contour.
     let bigger_effect = author_stroke(&[("brush_size", PropertyValue::Float(40.0))]);
     let bigger_graph = build_effect_render_graph(&[bigger_effect], tt(0), TEST_WORKING_SPACE)
         .expect("a bigger band compiles");

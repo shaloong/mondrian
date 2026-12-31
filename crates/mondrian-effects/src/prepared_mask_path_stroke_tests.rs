@@ -60,6 +60,29 @@ fn draws(graph: &CompiledEffectGraph) -> usize {
 }
 
 #[test]
+fn scribble_wiggle_tracks_resolved_phase_across_seeks() {
+    let selected = mask(0.125);
+    let mut node = instantiate_effect_node(EffectType::Scribble).unwrap();
+    set(
+        &mut node,
+        "path",
+        PropertyValue::MaskReference(Some(selected.id)),
+    );
+    set(&mut node, "wiggles_per_second", PropertyValue::Float(10.));
+    for mode in ["static", "jumpy", "smooth"] {
+        set(&mut node, "wiggle_type", PropertyValue::Enum(mode.into()));
+        let program = prepare(&node, std::slice::from_ref(&selected)).unwrap();
+        let sample = |n| program.evaluate(TimelineTime::new(n, 20).unwrap()).unwrap();
+        let zero = sample(0);
+        let next = sample(2);
+        let half = sample(1);
+        assert_eq!(sample(0).identity(), zero.identity());
+        assert_eq!(zero.identity() == next.identity(), mode == "static");
+        assert_eq!(zero.identity() == half.identity(), mode != "smooth");
+    }
+}
+
+#[test]
 fn scribble_requires_complete_controls_and_canonicalizes_single_path_order() {
     let selected = mask(0.125);
     let mut current = instantiate_effect_node(EffectType::Scribble).unwrap();
@@ -74,7 +97,7 @@ fn scribble_requires_complete_controls_and_canonicalizes_single_path_order() {
             .evaluate(TimelineTime::ZERO)
             .unwrap()
     };
-    assert_eq!(current.properties.iter().count(), 17);
+    assert_eq!(current.properties.iter().count(), 26);
     let fresh = compile(&current);
     let controls = [
         "all_masks",
@@ -496,7 +519,7 @@ fn mask_path_stroke_can_animate_from_unbound_to_ordered_all_masks() {
 }
 
 #[test]
-fn mask_path_stroke_empty_trim_is_identity_and_legacy_stroke_keeps_inert_controls() {
+fn mask_path_stroke_empty_trim_only_preserves_source_in_overlay_mode() {
     let source = mask(0.15);
     let mut empty = stroke(Some(source.id));
     set(&mut empty, "start", PropertyValue::Float(80.0));
@@ -507,24 +530,33 @@ fn mask_path_stroke_empty_trim_is_identity_and_legacy_stroke_keeps_inert_control
         .unwrap();
     assert_eq!(draws(&compiled), 0);
 
-    let baseline = instantiate_effect_node(EffectType::Stroke).unwrap();
-    let mut edited = baseline.clone();
-    for (name, value) in [
-        ("path", 1.0),
-        ("all_masks", 1.0),
-        ("sequential_stroke", 0.0),
-        ("start", 80.0),
-        ("end", 20.0),
-        ("spacing", 83.0),
-    ] {
-        set(&mut edited, name, PropertyValue::Float(value));
+    for style in ["on_transparent", "reveal_original"] {
+        set(&mut empty, "paint_style", PropertyValue::Enum(style.into()));
+        let graph = prepare(&empty, std::slice::from_ref(&source))
+            .unwrap()
+            .evaluate(TimelineTime::ZERO)
+            .unwrap();
+        assert_eq!(draws(&graph), 1);
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let input = [[1.4, -0.125, 0.35, 0.75]; 16];
+        let result = apply_compiled_effect_graph_rgba_f32(
+            EffectFloatFrameView::new(
+                EffectFrameExtent::new(4, 4),
+                format,
+                ImageSampling::UNIT_SQUARE,
+                &input,
+            ),
+            &graph,
+            0,
+        )
+        .unwrap();
+        assert!(result.pixels().iter().all(|p| *p == [0.0; 4]));
     }
-    let baseline = prepare(&baseline, &[]).unwrap().evaluate(TimelineTime::ZERO).unwrap();
-    let edited = prepare(&edited, &[source]).unwrap().evaluate(TimelineTime::ZERO).unwrap();
-    assert_eq!(draws(&edited), 1);
-    assert_eq!(baseline.identity(), edited.identity());
 }
-
 #[test]
 fn scribble_animated_path_overlap_seeks_in_physical_pixels() {
     let mut effect = instantiate_effect_node(EffectType::Scribble).unwrap();

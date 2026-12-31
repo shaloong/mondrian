@@ -85,13 +85,13 @@ impl MaskPathStrokeGeometry {
             sampling,
             self.grade,
             self.controls,
-            self.hatch,
+            self.hatch.as_ref(),
             checkpoint,
         )
     }
 
     pub(crate) fn is_identity(&self) -> bool {
-        if self.hatch.is_some() && self.grade.paint_style() != crate::StrokePaintStyle::OnOriginal {
+        if self.grade.paint_style() != crate::StrokePaintStyle::OnOriginal {
             return false;
         }
         self.shapes.is_empty()
@@ -115,7 +115,7 @@ impl MaskPathStrokeGeometry {
         self.controls.start_percent().to_bits().hash(state);
         self.controls.end_percent().to_bits().hash(state);
         self.controls.spacing_percent().to_bits().hash(state);
-        if let Some(hatch) = self.hatch {
+        if let Some(hatch) = &self.hatch {
             "scribble-hatch".hash(state);
             hatch.hash_signature(state);
         }

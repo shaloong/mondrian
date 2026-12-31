@@ -138,44 +138,6 @@ pub(super) static EYEDROPPER_FILL: Builtin = Builtin {
 
 pub(super) static STROKE: Builtin = Builtin {
     define: |properties, effect_type| {
-        // Lazy parameter: the schema exposes it and the graph builder
-        // reads it, but it never reaches the grade, the uniform or the
-        // cache key.
-        define_builtin_property(
-            properties,
-            effect_type,
-            "path",
-            "描边",
-            "路径",
-            PropertyValue::Float(0.0),
-            None,
-            None,
-            None,
-        );
-        // Lazy parameter: see `path`.
-        define_builtin_property(
-            properties,
-            effect_type,
-            "all_masks",
-            "描边",
-            "所有蒙版",
-            PropertyValue::Float(0.0),
-            Some(0.0),
-            Some(1.0),
-            Some(1.0),
-        );
-        // Lazy parameter: see `path`.
-        define_builtin_property(
-            properties,
-            effect_type,
-            "sequential_stroke",
-            "描边",
-            "连续描边",
-            PropertyValue::Float(1.0),
-            Some(0.0),
-            Some(1.0),
-            Some(1.0),
-        );
         define_builtin_property(
             properties,
             effect_type,
@@ -220,42 +182,6 @@ pub(super) static STROKE: Builtin = Builtin {
             Some(1.0),
             Some(0.01),
         );
-        // Lazy parameter: see `path`.
-        define_builtin_property(
-            properties,
-            effect_type,
-            "start",
-            "描边",
-            "起点",
-            PropertyValue::Float(0.0),
-            Some(0.0),
-            Some(100.0),
-            Some(1.0),
-        );
-        // Lazy parameter: see `path`.
-        define_builtin_property(
-            properties,
-            effect_type,
-            "end",
-            "描边",
-            "终点",
-            PropertyValue::Float(100.0),
-            Some(0.0),
-            Some(100.0),
-            Some(1.0),
-        );
-        // Lazy parameter: see `path`.
-        define_builtin_property(
-            properties,
-            effect_type,
-            "spacing",
-            "描边",
-            "间距",
-            PropertyValue::Float(15.0),
-            Some(0.0),
-            Some(100.0),
-            Some(1.0),
-        );
         define_builtin_enum_property(
             properties,
             effect_type,
@@ -279,16 +205,10 @@ pub(super) static STROKE: Builtin = Builtin {
         );
     },
     factory: Factory::Frame(|effect_type| {
-        let path_id = builtin_parameter_id(effect_type, "path");
-        let all_masks_id = builtin_parameter_id(effect_type, "all_masks");
-        let sequential_stroke_id = builtin_parameter_id(effect_type, "sequential_stroke");
         let colour_id = builtin_parameter_id(effect_type, "color");
         let brush_size_id = builtin_parameter_id(effect_type, "brush_size");
         let brush_hardness_id = builtin_parameter_id(effect_type, "brush_hardness");
         let opacity_id = builtin_parameter_id(effect_type, "opacity");
-        let start_id = builtin_parameter_id(effect_type, "start");
-        let end_id = builtin_parameter_id(effect_type, "end");
-        let spacing_id = builtin_parameter_id(effect_type, "spacing");
         let paint_style_id = builtin_parameter_id(effect_type, "paint_style");
         Arc::new(move |effect, context, graph| {
             let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
@@ -296,21 +216,6 @@ pub(super) static STROKE: Builtin = Builtin {
                 effect_id: effect.id,
                 reason,
             };
-            // Lazy path-layout parameters (design §0.8): evaluate them so
-            // animations on them stay well-formed, then drop them. They
-            // deliberately do not reach the grade, the uniform or the
-            // effect cache key.
-            for (parameter_id, fallback) in [
-                (&path_id, 0.0),
-                (&all_masks_id, 0.0),
-                (&sequential_stroke_id, 1.0),
-                (&start_id, 0.0),
-                (&end_id, 100.0),
-                (&spacing_id, 15.0),
-            ] {
-                let value = effect.evaluate_f32_parameter(parameter_id, context.time, fallback);
-                let _ = value;
-            }
             let colour = match effect.evaluate_parameter(&colour_id, context.time) {
                 Some(PropertyValue::Color(color)) => [color.r, color.g, color.b],
                 Some(_) => {
@@ -357,7 +262,6 @@ pub(super) static STROKE: Builtin = Builtin {
         })
     }),
 };
-
 pub(super) static MASK_PATH_STROKE: Builtin = Builtin {
     define: |properties, effect_type| {
         let group = "蒙版路径描边";

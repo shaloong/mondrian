@@ -13,7 +13,7 @@ use mondrian_core::{ExecutionCancellationToken, ImageSampling};
 use std::mem::{size_of, size_of_val};
 
 mod hatch;
-pub(crate) use hatch::{ScribbleHatch, SCRIBBLE_MIN_SIZE};
+pub(crate) use hatch::{EdgeCap, EdgeJoin, FillArea, ScribbleHatch, Wiggle, SCRIBBLE_MIN_SIZE};
 
 /// Maximum number of resolved shapes, including empty ones.
 pub const MASK_PATH_STROKE_MAX_PATHS: usize = 1_024;
@@ -243,7 +243,6 @@ pub struct MaskPathStrokeLayout {
     extent: EffectFrameExtent,
     pixel_scale: [f32; 2],
     grade: StrokeGrade,
-    isolate: bool,
     primitives: Vec<MaskPathStrokePrimitive>,
     nodes: Vec<MaskPathStrokeBvhNode>,
 }
@@ -284,7 +283,7 @@ impl MaskPathStrokeLayout {
         sampling: ImageSampling,
         grade: StrokeGrade,
         controls: MaskPathStrokeControls,
-        hatch: Option<ScribbleHatch>,
+        hatch: Option<&ScribbleHatch>,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Self, ControlledMaskPathStrokeError<E>> {
         let mut work = Work::new(checkpoint);
@@ -308,7 +307,6 @@ impl MaskPathStrokeLayout {
             extent,
             pixel_scale,
             grade,
-            isolate: hatch.is_some() && grade.paint_style() != crate::StrokePaintStyle::OnOriginal,
             primitives: Vec::new(),
             nodes: Vec::new(),
         };
@@ -364,12 +362,15 @@ impl MaskPathStrokeLayout {
 
     /// A passthrough layout requires no raster computation or GPU bindings.
     pub fn is_empty(&self) -> bool {
-        self.primitives.is_empty() && !self.isolate
+        self.primitives.is_empty() && !self.isolates_coverage()
     }
 
     /// Whether pixels outside the brush coverage are transparent.
     pub const fn isolates_coverage(&self) -> bool {
-        self.isolate
+        !matches!(
+            self.grade.paint_style(),
+            crate::StrokePaintStyle::OnOriginal
+        )
     }
 
     /// Final capsules/dabs, reordered into consecutive index leaf ranges.
@@ -456,7 +457,7 @@ impl MaskPathStrokeLayout {
                 let pixel = pixels.next().expect("ROI pixel count checked");
                 if coverage > 0.0 {
                     *pixel = self.grade.blend(*pixel, coverage);
-                } else if self.isolate {
+                } else if self.isolates_coverage() {
                     *pixel = [0.0; 4];
                 }
             }
@@ -1486,7 +1487,11 @@ mod tests {
                     &ExecutionCancellationToken::new(),
                 )
                 .unwrap();
-            assert_eq!(outside[0].map(f32::to_bits), original.map(f32::to_bits));
+            let expected = match style {
+                StrokePaintStyle::OnOriginal => original,
+                StrokePaintStyle::OnTransparent | StrokePaintStyle::RevealOriginal => [0.0; 4],
+            };
+            assert_eq!(outside[0].map(f32::to_bits), expected.map(f32::to_bits));
         }
     }
 

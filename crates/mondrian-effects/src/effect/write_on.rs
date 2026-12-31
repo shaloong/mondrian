@@ -17,7 +17,10 @@ use mondrian_core::{
 use std::sync::{Arc, Mutex};
 
 const GROUP: &str = "书写";
-const TICKS_PER_SECOND: i64 = 1 << 20;
+// The minimum spacing lies in [2^-10, 2^-9). Including all 23 f32
+// fraction bits therefore represents every legal spacing exactly. Any
+// coarser clock accumulates phase error at each birth, even at constant speed.
+const TICKS_PER_SECOND: i64 = 1 << 33;
 const MIN_SPACING: f32 = 66.0 / 65_536.0;
 const DEFAULT_SPACING: f32 = 655.0 / 65_536.0;
 const MAX_DURATION: f32 = 3000.0;
@@ -409,10 +412,21 @@ pub(super) fn prepare(
             TimelineTime::ZERO,
         )
     };
-    let paint_time = option("paint_time").unwrap_or_else(|| "current".into());
-    let brush_time = option("brush_time").unwrap_or_else(|| "current".into());
+    let (capture_color, capture_opacity) = match option("paint_time").as_deref() {
+        Some("current") => (false, false),
+        Some("color") => (true, false),
+        Some("opacity") => (false, true),
+        _ => return Err(invalid(effect, WriteOnError::Parameter("paint_time"))),
+    };
+    let (capture_size, capture_hardness) = match option("brush_time").as_deref() {
+        Some("current") => (false, false),
+        Some("size") => (true, false),
+        Some("hardness") => (false, true),
+        Some("size_and_hardness") => (true, true),
+        _ => return Err(invalid(effect, WriteOnError::Parameter("brush_time"))),
+    };
     let blend = match option("paint_style").as_deref() {
-        Some("on_original") | None => ParticleBlend::BrushOver,
+        Some("on_original") => ParticleBlend::BrushOver,
         Some("on_transparent") => ParticleBlend::BrushIsolate,
         Some("reveal_original") => ParticleBlend::BrushReveal,
         _ => return Err(invalid(effect, WriteOnError::Parameter("paint_style"))),
@@ -425,10 +439,10 @@ pub(super) fn prepare(
         opacity: query("opacity")?,
         duration: query("duration")?,
         births: Births::new(query("spacing")?).map_err(|error| invalid(effect, error))?,
-        capture_color: paint_time == "color",
-        capture_opacity: paint_time == "opacity",
-        capture_size: matches!(brush_time.as_str(), "size" | "size_and_hardness"),
-        capture_hardness: matches!(brush_time.as_str(), "hardness" | "size_and_hardness"),
+        capture_color,
+        capture_opacity,
+        capture_size,
+        capture_hardness,
         blend,
     };
     let retained_bytes = [
@@ -503,9 +517,17 @@ mod tests {
     }
 
     fn program(effect: &EffectNode, origin: TimelineTime) -> PreparedEffectProgram {
+        program_at_rate(effect, origin, Rational::new(30, 1))
+    }
+
+    fn program_at_rate(
+        effect: &EffectNode,
+        origin: TimelineTime,
+        rate: Rational,
+    ) -> PreparedEffectProgram {
         let geometry = EffectProjectGeometry::new(96, 48, SampleAspectRatio::SQUARE).unwrap();
         let frame = EffectFrameContext::new(
-            Rational::new(30, 1),
+            rate,
             geometry,
             TimelineTimeRange::new(origin, time(30, 1)).unwrap(),
         )
@@ -616,6 +638,27 @@ mod tests {
         assert_eq!(marks(&bounded.evaluate(end).unwrap()).len(), 1);
         let before = end.checked_sub(time(1, 90_000)).unwrap();
         assert_eq!(marks(&bounded.evaluate(before).unwrap())[0].birth, middle);
+    }
+
+    #[test]
+    fn write_on_subtick_spacing_does_not_drift_on_fractional_frames() {
+        let origin = time(1001, 30_000);
+        let mut effect = instantiate_effect_node(EffectType::WriteOn).unwrap();
+        let spacing = f32::from_bits(MIN_SPACING.to_bits() + 1);
+        set(&mut effect, "spacing", PropertyValue::Float(spacing));
+        set(&mut effect, "duration", PropertyValue::Float(2. * spacing));
+        let program = program_at_rate(&effect, origin, Rational::new(30_000, 1001));
+        let step = 66 * (1_i64 << 17) + 1;
+        let birth = |n| origin.checked_add(time(n * step, 1 << 33)).unwrap();
+        let at = origin.checked_add(time(1001, 1000)).unwrap();
+        let last = (1001_i64 << 33) / (1000 * step);
+        for now in [at, birth(last), at] {
+            let graph = program.evaluate(now).unwrap();
+            let stamps = marks(&graph);
+            assert_eq!(stamps.len(), 2);
+            assert_eq!(stamps[0].birth, birth(last - 1));
+            assert_eq!(stamps[1].birth, birth(last));
+        }
     }
 
     #[test]
