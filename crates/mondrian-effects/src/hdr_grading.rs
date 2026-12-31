@@ -1,7 +1,7 @@
 //! Sampled scene-linear HDR zone grading shared by CPU and GPU execution.
 //!
-//! Author controls remain compact and editable. Graph evaluation compiles the
-//! six overlapping luminance zones into an immutable one-dimensional table so
+//! Author controls remain compact and editable. Graph evaluation compiles
+//! either overlapping zones or a partition of HDR wheels into an immutable table so
 //! per-pixel execution performs one bounded lookup instead of evaluating every
 //! zone window. The table is also the exact GPU upload payload, keeping CPU and
 //! GPU semantics aligned without expanding the compositor's generic uniform
@@ -22,6 +22,8 @@ pub const HDR_GRADING_MIN_STOPS: f32 = -12.0;
 pub const HDR_GRADING_MAX_STOPS: f32 = 12.0;
 
 const REFERENCE_GREY: f32 = 0.18;
+const LAST: usize = HDR_GRADING_SAMPLE_COUNT - 1;
+const BAND: usize = LAST / 3;
 const MIN_LUMINANCE: f32 = 1.0e-12;
 const BALANCE_GAIN_STOPS: f32 = 0.5;
 const IDENTITY_EPSILON: f32 = 1.0e-6;
@@ -138,6 +140,7 @@ pub enum HdrGradingError {
 pub struct PreparedHdrGrading {
     samples: Box<[[f32; 4]]>,
     luminance_coefficients: [f32; 3],
+    anchors: Option<[f32; 4]>,
     semantic_fingerprint: [u8; 32],
     identity: bool,
 }
@@ -149,31 +152,83 @@ impl PreparedHdrGrading {
         working_color_space: WorkingColorSpace,
     ) -> Result<Self, HdrGradingError> {
         validate_authoring(&authoring)?;
-        let luminance_coefficients = luminance_coefficients(working_color_space);
-        let identity = authoring_is_identity(&authoring);
-        let mut samples = Vec::with_capacity(HDR_GRADING_SAMPLE_COUNT * HDR_GRADING_SAMPLE_ROWS);
-        let mut secondary = Vec::with_capacity(HDR_GRADING_SAMPLE_COUNT);
+        Ok(Self::compile(
+            working_color_space.luminance_coefficients(),
+            authoring_is_identity(&authoring),
+            None,
+            |index| {
+                let u = index as f32 / LAST as f32;
+                let stops =
+                    HDR_GRADING_MIN_STOPS + u * (HDR_GRADING_MAX_STOPS - HDR_GRADING_MIN_STOPS);
+                zone_correction(stops, &authoring)
+            },
+        ))
+    }
+
+    /// Partition the same bounded table at the authored luminance knots.
+    /// A 100-nit transition above 1000 nits would cover fewer than three
+    /// intervals on a uniform 24-stop grid. Give every band at least 170
+    /// intervals with a sample exactly on each knot and no per-pixel log.
+    pub(crate) fn from_wheels(
+        space: WorkingColorSpace,
+        anchors: [f32; 4],
+        zones: [HdrCorrection; 4],
+    ) -> Self {
+        debug_assert!(anchors.windows(2).all(|pair| pair[0] > 0. && pair[0] < pair[1]));
+        Self::compile(
+            space.luminance_coefficients(),
+            false,
+            Some(anchors),
+            |index| {
+                let band = (index / BAND).min(2);
+                let first = band * BAND;
+                let last = if band == 2 { LAST } else { first + BAND };
+                let unit = (index - first) as f32 / (last - first) as f32;
+                let w = unit * unit * (3. - 2. * unit);
+                let a = zones[band];
+                let b = zones[band + 1];
+                if index == last {
+                    return b;
+                }
+                HdrCorrection {
+                    exposure_stops: lerp(a.exposure_stops, b.exposure_stops, w),
+                    saturation: lerp(a.saturation, b.saturation, w),
+                    balance: std::array::from_fn(|c| lerp(a.balance[c], b.balance[c], w)),
+                }
+            },
+        )
+    }
+
+    /// Freeze a validated scene-linear control law on the same grid for
+    /// both backends. Only the weights are specific to a palette. Balance
+    /// normalization, the table format and cache identity stay here.
+    fn compile(
+        luminance_coefficients: [f32; 3],
+        identity: bool,
+        anchors: Option<[f32; 4]>,
+        correction: impl Fn(usize) -> HdrCorrection,
+    ) -> Self {
+        let mut samples =
+            vec![[0.; 4]; HDR_GRADING_SAMPLE_COUNT * HDR_GRADING_SAMPLE_ROWS].into_boxed_slice();
+        let (primary, secondary) = samples.split_at_mut(HDR_GRADING_SAMPLE_COUNT);
         for index in 0..HDR_GRADING_SAMPLE_COUNT {
-            let normalized = index as f32 / (HDR_GRADING_SAMPLE_COUNT - 1) as f32;
-            let stops = HDR_GRADING_MIN_STOPS
-                + normalized * (HDR_GRADING_MAX_STOPS - HDR_GRADING_MIN_STOPS);
-            let sample = compile_sample(stops, &authoring, luminance_coefficients);
-            samples.push([
+            let sample = compile_sample(correction(index), luminance_coefficients);
+            primary[index] = [
                 sample.exposure_gain,
                 sample.saturation,
                 sample.balance_gain[0],
                 sample.balance_gain[1],
-            ]);
-            secondary.push([sample.balance_gain[2], 0.0, 0.0, 0.0]);
+            ];
+            secondary[index] = [sample.balance_gain[2], 0.0, 0.0, 0.0];
         }
-        samples.extend(secondary);
-        let semantic_fingerprint = semantic_fingerprint(&samples, luminance_coefficients);
-        Ok(Self {
-            samples: samples.into_boxed_slice(),
+        let semantic_fingerprint = semantic_fingerprint(&samples, luminance_coefficients, anchors);
+        Self {
+            samples,
+            anchors,
             luminance_coefficients,
             semantic_fingerprint,
             identity,
-        })
+        }
     }
 
     /// Complete immutable semantic identity of the sampled transform.
@@ -191,6 +246,12 @@ impl PreparedHdrGrading {
         self.luminance_coefficients
     }
 
+    /// Linear luminance at the four palette knots. None selects the uniform
+    /// stop domain of the overlapping zone controls.
+    pub const fn luminance_anchors(&self) -> Option<[f32; 4]> {
+        self.anchors
+    }
+
     /// Whether all creative controls are neutral.
     pub const fn is_identity(&self) -> bool {
         self.identity
@@ -199,22 +260,34 @@ impl PreparedHdrGrading {
     /// Apply the sampled grade without clamping extended scene-linear values.
     #[inline]
     pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
-        if self.identity {
+        if self.identity || !rgb.iter().all(|v| v.is_finite()) {
             return rgb;
         }
         let luminance = dot3(rgb, self.luminance_coefficients).max(MIN_LUMINANCE);
-        let stops = (luminance / REFERENCE_GREY).log2();
-        let sample = self.sample(stops);
+        let sample = self.sample(luminance);
         let balanced = [
             rgb[0] * sample.balance_gain[0],
             rgb[1] * sample.balance_gain[1],
             rgb[2] * sample.balance_gain[2],
         ];
         let exposed = balanced.map(|channel| channel * sample.exposure_gain);
+        if !exposed.iter().all(|channel| channel.is_finite()) {
+            return rgb;
+        }
+        // Neutral saturation must not introduce a subtract/add round trip
+        // in a channel far below the brightness of a specular highlight.
+        if sample.saturation == 1.0 {
+            return exposed;
+        }
         let exposed_luma = dot3(exposed, self.luminance_coefficients);
-        std::array::from_fn(|channel| {
+        let result: [f32; 3] = std::array::from_fn(|channel| {
             exposed_luma + (exposed[channel] - exposed_luma) * sample.saturation
-        })
+        });
+        if result.iter().all(|v| v.is_finite()) {
+            result
+        } else {
+            rgb
+        }
     }
 
     /// Conservative retained host bytes charged to prepared-program ownership.
@@ -223,11 +296,19 @@ impl PreparedHdrGrading {
             .saturating_add(self.samples.len().saturating_mul(std::mem::size_of::<[f32; 4]>()))
     }
 
-    fn sample(&self, stops: f32) -> CompiledSample {
-        let coordinate = ((stops.clamp(HDR_GRADING_MIN_STOPS, HDR_GRADING_MAX_STOPS)
-            - HDR_GRADING_MIN_STOPS)
-            / (HDR_GRADING_MAX_STOPS - HDR_GRADING_MIN_STOPS))
-            * (HDR_GRADING_SAMPLE_COUNT - 1) as f32;
+    fn sample(&self, luminance: f32) -> CompiledSample {
+        let coordinate = if let Some(k) = self.anchors {
+            let band = usize::from(luminance >= k[1]) + usize::from(luminance >= k[2]);
+            let first = band * BAND;
+            let last = if band == 2 { LAST } else { first + BAND };
+            let unit = ((luminance - k[band]) / (k[band + 1] - k[band])).clamp(0., 1.);
+            first as f32 + unit * (last - first) as f32
+        } else {
+            let stops = (luminance / REFERENCE_GREY).log2();
+            ((stops.clamp(HDR_GRADING_MIN_STOPS, HDR_GRADING_MAX_STOPS) - HDR_GRADING_MIN_STOPS)
+                / (HDR_GRADING_MAX_STOPS - HDR_GRADING_MIN_STOPS))
+                * LAST as f32
+        };
         let lower = coordinate.floor() as usize;
         let upper = (lower + 1).min(HDR_GRADING_SAMPLE_COUNT - 1);
         let fraction = coordinate - lower as f32;
@@ -324,11 +405,15 @@ fn authoring_is_identity(authoring: &HdrGradingAuthoring) -> bool {
         })
 }
 
-fn compile_sample(
-    stops: f32,
-    authoring: &HdrGradingAuthoring,
-    luminance_coefficients: [f32; 3],
-) -> CompiledSample {
+/// The independent corrections at one table sample, before exponential gains.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HdrCorrection {
+    pub exposure_stops: f32,
+    pub saturation: f32,
+    pub balance: [f32; 3],
+}
+
+fn zone_correction(stops: f32, authoring: &HdrGradingAuthoring) -> HdrCorrection {
     let mut exposure_stops = authoring.global_exposure_stops;
     let mut saturation = authoring.global_saturation;
     let mut balance = authoring.global_balance;
@@ -340,9 +425,14 @@ fn compile_sample(
             *accumulated += contribution * weight;
         }
     }
+    HdrCorrection { exposure_stops, saturation, balance }
+}
+
+fn compile_sample(correction: HdrCorrection, luminance_coefficients: [f32; 3]) -> CompiledSample {
+    let HdrCorrection { exposure_stops, saturation, balance } = correction;
     let mut balance_gain = balance.map(|channel| (channel * BALANCE_GAIN_STOPS).exp2());
     let gain_luma = dot3(balance_gain, luminance_coefficients);
-    if gain_luma.is_finite() && gain_luma > f32::EPSILON {
+    if balance != [0.; 3] && gain_luma.is_finite() && gain_luma > f32::EPSILON {
         balance_gain = balance_gain.map(|channel| channel / gain_luma);
     }
     CompiledSample {
@@ -358,21 +448,23 @@ fn zone_weight(stops: f32, center: f32, width: f32) -> f32 {
     normalized * normalized * normalized * (normalized * (normalized * 6.0 - 15.0) + 10.0)
 }
 
-fn luminance_coefficients(space: WorkingColorSpace) -> [f32; 3] {
-    match space {
-        WorkingColorSpace::LinearRec709 => [0.212_639, 0.715_169, 0.072_192],
-        WorkingColorSpace::LinearRec2020 => [0.262_7, 0.678_0, 0.059_3],
-        WorkingColorSpace::LinearP3D65 => [0.228_975, 0.691_739, 0.079_287],
-        WorkingColorSpace::AcesCg => [0.272_229, 0.674_082, 0.053_689],
-    }
-}
-
-fn semantic_fingerprint(samples: &[[f32; 4]], luminance: [f32; 3]) -> [u8; 32] {
+fn semantic_fingerprint(
+    samples: &[[f32; 4]],
+    luminance: [f32; 3],
+    anchors: Option<[f32; 4]>,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"mondrian.prepared-hdr-grading.v1");
+    hasher.update(b"mondrian.prepared-hdr-grading.v2");
     hasher.update((HDR_GRADING_SAMPLE_COUNT as u64).to_le_bytes());
-    hasher.update(HDR_GRADING_MIN_STOPS.to_bits().to_le_bytes());
-    hasher.update(HDR_GRADING_MAX_STOPS.to_bits().to_le_bytes());
+    hasher.update([u8::from(anchors.is_some())]);
+    if let Some(knots) = anchors {
+        for knot in knots {
+            hasher.update(knot.to_le_bytes());
+        }
+    } else {
+        hasher.update(HDR_GRADING_MIN_STOPS.to_le_bytes());
+        hasher.update(HDR_GRADING_MAX_STOPS.to_le_bytes());
+    }
     for value in luminance {
         hasher.update(value.to_bits().to_le_bytes());
     }

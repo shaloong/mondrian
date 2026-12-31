@@ -1,9 +1,9 @@
 //! COL-01 Integrated Color Stage A+B+C integration tests.
 //!
-//! Covers the fresh 50-key schema and workbook order, the new `builtin.integrated_color`
+//! Covers the fresh 61-key schema and workbook order, the new `builtin.integrated_color`
 //! registry identity, hash/shape tag 204, cost 12, the reserved scratch ceiling,
 //! Float32 FullFrame admission, authored animation/placement, fail-closed
-//! validation, the five groups, rejection of incomplete 18- and 26-key
+//! validation, the six groups, rejection of incomplete 18- and 26-key
 //! layouts, every Stage B/C control and graph-vs-kernel parity.
 //! Kernel-level unit oracles live in `integrated_color.rs`; the oracle below is an
 //! independent f64 transcription of the disclosed Mondrian clean-room contract in
@@ -12,6 +12,8 @@
 
 use std::collections::BTreeSet;
 use std::hash::Hasher;
+
+mod wheels;
 
 use mondrian_core::{
     automation::{Keyframe, ParameterUnit, PropertyDescriptor, PropertyValue, PropertyValueType},
@@ -200,15 +202,21 @@ fn integrated_op_count(graph: &EffectRenderGraph) -> usize {
 }
 
 fn node_grade(effect: &EffectNode) -> IntegratedColorGrade {
-    integrated_color_grade_from_node(effect, tt(0), WS).expect("Integrated Color grade at t=0")
+    integrated_color_grade_from_node(effect, tt(0), WS)
+        .expect("Integrated Color grade at t=0")
+        .base
 }
 
 fn node_grade_at(effect: &EffectNode, time: TimelineTime) -> IntegratedColorGrade {
-    integrated_color_grade_from_node(effect, time, WS).expect("Integrated Color grade at time")
+    integrated_color_grade_from_node(effect, time, WS)
+        .expect("Integrated Color grade at time")
+        .base
 }
 
 fn node_grade_in(effect: &EffectNode, space: WorkingColorSpace) -> IntegratedColorGrade {
-    integrated_color_grade_from_node(effect, tt(0), space).expect("Integrated Color grade in space")
+    integrated_color_grade_from_node(effect, tt(0), space)
+        .expect("Integrated Color grade in space")
+        .base
 }
 
 fn grade_with(mutate: impl FnOnce(&mut IntegratedColorParameters)) -> IntegratedColorGrade {
@@ -1395,6 +1403,17 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         ("hue_vs_luma", "色相对亮度"),
         ("luma_vs_saturation", "亮度对饱和度"),
         ("saturation_vs_saturation", "饱和度对饱和度"),
+        ("wheels_enabled", "启用 HDR 色轮"),
+        ("wheels_hdr_white", "色轮·HDR 白色"),
+        ("hdr_range", "白场以上过渡范围"),
+        ("shadow_wheel", "阴影色轮"),
+        ("shadow_exposure", "阴影曝光"),
+        ("midtone_wheel", "中间调色轮"),
+        ("midtone_exposure", "中间调曝光"),
+        ("highlight_wheel", "高光色轮"),
+        ("highlight_exposure", "高光曝光"),
+        ("specular_wheel", "镜面高光色轮"),
+        ("specular_exposure", "镜面高光曝光"),
         ("hsl_enabled", "启用 HSL 辅助"),
         ("hsl_set_color", "设置颜色"),
         ("hsl_add_color", "添加颜色"),
@@ -1421,7 +1440,9 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
             INTEGRATED_COLOR_GROUP_CREATIVE
         } else if index < 32 {
             "曲线"
-        } else if index < 45 {
+        } else if index < 43 {
+            "HDR 色轮"
+        } else if index < 56 {
             INTEGRATED_COLOR_GROUP_HSL
         } else {
             INTEGRATED_COLOR_GROUP_VIGNETTE
@@ -1440,17 +1461,17 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
                 )
             })
             .collect::<Vec<_>>(),
-        "exactly 50 rows: 18 基本校正, 8 创意, 6 曲线, 13 HSL 辅助, 5 晕影"
+        "exactly 61 rows including 11 HDR wheel controls"
     );
-    assert_eq!(ordered.len(), 50);
-    assert_eq!(fresh.properties.iter().count(), 50);
+    assert_eq!(ordered.len(), 61);
+    assert_eq!(fresh.properties.iter().count(), 61);
     assert_eq!(
         instantiate_effect_node(EffectType::IntegratedColor)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        50
+        61
     );
     assert_eq!(
         labels.iter().map(|(parameter, _)| *parameter).collect::<Vec<_>>(),
@@ -1469,8 +1490,8 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
     );
     assert_eq!(
         [
-            &INTEGRATED_COLOR_PARAMETER_IDS[33..45],
-            &INTEGRATED_COLOR_PARAMETER_IDS[46..]
+            &INTEGRATED_COLOR_PARAMETER_IDS[44..56],
+            &INTEGRATED_COLOR_PARAMETER_IDS[57..]
         ]
         .concat()
         .as_slice(),
@@ -1502,7 +1523,27 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         "no short alias is registered"
     );
 
-    let float_rows: [(&str, f32, f64, f64, f64, ParameterUnit); 29] = [
+    let float_rows: [(&str, f32, f64, f64, f64, ParameterUnit); 35] = [
+        (
+            "wheels_hdr_white",
+            100.,
+            100.,
+            1000.,
+            1.,
+            ParameterUnit::Nits,
+        ),
+        ("hdr_range", 100., 100., 10000., 1., ParameterUnit::Nits),
+        ("shadow_exposure", 0., -4., 4., 0.01, ParameterUnit::Stops),
+        ("midtone_exposure", 0., -4., 4., 0.01, ParameterUnit::Stops),
+        (
+            "highlight_exposure",
+            0.,
+            -4.,
+            4.,
+            0.01,
+            ParameterUnit::Stops,
+        ),
+        ("specular_exposure", 0., -4., 4., 0.01, ParameterUnit::Stops),
         (
             "auto_balance_strength",
             50.0,
@@ -1668,8 +1709,8 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
     ];
     assert_eq!(
         float_rows.len(),
-        29,
-        "29 Float rows across the three stages"
+        35,
+        "35 animatable floating-point controls"
     );
     for (parameter, default, minimum, maximum, step, unit) in float_rows {
         let row = fresh
@@ -1715,8 +1756,9 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         assert_eq!(numeric[0].step, Some(step), "{parameter} UI step");
     }
 
-    // Three non-animatable Bool rows: HDR plus Show Mask / Invert Mask.
+    // Static HDR and mask toggles.
     for (parameter, label, group, default) in [
+        ("wheels_enabled", "启用 HDR 色轮", "HDR 色轮", true),
         ("high_dynamic_range", "高动态范围", "基本校正", false),
         ("hsl_show_mask", "显示蒙版", "HSL 辅助", false),
         ("hsl_invert_mask", "反转蒙版", "HSL 辅助", false),
@@ -1744,8 +1786,32 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         assert!(row.descriptor.schema.enum_options.is_empty());
     }
 
-    // Four animatable Color rows: white_balance plus the three HSL anchors.
+    // Eight animatable Color rows including the four independent wheels.
     for (parameter, label, group, default) in [
+        (
+            "shadow_wheel",
+            "阴影色轮",
+            "HDR 色轮",
+            color(1., 1., 1., 1.),
+        ),
+        (
+            "midtone_wheel",
+            "中间调色轮",
+            "HDR 色轮",
+            color(1., 1., 1., 1.),
+        ),
+        (
+            "highlight_wheel",
+            "高光色轮",
+            "HDR 色轮",
+            color(1., 1., 1., 1.),
+        ),
+        (
+            "specular_wheel",
+            "镜面高光色轮",
+            "HDR 色轮",
+            color(1., 1., 1., 1.),
+        ),
         (
             "white_balance",
             "白平衡",
@@ -1886,19 +1952,17 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         );
     }
 
-    // The twelve excluded rows never enter the fresh schema; there is no
+    // The excluded rows never enter the fresh schema. There is no
     // brightness alias and no holder for a future stage.
     for absent in [
         "basic_intensity",
         "look_color_space",
-        "hdr_range",
         "hue_saturation_selector",
         "hue_hue_selector",
         "hue_luminance_selector",
         "luminance_saturation_selector",
         "saturation_saturation_selector",
         "face_detection",
-        "wheels_hdr_white",
         "speedgrade_custom_layer",
         "legacy_tone_and_saturation",
         "brightness",
@@ -1916,10 +1980,11 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
             INTEGRATED_COLOR_GROUP_BASIC,
             INTEGRATED_COLOR_GROUP_CREATIVE,
             "曲线",
+            "HDR 色轮",
             INTEGRATED_COLOR_GROUP_HSL,
             INTEGRATED_COLOR_GROUP_VIGNETTE,
         ]),
-        "the five COL-01 groups"
+        "the six COL-01 groups"
     );
     assert_eq!(INTEGRATED_COLOR_GROUP_HSL, "HSL 辅助");
     assert_eq!(INTEGRATED_COLOR_GROUP_VIGNETTE, "晕影");
@@ -1977,7 +2042,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
             .properties
             .iter()
             .count(),
-        50
+        61
     );
 
     let colors = crate::effect_category_tree();
@@ -2093,23 +2158,21 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
 }
 
 #[test]
-fn excluded_twelve_never_enter_schema_and_stage_c_controls_are_present() {
+fn excluded_controls_never_enter_schema_and_stage_c_controls_are_present() {
     let fresh = EffectNode::with_defaults(EffectType::IntegratedColor);
     let stage_b = INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS;
     let stage_c = INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS;
-    // Plausible parameter spellings for the thirteen workbook rows that are
+    // Plausible parameter spellings for the workbook rows that are
     // intentionally excluded (no schema, no inert placeholder, no coverage).
     let excluded = [
         "basic_intensity",
         "look_color_space",
-        "hdr_range",
         "hue_saturation_selector",
         "hue_hue_selector",
         "hue_luminance_selector",
         "luminance_saturation_selector",
         "saturation_saturation_selector",
         "face_detection",
-        "wheels_hdr_white",
         "speedgrade_custom_layer",
         "legacy_tone_and_saturation",
         "brightness",
@@ -2118,8 +2181,8 @@ fn excluded_twelve_never_enter_schema_and_stage_c_controls_are_present() {
     assert_eq!(stage_c.len(), 16);
     assert_eq!(
         excluded.len() - 1,
-        12,
-        "twelve excluded rows plus the absent Brightness row"
+        10,
+        "ten excluded keys plus the absent Brightness row"
     );
     for key in stage_b {
         let row = fresh
@@ -2144,8 +2207,7 @@ fn excluded_twelve_never_enter_schema_and_stage_c_controls_are_present() {
             "Stage C key {key} group"
         );
     }
-    // Fourteen controls in the HSL Secondary row range (32..=43) plus the four
-    // Vignette rows (44..=47) are all schema members; nothing excluded is.
+    // The twelve HSL and four vignette controls follow HDR grading.
     assert_eq!(stage_c[..12].len(), 12);
     assert_eq!(stage_c[12..].len(), 4);
     for key in excluded {
@@ -2156,7 +2218,7 @@ fn excluded_twelve_never_enter_schema_and_stage_c_controls_are_present() {
     }
     assert_eq!(
         fresh.properties.iter().count(),
-        50,
+        61,
         "every implemented Stage C row is present and no excluded row is smuggled in"
     );
     assert!(
@@ -4287,7 +4349,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     validate_prepared(&base).expect("base validates");
     assert!(integrated_op(&build(&base).expect("base build")).is_some());
 
-    // A 49-key bag (one key missing from the complete Stage A+B+C schema) is
+    // A 60-key bag (one key missing from the complete schema) is
     // not a legal prefix: the direct reader, prepared schema gate and graph
     // build all fail closed naming the missing key. Nothing is defaulted or
     // backfilled. A removed Stage B key names the Stage B tail, a removed
@@ -4295,7 +4357,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     for parameter in INTEGRATED_COLOR_PARAMETER_IDS {
         let partial = remove(&base, parameter);
         let error = integrated_color_grade_from_node(&partial, tt(0), WS)
-            .expect_err("49-key partial bag must fail direct reading");
+            .expect_err("60-key partial bag must fail direct reading");
         match &error {
             IntegratedColorError::InvalidBag { reason } => {
                 assert!(
@@ -4304,11 +4366,11 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 );
                 assert!(reason.contains("missing:"), "{reason}");
             }
-            other => panic!("expected InvalidBag for 49-key partial, got {other:?}"),
+            other => panic!("expected InvalidBag for 60-key partial, got {other:?}"),
         }
-        let prepared = validate_prepared(&partial).expect_err("49-key partial must fail prepared");
+        let prepared = validate_prepared(&partial).expect_err("60-key partial must fail prepared");
         invalid(&prepared, parameter);
-        let built = build(&partial).expect_err("49-key partial must fail graph build");
+        let built = build(&partial).expect_err("60-key partial must fail graph build");
         invalid(&built, parameter);
     }
 
@@ -5453,7 +5515,7 @@ fn full_color_layout_preserves_placement_pixels_and_rejects_truncated_snapshots(
             ));
         }
     }
-    // A full 50-key active bag is StageC and edits by definition-stable id reach
+    // A full 61-key bag is valid and edits by definition-stable id reach
     // each new control; its placement keeps the same grade and pixels.
     let mut full = active_b_source.clone();
     for (parameter, value) in [
@@ -7815,6 +7877,7 @@ fn independent_section_switches_remove_processing_without_erasing_author_values(
             "hue_vs_saturation",
             PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.8).unwrap()),
         ),
+        ("wheels_enabled", "midtone_exposure", float(0.75)),
         ("hsl_enabled", "hsl_show_mask", PropertyValue::Bool(true)),
         ("vignette_enabled", "vignette_amount", float(-2.5)),
     ];

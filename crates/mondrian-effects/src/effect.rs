@@ -5455,6 +5455,7 @@ fn define_builtin_property(
             "basic_enabled"
                 | "creative_enabled"
                 | "curves_enabled"
+                | "wheels_enabled"
                 | "hsl_enabled"
                 | "vignette_enabled"
                 | "auto_balance"
@@ -6438,8 +6439,14 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         // the basic/creative/HSL-correction saturation rows are percentages; the
         // remaining Floats are plain numbers and the Bool/Color rows carry no
         // unit.
-        (EffectType::IntegratedColor, "basic_hdr_white") => ParameterUnit::Nits,
-        (EffectType::IntegratedColor, "exposure") => ParameterUnit::Stops,
+        (EffectType::IntegratedColor, "basic_hdr_white" | "wheels_hdr_white" | "hdr_range") => {
+            ParameterUnit::Nits
+        }
+        (
+            EffectType::IntegratedColor,
+            "exposure" | "shadow_exposure" | "midtone_exposure" | "highlight_exposure"
+            | "specular_exposure",
+        ) => ParameterUnit::Stops,
         (EffectType::IntegratedColor, "auto_balance_strength") => ParameterUnit::Percent,
         (
             EffectType::IntegratedColor,

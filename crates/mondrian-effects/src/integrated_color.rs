@@ -1,16 +1,9 @@
-//! COL-01 Integrated Color Stage A+B+C (`builtin.integrated_color`): clean-room CPU
-//! Float32 Basic Correction + HDR + Creative + HSL Secondary + Vignette kernel.
+//! COL-01 Integrated Color (`builtin.integrated_color`).
 //!
-//! The integrated grade shares a curve operator with the standalone curve editor.
-//!
-//! # Workbook scope (Stage A+B+C)
-//!
-//! The COL-01 reference lists 50 controls. Integrated Color
-//! exposes 50 controls, including five independent section switches. An optional input cube and processing space precede the thirteen
-//! Stage A Basic Correction rows under `基本校正` (Basic Correction), the seven
-//! Creative rows, five editable secondary curves, the twelve HSL Secondary rows
-//! under `HSL 辅助` (HSL Secondary) and the four Vignette rows under `晕影`
-//! (Vignette):
+//! Independent sections run in order from Basic Correction (including a
+//! frozen input cube and optional measured levels) to Creative, Curves,
+//! HDR Wheels, HSL Secondary and Vignette. The two middle sections reuse the
+//! existing sampled curve and HDR grading operators on CPU and GPU.
 //!
 //! | # | key | type | default | hard range | step | unit |
 //! |---:|---|---|---:|---|---:|---|
@@ -38,6 +31,10 @@
 //! | 21 | `vibrance` | Float | `0` | `-100..=100` | `0.1` | — |
 //! | 22 | `creative_saturation` | Float | `100` | `0..=300` | `0.1` | Percent |
 //! | 23 | `tint_balance` | Float | `0` | `-150..=150` | `0.1` | — |
+//! | 24 | `hdr_range` above white | Float | `100` | `100..=10000` | `1` | Nits |
+//! | 31 | `wheels_hdr_white` | Float | `100` | `100..=1000` | `1` | Nits |
+//! | — | four wheel colours | Color | white | RGB/A `0..=1` | — | — |
+//! | — | four wheel exposures | Float | `0` | `-4..=4` | `0.01` | Stops |
 //! | 32 | `hsl_set_color` | Color | `0,0,0,a=1` | RGB/A `0..=1` | — | — |
 //! | 33 | `hsl_add_color` | Color | `0,0,0,a=1` | RGB/A `0..=1` | — | — |
 //! | 34 | `hsl_remove_color` | Color | `0,0,0,a=1` | RGB/A `0..=1` | — | — |
@@ -55,16 +52,15 @@
 //! | 46 | `vignette_roundness` | Float | `0` | `-100..=100` | `0.1` | — |
 //! | 47 | `vignette_feather` | Float | `50` | `0..=100` | `0.1` | — |
 //!
-//! Switches, menus, curve editors and the input resource are static. The 29 Floats
-//! and the four Color rows are animatable. The workbook has no Brightness row:
+//! Switches, menus, curve editors and the input resource are static. The 35 Floats
+//! and the eight Color rows are animatable. The workbook has no Brightness row:
 //! row 10 is the single `contrast` control, with "Light" only a group caption.
 //! The Look menu is the Mondrian clean-room eight-profile set (`none`,
 //! `warm_film`, `cool_film`, `faded_matte`, `high_contrast`, `bleach_bypass`,
 //! `monochrome`, `teal_orange`).
 //!
-//! Five normalized curves run in working space after the creative look.
-//! Neutral curves keep both processing halves in the same grade. Active
-//! curves lower to the existing point-pass operator between two grades.
+//! Neutral curves and wheels keep both processing halves in the same grade.
+//! Active curves precede the wheels in a single fusible point stage.
 //! The input LUT runs before basic correction in its own processing space.
 //!
 //! # Clean-room contract
@@ -228,6 +224,8 @@
 
 mod device;
 pub use device::{ColorGradeControls, ColorGradePlan};
+pub(crate) mod wheels;
+pub use wheels::is_hdr_wheel_color;
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -287,8 +285,8 @@ pub const INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
     "vignette_feather",
 ];
 
-/// The complete implemented parameter set: Stage A, Stage B and Stage C.
-pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 50] = [
+/// All authoring controls in Inspector and processing order.
+pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 61] = [
     "basic_enabled",
     "input_lut",
     "input_lut_space",
@@ -321,6 +319,17 @@ pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 50] = [
     "hue_vs_luma",
     "luma_vs_saturation",
     "saturation_vs_saturation",
+    "wheels_enabled",
+    "wheels_hdr_white",
+    "hdr_range",
+    "shadow_wheel",
+    "shadow_exposure",
+    "midtone_wheel",
+    "midtone_exposure",
+    "highlight_wheel",
+    "highlight_exposure",
+    "specular_wheel",
+    "specular_exposure",
     "hsl_enabled",
     "hsl_set_color",
     "hsl_add_color",
@@ -345,6 +354,8 @@ pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 50] = [
 pub const INTEGRATED_COLOR_GROUP_BASIC: &str = "基本校正";
 /// The Stage B parameter group literal.
 pub const INTEGRATED_COLOR_GROUP_CREATIVE: &str = "创意";
+/// Independent scene-linear HDR zone controls.
+pub const INTEGRATED_COLOR_GROUP_WHEELS: &str = "HDR 色轮";
 /// The Stage C HSL Secondary parameter group literal.
 pub const INTEGRATED_COLOR_GROUP_HSL: &str = "HSL 辅助";
 /// The Stage C Vignette parameter group literal.
@@ -2150,7 +2161,14 @@ fn integrated_color_parameter_id(parameter: &str) -> mondrian_core::ParameterId 
         .expect("builtin Integrated Color parameter identity")
 }
 
-/// Evaluates a Integrated Color node at `time` and validates all accepted controls
+/// Scalar sections and the optional palette, prior to table allocation.
+#[derive(Debug, PartialEq)]
+pub(crate) struct IntegratedSnapshot {
+    pub(crate) base: IntegratedColorGrade,
+    wheels: Option<wheels::Wheels>,
+}
+
+/// Evaluates an Integrated Color node at `time` and validates all accepted controls
 /// for `working_color_space`.
 ///
 /// All authoring controls are required, including currently inactive controls.
@@ -2165,7 +2183,7 @@ pub(crate) fn integrated_color_grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
     working_color_space: WorkingColorSpace,
-) -> Result<IntegratedColorGrade, IntegratedColorError> {
+) -> Result<IntegratedSnapshot, IntegratedColorError> {
     if effect.effect_type != EffectType::IntegratedColor {
         return Err(IntegratedColorError::WrongEffectType);
     }
@@ -2196,8 +2214,8 @@ pub(crate) fn integrated_color_grade_from_node(
             _ => Err(IntegratedColorError::WrongType { parameter }),
         }
     };
-    // Read every control in exact schema order so a bag with several failures
-    // always names the first failing parameter of the workbook order.
+    // Read the base grade in schema order. The sampled HDR wheel controls
+    // are validated separately, including when their section is off.
     let high_dynamic_range = boolean("high_dynamic_range")?;
     let basic_hdr_white = number("basic_hdr_white")?;
     let white_balance = color_value("white_balance")?;
@@ -2302,7 +2320,8 @@ pub(crate) fn integrated_color_grade_from_node(
         p.vignette_roundness = neutral.vignette_roundness;
         p.vignette_feather = neutral.vignette_feather;
     }
-    Ok(grade)
+    let wheels = wheels::Wheels::read(boolean("wheels_enabled")?, number, color_value)?;
+    Ok(IntegratedSnapshot { base: grade, wheels })
 }
 
 /// Keeps Integrated Color authoring errors parameter-named when the generic
@@ -2814,23 +2833,12 @@ pub fn apply_integrated_color_rgba_f32_controlled<E>(
     Ok(())
 }
 
-/// A curve is an independent color operation between the creative look and
-/// the secondary key. Keep the fused scalar/spatial grade for neutral curves.
-#[derive(Debug)]
-pub struct IntegratedStages {
-    pub before: Option<IntegratedColorGrade>,
-    pub curves: Option<crate::PreparedColorCurves>,
-    pub after: Option<IntegratedColorGrade>,
-}
-
-/// Compile a complete authoring snapshot in evaluation order.
-pub fn integrated_stages(
+fn sample_curves(
     effect: &EffectNode,
     time: TimelineTime,
     space: WorkingColorSpace,
-) -> Result<IntegratedStages, IntegratedColorError> {
+) -> Result<Option<crate::PreparedColorCurves>, IntegratedColorError> {
     use mondrian_core::NormalizedCurve;
-    let grade = integrated_color_grade_from_node(effect, time, space)?;
     let read = |parameter: &'static str| {
         effect
             .evaluate_curve_parameter(&integrated_color_parameter_id(parameter), time)
@@ -2844,18 +2852,13 @@ pub fn integrated_stages(
         read("luma_vs_saturation")?,
         read("saturation_vs_saturation")?,
     ];
-    let fused = || IntegratedStages {
-        before: (!grade.is_identity()).then_some(grade),
-        curves: None,
-        after: None,
-    };
     match effect.evaluate_parameter(&integrated_color_parameter_id("curves_enabled"), time) {
-        Some(PropertyValue::Bool(false)) => return Ok(fused()),
+        Some(PropertyValue::Bool(false)) => return Ok(None),
         Some(PropertyValue::Bool(true)) => {}
         _ => return Err(IntegratedColorError::WrongType { parameter: "curves_enabled" }),
     }
     if values.iter().all(|value| value == &neutral) {
-        return Ok(fused());
+        return Ok(None);
     }
     let identity = NormalizedCurve::identity();
     let curves = crate::PreparedColorCurves::new(
@@ -2874,8 +2877,36 @@ pub fn integrated_stages(
         },
         space,
     );
-    if curves.is_identity() {
-        return Ok(fused());
+    Ok((!curves.is_identity()).then_some(curves))
+}
+
+/// Retain one fused scalar/spatial grade unless an intermediate sampled
+/// operation separates creative output from the secondary key.
+#[derive(Debug)]
+pub struct IntegratedStages {
+    pub before: Option<IntegratedColorGrade>,
+    pub curves: Option<crate::PreparedColorCurves>,
+    pub wheels: Option<crate::PreparedHdrGrading>,
+    pub after: Option<IntegratedColorGrade>,
+}
+
+/// Compile a complete authoring snapshot in evaluation order.
+pub fn integrated_stages(
+    effect: &EffectNode,
+    time: TimelineTime,
+    space: WorkingColorSpace,
+) -> Result<IntegratedStages, IntegratedColorError> {
+    let IntegratedSnapshot { base: grade, wheels } =
+        integrated_color_grade_from_node(effect, time, space)?;
+    let curves = sample_curves(effect, time, space)?;
+    let wheels = wheels.map(|wheels| wheels.prepare(space));
+    if curves.is_none() && wheels.is_none() {
+        return Ok(IntegratedStages {
+            before: (!grade.is_identity()).then_some(grade),
+            curves: None,
+            wheels: None,
+            after: None,
+        });
     }
     let IntegratedColorParameters {
         high_dynamic_range,
@@ -2965,7 +2996,8 @@ pub fn integrated_stages(
     )?;
     Ok(IntegratedStages {
         before: (!before.is_identity()).then_some(before),
-        curves: Some(curves),
+        curves,
+        wheels,
         after: (!after.is_identity()).then_some(after),
     })
 }
@@ -3101,7 +3133,7 @@ mod tests {
         assert_eq!(INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS.len(), 13);
         assert_eq!(INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS.len(), 7);
         assert_eq!(INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.len(), 16);
-        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 50);
+        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 61);
         assert_eq!(
             &INTEGRATED_COLOR_PARAMETER_IDS[3..16],
             &INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS
@@ -3112,12 +3144,28 @@ mod tests {
         );
         assert_eq!(
             [
-                &INTEGRATED_COLOR_PARAMETER_IDS[33..45],
-                &INTEGRATED_COLOR_PARAMETER_IDS[46..]
+                &INTEGRATED_COLOR_PARAMETER_IDS[44..56],
+                &INTEGRATED_COLOR_PARAMETER_IDS[57..]
             ]
             .concat()
             .as_slice(),
             &INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS
+        );
+        assert_eq!(
+            &INTEGRATED_COLOR_PARAMETER_IDS[32..43],
+            &[
+                "wheels_enabled",
+                "wheels_hdr_white",
+                "hdr_range",
+                "shadow_wheel",
+                "shadow_exposure",
+                "midtone_wheel",
+                "midtone_exposure",
+                "highlight_wheel",
+                "highlight_exposure",
+                "specular_wheel",
+                "specular_exposure",
+            ]
         );
         assert_eq!(INTEGRATED_COLOR_DEFAULT_GRAY, 192.0 / 255.0);
         assert_eq!(INTEGRATED_COLOR_PIVOT, 0.18);

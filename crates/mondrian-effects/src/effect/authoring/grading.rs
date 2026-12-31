@@ -1777,6 +1777,76 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
                 NormalizedCurve::flat(0.5).expect("neutral secondary curve"),
             );
         }
+        const WHEELS: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_WHEELS;
+        define_builtin_property(
+            properties,
+            effect_type,
+            "wheels_enabled",
+            WHEELS,
+            "启用 HDR 色轮",
+            PropertyValue::Bool(true),
+            None,
+            None,
+            None,
+        );
+        for (key, label, maximum) in [
+            (
+                "wheels_hdr_white",
+                "色轮·HDR 白色",
+                crate::integrated_color::INTEGRATED_COLOR_MAX_HDR_WHITE,
+            ),
+            (
+                "hdr_range",
+                "白场以上过渡范围",
+                crate::integrated_color::wheels::MAX_RANGE_NITS,
+            ),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                key,
+                WHEELS,
+                label,
+                PropertyValue::Float(crate::integrated_color::INTEGRATED_COLOR_DEFAULT_HDR_WHITE),
+                Some(f64::from(
+                    crate::integrated_color::INTEGRATED_COLOR_MIN_HDR_WHITE,
+                )),
+                Some(f64::from(maximum)),
+                Some(1.0),
+            );
+        }
+        let limit = f64::from(crate::integrated_color::wheels::MAX_WHEEL_EV);
+        for ((wheel, exposure), (color_label, exposure_label)) in
+            crate::integrated_color::wheels::WHEEL_KEYS.into_iter().zip([
+                ("阴影色轮", "阴影曝光"),
+                ("中间调色轮", "中间调曝光"),
+                ("高光色轮", "高光曝光"),
+                ("镜面高光色轮", "镜面高光曝光"),
+            ])
+        {
+            define_builtin_property(
+                properties,
+                effect_type,
+                wheel,
+                WHEELS,
+                color_label,
+                PropertyValue::Color(Color::WHITE),
+                None,
+                None,
+                None,
+            );
+            define_builtin_property(
+                properties,
+                effect_type,
+                exposure,
+                WHEELS,
+                exposure_label,
+                PropertyValue::Float(0.),
+                Some(-limit),
+                Some(limit),
+                Some(0.01),
+            );
+        }
         const HSL_GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_HSL;
         define_builtin_property(
             properties,
@@ -2020,6 +2090,9 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
                 }
                 if let Some(curves) = stages.curves {
                     graph.append_unary(EffectRenderOp::ColorCurves { curves: Arc::new(curves) });
+                }
+                if let Some(grade) = stages.wheels {
+                    graph.append_unary(EffectRenderOp::HdrGrading { grade: Arc::new(grade) });
                 }
                 if let Some(grade) = stages.after {
                     graph.append_unary(EffectRenderOp::IntegratedColor { grade });
