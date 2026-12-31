@@ -13,29 +13,7 @@ use mondrian_effects::{
 };
 use std::sync::Arc;
 
-fn physical_device() -> Arc<crate::GpuContext> {
-    let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("physical GPU for card projection");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
-    context
-}
-
-fn compare(expected: &[[f32; 4]], actual: &[[f32; 4]]) {
-    assert_eq!(expected.len(), actual.len());
-    for (index, (cpu, gpu)) in expected.iter().zip(actual).enumerate() {
-        assert!(
-            (0..4).all(|i| (cpu[i] - gpu[i]).abs() <= 1e-4),
-            "card pixel {index}, {cpu:?} vs {gpu:?}"
-        );
-    }
-    eprintln!(
-        "Card Dance max error {:e}",
-        max_spatial_float_error(expected, actual)
-    );
-}
+use super::surface_scene::{compare, compare_composition, physical_device};
 
 #[test]
 fn spatial_chain_card_dance_orders_three_roles_with_independent_grids_and_retimes() {
@@ -144,64 +122,14 @@ fn spatial_chain_card_dance_orders_three_roles_with_independent_grids_and_retime
         .iter()
         .zip(crate::timeline_auxiliary_frame_view(&primary).pixels())
         .any(|(a, b)| (a[1] - b[1]).abs() > 0.1));
-    let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
-    let mut table = GpuColorFrameResourceTable::new();
-    let handles = bindings.map(|(_, frame, _)| {
-        let upload = GpuColorFrameUploadPlan::from_cpu_color_frame(
-            ids.allocate().unwrap(),
-            frame,
-            product_gpu_working_texture_format(),
-            "card-dance-fixture",
-        )
-        .unwrap();
-        let resource = GpuColorFrameUploader::upload(&context.device, &context.queue, &upload);
-        let handle = resource.handle().clone();
-        table.insert(resource).unwrap();
-        handle
-    });
-    let gpu_bindings: [_; 3] = std::array::from_fn(|index| {
-        let (slot, frame, transform) = bindings[index];
-        GpuSpatialAuxiliaryRaster {
-            slot,
-            frame: &handles[index],
-            policy,
-            transform,
-            sampling: frame.rgba_f32().sampling,
-        }
-    });
-    let layers = [GpuCompositeSpatialLayer {
-        layer: spatial_test_layer(&primary),
-        spatial_plan: Some(&pipeline),
-    }];
-    let request = || GpuCompositeSpatialRequest {
-        width: 19,
-        height: 11,
-        working_color_space,
-        layers: &layers,
-    };
-    let mut encoder = context.device.create_command_encoder(&Default::default());
-    let compositor = GpuFrameCompositor::new(&context.device).unwrap();
-    assert!(matches!(
-        gpu_spatial_chain_plan_with_auxiliary(&pipeline, 19, 11, &[0, 1]),
-        Err(crate::GpuSpatialChainBlocker::MissingAuxiliaryInput { slot: 2 })
-    ));
-    let record = compositor
-        .record_with_auxiliary_spatial_effect_chains(
-            &context.device,
-            &context.queue,
-            &mut encoder,
-            &mut ids,
-            &mut table,
-            None,
-            request(),
-            &[&gpu_bindings],
-        )
-        .unwrap();
-    assert_eq!(record.diagnostics.spatial_effect_passes, 2);
-    assert_eq!(record.diagnostics.spatial_scratch_textures_peak, 0);
-    assert_eq!(record.diagnostics.cpu_fallback_composites, 0);
-    let actual = readback_composite_output(&context, encoder, &mut table, &record.output, 19, 11);
-    compare(reference.pixels(), &actual);
+    compare_composition(
+        &context,
+        &primary,
+        &pipeline,
+        bindings,
+        reference.pixels(),
+        2,
+    );
 }
 
 fn stage(p: CardDanceParameters) -> EffectGpuSpatialPass {

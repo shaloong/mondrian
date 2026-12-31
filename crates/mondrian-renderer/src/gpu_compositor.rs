@@ -1537,6 +1537,7 @@ impl GpuFrameCompositor {
                         | EffectGpuSpatialPass::VectorBlur { .. }
                         | EffectGpuSpatialPass::Caustics { .. }
                         | EffectGpuSpatialPass::CardDance { .. }
+                        | EffectGpuSpatialPass::Shatter { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. },
                     ) => true,
                     _ => false,
@@ -6294,6 +6295,7 @@ fn spatial_failure_pass(error: &crate::spatial_pass_gpu::EffectSpatialGpuError) 
         crate::spatial_pass_gpu::EffectSpatialGpuError::FieldDepth(_) => "field_depth",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Caustics(_) => "caustics",
         crate::spatial_pass_gpu::EffectSpatialGpuError::CardDance(_) => "card_dance",
+        crate::spatial_pass_gpu::EffectSpatialGpuError::Shatter(_) => "shatter",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Fog3D(_) => "fog_3d",
         crate::spatial_pass_gpu::EffectSpatialGpuError::VideoCollage(_) => "video_collage",
         crate::spatial_pass_gpu::EffectSpatialGpuError::FilmDamage(_) => "film_damage",
@@ -6485,11 +6487,13 @@ mod tests {
     mod scatter;
     mod shadow_highlight;
     mod sharpen;
+    mod shatter;
     mod simple_wire_removal;
     mod spatial_parity;
     mod spherize;
     mod split;
     mod surface_map;
+    mod surface_scene;
     mod three_way_color;
     mod time_displacement;
     mod twirl;

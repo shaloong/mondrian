@@ -57,6 +57,7 @@ mod particle_system_gpu;
 pub mod point_tracking;
 mod point_trails_gpu;
 mod shadow_highlight_gpu;
+mod shatter_gpu;
 pub mod spatial_driver;
 mod spatial_pass_gpu;
 pub mod stabilization;
