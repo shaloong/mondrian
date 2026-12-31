@@ -4641,6 +4641,18 @@ parameter-mondrian-effect-builtin-cineon-converter-highlight-label = 高光滤�
 parameter-builtin-cineon-converter-conversion-log-to-linear = 对数转线性
 parameter-builtin-cineon-converter-conversion-linear-to-log = 线性转对数
 parameter-builtin-cineon-converter-conversion-linear-to-linear = 线性转线性
+parameter-builtin-cineon-converter-conversion-film-log-to-linear = 标定胶片对数转线性
+parameter-builtin-cineon-converter-conversion-linear-to-film-log = 线性转标定胶片对数
+parameter-group-film-calibration = 胶片标定
+parameter-mondrian-effect-builtin-cineon-converter-red-lad-label = 红色 LAD 码值
+parameter-mondrian-effect-builtin-cineon-converter-green-lad-label = 绿色 LAD 码值
+parameter-mondrian-effect-builtin-cineon-converter-blue-lad-label = 蓝色 LAD 码值
+parameter-mondrian-effect-builtin-cineon-converter-red-middle-gray-label = 红色线性中灰
+parameter-mondrian-effect-builtin-cineon-converter-green-middle-gray-label = 绿色线性中灰
+parameter-mondrian-effect-builtin-cineon-converter-blue-middle-gray-label = 蓝色线性中灰
+parameter-mondrian-effect-builtin-cineon-converter-red-film-gamma-label = 红色胶片伽马
+parameter-mondrian-effect-builtin-cineon-converter-green-film-gamma-label = 绿色胶片伽马
+parameter-mondrian-effect-builtin-cineon-converter-blue-film-gamma-label = 蓝色胶片伽马
 
 ## Chromatic Adaptation 色度适应
 

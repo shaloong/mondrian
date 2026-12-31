@@ -5509,14 +5509,15 @@ fn effect_uniforms_for_ops(
             }
             EffectGpuPointOp::CineonConverter { grade } => {
                 let (params, extra0) = grade.gpu_controls();
+                let [extra1, extra2, extra3] = grade.gpu_film_controls();
                 GpuEffectUniform {
                     header: [51, 0, 0, 0],
                     params,
                     color: [0.0; 4],
                     extra0,
-                    extra1: [0.0; 4],
-                    extra2: [0.0; 4],
-                    extra3: [0.0; 4],
+                    extra1,
+                    extra2,
+                    extra3,
                 }
             }
             EffectGpuPointOp::ChromaticAdaptation { grade } => {
@@ -11189,8 +11190,29 @@ mod tests {
             color_space: WorkingColorSpace::LinearRec709,
             data,
         });
+        let film = mondrian_effects::CineonFilmCalibration {
+            lad: [402., 460., 497.],
+            middle_gray: [0.12, 0.21, 0.27],
+            gamma: [0.68, 0.75, 0.81],
+        };
         let cases = [
             ("documented defaults", CineonConverterParameters::default()),
+            (
+                "calibrated HDR decode",
+                CineonConverterParameters {
+                    conversion: CineonConversion::FilmLogToLinear,
+                    film,
+                    ..Default::default()
+                },
+            ),
+            (
+                "calibrated encode including negative values",
+                CineonConverterParameters {
+                    conversion: CineonConversion::LinearToFilmLog,
+                    film,
+                    ..Default::default()
+                },
+            ),
             (
                 "encode with the documented points",
                 CineonConverterParameters {

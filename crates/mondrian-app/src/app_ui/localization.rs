@@ -1150,6 +1150,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "高光提取" => Some("parameter-group-highlight"),
         "颜色差值键" => Some("parameter-group-color-difference-key"),
         "对数转换" => Some("parameter-group-cineon-converter"),
+        "胶片标定" => Some("parameter-group-film-calibration"),
         "色度适应" => Some("parameter-group-chromatic-adaptation"),
         "星空" => Some("parameter-group-star-burst"),
         "色彩空间转换" => Some("parameter-group-color-space-transform"),
@@ -1308,7 +1309,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6945;
+    const EXPECTED_MESSAGE_COUNT: usize = 6957;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -7006,12 +7007,65 @@ fn cineon_converter_localizes_the_animated_highlight_width() {
     let en = Localizer::new(AppUiLocale::EnUs).unwrap();
     let ty = mondrian_effects::EffectType::CineonConverter;
     let effect = mondrian_effects::instantiate_effect_node(ty.clone()).unwrap();
-    assert_eq!(effect.properties.iter().count(), 7);
+    assert_eq!(effect.properties.iter().count(), 16);
     let width = effect.properties.property(&ty.property_path("highlight")).unwrap();
     assert!(width.descriptor.schema.is_animatable);
     let address = &width.descriptor.schema.message_id;
     assert_eq!(zh.parameter_text(address, "missing"), "高光滤除");
     assert_eq!(en.parameter_text(address, "missing"), "Highlight roll-off");
+}
+
+#[test]
+fn cineon_converter_localizes_the_film_calibration_controls_and_directions() {
+    let zh = Localizer::new(AppUiLocale::ZhCn).unwrap();
+    let en = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let ty = mondrian_effects::EffectType::CineonConverter;
+    let effect = mondrian_effects::instantiate_effect_node(ty.clone()).unwrap();
+    let group = builtin_parameter_group_message_id("胶片标定").unwrap();
+    assert_eq!(zh.text(group), "胶片标定");
+    assert_eq!(en.text(group), "Film calibration");
+    for (id, chinese, english) in [
+        ("red_lad", "红色 LAD 码值", "Red LAD code"),
+        ("green_lad", "绿色 LAD 码值", "Green LAD code"),
+        ("blue_lad", "蓝色 LAD 码值", "Blue LAD code"),
+        ("red_middle_gray", "红色线性中灰", "Red linear middle gray"),
+        (
+            "green_middle_gray",
+            "绿色线性中灰",
+            "Green linear middle gray",
+        ),
+        (
+            "blue_middle_gray",
+            "蓝色线性中灰",
+            "Blue linear middle gray",
+        ),
+        ("red_film_gamma", "红色胶片伽马", "Red film gamma"),
+        ("green_film_gamma", "绿色胶片伽马", "Green film gamma"),
+        ("blue_film_gamma", "蓝色胶片伽马", "Blue film gamma"),
+    ] {
+        let property = effect.properties.property(&ty.property_path(id)).unwrap();
+        let address = &property.descriptor.schema.message_id;
+        assert_eq!(zh.parameter_text(address, "missing"), chinese);
+        assert_eq!(en.parameter_text(address, "missing"), english);
+    }
+    let conversion = effect.properties.property(&ty.property_path("conversion")).unwrap();
+    let options = &conversion.descriptor.schema.enum_options;
+    for (key, chinese, english) in [
+        (
+            "film_log_to_linear",
+            "标定胶片对数转线性",
+            "Calibrated film log to linear",
+        ),
+        (
+            "linear_to_film_log",
+            "线性转标定胶片对数",
+            "Linear to calibrated film log",
+        ),
+    ] {
+        let option = options.iter().find(|option| option.key == key).unwrap();
+        assert_eq!(zh.parameter_text(&option.message_id, "missing"), chinese);
+        assert_eq!(en.parameter_text(&option.message_id, "missing"), english);
+    }
 }
 
 #[test]

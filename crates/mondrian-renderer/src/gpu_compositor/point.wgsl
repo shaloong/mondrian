@@ -1956,6 +1956,18 @@ fn cineon_converter_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> 
     let black = effect.params.x;
     let white = effect.params.y;
     let direction = u32(effect.extra0.z + 0.5);
+    // Film modes use the grade's precomputed log2 pivot and stops per code.
+    // Only the 10-bit code is range limited. Keep linear HDR above white.
+    if (direction == 3u) {
+        let code = clamp(pixel.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0;
+        let delta = code - effect.extra1.xyz;
+        return vec4<f32>(exp2(effect.extra2.xyz + delta * effect.extra3.xyz), pixel.a);
+    }
+    if (direction == 4u) {
+        let stops = log2(max(pixel.rgb, vec3<f32>(1e-30))) - effect.extra2.xyz;
+        let code = effect.extra1.xyz + stops / effect.extra3.xyz;
+        return vec4<f32>(clamp(code / 1023.0, vec3<f32>(0.0), vec3<f32>(1.0)), pixel.a);
+    }
     var result = pixel.rgb;
     if (direction == 0u) {
         result = vec3<f32>(

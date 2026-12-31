@@ -4713,6 +4713,18 @@ parameter-mondrian-effect-builtin-cineon-converter-highlight-label = Highlight r
 parameter-builtin-cineon-converter-conversion-log-to-linear = Log to linear
 parameter-builtin-cineon-converter-conversion-linear-to-log = Linear to log
 parameter-builtin-cineon-converter-conversion-linear-to-linear = Linear to linear
+parameter-builtin-cineon-converter-conversion-film-log-to-linear = Calibrated film log to linear
+parameter-builtin-cineon-converter-conversion-linear-to-film-log = Linear to calibrated film log
+parameter-group-film-calibration = Film calibration
+parameter-mondrian-effect-builtin-cineon-converter-red-lad-label = Red LAD code
+parameter-mondrian-effect-builtin-cineon-converter-green-lad-label = Green LAD code
+parameter-mondrian-effect-builtin-cineon-converter-blue-lad-label = Blue LAD code
+parameter-mondrian-effect-builtin-cineon-converter-red-middle-gray-label = Red linear middle gray
+parameter-mondrian-effect-builtin-cineon-converter-green-middle-gray-label = Green linear middle gray
+parameter-mondrian-effect-builtin-cineon-converter-blue-middle-gray-label = Blue linear middle gray
+parameter-mondrian-effect-builtin-cineon-converter-red-film-gamma-label = Red film gamma
+parameter-mondrian-effect-builtin-cineon-converter-green-film-gamma-label = Green film gamma
+parameter-mondrian-effect-builtin-cineon-converter-blue-film-gamma-label = Blue film gamma
 
 ## Chromatic Adaptation
 
