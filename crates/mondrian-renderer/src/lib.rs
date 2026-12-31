@@ -490,7 +490,7 @@ pub use timeline_render_plan::{
     evaluate_prepared_transition_endpoint_uncached, evaluate_prepared_transition_input_elements,
     evaluate_prepared_transition_input_elements_uncached, evaluate_prepared_visual_program,
     evaluate_prepared_visual_program_for_auxiliary_preview,
-    evaluate_prepared_visual_program_with_session, mat3_to_affine, prepare_auxiliary_clip_source,
+    evaluate_prepared_visual_program_with_session, prepare_auxiliary_clip_source,
     project_affine_to_sampled_extents, PreparedAuxiliaryClipSource,
     PreparedAuxiliaryClipSourceError, TimelineAdjustmentPlan, TimelineBasicTitlePlan,
     TimelineColorDiagnostic, TimelineCrossDissolvePlan, TimelineEvaluationDiagnostics,

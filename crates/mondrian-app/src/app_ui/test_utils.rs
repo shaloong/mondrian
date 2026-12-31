@@ -24,7 +24,10 @@ pub(super) fn mask_editor_test_state(
     sequence.settings.frame_rate = Rational::new(25, 1);
     sequence.add_video_track();
     let tt = |frame| TimelineTime::new(frame, 25).unwrap();
-    let clip = Clip::new(AssetId::new(), tt(10), tt(20)).unwrap();
+    // The mask editor needs a known source grid. Solid clips own the sequence
+    // grid and require neither a media probe nor a decoder in shell tests.
+    let clip =
+        Clip::new_solid_color(AssetId::new(), mondrian_core::Color::BLACK, tt(10), tt(20)).unwrap();
     let clip_id = clip.id;
     sequence.video_tracks[0].add_clip(clip).unwrap();
     let mut state = crate::app::AppState::new();

@@ -2441,7 +2441,7 @@ impl AppUiAppRoot {
                 }
                 Some(None)
             }
-            MaskEditorEdit::WriteShape { author_time, original, shape } => {
+            MaskEditorEdit::WriteShape { author_time, sequence_from_source, original, shape } => {
                 use crate::app::ui_actions::{
                     visual_mask_write_shape_action, VisualMaskWriteShapePayload,
                 };
@@ -2454,6 +2454,7 @@ impl AppUiAppRoot {
                         window.target == target
                             && window.overlay.editable
                             && window.author_time == author_time
+                            && window.overlay.sequence_from_source == sequence_from_source
                             && mask_shape_from_viewer(window.overlay.shape.clone()) == original
                     })
                     .map(|_| {
@@ -6728,10 +6729,23 @@ mod tests {
         let write = |author_time, original| {
             MaskEditorAction::action(
                 target,
-                MaskEditorEdit::WriteShape { author_time, original, shape: shape.clone() },
+                MaskEditorEdit::WriteShape {
+                    author_time,
+                    sequence_from_source: window.overlay.sequence_from_source,
+                    original,
+                    shape: shape.clone(),
+                },
             )
         };
         let live = write(window.author_time, original.clone());
+        let track = &mut state.active_sequence_mut_uncommitted().unwrap().video_tracks[0];
+        track.clips[0].transform.set_position(Vec2::new(40., 30.));
+        assert_eq!(
+            root.try_handle_mask_editor_action(&live, &state),
+            Some(None)
+        );
+        let track = &mut state.active_sequence_mut_uncommitted().unwrap().video_tracks[0];
+        track.clips[0].transform.set_position(Vec2::ZERO);
         let wrong_time = write(TimelineTime::new(1, 25).unwrap(), original.clone());
         let wrong_shape = write(window.author_time, shape.clone());
         for stale in [&wrong_time, &wrong_shape] {

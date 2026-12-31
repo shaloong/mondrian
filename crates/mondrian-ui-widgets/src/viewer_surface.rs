@@ -658,7 +658,7 @@ impl ViewerSurface {
         self
     }
 
-    /// Present one selected Power Window in normalized canvas coordinates.
+    /// Present one selected Power Window in source coordinates with its sequence projection.
     pub fn with_power_window(mut self, window: ViewerPowerWindow) -> Self {
         self.power_window_editor = Some(PowerWindowEditor::new(window));
         self
@@ -2744,9 +2744,77 @@ mod tests {
     }
 
     #[test]
+    fn power_window_rotated_reflection_drags_the_original_rectangle_corner() {
+        use std::rc::Rc;
+        let edits = Rc::new(RefCell::new(Vec::new()));
+        let captured = edits.clone();
+        let mut viewer = ViewerSurface::new("Reflected", 1920, 1080)
+            .with_power_window(ViewerPowerWindow {
+                sequence_from_source: [0., -0.4, 0.8, -0.5, 0., 0.75],
+                shape: ViewerPowerWindowShape::Rectangle {
+                    x: 0.25,
+                    y: 0.25,
+                    width: 0.25,
+                    height: 0.25,
+                    corner_radius: 0.03,
+                },
+                editable: true,
+            })
+            .on_power_window_edit(move |shape| {
+                captured.borrow_mut().push(shape);
+                Action::DeselectAll
+            });
+        viewer.layout(Rect::new(30., 70., 800., 520.));
+        let canvas = viewer.canvas_rect();
+        let screen = |x, y| Point::new(canvas.x + x * canvas.width, canvas.y + y * canvas.height);
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+        let down = |position| UiEvent::MouseDown {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        };
+        viewer.event(&down(screen(0.25, 0.25)), &mut ctx);
+        assert!(ctx.requests.pointer_capture.is_none());
+        viewer.event(&down(screen(0.7, 0.625)), &mut ctx);
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Capture(viewer.id()))
+        );
+        let end = screen(0.75, 0.6875);
+        viewer.event(
+            &UiEvent::MouseMove { position: end, modifiers: Modifiers::none() },
+            &mut ctx,
+        );
+        assert!(edits.borrow().is_empty());
+        viewer.event(
+            &UiEvent::MouseUp {
+                position: end,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(actions.borrow().as_slice(), &[Action::DeselectAll]);
+        let ViewerPowerWindowShape::Rectangle { x, y, width, height, corner_radius } =
+            edits.borrow()[0].clone()
+        else {
+            panic!("must preserve the source shape type")
+        };
+        assert!((x - 0.125).abs() < 1e-6 && (y - 0.125).abs() < 1e-6);
+        assert!((width - 0.375).abs() < 1e-6 && (height - 0.375).abs() < 1e-6);
+        assert_eq!(corner_radius, 0.03);
+    }
+
+    #[test]
     fn power_window_drag_captures_pointer_and_dispatches_once_on_release() {
         let mut viewer = ViewerSurface::new("Scene 01", 1920, 1080)
             .with_power_window(ViewerPowerWindow {
+                sequence_from_source: [1., 0., 0., 0., 1., 0.],
                 shape: ViewerPowerWindowShape::Rectangle {
                     x: 0.2,
                     y: 0.2,
@@ -2827,6 +2895,7 @@ mod tests {
         };
         let initial = vec![anchor([0.2, 0.2]), anchor([0.5, 0.3]), anchor([0.8, 0.8])];
         let window = ViewerPowerWindow {
+            sequence_from_source: [1., 0., 0., 0., 1., 0.],
             shape: ViewerPowerWindowShape::Bezier { points: initial.clone(), closed: true },
             editable: true,
         };
@@ -2934,6 +3003,7 @@ mod tests {
         };
         let mut viewer = ViewerSurface::new("Scene 01", 1920, 1080)
             .with_power_window(ViewerPowerWindow {
+                sequence_from_source: [1., 0., 0., 0., 1., 0.],
                 shape: ViewerPowerWindowShape::Bezier {
                     points: vec![point(0.2), point(0.8)],
                     closed: false,

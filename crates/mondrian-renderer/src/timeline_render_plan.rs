@@ -2015,10 +2015,6 @@ fn metadata_line_label(
     })
 }
 
-pub fn mat3_to_affine(cols: [f32; 9]) -> [f32; 6] {
-    [cols[0], cols[3], cols[6], cols[1], cols[4], cols[7]]
-}
-
 /// Project an authoring-space affine transform into reduced-resolution render extents.
 ///
 /// Timeline transforms map full-resolution source pixel coordinates into the

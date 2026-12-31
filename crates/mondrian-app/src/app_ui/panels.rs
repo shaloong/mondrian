@@ -2002,6 +2002,30 @@ fn viewer_media_picture_geometry(
     .ok()
 }
 
+/// Match the compositor's order. Normalize only at the two endpoints so the
+/// Viewer can resize or render a proxy without changing source-space edits.
+fn mask_sequence_projection(
+    placement: [f32; 6],
+    picture: Option<mondrian_core::ResolvedPictureGeometry>,
+    source: mondrian_core::Resolution,
+    output: mondrian_core::Resolution,
+) -> Option<[f32; 6]> {
+    let (placement, source) = match picture {
+        Some(geometry) => (
+            mondrian_core::compose_picture_affine(placement, geometry.source_to_display_affine())?,
+            geometry.encoded_resolution(),
+        ),
+        None => (placement, source),
+    };
+    // Same cutoff as the timeline sampler, measured before normalization.
+    let det = placement[0] * placement[4] - placement[1] * placement[3];
+    if !det.is_finite() || det.abs() <= 1.0e-6 {
+        return None;
+    }
+    let unit = mondrian_core::Resolution { width: 1, height: 1 };
+    mondrian_renderer::project_affine_to_sampled_extents(placement, source, unit, output, unit)
+}
+
 pub(super) fn viewer_power_window_model(
     state: &AppState,
     sequence: &Sequence,
@@ -2011,7 +2035,33 @@ pub(super) fn viewer_power_window_model(
     let (resolved_selection, clip) = clip_for_selection(sequence, &selection)?;
     let mask = clip.mask(target.mask_id)?;
     let timeline_time = state.current_timeline_time().ok()?.unwrap_or(sequence.playhead);
+    let track = sequence
+        .video_tracks
+        .iter()
+        .find(|track| track.id == resolved_selection.track_id)?;
+    if !track.is_visible
+        || track.is_muted
+        || clip.is_disabled
+        || !clip.contains(timeline_time).ok()?
+    {
+        return None;
+    }
     let author_time = clip.clamped_visual_author_time(timeline_time).ok()?;
+    let picture = if clip.media_asset_id().is_some() {
+        Some(viewer_media_picture_geometry(state, clip)?)
+    } else {
+        None
+    };
+    let source = match clip.nested_sequence_id() {
+        Some(child) => state.sequences().iter().find(|s| s.id == child)?.settings.resolution,
+        None => sequence.settings.resolution,
+    };
+    let sequence_from_source = mask_sequence_projection(
+        clip.transform.evaluate_affine(author_time),
+        picture,
+        source,
+        sequence.settings.resolution,
+    )?;
     let shape = viewer_power_window_shape(&mask.evaluate_at(author_time).shape);
     Some(ViewerPowerWindowModel {
         target,
@@ -2019,9 +2069,8 @@ pub(super) fn viewer_power_window_model(
         presentation: MaskEditorSettings::default(),
         overlay: ViewerPowerWindow {
             shape,
-            editable: !state.is_playing()
-                && !mask.locked
-                && !selected_clip_track_is_locked(state, resolved_selection),
+            sequence_from_source,
+            editable: !state.is_playing() && !mask.locked && !track.is_locked,
         },
     })
 }
@@ -5339,12 +5388,14 @@ pub(super) fn configure_viewer_power_window(
     surface.replace_power_window_projection(window.map(|window| {
         let target = window.target;
         let author_time = window.author_time;
+        let sequence_from_source = window.overlay.sequence_from_source;
         let original = mask_shape_from_viewer(window.overlay.shape.clone());
         let action: Box<mondrian_ui_widgets::ViewerPowerWindowAction> = Box::new(move |shape| {
             MaskEditorAction::action(
                 target,
                 MaskEditorEdit::WriteShape {
                     author_time,
+                    sequence_from_source,
                     original: original.clone(),
                     shape: mask_shape_from_viewer(shape),
                 },

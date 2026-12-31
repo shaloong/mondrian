@@ -14866,6 +14866,62 @@ fn inspector_projects_mask_identity_and_emits_closed_product_actions() {
 }
 
 #[test]
+fn viewer_power_window_follows_oriented_anamorphic_media_and_nested_raster_extents() {
+    use mondrian_core::{
+        PictureOrientation, PictureStreamMetadata, Resolution, ResolvedPictureGeometry,
+        SampleAspectRatio,
+    };
+    let output = Resolution { width: 256, height: 128 };
+    let picture = ResolvedPictureGeometry::resolve_with_overrides(
+        Resolution { width: 128, height: 64 },
+        PictureStreamMetadata {
+            sample_aspect_ratio: Some(SampleAspectRatio::new(2, 1).unwrap()),
+            orientation: PictureOrientation::RotateClockwise90,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    // The source point (32,48) displays at (16,64) after PAR and orientation,
+    // then the reflected, resized Clip places it at (128,52) in the sequence.
+    let [a, b, tx, c, d, ty] =
+        mask_sequence_projection([-2., 0., 160., 0., 0.5, 20.], Some(picture), output, output)
+            .unwrap();
+    assert_eq!(a * 0.25 + b * 0.75 + tx, 0.5);
+    assert_eq!(c * 0.25 + d * 0.75 + ty, 52. / 128.);
+    let child = Resolution { width: 64, height: 32 };
+    assert_eq!(
+        mask_sequence_projection([1., 0., 0., 0., 1., 0.], None, child, output),
+        Some([0.25, 0., 0., 0., 0.25, 0.])
+    );
+    assert!(mask_sequence_projection([0., 0., 0., 0., 1., 0.], None, child, output).is_none());
+    assert!(
+        mask_sequence_projection([1., 0., f32::NAN, 0., 1., 0.], None, child, output).is_none()
+    );
+}
+
+#[test]
+fn viewer_power_window_refuses_a_media_mask_without_a_resolvable_picture() {
+    let mut sequence = Sequence::new("Offline media");
+    let mut clip = Clip::new(
+        AssetId::new(),
+        TimelineTime::ZERO,
+        TimelineTime::new(1, 1).unwrap(),
+    )
+    .unwrap();
+    let clip_id = clip.id;
+    let mask = clip.add_mask_component(mondrian_core::mask_data::MaskComponent::new(
+        "Missing grid".into(),
+        Default::default(),
+    ));
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    state.select_mask_by_id(clip_id, mask).unwrap();
+    assert!(viewer_power_window_model(&state, state.active_sequence().unwrap()).is_none());
+}
+
+#[test]
 fn viewer_power_window_projection_round_trips_bezier_handles_without_loss() {
     let shape = MaskShape::Path {
         points: vec![

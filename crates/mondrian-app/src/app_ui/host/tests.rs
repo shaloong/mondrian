@@ -687,6 +687,7 @@ fn mask_editor_queue_commits_only_the_live_shape_once() {
             target,
             MaskEditorEdit::WriteShape {
                 author_time,
+                sequence_from_source: window.overlay.sequence_from_source,
                 original: original.clone(),
                 shape: shape.clone(),
             },

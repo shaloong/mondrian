@@ -1,6 +1,6 @@
 //! Domain-light Power Window projection and Viewer gesture controller.
 //!
-//! Geometry is normalized to the complete Viewer canvas. The controller owns
+//! Geometry stays normalized to the source raster. The controller owns
 //! only an in-gesture preview; a completed drag emits one complete shape value
 //! and the App authoring transaction remains the sole authority.
 
@@ -58,8 +58,59 @@ pub enum ViewerPowerWindowShape {
 pub struct ViewerPowerWindow {
     /// Evaluated geometry at the current Clip-local author time.
     pub shape: ViewerPowerWindowShape,
+    /// Row-major affine mapping normalized source edges to normalized sequence
+    /// edges, including source orientation, sample aspect and Clip transform.
+    pub sequence_from_source: [f32; 6],
     /// Whether Viewer gestures may author a replacement shape.
     pub editable: bool,
+}
+
+/// One projection for every draw, hit test, selection and inverse drag.
+/// Retaining the inverse in f64 avoids subtracting a large screen offset
+/// from another rounded normalized coordinate on every pointer move.
+#[derive(Clone, Copy)]
+struct CanvasProjection {
+    screen_from_source: [f32; 6],
+    inverse_basis: [f64; 4],
+}
+
+impl ViewerPowerWindow {
+    fn projection(&self, canvas: Rect) -> Option<CanvasProjection> {
+        if canvas.width <= 0. || canvas.height <= 0. {
+            return None;
+        }
+        let screen_from_source = mondrian_core::compose_picture_affine(
+            [canvas.width, 0., canvas.x, 0., canvas.height, canvas.y],
+            self.sequence_from_source,
+        )?;
+        let [a, b, _, c, d, _] = screen_from_source.map(f64::from);
+        let det = a * d - b * c;
+        // Reject collapsed or nearly parallel axes. A reflection has a valid
+        // negative determinant, and an isotropic small zoom is well conditioned.
+        let norm = a.hypot(c).max(b.hypot(d));
+        if det.abs() <= f64::from(f32::EPSILON) * norm * norm {
+            return None;
+        }
+        Some(CanvasProjection {
+            screen_from_source,
+            inverse_basis: [d, -b, -c, a].map(|v| v / det),
+        })
+    }
+}
+
+impl CanvasProjection {
+    fn screen(self, [x, y]: [f32; 2]) -> Point {
+        let [a, b, tx, c, d, ty] = self.screen_from_source;
+        Point::new(a * x + b * y + tx, c * x + d * y + ty)
+    }
+
+    fn source(self, p: Point) -> Option<[f32; 2]> {
+        let [a, b, c, d] = self.inverse_basis;
+        let x = f64::from(p.x) - f64::from(self.screen_from_source[2]);
+        let y = f64::from(p.y) - f64::from(self.screen_from_source[5]);
+        let local = [(a * x + b * y) as f32, (c * x + d * y) as f32];
+        local.iter().all(|v| v.is_finite()).then_some(local)
+    }
 }
 
 /// Viewer-only colors and visibility; independent of the authored mask matte.
@@ -170,6 +221,7 @@ impl PowerWindowEditor {
 
     pub(super) fn start_anchor_selection(&mut self, canvas: Rect, point: Point) -> bool {
         if !self.authored.editable
+            || self.authored.projection(canvas).is_none()
             || self.is_dragging()
             || !canvas.contains(point)
             || !matches!(self.preview, ViewerPowerWindowShape::Bezier { .. })
@@ -191,14 +243,10 @@ impl PowerWindowEditor {
         canvas: Rect,
         point: Point,
     ) -> Option<ViewerPowerWindowShape> {
-        if !self.authored.editable
-            || self.is_dragging()
-            || !canvas.contains(point)
-            || canvas.width <= 0.0
-            || canvas.height <= 0.0
-        {
+        if !self.authored.editable || self.is_dragging() || !canvas.contains(point) {
             return None;
         }
+        let canvas = self.authored.projection(canvas)?;
         let ViewerPowerWindowShape::Bezier { points, closed } = &self.preview else {
             return None;
         };
@@ -206,8 +254,7 @@ impl PowerWindowEditor {
             return None;
         }
         if points.iter().any(|anchor| {
-            distance_squared(canvas_point(canvas, anchor.position), point)
-                <= HIT_RADIUS * HIT_RADIUS
+            distance_squared(canvas.screen(anchor.position), point) <= HIT_RADIUS * HIT_RADIUS
         }) {
             return None;
         }
@@ -226,6 +273,12 @@ impl PowerWindowEditor {
         if !self.authored.editable || self.is_dragging() || !canvas.contains(point) {
             return false;
         }
+        let Some(canvas) = self.authored.projection(canvas) else {
+            return false;
+        };
+        let Some(origin_pointer) = canvas.source(point) else {
+            return false;
+        };
         let Some(handle) = self.hit_test(canvas, point) else {
             return false;
         };
@@ -237,7 +290,7 @@ impl PowerWindowEditor {
         }
         self.gesture = Some(Gesture::Geometry(DragState {
             handle,
-            origin_pointer: normalized_point(canvas, point),
+            origin_pointer,
             origin_shape: self.preview.clone(),
         }));
         self.hovered = Some(handle);
@@ -245,11 +298,13 @@ impl PowerWindowEditor {
     }
 
     pub(crate) fn pointer_move(&mut self, canvas: Rect, point: Point) -> bool {
+        let Some(canvas) = self.authored.projection(canvas) else {
+            return self.is_dragging();
+        };
         match &mut self.gesture {
             Some(Gesture::Geometry(drag)) => {
-                if point.x.is_finite() && point.y.is_finite() {
-                    let shape =
-                        dragged_shape(drag, normalized_point(canvas, point), &self.selected);
+                if let Some(source) = canvas.source(point) {
+                    let shape = dragged_shape(drag, source, &self.selected);
                     self.set_preview(shape);
                 }
                 return true;
@@ -273,26 +328,24 @@ impl PowerWindowEditor {
         canvas: Rect,
         point: Point,
     ) -> Option<ViewerPowerWindowShape> {
+        let Some(canvas) = self.authored.projection(canvas) else {
+            self.cancel();
+            return None;
+        };
         match self.gesture.take()? {
             Gesture::Geometry(drag) => {
-                if !point.x.is_finite() || !point.y.is_finite() {
+                let Some(source) = canvas.source(point) else {
                     self.set_preview(self.authored.shape.clone());
                     return None;
-                }
-                self.set_preview(dragged_shape(
-                    &drag,
-                    normalized_point(canvas, point),
-                    &self.selected,
-                ));
+                };
+                self.set_preview(dragged_shape(&drag, source, &self.selected));
                 self.hovered = self.hit_test(canvas, point);
                 (self.preview != self.authored.shape).then(|| self.preview.clone())
             }
             Gesture::AnchorSelection(selection) => {
                 if let ViewerPowerWindowShape::Bezier { points, .. } = &self.preview
-                    && let Some(indices) = selection.finish(
-                        point,
-                        points.iter().map(|p| canvas_point(canvas, p.position)),
-                    )
+                    && let Some(indices) =
+                        selection.finish(point, points.iter().map(|p| canvas.screen(p.position)))
                 {
                     self.selected = indices;
                 }
@@ -311,12 +364,15 @@ impl PowerWindowEditor {
     }
 
     pub(crate) fn paint(&self, ctx: &mut PaintContext, canvas: Rect) {
+        let Some(canvas) = self.authored.projection(canvas) else {
+            return;
+        };
         let accent = self.style.color.unwrap_or(ctx.theme.colors.accent);
         let fill_opacity = f32::from(self.style.fill_opacity_percent.min(100)) / 100.0;
         if fill_opacity > 0.0 {
             let triangles = self.fill_triangles.get_or_init(|| overlay_triangles(&self.preview));
             if !triangles.is_empty() {
-                let vertices: Vec<_> = triangles.iter().map(|&p| canvas_point(canvas, p)).collect();
+                let vertices: Vec<_> = triangles.iter().map(|&p| canvas.screen(p)).collect();
                 ctx.encoder.draw_triangles(&vertices, color_with_alpha(accent, fill_opacity));
             }
         }
@@ -339,7 +395,7 @@ impl PowerWindowEditor {
                 for (index, point) in corners.into_iter().enumerate() {
                     paint_handle(
                         ctx,
-                        canvas_point(canvas, point),
+                        canvas.screen(point),
                         self.hovered == Some(Handle::RectangleCorner(index)),
                         accent,
                     );
@@ -362,15 +418,15 @@ impl PowerWindowEditor {
                 ] {
                     if handle != Handle::EllipseCenter {
                         ctx.encoder.draw_line(
-                            canvas_point(canvas, *center),
-                            canvas_point(canvas, point),
+                            canvas.screen(*center),
+                            canvas.screen(point),
                             1.0,
                             muted,
                         );
                     }
                     paint_handle(
                         ctx,
-                        canvas_point(canvas, point),
+                        canvas.screen(point),
                         self.hovered == Some(handle),
                         accent,
                     );
@@ -395,21 +451,21 @@ impl PowerWindowEditor {
                         (Handle::BezierControlOut(index), control_out),
                     ] {
                         ctx.encoder.draw_line(
-                            canvas_point(canvas, anchor),
-                            canvas_point(canvas, control),
+                            canvas.screen(anchor),
+                            canvas.screen(control),
                             1.0,
                             muted,
                         );
                         paint_handle(
                             ctx,
-                            canvas_point(canvas, control),
+                            canvas.screen(control),
                             self.hovered == Some(handle),
                             muted,
                         );
                     }
                     paint_handle(
                         ctx,
-                        canvas_point(canvas, anchor),
+                        canvas.screen(anchor),
                         self.hovered == Some(Handle::BezierAnchor(index))
                             || self.selected.binary_search(&index).is_ok(),
                         accent,
@@ -419,18 +475,18 @@ impl PowerWindowEditor {
         }
     }
 
-    fn hit_test(&self, canvas: Rect, point: Point) -> Option<Handle> {
+    fn hit_test(&self, canvas: CanvasProjection, point: Point) -> Option<Handle> {
         let handles = shape_handles(&self.preview);
         handles
             .into_iter()
             .filter_map(|(handle, normalized)| {
-                let distance = distance_squared(canvas_point(canvas, normalized), point);
+                let distance = distance_squared(canvas.screen(normalized), point);
                 (distance <= HIT_RADIUS * HIT_RADIUS).then_some((handle, distance))
             })
             .min_by(|left, right| left.1.total_cmp(&right.1))
             .map(|(handle, _)| handle)
             .or_else(|| {
-                shape_contains_or_near(&self.preview, normalized_point(canvas, point))
+                shape_contains_or_near(&self.preview, canvas.source(point)?, canvas)
                     .then_some(Handle::Body)
             })
     }
@@ -441,6 +497,9 @@ fn dragged_shape(
     pointer: [f32; 2],
     selected: &[usize],
 ) -> ViewerPowerWindowShape {
+    if pointer == drag.origin_pointer {
+        return drag.origin_shape.clone();
+    }
     let delta = sub(pointer, drag.origin_pointer);
     let mut shape = drag.origin_shape.clone();
     match (&mut shape, drag.handle) {
@@ -535,7 +594,11 @@ fn shape_handles(shape: &ViewerPowerWindowShape) -> Vec<(Handle, [f32; 2])> {
     }
 }
 
-fn shape_contains_or_near(shape: &ViewerPowerWindowShape, point: [f32; 2]) -> bool {
+fn shape_contains_or_near(
+    shape: &ViewerPowerWindowShape,
+    point: [f32; 2],
+    canvas: CanvasProjection,
+) -> bool {
     match shape {
         ViewerPowerWindowShape::Rectangle { x, y, width, height, .. } => {
             point[0] >= *x && point[0] <= *x + *width && point[1] >= *y && point[1] <= *y + *height
@@ -549,9 +612,17 @@ fn shape_contains_or_near(shape: &ViewerPowerWindowShape, point: [f32; 2]) -> bo
             dx * dx + dy * dy <= 1.0
         }
         ViewerPowerWindowShape::Bezier { points, closed } => {
-            let polygon = bezier_polyline(points, *closed);
-            (*closed && point_in_polygon(point, &polygon))
-                || polyline_distance_squared(point, &polygon) <= 0.0004
+            let mut polygon = bezier_polyline(points, *closed);
+            if *closed && point_in_polygon(point, &polygon) {
+                return true;
+            }
+            // Keep the open-curve hit tolerance in pixels at every zoom.
+            for p in &mut polygon {
+                let screen = canvas.screen(*p);
+                *p = [screen.x, screen.y];
+            }
+            let p = canvas.screen(point);
+            polyline_distance_squared([p.x, p.y], &polygon) <= HIT_RADIUS * HIT_RADIUS
         }
     }
 }
@@ -681,7 +752,7 @@ fn bezier_polyline_with_steps(
 fn nearest_bezier_segment(
     points: &[ViewerPowerWindowBezierPoint],
     closed: bool,
-    canvas: Rect,
+    canvas: CanvasProjection,
     pointer: Point,
 ) -> Option<(usize, f32)> {
     let segment_count = if closed {
@@ -692,16 +763,13 @@ fn nearest_bezier_segment(
     let mut nearest = None::<(usize, f32, f32)>;
     for segment in 0..segment_count {
         let next = (segment + 1) % points.len();
-        let mut previous = canvas_point(canvas, points[segment].position);
+        let mut previous = canvas.screen(points[segment].position);
         for step in 1..=CURVE_STEPS {
-            let current = canvas_point(
-                canvas,
-                cubic(
-                    points[segment],
-                    points[next],
-                    step as f32 / CURVE_STEPS as f32,
-                ),
-            );
+            let current = canvas.screen(cubic(
+                points[segment],
+                points[next],
+                step as f32 / CURVE_STEPS as f32,
+            ));
             let delta_x = current.x - previous.x;
             let delta_y = current.y - previous.y;
             let length_squared = delta_x * delta_x + delta_y * delta_y;
@@ -780,23 +848,19 @@ fn cubic(a: ViewerPowerWindowBezierPoint, b: ViewerPowerWindowBezierPoint, t: f3
 
 fn paint_polyline(
     ctx: &mut PaintContext,
-    canvas: Rect,
+    canvas: CanvasProjection,
     points: &[[f32; 2]],
     closed: bool,
     color: mondrian_core::Color,
 ) {
     for pair in points.windows(2) {
-        ctx.encoder.draw_line(
-            canvas_point(canvas, pair[0]),
-            canvas_point(canvas, pair[1]),
-            1.5,
-            color,
-        );
+        ctx.encoder
+            .draw_line(canvas.screen(pair[0]), canvas.screen(pair[1]), 1.5, color);
     }
     if closed && points.len() > 2 {
         ctx.encoder.draw_line(
-            canvas_point(canvas, points[points.len() - 1]),
-            canvas_point(canvas, points[0]),
+            canvas.screen(points[points.len() - 1]),
+            canvas.screen(points[0]),
             1.5,
             color,
         );
@@ -823,20 +887,6 @@ fn paint_handle(ctx: &mut PaintContext, point: Point, hovered: bool, color: mond
         },
         radius,
     );
-}
-
-fn canvas_point(canvas: Rect, point: [f32; 2]) -> Point {
-    Point::new(
-        canvas.x + point[0] * canvas.width,
-        canvas.y + point[1] * canvas.height,
-    )
-}
-
-fn normalized_point(canvas: Rect, point: Point) -> [f32; 2] {
-    [
-        (point.x - canvas.x) / canvas.width.max(f32::EPSILON),
-        (point.y - canvas.y) / canvas.height.max(f32::EPSILON),
-    ]
 }
 
 fn add(left: [f32; 2], right: [f32; 2]) -> [f32; 2] {
@@ -988,8 +1038,11 @@ mod tests {
             closed: false,
         };
         let canvas = Rect::new(0.0, 0.0, 200.0, 100.0);
-        let mut editor =
-            PowerWindowEditor::new(ViewerPowerWindow { shape: shape.clone(), editable: true });
+        let mut editor = PowerWindowEditor::new(ViewerPowerWindow {
+            sequence_from_source: [1., 0., 0., 0., 1., 0.],
+            shape: shape.clone(),
+            editable: true,
+        });
         assert!(editor.insert_bezier_point(canvas, Point::new(100.0, 20.0)).is_none());
         assert!(editor.insert_bezier_point(canvas, Point::new(40.0, 50.0)).is_none());
         assert_eq!(editor.preview, shape);
@@ -1001,7 +1054,11 @@ mod tests {
         assert_eq!(points.len(), 3);
         assert_point_close(points[1].position, [0.5, 0.5]);
 
-        let mut locked = PowerWindowEditor::new(ViewerPowerWindow { shape, editable: false });
+        let mut locked = PowerWindowEditor::new(ViewerPowerWindow {
+            sequence_from_source: [1., 0., 0., 0., 1., 0.],
+            shape,
+            editable: false,
+        });
         assert!(locked.insert_bezier_point(canvas, Point::new(100.0, 50.0)).is_none());
     }
 
@@ -1115,8 +1172,15 @@ mod tests {
             closed: false,
         };
 
-        assert!(!shape_contains_or_near(&shape, [0.5, 0.4]));
-        assert!(shape_contains_or_near(&shape, [0.5, 0.2]));
+        let projection = ViewerPowerWindow {
+            shape: shape.clone(),
+            editable: true,
+            sequence_from_source: [1., 0., 0., 0., 1., 0.],
+        }
+        .projection(Rect::new(0., 0., 500., 400.))
+        .unwrap();
+        assert!(!shape_contains_or_near(&shape, [0.5, 0.4], projection));
+        assert!(shape_contains_or_near(&shape, [0.5, 0.2], projection));
     }
 
     #[test]
@@ -1129,9 +1193,68 @@ mod tests {
     }
 
     #[test]
+    fn power_window_invalid_projection_cancels_without_fabricating_a_drag() {
+        let window = ViewerPowerWindow {
+            shape: ViewerPowerWindowShape::Ellipse { center: [0.5; 2], radii: [0.2; 2] },
+            editable: true,
+            sequence_from_source: [1., 0., 0., 0., 1., 0.],
+        };
+        let canvas = Rect::new(5., 7., 300., 200.);
+        let center = canvas.center();
+        for sequence_from_source in [
+            [1., 1., 0., 1., 1., 0.],
+            [0., 0., 0.5, 0., 1., 0.],
+            [1., 0., f32::NAN, 0., 1., 0.],
+        ] {
+            let mut editor = PowerWindowEditor::new(ViewerPowerWindow {
+                sequence_from_source,
+                ..window.clone()
+            });
+            assert!(!editor.pointer_down(canvas, center));
+            assert!(!editor.is_dragging());
+        }
+        let mut editor = PowerWindowEditor::new(window.clone());
+        assert!(editor.pointer_down(canvas, center));
+        assert!(editor.pointer_move(canvas, Point::new(100., 120.)));
+        assert_ne!(editor.preview, window.shape);
+        assert!(editor.pointer_up(Rect::new(0., 0., 0., 200.), center).is_none());
+        assert_eq!(editor.preview, window.shape);
+        assert!(!editor.is_dragging());
+    }
+
+    #[test]
+    fn power_window_projected_bezier_selection_and_split_stay_in_source_space() {
+        let anchor = |x| ViewerPowerWindowBezierPoint {
+            position: [x, 0.5],
+            control_in: [0.; 2],
+            control_out: [0.; 2],
+        };
+        let mut editor = PowerWindowEditor::new(ViewerPowerWindow {
+            shape: ViewerPowerWindowShape::Bezier {
+                points: vec![anchor(0.25), anchor(0.75)],
+                closed: false,
+            },
+            editable: true,
+            sequence_from_source: [0., -0.5, 0.625, 0.5, 0., 0.125],
+        });
+        let canvas = Rect::new(10., 20., 400., 400.);
+        assert!(editor.start_anchor_selection(canvas, Point::new(144., 104.)));
+        assert!(editor.pointer_up(canvas, Point::new(176., 136.)).is_none());
+        assert_eq!(editor.selected_anchors(), &[0]);
+        assert!(editor.insert_bezier_point(canvas, Point::new(210., 220.)).is_none());
+        let Some(ViewerPowerWindowShape::Bezier { points, .. }) =
+            editor.insert_bezier_point(canvas, Point::new(160., 170.))
+        else {
+            panic!("split projected segment");
+        };
+        assert_point_close(points[1].position, [0.5, 0.5]);
+    }
+
+    #[test]
     fn readonly_editor_refuses_gesture_and_emits_no_shape() {
         let canvas = Rect::new(0.0, 0.0, 100.0, 100.0);
         let mut editor = PowerWindowEditor::new(ViewerPowerWindow {
+            sequence_from_source: [1., 0., 0., 0., 1., 0.],
             shape: ViewerPowerWindowShape::Rectangle {
                 x: 0.2,
                 y: 0.2,

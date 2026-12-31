@@ -181,6 +181,7 @@ pub(super) enum MaskEditorEdit {
     Presentation(MaskEditorSetting),
     WriteShape {
         author_time: TimelineTime,
+        sequence_from_source: [f32; 6],
         original: MaskShape,
         shape: MaskShape,
     },
