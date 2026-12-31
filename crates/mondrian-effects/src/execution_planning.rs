@@ -59,6 +59,39 @@ pub struct EffectRasterBounds {
     origin_half_pixels: [i64; 2],
 }
 
+/// The original layer and a stage's actual allocation in layer coordinates.
+/// Extent differences alone cannot recover a one-sided expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectRasterStage {
+    /// Grid against which the source-local controls were authored.
+    pub primary: EffectFrameExtent,
+    /// Placement after the preceding raster changes.
+    pub bounds: EffectRasterBounds,
+}
+
+impl From<EffectFrameExtent> for EffectRasterStage {
+    fn from(primary: EffectFrameExtent) -> Self {
+        Self {
+            primary,
+            bounds: EffectRasterBounds::from_extent(primary),
+        }
+    }
+}
+
+impl EffectRasterStage {
+    /// Bind the planned coordinates to the actual frame or texture.
+    pub fn bind(
+        self,
+        actual: EffectFrameExtent,
+    ) -> Result<(EffectFrameExtent, EffectRasterBounds), crate::EffectFloatFrameError> {
+        let expected = self.bounds.extent();
+        if expected != actual {
+            return Err(crate::EffectFloatFrameError::GridExtentMismatch { expected, actual });
+        }
+        Ok((self.primary, self.bounds))
+    }
+}
+
 /// Exact uniform upscale ratio for an authored Float32 percentage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EffectRasterScale(u32);
@@ -198,6 +231,8 @@ pub enum EffectRasterChange {
     Preserve,
     /// Add an integer border on both sides of each axis.
     Outset([u32; 2]),
+    /// Grow only where the projected lens can write into the exterior.
+    Magnify(crate::MagnifyGrade),
     /// Uniformly enlarge the grid about its center.
     Upscale(EffectRasterScale),
     /// Replace both dimensions around the current center, preserving an empty input.
@@ -209,7 +244,7 @@ impl EffectRasterChange {
     pub const fn is_identity(self) -> bool {
         match self {
             Self::Preserve | Self::Outset([0, 0]) => true,
-            Self::Outset(_) | Self::Regrid(_) => false,
+            Self::Outset(_) | Self::Regrid(_) | Self::Magnify(_) => false,
             Self::Upscale(scale) => scale.is_identity(),
         }
     }
@@ -263,6 +298,7 @@ impl EffectRasterBounds {
         match change {
             EffectRasterChange::Preserve => Some(self),
             EffectRasterChange::Outset(outset) => self.checked_outset(outset),
+            EffectRasterChange::Magnify(grade) => grade.checked_bounds(self),
             EffectRasterChange::Upscale(scale) => {
                 self.checked_regrid(scale.checked_extent(self.extent)?)
             }
@@ -288,8 +324,13 @@ impl EffectRasterBounds {
 
     /// Grow symmetrically along both axes, preserving the original pixel positions.
     pub fn checked_outset(self, [x, y]: [u32; 2]) -> Option<Self> {
-        let width = self.extent.width().checked_add(x.checked_mul(2)?)?;
-        let height = self.extent.height().checked_add(y.checked_mul(2)?)?;
+        self.checked_expand([x, y], [x, y])
+    }
+
+    /// Append independent low and high margins without moving existing texels.
+    pub fn checked_expand(self, [x, y]: [u32; 2], [right, bottom]: [u32; 2]) -> Option<Self> {
+        let width = self.extent.width().checked_add(x.checked_add(right)?)?;
+        let height = self.extent.height().checked_add(y.checked_add(bottom)?)?;
         self.with_extent_and_shift(
             EffectFrameExtent::new(width, height),
             [-2 * i64::from(x), -2 * i64::from(y)],

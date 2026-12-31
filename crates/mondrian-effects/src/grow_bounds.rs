@@ -75,6 +75,18 @@ pub fn apply_grow_bounds_controlled(
     } else {
         original
     };
+    copy_with_margins(source, extent, [grade.padding; 2], &mut checkpoint)
+}
+
+/// Materialize a checked enlarged canvas, preserving straight pixel values
+/// and making only the new margins transparent.
+pub(crate) fn copy_with_margins(
+    source: &EffectFloatFrame,
+    extent: crate::EffectFrameExtent,
+    [left, top]: [u32; 2],
+    checkpoint: &mut impl FnMut() -> Result<(), EffectFloatExecutionError>,
+) -> Result<EffectFloatFrame, EffectFloatExecutionError> {
+    let original = source.extent();
     let len = (extent.width() as usize)
         .checked_mul(extent.height() as usize)
         .ok_or(EffectFloatFrameError::ExtentOverflow)?;
@@ -86,12 +98,11 @@ pub fn apply_grow_bounds_controlled(
         .try_reserve_exact(len)
         .map_err(|_| EffectFloatFrameError::AllocationUnavailable { required_bytes })?;
     let mut format = source.format();
-    if grows {
+    if extent != original {
         if format.alpha() == ColorFrameAlpha::Opaque {
             format = format.with_alpha(ColorFrameAlpha::StraightCoverage);
         }
         let out_width = extent.width() as usize;
-        let padding = grade.padding as usize;
         let width = original.width() as usize;
         while pixels.len() < len {
             checkpoint()?;
@@ -99,7 +110,7 @@ pub fn apply_grow_bounds_controlled(
         }
         for (y, row) in source.pixels().chunks_exact(width).enumerate() {
             checkpoint()?;
-            let start = (y + padding) * out_width + padding;
+            let start = (y + top as usize) * out_width + left as usize;
             pixels[start..start + width].copy_from_slice(row);
         }
     } else {

@@ -420,13 +420,12 @@ pub(crate) fn execute_glass_node(
     grade: GlassGrade,
     lighting: Option<&GlassSceneLighting>,
     projection: Option<GlassProjection>,
-    original: EffectFrameExtent,
+    raster_stage: crate::EffectRasterStage,
     auxiliary: Option<(AuxiliaryFloatFrame<'_>, AuxiliarySampling)>,
     node_id: crate::EffectGraphNodeId,
     control: &mut EffectProcessorControl<'_>,
 ) -> Result<EffectFloatFrame, EffectFloatExecutionError> {
-    let bounds = EffectRasterBounds::centered_on(original, primary.extent())
-        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let (original, bounds) = raster_stage.bind(primary.extent())?;
     let controls = grade
         .gpu_controls(primary.sampling(), original, bounds, lighting, projection)
         .map_err(|source| EffectFloatExecutionError::GlassFailed { node_id, source })?;
@@ -552,17 +551,31 @@ fn reserve<T>(length: usize) -> Result<Vec<T>, EffectFloatFrameError> {
     Ok(values)
 }
 
-pub(crate) fn filter_raster_height<E: From<EffectFloatFrameError>>(
-    mut bump: Vec<f32>,
+/// A component-wise linear field. The scalar and two-channel paths must use
+/// the same edge replication, reduction order and subpixel footprint.
+pub(crate) trait PlaneValue:
+    Copy
+    + Default
+    + std::ops::Add<Output = Self>
+    + std::ops::Mul<f32, Output = Self>
+    + std::ops::Div<f32, Output = Self>
+{
+}
+
+impl PlaneValue for f32 {}
+impl PlaneValue for glam::Vec2 {}
+
+pub(crate) fn filter_raster_height<T: PlaneValue, E: From<EffectFloatFrameError>>(
+    mut bump: Vec<T>,
     mut dimensions: [usize; 2],
     plan: GlassHeightPlan,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(Vec<f32>, [usize; 2]), E> {
+) -> Result<(Vec<T>, [usize; 2]), E> {
     let mut factor = 1;
     while factor < plan.factor {
         let [w, h] = dimensions;
         let [next_w, next_h] = [w.div_ceil(2), h.div_ceil(2)];
-        let mut next = reserve::<f32>(next_w * next_h)?;
+        let mut next = reserve::<T>(next_w * next_h)?;
         for y in 0..next_h {
             checkpoint()?;
             for x in 0..next_w {
@@ -587,27 +600,27 @@ pub(crate) fn filter_raster_height<E: From<EffectFloatFrameError>>(
     Ok((bump, dimensions))
 }
 
-fn blur_height<E: From<EffectFloatFrameError>>(
-    plane: &[f32],
+fn blur_height<T: PlaneValue, E: From<EffectFloatFrameError>>(
+    plane: &[T],
     [width, height]: [usize; 2],
     axis: usize,
     radius: f32,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Vec<f32>, E> {
-    let mut output = reserve::<f32>(plane.len())?;
+) -> Result<Vec<T>, E> {
+    let mut output = reserve::<T>(plane.len())?;
     let bound = radius.ceil() as i32;
     let size = [width as i32, height as i32];
     for y in 0..height {
         checkpoint()?;
         for x in 0..width {
             let center = [x as i32, y as i32];
-            let mut sum = 0.0;
+            let mut sum = T::default();
             let mut total = 0.0;
             for offset in -bound..=bound {
                 let weight = (radius + 1.0 - offset.abs() as f32).clamp(0.0, radius + 1.0);
                 let mut tap = center;
                 tap[axis] = (tap[axis] + offset).clamp(0, size[axis] - 1);
-                sum += plane[tap[1] as usize * width + tap[0] as usize] * weight;
+                sum = sum + plane[tap[1] as usize * width + tap[0] as usize] * weight;
                 total += weight;
             }
             output.push(sum / total);
@@ -630,8 +643,8 @@ pub(crate) fn taps(size: [usize; 2], position: [f32; 2]) -> impl Iterator<Item =
         })
 }
 
-pub(crate) fn height_sample(plane: &[f32], size: [usize; 2], position: [f32; 2]) -> f32 {
-    taps(size, position).fold(0.0, |total, (i, w)| total + plane[i] * w)
+pub(crate) fn height_sample<T: PlaneValue>(plane: &[T], size: [usize; 2], position: [f32; 2]) -> T {
+    taps(size, position).fold(T::default(), |total, (i, w)| total + plane[i] * w)
 }
 
 fn sample_picture(pixels: &[[f32; 4]], size: [usize; 2], position: [f32; 2]) -> [f32; 4] {

@@ -319,7 +319,7 @@ const SOURCE_Z_CHANNEL: u32 = 5;
 
 pub(crate) fn execute_lens_blur_node(
     primary: crate::EffectFloatFrame,
-    source_extent: EffectFrameExtent,
+    raster_stage: crate::EffectRasterStage,
     auxiliary: Option<(AuxiliaryFloatFrame<'_>, AuxiliarySampling)>,
     grade: CameraLensBlurGrade,
     control: &mut crate::EffectProcessorControl<'_>,
@@ -338,8 +338,7 @@ pub(crate) fn execute_lens_blur_node(
         crate::EffectAlphaConsumer::StraightCoverageOperation,
         &mut checkpoint,
     )?;
-    let stage = EffectRasterBounds::centered_on(source_extent, primary.extent())
-        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let (source_extent, stage) = raster_stage.bind(primary.extent())?;
     *primary.allocation_mut() = lens_blur_pixels(
         primary.view(),
         source_extent,

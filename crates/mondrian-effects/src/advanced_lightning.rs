@@ -49,7 +49,7 @@ pub fn lightning_gpu_controls(
 
 pub(crate) fn apply_advanced_lightning_controlled(
     frame: EffectFloatFrame,
-    source_extent: EffectFrameExtent,
+    raster_stage: crate::EffectRasterStage,
     grade: AdvancedLightningGrade,
     control: &mut EffectProcessorControl<'_>,
 ) -> Result<EffectFloatFrame, EffectFloatExecutionError> {
@@ -66,8 +66,7 @@ pub(crate) fn apply_advanced_lightning_controlled(
         EffectAlphaConsumer::StraightCoverageOperation,
         &mut checkpoint,
     )?;
-    let stage = EffectRasterBounds::centered_on(source_extent, frame.extent())
-        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let (source_extent, stage) = raster_stage.bind(frame.extent())?;
     *frame.allocation_mut() =
         lightning_pixels(frame.view(), source_extent, stage, grade, &mut checkpoint)?;
     frame.set_format_after_write(frame.format().with_alpha(ColorFrameAlpha::StraightCoverage));

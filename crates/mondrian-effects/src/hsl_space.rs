@@ -36,14 +36,19 @@ pub(crate) const fn extremes(rgb: [f32; 3]) -> (f32, f32) {
 /// `high` and `chroma` must be the values produced by [`extremes`]; callers
 /// guard against neutral pixels before calling this.
 pub(crate) fn hue_turns(rgb: [f32; 3], high: f32, chroma: f32) -> f32 {
-    let sextant = if high == rgb[0] {
+    (hue_sextant(rgb, high, chroma) / 6.0).rem_euclid(1.0)
+}
+
+/// Signed around red so that a tiny clockwise or counter-clockwise offset
+/// survives subsequent differences without first rounding to a full turn.
+pub(crate) fn hue_sextant(rgb: [f32; 3], high: f32, chroma: f32) -> f32 {
+    if high == rgb[0] {
         (rgb[1] - rgb[2]) / chroma
     } else if high == rgb[1] {
         (rgb[2] - rgb[0]) / chroma + 2.0
     } else {
         (rgb[0] - rgb[1]) / chroma + 4.0
-    };
-    (sextant / 6.0).rem_euclid(1.0)
+    }
 }
 
 /// Rebuild an RGB triple from hue (turns), chroma, and lightness.

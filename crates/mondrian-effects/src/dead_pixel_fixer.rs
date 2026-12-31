@@ -9,8 +9,7 @@ use mondrian_core::ImageSampling;
 use crate::paint::{OrderedTileGrid, OrderedTiles, TileSupport, ORDERED_TILE_EDGE};
 use crate::{
     materialize_finite_coverage_controlled, EffectAlphaConsumer, EffectFloatExecutionError,
-    EffectFloatFrame, EffectFloatFrameError, EffectFrameExtent, EffectProcessorControl,
-    EffectRasterBounds,
+    EffectFloatFrame, EffectFrameExtent, EffectProcessorControl, EffectRasterBounds,
 };
 
 pub use author::{PatchFill, PatchShape, RepairPatch, RepairPatches};
@@ -456,15 +455,14 @@ fn detect(
 
 pub(crate) fn execute_dead_pixel_node(
     frame: EffectFloatFrame,
-    source: EffectFrameExtent,
+    raster_stage: crate::EffectRasterStage,
     grade: &DeadPixelGrade,
     control: &mut EffectProcessorControl<'_>,
 ) -> Result<EffectFloatFrame, EffectFloatExecutionError> {
     if frame.is_empty() || grade.is_identity() {
         return Ok(frame);
     }
-    let bounds = EffectRasterBounds::centered_on(source, frame.extent())
-        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let (source, bounds) = raster_stage.bind(frame.extent())?;
     let mut checkpoint = || {
         control
             .checkpoint()

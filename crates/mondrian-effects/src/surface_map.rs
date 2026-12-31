@@ -4,8 +4,8 @@
 use crate::{
     materialize_finite_coverage_controlled, AuxiliaryFloatFrame, AuxiliarySampling,
     EffectAlphaConsumer, EffectColorDomain, EffectFloatExecutionError, EffectFloatFrame,
-    EffectFloatFrameError, EffectFloatFrameView, EffectFrameExtent, EffectProcessorControl,
-    EffectRasterBounds, EffectValueFormat, EffectWorkingPrecision,
+    EffectFloatFrameError, EffectFloatFrameView, EffectProcessorControl, EffectRasterBounds,
+    EffectValueFormat, EffectWorkingPrecision,
 };
 use glam::{Mat3, Vec2, Vec3, Vec4};
 use mondrian_core::{ColorFrameAlpha, ImageSampling};
@@ -475,7 +475,7 @@ pub fn surface_map_frame_f32(
 
 pub(crate) fn apply_surface_map_controlled(
     input: EffectFloatFrame,
-    source: EffectFrameExtent,
+    raster_stage: crate::EffectRasterStage,
     environment: Option<(AuxiliaryFloatFrame<'_>, AuxiliarySampling)>,
     grade: SurfaceMapGrade,
     control: &mut EffectProcessorControl<'_>,
@@ -493,8 +493,7 @@ pub(crate) fn apply_surface_map_controlled(
         EffectAlphaConsumer::StraightCoverageOperation,
         &mut checkpoint,
     )?;
-    let bounds = EffectRasterBounds::centered_on(source, input.extent())
-        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let (_, bounds) = raster_stage.bind(input.extent())?;
     *input.allocation_mut() =
         render_surface(input.view(), bounds, environment, grade, &mut checkpoint)?;
     input.set_format_after_write(input.format().with_alpha(ColorFrameAlpha::StraightCoverage));

@@ -4224,9 +4224,7 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
         }
         let extent = self.request.frame_extent;
         self.working.ensure_transient(
-            self.working
-                .frame_bytes
-                .saturating_add(crate::GlassHeightPlan::scratch_bytes(extent)),
+            self.working.frame_bytes.saturating_add(grade.scratch_bytes(extent)),
         )?;
         let view = crate::EffectFloatFrameView::new(
             extent,
@@ -4238,7 +4236,7 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
             self.request.sampling,
             &pixels,
         );
-        crate::vector_blur::blur_pixels(view, extent, auxiliary, grade, &mut || {
+        crate::vector_blur::blur_pixels(view, extent.into(), auxiliary, grade, &mut || {
             processor_input_checkpoint(self.request, control)
         })
     }
@@ -4454,9 +4452,12 @@ impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
             &primary,
         );
         self.working.reserve_multi_source(effect, frame.extent(), sources)?;
-        let output = effect.apply_controlled(frame, frame.extent(), &rasters, &mut || {
-            processor_input_checkpoint(self.request, control)
-        })?;
+        let output = effect.apply_controlled(
+            frame,
+            crate::EffectRasterBounds::from_extent(frame.extent()),
+            &rasters,
+            &mut || processor_input_checkpoint(self.request, control),
+        )?;
         drop(rasters);
         for (address, image) in images {
             drop(image);

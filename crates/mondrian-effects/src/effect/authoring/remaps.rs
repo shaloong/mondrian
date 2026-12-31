@@ -245,11 +245,11 @@ pub(super) static MAGNIFY: Builtin = Builtin {
             effect_type,
             "resize_layer",
             "放大",
-            "调整图层大小",
+            "图层外扩比例",
             PropertyValue::Float(0.0),
             Some(0.0),
             Some(1.0),
-            Some(1.0),
+            Some(0.01),
         );
     },
     factory: Factory::Frame(|effect_type| {
@@ -263,6 +263,7 @@ pub(super) static MAGNIFY: Builtin = Builtin {
         let opacity_id = builtin_parameter_id(effect_type, "opacity");
         let scaling_id = builtin_parameter_id(effect_type, "scaling");
         let blend_mode_id = builtin_parameter_id(effect_type, "blend_mode");
+        let resize_id = builtin_parameter_id(effect_type, "resize_layer");
         Arc::new(move |effect, context, graph| {
             let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
@@ -357,7 +358,15 @@ pub(super) static MAGNIFY: Builtin = Builtin {
                 scaling,
                 blend_mode,
             );
-            let mut grade = grade.map_err(|error| invalid(error.to_string()))?;
+            let mut grade = grade
+                .and_then(|grade| {
+                    grade.with_layer_resize(effect.evaluate_f32_parameter(
+                        &resize_id,
+                        context.time,
+                        0.0,
+                    ))
+                })
+                .map_err(|error| invalid(error.to_string()))?;
             if let Some(grid) = reference_grid(effect, MAGNIFY_GRID)? {
                 grade =
                     grade.with_reference_grid(grid).map_err(|error| invalid(error.to_string()))?;

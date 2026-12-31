@@ -1811,7 +1811,10 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::Paint { grade } => grade.scratch_bytes(width, height),
         EffectRenderOp::Liquify { grade } => grade.scratch_bytes(width, height),
         EffectRenderOp::DeadPixelFixer { grade } => grade.scratch_bytes(width, height),
-        EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => {
+        EffectRenderOp::VectorBlur { grade } => {
+            grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
+        }
+        EffectRenderOp::Glass { .. } => {
             crate::GlassHeightPlan::scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
         EffectRenderOp::ParticleSystem { particles, blend } => {
@@ -1869,7 +1872,9 @@ pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
         return usize::from(!grade.is_identity());
     }
     if let EffectRenderOp::Magnify { grade } = op {
-        return usize::from(!grade.is_identity());
+        // A resizing stage owns a separate output. Its consumed input
+        // becomes the associated source without a second full-frame copy.
+        return usize::from(!grade.is_identity() && grade.raster_change().is_identity());
     }
     if let EffectRenderOp::Sharpen { amount } = op {
         return usize::from(*amount > 0.);
@@ -2264,7 +2269,7 @@ pub(crate) struct EffectRasterRegion {
     width: u32,
     height: u32,
     complete_image: bool,
-    centered_growth: bool,
+    stage_bounds: Option<crate::EffectRasterBounds>,
 }
 
 impl EffectRasterRegion {
@@ -2277,7 +2282,7 @@ impl EffectRasterRegion {
             width,
             height,
             complete_image: true,
-            centered_growth: false,
+            stage_bounds: None,
         }
     }
 
@@ -2297,7 +2302,7 @@ impl EffectRasterRegion {
             width,
             height,
             complete_image: false,
-            centered_growth: false,
+            stage_bounds: None,
         }
     }
 
@@ -2316,12 +2321,12 @@ impl EffectRasterRegion {
             width,
             height,
             complete_image: true,
-            centered_growth: false,
+            stage_bounds: None,
         }
     }
 
-    pub(crate) fn with_centered_growth(mut self) -> Self {
-        self.centered_growth = true;
+    pub(crate) fn with_stage_bounds(mut self, bounds: Option<crate::EffectRasterBounds>) -> Self {
+        self.stage_bounds = bounds;
         self
     }
 
@@ -2537,15 +2542,10 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 return Ok(false);
             }
             let actual = crate::EffectFrameExtent::new(region.width, region.height);
-            let stage = if region.centered_growth {
-                // Adding individual integer floors loses a half-texel for
-                // every odd resize. Center once on the original layer.
-                crate::EffectRasterBounds::centered_on(extent, actual)
-                    .ok_or(crate::point_trails::PointTrailsError::Geometry)?
-            } else {
+            let stage = region.stage_bounds.unwrap_or_else(|| {
                 // Complete images have an i32 origin. A full-grid tile always starts at zero.
                 crate::EffectRasterBounds::placed(actual, [region.x as i32, region.y as i32])
-            };
+            });
             crate::point_trails::apply_point_trails_controlled(
                 working,
                 actual,

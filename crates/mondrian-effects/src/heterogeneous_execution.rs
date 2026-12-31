@@ -4164,7 +4164,10 @@ fn execute_cpu_dag_prefix(
             } => {
                 let source = take_single_cpu_input(&mut inputs, dispatch.node)?;
                 let result = crate::advanced_lightning::apply_advanced_lightning_controlled(
-                    source, extent, *grade, control,
+                    source,
+                    extent.into(),
+                    *grade,
+                    control,
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::AdvancedLightning)?
@@ -4172,14 +4175,16 @@ fn execute_cpu_dag_prefix(
             EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Paint { grade }, .. }
             | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Paint { grade }, .. } => {
                 let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
-                let result = crate::paint::execute_paint_node(primary, extent, &grade, control);
+                let result =
+                    crate::paint::execute_paint_node(primary, extent.into(), &grade, control);
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::Paint)?
             }
             EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Liquify { grade }, .. }
             | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Liquify { grade }, .. } => {
                 let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
-                let result = crate::liquify::execute_liquify_node(primary, extent, &grade, control);
+                let result =
+                    crate::liquify::execute_liquify_node(primary, extent.into(), &grade, control);
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::Liquify)?
             }
@@ -4193,7 +4198,10 @@ fn execute_cpu_dag_prefix(
             } => {
                 let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
                 let result = crate::dead_pixel_fixer::execute_dead_pixel_node(
-                    primary, extent, &grade, control,
+                    primary,
+                    extent.into(),
+                    &grade,
+                    control,
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::DeadPixelFixer)?
@@ -4206,7 +4214,10 @@ fn execute_cpu_dag_prefix(
             } => {
                 let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
                 let result = crate::film_damage::apply_film_damage_controlled(
-                    primary, extent, *grade, control,
+                    primary,
+                    extent.into(),
+                    *grade,
+                    control,
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::FilmDamage)?
@@ -4221,7 +4232,11 @@ fn execute_cpu_dag_prefix(
             } => {
                 let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
                 let result = crate::camera_lens_blur::execute_lens_blur_node(
-                    primary, extent, None, *grade, control,
+                    primary,
+                    extent.into(),
+                    None,
+                    *grade,
+                    control,
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::CameraLensBlur)?
@@ -4236,7 +4251,11 @@ fn execute_cpu_dag_prefix(
             } => {
                 let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
                 let result = crate::environment_map::apply_environment_map_controlled(
-                    primary, extent, None, *grade, control,
+                    primary,
+                    extent.into(),
+                    None,
+                    *grade,
+                    control,
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::EnvironmentMap)?
@@ -4249,7 +4268,11 @@ fn execute_cpu_dag_prefix(
             } => {
                 let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
                 let result = crate::surface_map::apply_surface_map_controlled(
-                    primary, extent, None, *grade, control,
+                    primary,
+                    extent.into(),
+                    None,
+                    *grade,
+                    control,
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::SurfaceMap)?
@@ -4264,7 +4287,11 @@ fn execute_cpu_dag_prefix(
             } => {
                 let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
                 let result = crate::lighting_effects::apply_lighting_effects_controlled(
-                    primary, extent, None, *grade, control,
+                    primary,
+                    extent.into(),
+                    None,
+                    *grade,
+                    control,
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::LightingEffects)?
@@ -4277,7 +4304,11 @@ fn execute_cpu_dag_prefix(
             } => {
                 let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
                 let result = crate::vector_blur::execute_vector_blur_node(
-                    primary, extent, None, grade, control,
+                    primary,
+                    extent.into(),
+                    None,
+                    grade,
+                    control,
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::VectorBlur)?
@@ -4292,7 +4323,7 @@ fn execute_cpu_dag_prefix(
                     grade,
                     lighting.as_deref(),
                     projection,
-                    extent,
+                    extent.into(),
                     None,
                     dispatch.node,
                     control,
@@ -4700,7 +4731,7 @@ fn execute_cpu_dag_prefix(
                 );
                 let result = crate::camera_lens_blur::execute_lens_blur_node(
                     primary,
-                    extent,
+                    extent.into(),
                     Some((raster, sampling)),
                     *grade,
                     control,
@@ -4725,7 +4756,7 @@ fn execute_cpu_dag_prefix(
                 );
                 let result = crate::environment_map::apply_environment_map_controlled(
                     primary,
-                    extent,
+                    extent.into(),
                     Some((raster, sampling)),
                     *grade,
                     control,
@@ -4750,7 +4781,7 @@ fn execute_cpu_dag_prefix(
                 );
                 let result = crate::surface_map::apply_surface_map_controlled(
                     primary,
-                    extent,
+                    extent.into(),
                     Some((raster, sampling)),
                     *grade,
                     control,
@@ -4775,7 +4806,7 @@ fn execute_cpu_dag_prefix(
                 );
                 let result = crate::lighting_effects::apply_lighting_effects_controlled(
                     primary,
-                    extent,
+                    extent.into(),
                     Some((raster, sampling)),
                     *grade,
                     control,
@@ -4800,7 +4831,7 @@ fn execute_cpu_dag_prefix(
                 );
                 let result = crate::vector_blur::execute_vector_blur_node(
                     primary,
-                    extent,
+                    extent.into(),
                     Some((raster, sampling)),
                     grade,
                     control,
@@ -4828,7 +4859,7 @@ fn execute_cpu_dag_prefix(
                     grade,
                     lighting.as_deref(),
                     projection,
-                    extent,
+                    extent.into(),
                     Some((raster, sampling)),
                     dispatch.node,
                     control,

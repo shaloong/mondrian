@@ -3,12 +3,14 @@
 use crate::auxiliary::sample_auxiliary_associated_f32;
 use crate::channel_combiner::sample_slot;
 use crate::glass::{filter_raster_height, height_sample, taps, GlassHeightPlan};
+use crate::hsl_space::{extremes, hue_sextant, NEUTRAL_CHROMA};
 use crate::{
     AuxiliaryFloatFrame, AuxiliarySampling, ChannelCombinerDerived, ChannelCombinerSlot,
     EffectAlphaConsumer, EffectFloatExecutionError, EffectFloatFrame, EffectFloatFrameError,
     EffectFloatFrameView, EffectFrameExtent, EffectProcessorControl, EffectRasterBounds,
     PIXEL_CENTRE,
 };
+use glam::Vec2;
 use mondrian_core::{ColorFrameAlpha, ImageSampling};
 use std::hash::{Hash, Hasher};
 
@@ -96,10 +98,54 @@ impl VectorBlurProperty {
             Self::Alpha => ChannelCombinerSlot::Channel(3),
             Self::Luminance => ChannelCombinerSlot::Derived(ChannelCombinerDerived::Luminance),
             Self::Lightness => ChannelCombinerSlot::Derived(ChannelCombinerDerived::Lightness),
-            Self::Hue => ChannelCombinerSlot::Derived(ChannelCombinerDerived::Hue),
+            Self::Hue => unreachable!("hue requires both chroma components"),
             Self::Saturation => ChannelCombinerSlot::Derived(ChannelCombinerDerived::Saturation),
         };
         alpha * sample_slot(straight, slot, coefficients).clamp(0.0, 1.0)
+    }
+}
+
+/// Hue is invariant to a shared RGB offset. Retain the two channel differences
+/// in associated space through reduction, softening and reconstruction. A grey
+/// or transparent tap contributes zero chroma, never an arbitrary red angle.
+enum VectorField {
+    Scalar(Vec<f32>),
+    Chroma(Vec<Vec2>),
+}
+
+fn chroma([r, g, b, a]: [f32; 4]) -> Vec2 {
+    if a <= 0.0 {
+        return Vec2::ZERO;
+    }
+    let g = g.clamp(0.0, a);
+    Vec2::new(r.clamp(0.0, a) - g, b.clamp(0.0, a) - g)
+}
+
+impl VectorField {
+    fn sample(&self, size: [usize; 2], point: [f32; 2]) -> Option<f32> {
+        match self {
+            Self::Scalar(plane) => Some(height_sample(plane, size, point)),
+            Self::Chroma(plane) => {
+                let value = height_sample(plane, size, point);
+                let rgb = [value.x, 0.0, value.y];
+                let (high, low) = extremes(rgb);
+                let span = high - low;
+                (span > NEUTRAL_CHROMA).then(|| hue_sextant(rgb, high, span) / 6.0)
+            }
+        }
+    }
+
+    fn difference(&self, size: [usize; 2], plus: [f32; 2], minus: [f32; 2]) -> f32 {
+        let (Some(a), Some(b)) = (self.sample(size, plus), self.sample(size, minus)) else {
+            return 0.0;
+        };
+        let delta = a - b;
+        match self {
+            Self::Scalar(_) => delta,
+            // At antipodes the shortest arc has no unique orientation.
+            Self::Chroma(_) if (delta.abs() - 0.5).abs() <= 1.0e-6 => 0.0,
+            Self::Chroma(_) => delta - delta.round(),
+        }
     }
 }
 
@@ -158,6 +204,25 @@ impl VectorBlurGrade {
     /// Whether the vector displacement has zero magnitude.
     pub const fn is_identity(self) -> bool {
         self.amount == 0.0
+    }
+
+    /// Select the two-channel field only for the circular property.
+    pub fn uses_chroma_field(self) -> bool {
+        self.property == VectorBlurProperty::Hue
+    }
+
+    /// Peak CPU field storage. During a filter pass only the input and output
+    /// planes coexist. The destination picture is budgeted separately.
+    pub(crate) fn scratch_bytes(self, extent: EffectFrameExtent) -> usize {
+        let bytes = if self.uses_chroma_field() {
+            std::mem::size_of::<Vec2>()
+        } else {
+            std::mem::size_of::<f32>()
+        };
+        (extent.width() as usize)
+            .saturating_mul(extent.height() as usize)
+            .saturating_mul(bytes)
+            .saturating_mul(if self.softness > 0.0 { 2 } else { 1 })
     }
 
     pub(crate) fn hash_state(self, state: &mut impl Hasher) {
@@ -242,7 +307,7 @@ impl VectorBlurGrade {
     fn vector(
         self,
         controls: VectorBlurGpuControls,
-        plane: &[f32],
+        field: &VectorField,
         dimensions: [usize; 2],
         index: [f32; 2],
     ) -> [f32; 2] {
@@ -250,17 +315,29 @@ impl VectorBlurGrade {
         let point = index.map(|x| (x + PIXEL_CENTRE) / factor - PIXEL_CENTRE);
         let [px, py] = controls.pixels_per_unit;
         if self.kind.uses_direction() {
-            let height = height_sample(plane, dimensions, point);
-            let angle = controls.angle + std::f32::consts::TAU * (height * self.ridge);
-            let (sine, cosine) = angle.sin_cos();
-            return [self.amount * cosine * px, self.amount * sine * py];
+            let Some(value) = field.sample(dimensions, point) else {
+                return [0.0; 2];
+            };
+            let direction = |cycles| {
+                let angle: f32 = controls.angle + std::f32::consts::TAU * (value * cycles);
+                let (sine, cosine) = angle.sin_cos();
+                Vec2::new(cosine, sine)
+            };
+            // Fractional turns of a circular map would put a seam at red.
+            // Interpolate adjacent integer windings as displacement vectors.
+            let v = if self.uses_chroma_field() && self.ridge.fract() > 0.0 {
+                let lower = self.ridge.floor();
+                let a = direction(lower);
+                a + (direction(lower + 1.0) - a) * self.ridge.fract()
+            } else {
+                direction(self.ridge)
+            };
+            return [self.amount * v.x * px, self.amount * v.y * py];
         }
 
         let [x, y] = point;
-        let dx = height_sample(plane, dimensions, [x + 1.0, y])
-            - height_sample(plane, dimensions, [x - 1.0, y]);
-        let dy = height_sample(plane, dimensions, [x, y + 1.0])
-            - height_sample(plane, dimensions, [x, y - 1.0]);
+        let dx = field.difference(dimensions, [x + 1.0, y], [x - 1.0, y]);
+        let dy = field.difference(dimensions, [x, y + 1.0], [x, y - 1.0]);
         // Filtering a constant field can differ by a few Float32 ulps across
         // adjacent texels. Suppress that noise before normalizing the slope.
         if dx.abs().max(dy.abs()) <= 1.0e-6 {
@@ -301,7 +378,7 @@ pub struct VectorBlurGpuControls {
 
 pub(crate) fn execute_vector_blur_node(
     primary: EffectFloatFrame,
-    source_extent: EffectFrameExtent,
+    raster_stage: crate::EffectRasterStage,
     auxiliary: Option<(AuxiliaryFloatFrame<'_>, AuxiliarySampling)>,
     grade: VectorBlurGrade,
     control: &mut EffectProcessorControl<'_>,
@@ -321,7 +398,7 @@ pub(crate) fn execute_vector_blur_node(
     )?;
     *primary.allocation_mut() = blur_pixels(
         primary.view(),
-        source_extent,
+        raster_stage,
         auxiliary,
         grade,
         &mut checkpoint,
@@ -333,36 +410,41 @@ pub(crate) fn execute_vector_blur_node(
 
 pub(crate) fn blur_pixels<E: From<EffectFloatFrameError>>(
     primary: EffectFloatFrameView<'_>,
-    source_extent: EffectFrameExtent,
+    raster_stage: crate::EffectRasterStage,
     auxiliary: Option<(AuxiliaryFloatFrame<'_>, AuxiliarySampling)>,
     grade: VectorBlurGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<[f32; 4]>, E> {
     let extent = primary.extent();
-    let bounds = EffectRasterBounds::centered_on(source_extent, extent)
-        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let (source_extent, bounds) = raster_stage.bind(extent)?;
     let [ox, oy] = bounds.origin_half_pixels().map(|value| value as f32 * 0.5);
     let source_size = [source_extent.width() as f32, source_extent.height() as f32];
     let size = [extent.width() as usize, extent.height() as usize];
     let controls = grade.gpu_controls(primary.sampling(), extent);
-    let mut field = reserve::<f32>(primary.pixels().len())?;
-    for (index, pixel) in primary.pixels().iter().copied().enumerate() {
-        if index.is_multiple_of(4096) {
-            checkpoint()?;
-        }
-        let sample = if let Some((raster, sampling)) = auxiliary {
+    let sample = |index: usize| {
+        if let Some((raster, sampling)) = auxiliary {
             let uv = [
                 ((index % size[0]) as f32 + PIXEL_CENTRE + ox) / source_size[0],
                 ((index / size[0]) as f32 + PIXEL_CENTRE + oy) / source_size[1],
             ];
             sample_auxiliary_associated_f32(raster, uv, sampling)
         } else {
-            let [r, g, b, a] = pixel;
+            let [r, g, b, a] = primary.pixels()[index];
             [r * a, g * a, b * a, a]
-        };
-        field.push(grade.property.scalar(sample, grade.coefficients));
-    }
-    let (field, dimensions) = filter_raster_height(field, size, controls.height, checkpoint)?;
+        }
+    };
+    let (field, dimensions) = if grade.uses_chroma_field() {
+        let (plane, size) = build_field(size, controls.height, |i| chroma(sample(i)), checkpoint)?;
+        (VectorField::Chroma(plane), size)
+    } else {
+        let (plane, size) = build_field(
+            size,
+            controls.height,
+            |i| grade.property.scalar(sample(i), grade.coefficients),
+            checkpoint,
+        )?;
+        (VectorField::Scalar(plane), size)
+    };
     let mut output = reserve::<[f32; 4]>(primary.pixels().len())?;
     let mut rays = [(0.0, 0.0); VECTOR_BLUR_MAX_TAPS as usize];
     let rays = &mut rays[..controls.samples as usize];
@@ -402,6 +484,23 @@ pub(crate) fn blur_pixels<E: From<EffectFloatFrameError>>(
     }
     checkpoint()?;
     Ok(output)
+}
+
+fn build_field<T: crate::glass::PlaneValue, E: From<EffectFloatFrameError>>(
+    size: [usize; 2],
+    plan: GlassHeightPlan,
+    sample: impl Fn(usize) -> T,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(Vec<T>, [usize; 2]), E> {
+    let pixels = size[0].checked_mul(size[1]).ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let mut plane = reserve::<T>(pixels)?;
+    for i in 0..pixels {
+        if i.is_multiple_of(4096) {
+            checkpoint()?;
+        }
+        plane.push(sample(i));
+    }
+    filter_raster_height(plane, size, plan, checkpoint)
 }
 
 fn reserve<T>(length: usize) -> Result<Vec<T>, EffectFloatFrameError> {
@@ -565,7 +664,7 @@ mod tests {
 
     #[test]
     fn vector_blur_natural_follows_slope_and_perpendicular_rotates_it() {
-        let map = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let map = VectorField::Scalar(vec![0.0, 0.25, 0.5, 0.75, 1.0]);
         let extent = EffectFrameExtent::new(5, 1);
         let natural = grade(VectorBlurType::Natural, 12.0);
         let cross = grade(VectorBlurType::Perpendicular, 12.0);
@@ -580,7 +679,12 @@ mod tests {
             [0.0, 12.0]
         );
         assert_eq!(
-            natural.vector(controls(natural), &[0.25; 5], [5, 1], [2.0, 0.0]),
+            natural.vector(
+                controls(natural),
+                &VectorField::Scalar(vec![0.25; 5]),
+                [5, 1],
+                [2.0, 0.0]
+            ),
             [0.0; 2]
         );
     }
@@ -592,7 +696,7 @@ mod tests {
             let grade = grade(VectorBlurType::DirectionFading, amount);
             let controls = grade.gpu_controls(ImageSampling::UNIT_SQUARE, extent);
             assert_eq!(
-                grade.vector(controls, &[0.5], [1, 1], [0.0; 2]),
+                grade.vector(controls, &VectorField::Scalar(vec![0.5]), [1, 1], [0.0; 2]),
                 [amount, 0.0]
             );
             let (start, weight) = grade.kind.sample(0, controls.samples);
@@ -600,6 +704,139 @@ mod tests {
             assert!(start > 0.0 && end < 1.0);
             assert!(weight > end_weight);
         }
+    }
+
+    fn hue_grade(kind: VectorBlurType, ridge: f32, softness: f32) -> VectorBlurGrade {
+        VectorBlurGrade::new(
+            kind,
+            10.0,
+            0.0,
+            ridge,
+            VectorBlurProperty::Hue,
+            softness,
+            [0.2126, 0.7152, 0.0722],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn vector_blur_hue_gradient_crosses_red_by_two_hundredths_of_a_turn() {
+        let left = chroma([1.0, 0.0, 0.06, 1.0]);
+        let right = chroma([1.0, 0.06, 0.0, 1.0]);
+        let field = VectorField::Chroma(vec![left, Vec2::X, right]);
+        for kind in [
+            VectorBlurType::Natural,
+            VectorBlurType::ConstantLength,
+            VectorBlurType::Perpendicular,
+        ] {
+            // The central slope is 0.01 turns/pixel. A ridge of two halves
+            // the travel. Subtracting raw hues would instead give -0.49.
+            let grade = hue_grade(kind, 2.0, 0.0);
+            let controls =
+                grade.gpu_controls(ImageSampling::UNIT_SQUARE, EffectFrameExtent::new(3, 1));
+            let [x, y] = grade.vector(controls, &field, [3, 1], [1.0, 0.0]);
+            let [along, across] = if kind == VectorBlurType::Perpendicular {
+                [y, x]
+            } else {
+                [x, y]
+            };
+            assert!((along - 5.0).abs() < 2.0e-5, "{kind:?} {along}");
+            assert_eq!(across, 0.0);
+        }
+        let opposing = VectorField::Chroma(vec![Vec2::X, -Vec2::X]);
+        assert_eq!(opposing.difference([2, 1], [1.0, 0.0], [0.0, 0.0]), 0.0);
+        assert_eq!(opposing.sample([2, 1], [0.5, 0.0]), None);
+        // Moving the origin of the red sector must not introduce a seam at
+        // the adjacent sector boundary. These hues are 0.02 turns apart.
+        let magenta = VectorField::Chroma(vec![Vec2::new(0.94, 1.0), Vec2::new(1.0, 0.94)]);
+        let delta = magenta.difference([2, 1], [1.0, 0.0], [0.0, 0.0]);
+        assert!((delta - 0.02).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn vector_blur_hue_survives_reduction_softening_and_fractional_windings() {
+        let red_pair = [chroma([1.0, 0.0, 0.06, 1.0]), chroma([1.0, 0.06, 0.0, 1.0])];
+        let extent = EffectFrameExtent::new(32, 2);
+        for kind in [
+            VectorBlurType::DirectionCenter,
+            VectorBlurType::DirectionFading,
+        ] {
+            let grade = hue_grade(kind, 1.5, 18.0);
+            let controls = grade.gpu_controls(ImageSampling::UNIT_SQUARE, extent);
+            assert_eq!(controls.height.factor, 2);
+            let (plane, size) =
+                filter_raster_height(red_pair.repeat(32), [32, 2], controls.height, &mut || {
+                    Ok::<_, EffectFloatFrameError>(())
+                })
+                .unwrap();
+            assert_eq!(size, [16, 1]);
+            let field = VectorField::Chroma(plane);
+            let [x, y] = grade.vector(controls, &field, size, [10.0, 0.0]);
+            assert!((x - 10.0).abs() < 1.0e-5 && y.abs() < 1.0e-5);
+            for value in red_pair {
+                let mono = VectorField::Chroma(vec![value]);
+                let [x, y] = grade.vector(controls, &mono, [1, 1], [0.0; 2]);
+                assert!(x > 9.9 && y.abs() < 1.0, "{kind:?} {x} {y}");
+            }
+            for value in [[1.0, 0.5, 0.0, 0.0], [0.25, 0.25, 0.25, 0.5]] {
+                let neutral = VectorField::Chroma(vec![chroma(value)]);
+                assert_eq!(grade.vector(controls, &neutral, [1, 1], [0.0; 2]), [0.0; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn vector_blur_authored_hue_uses_chroma_in_the_graph_and_scratch_budget() {
+        let space = WorkingColorSpace::LinearRec709;
+        let mut effect = authored(VisualSourceReference::Unbound, 10.0);
+        let kind = EffectType::VectorBlur;
+        for (name, value) in [
+            ("property", PropertyValue::Enum("hue".into())),
+            ("blur_type", PropertyValue::Enum("direction_fading".into())),
+            ("map_softness", PropertyValue::Float(2.0)),
+        ] {
+            effect
+                .set_static_value_by_parameter(&kind.parameter_id(name).unwrap(), value)
+                .unwrap();
+        }
+        let graph = compile_clip_effect_graph(&[effect], &[], TimelineTime::ZERO, space).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let [EffectGpuStage::Spatial {
+            pass: EffectGpuSpatialPass::VectorBlur { grade: authored_grade, .. },
+            ..
+        }] = pipeline.stages()
+        else {
+            panic!("expected one vector blur pass")
+        };
+        assert!(authored_grade.uses_chroma_field());
+        let extent = EffectFrameExtent::new(8, 1);
+        let op = crate::EffectRenderOp::VectorBlur { grade: *authored_grade };
+        assert_eq!(
+            crate::adjustment::render_op_tile_scratch_bytes(&op, 8, 1),
+            128
+        );
+        assert_eq!(
+            grade(VectorBlurType::Natural, 1.0).scratch_bytes(extent),
+            32
+        );
+        // Alternating hues straddle red. The source is brighter at the right,
+        // so a positive one-way displacement must sample brighter red.
+        let pixels: [[f32; 4]; 8] = std::array::from_fn(|i| {
+            let r = 0.25 + i as f32 * 0.1;
+            if i % 2 == 0 {
+                [r, 0.0, 0.01, 1.0]
+            } else {
+                [r, 0.01, 0.0, 1.0]
+            }
+        });
+        let format = crate::EffectValueFormat::new(
+            crate::EffectWorkingPrecision::Float32,
+            crate::EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let input = EffectFloatFrameView::new(extent, format, ImageSampling::UNIT_SQUARE, &pixels);
+        let result = crate::apply_compiled_effect_graph_rgba_f32(input, &graph, 0).unwrap();
+        assert!(result.pixels()[2][0] > pixels[2][0] + 0.2);
     }
 
     #[test]
@@ -627,7 +864,7 @@ mod tests {
         let grade = grade(VectorBlurType::ConstantLength, 500.0);
         let output = blur_pixels(
             primary,
-            extent,
+            extent.into(),
             Some((auxiliary, policy)),
             grade,
             &mut || Ok::<_, EffectFloatFrameError>(()),

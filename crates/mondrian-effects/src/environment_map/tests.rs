@@ -1,4 +1,5 @@
 use super::*;
+use crate::EffectFrameExtent;
 use crate::{
     compile_clip_effect_graph, instantiate_effect_node, lower_effect_graph_to_gpu_pipeline,
     EffectGpuSpatialPass, EffectGpuStage, EffectType,

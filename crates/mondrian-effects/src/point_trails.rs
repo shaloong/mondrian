@@ -565,6 +565,56 @@ mod tests {
     }
 
     #[test]
+    fn magnify_one_sided_growth_preserves_point_trails_layer_positions() {
+        use crate::{
+            EffectColorDomain, EffectFloatFrameView, EffectGraphBuilderState, EffectRenderOp,
+            EffectValueFormat, EffectWorkingPrecision, MagnifyGrade, MagnifyScaling, MagnifyShape,
+        };
+        let original = EffectFrameExtent::new(32, 32);
+        let lens = MagnifyGrade::new(
+            [1., 16.],
+            18.,
+            5.,
+            0.,
+            1.,
+            MagnifyShape::Square,
+            MagnifyScaling::Bilinear,
+            mondrian_core::BlendMode::Normal,
+        )
+        .unwrap()
+        .with_layer_resize(1.)
+        .unwrap();
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::Magnify { grade: lens });
+        builder.append_unary(EffectRenderOp::PointTrails { grade: std::sync::Arc::new(still()) });
+        let graph = crate::compile_reference_render_graph(builder.finish()).unwrap();
+        let bounds = graph.output_raster_bounds(original).unwrap();
+        assert_eq!(bounds.origin(), [-7, 0]);
+        let pixels = vec![[0.; 4]; 32 * 32];
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            mondrian_core::ColorFrameAlpha::StraightCoverage,
+        );
+        let actual = crate::apply_compiled_effect_graph_rgba_f32(
+            EffectFloatFrameView::new(original, format, ImageSampling::UNIT_SQUARE, &pixels),
+            &graph,
+            0,
+        )
+        .unwrap();
+        let mut expected = vec![[0.; 4]; 39 * 32];
+        point_trails_frame_f32(
+            &mut expected,
+            bounds.extent(),
+            ImageSampling::UNIT_SQUARE,
+            &still().with_stage(original, bounds),
+        )
+        .unwrap();
+        assert!(expected.iter().any(|p| p[3] == 1.));
+        assert_eq!(actual.pixels(), expected);
+    }
+
+    #[test]
     fn painted_pixels_have_straight_coverage_and_hidden_neighbors_are_identical() {
         let original = EffectFrameExtent::new(32, 32);
         let extent = EffectFrameExtent::new(39, 39);

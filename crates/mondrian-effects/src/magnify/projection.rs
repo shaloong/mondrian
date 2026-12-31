@@ -1,5 +1,6 @@
 //! Separable inverse projection and lens boundaries for both execution paths.
 use super::{MagnifyError, MagnifyGrade, MagnifyShape};
+use crate::{EffectFrameExtent, EffectRasterBounds};
 
 impl MagnifyGrade {
     pub(crate) fn with_reference_grid(mut self, grid: [u32; 2]) -> Result<Self, MagnifyError> {
@@ -24,7 +25,66 @@ impl MagnifyGrade {
         c
     }
 
-    /// One eight-word header and one eight-word record per column or row.
+    /// Intersect the open silhouette with the projected support of the
+    /// bilinear taps. The existing raster is always retained, even when
+    /// the lens is wholly off screen. Resolve against the entering grid
+    /// once, before adding margins, to avoid feeding growth back into zoom.
+    pub(crate) fn checked_bounds(self, input: EffectRasterBounds) -> Option<EffectRasterBounds> {
+        let extent = input.extent();
+        if extent.is_empty() || self.raster_change().is_identity() {
+            return Some(input);
+        }
+        let size = [extent.width(), extent.height()];
+        let grid = self.reference_grid.unwrap_or(size);
+        let centre = self.projected_centre(size[0], size[1]);
+        let m = f64::from(self.magnification);
+        let spread = 0.5 - 0.5 / f64::from(self.scaling.factor());
+        let radius = f64::from(self.radius_pixels());
+        let mut step = [0.; 2];
+        let mut near = [0.; 2];
+        let mut support = [[0.; 2]; 2];
+        for axis in 0..2 {
+            let len = f64::from(size[axis]);
+            let c = centre[axis];
+            step[axis] = f64::from(grid[axis]) / len;
+            // At least one subpixel must land strictly inside (-1, len).
+            // The old interior keeps its clamped boundary convention.
+            let shift = c * (m - 1.);
+            let first = (-m - shift - spread).floor() + 1.;
+            let last = (len * m - shift + spread).ceil() - 1.;
+            if first > last {
+                return Some(input);
+            }
+            support[axis] = [first, last];
+            let closest = c.round();
+            near[axis] = (closest.clamp(first, last) - c)
+                .abs()
+                .min((closest.clamp(0., len - 1.) - c).abs())
+                * step[axis];
+        }
+        let mut low = [0; 2];
+        let mut high = [0; 2];
+        for axis in 0..2 {
+            let d = near[1 - axis];
+            if d >= radius {
+                return Some(input);
+            }
+            let half_span = match self.shape {
+                MagnifyShape::Circle => ((radius - d) * (radius + d)).sqrt(),
+                MagnifyShape::Square => radius,
+            } / step[axis];
+            let first = ((centre[axis] - half_span).floor() + 1.).max(support[axis][0]);
+            let last = ((centre[axis] + half_span).ceil() - 1.).min(support[axis][1]);
+            if first <= last {
+                let margin = |n: f64| (n.max(0.) * f64::from(self.resize_layer)).ceil() as u32;
+                low[axis] = margin(-first);
+                high[axis] = margin(last + 1. - f64::from(size[axis]));
+            }
+        }
+        input.checked_expand(low, high)
+    }
+
+    /// One eight-word header and one eight-word record per *output* column or row.
     pub fn gpu_upload_bytes(width: u32, height: u32) -> u64 {
         32 * (1 + u64::from(width) + u64::from(height))
     }
@@ -36,9 +96,17 @@ impl MagnifyGrade {
         if width == 0 || height == 0 {
             return None;
         }
+        let bounds = self.checked_bounds(EffectRasterBounds::from_extent(
+            EffectFrameExtent::new(width, height),
+        ))?;
+        let [left, top] = bounds.origin().map(i32::unsigned_abs);
+        let output = bounds.extent();
         let mut packet = Vec::new();
         packet
-            .try_reserve_exact(usize::try_from(Self::gpu_upload_bytes(width, height) / 32).ok()?)
+            .try_reserve_exact(
+                usize::try_from(Self::gpu_upload_bytes(output.width(), output.height()) / 32)
+                    .ok()?,
+            )
             .ok()?;
         let [cx, cy] = self.projected_centre(width, height);
         let grid = self.reference_grid.unwrap_or([width, height]);
@@ -58,13 +126,19 @@ impl MagnifyGrade {
             alpha.to_bits(),
             (sx as f32).to_bits(),
             (sy as f32).to_bits(),
-            (cy.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32).to_bits(),
+            ((cy + f64::from(top)).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32)
+                .to_bits(),
         ]);
-        for (axis, (len, centre, step)) in
-            [(width, cx, sx), (height, cy, sy)].into_iter().enumerate()
+        for (axis, (len, out_len, pad, centre, step)) in [
+            (width, output.width(), left, cx, sx),
+            (height, output.height(), top, cy, sy),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            for i in 0..len {
-                let delta = (f64::from(i) - centre).abs() * step;
+            for index in 0..out_len {
+                let i = f64::from(index) - f64::from(pad);
+                let delta = (i - centre).abs() * step;
                 let mut row = self.weights(i, len, centre);
                 if self.shape == MagnifyShape::Square {
                     row[4] = ((radius - delta).max(0.) as f32).to_bits();
@@ -73,10 +147,10 @@ impl MagnifyGrade {
                 } else if delta < radius {
                     // Factor r²−y² before the square root for grazing rows.
                     let span = ((radius - delta) * (radius + delta)).sqrt() / sx;
-                    let left = cx - span;
-                    let right = cx + span;
-                    let first = (left.floor() + 1.).clamp(0., f64::from(width));
-                    let end = right.ceil().clamp(0., f64::from(width));
+                    let right = cx + span + f64::from(left);
+                    let left = cx - span + f64::from(left);
+                    let first = (left.floor() + 1.).clamp(0., f64::from(output.width()));
+                    let end = right.ceil().clamp(0., f64::from(output.width()));
                     if first < end {
                         row[4] = first as u32;
                         row[5] = end as u32;
@@ -89,28 +163,39 @@ impl MagnifyGrade {
                 packet.push(row);
             }
         }
+        // Columns only need edge.x. Reserve edge.yzw of column zero for
+        // the output row-table offset and the placement of the input.
+        packet[1][5..8].copy_from_slice(&[output.width(), left, top]);
         Some(packet)
     }
 
-    fn weights(self, i: u32, len: u32, centre: f64) -> [u32; 8] {
+    fn weights(self, i: f64, len: u32, centre: f64) -> [u32; 8] {
         let mut record = [0; 8];
         let mut weights = [0_f64; 3];
         let density = self.scaling.factor() as usize;
         let n = density as f64;
         for j in 0..density {
             let offset = (j as f64 + 0.5) / n - 0.5;
-            let p = f64::from(i) + offset;
+            let p = i + offset;
             let m = f64::from(self.magnification);
             // Remain stable even for distant centres at unit magnification.
-            let sample = ((p + centre * (m - 1.)) / m).clamp(0., f64::from(len - 1));
+            let projected = (p + centre * (m - 1.)) / m;
+            let sample = projected.clamp(0., f64::from(len - 1));
+            // A new exterior pixel must not extrude the last input texel
+            // indefinitely. Keep only the in-bounds linear basis functions.
+            let coverage = if (0.0..f64::from(len)).contains(&i) {
+                1.
+            } else {
+                (1. - (projected - sample).abs()).max(0.)
+            };
             let base = sample.floor() as u32;
             if j == 0 {
                 record[0] = base;
             }
             let k = (base - record[0]) as usize;
             let fraction = sample.fract();
-            weights[k] += (1. - fraction) / n;
-            weights[k + 1] += fraction / n;
+            weights[k] += coverage * (1. - fraction) / n;
+            weights[k + 1] += coverage * fraction / n;
         }
         for (out, w) in record[1..4].iter_mut().zip(weights) {
             *out = (w as f32).to_bits();

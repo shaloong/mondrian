@@ -113,7 +113,7 @@ pub fn lighting_effects_frame_f32(
 
 pub(crate) fn apply_lighting_effects_controlled(
     input: EffectFloatFrame,
-    source: EffectFrameExtent,
+    raster_stage: crate::EffectRasterStage,
     bump: Option<(AuxiliaryFloatFrame<'_>, AuxiliarySampling)>,
     grade: LightingGrade,
     control: &mut EffectProcessorControl<'_>,
@@ -131,8 +131,7 @@ pub(crate) fn apply_lighting_effects_controlled(
         EffectAlphaConsumer::StraightCoverageOperation,
         &mut checkpoint,
     )?;
-    let bounds = EffectRasterBounds::centered_on(source, input.extent())
-        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let (source, bounds) = raster_stage.bind(input.extent())?;
     *input.allocation_mut() =
         render_lighting(input.view(), source, bounds, bump, grade, &mut checkpoint)?;
     input.set_format_after_write(input.format().with_alpha(ColorFrameAlpha::StraightCoverage));

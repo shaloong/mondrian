@@ -229,6 +229,7 @@ pub type MagnifyControls = ([f32; 4], [f32; 4], [f32; 4], [f32; 4]);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MagnifyGrade {
     reference_grid: Option<[u32; 2]>,
+    resize_layer: f32,
     centre: [f32; 2],
     diameter_pixels: f32,
     magnification: f32,
@@ -238,6 +239,9 @@ pub struct MagnifyGrade {
     scaling: MagnifyScaling,
     blend_mode: BlendMode,
 }
+
+// All floating-point fields are private and validated as finite on construction.
+impl Eq for MagnifyGrade {}
 
 impl MagnifyGrade {
     /// Builds a lens from resolved author values.
@@ -290,6 +294,7 @@ impl MagnifyGrade {
         }
         Ok(Self {
             reference_grid: None,
+            resize_layer: 0.,
             centre,
             diameter_pixels,
             magnification,
@@ -299,6 +304,23 @@ impl MagnifyGrade {
             scaling,
             blend_mode,
         })
+    }
+
+    /// Reveal a fraction of the lens's exterior footprint on each side.
+    pub fn with_layer_resize(mut self, fraction: f32) -> Result<Self, MagnifyError> {
+        if !(0.0..=1.0).contains(&fraction) {
+            return Err(MagnifyError::Range("resize_layer"));
+        }
+        self.resize_layer = fraction;
+        Ok(self)
+    }
+
+    pub(crate) fn raster_change(self) -> crate::EffectRasterChange {
+        if self.resize_layer == 0. || self.magnification == 1. || self.is_identity() {
+            crate::EffectRasterChange::Preserve
+        } else {
+            crate::EffectRasterChange::Magnify(self)
+        }
     }
 
     /// The lens centre, in frame pixels.
@@ -365,7 +387,7 @@ impl MagnifyGrade {
             || (self.magnification == 1.0 && matches!(self.blend_mode, BlendMode::Normal))
     }
 
-    /// Stable control layout retained for hashing and legacy callers.
+    /// Stable control layout for the graph identity.
     #[must_use]
     pub fn gpu_controls(&self) -> MagnifyControls {
         (
@@ -383,7 +405,7 @@ impl MagnifyGrade {
             ],
             [
                 crate::glow::blend_mode_index(self.blend_mode) as f32,
-                0.0,
+                self.resize_layer,
                 0.0,
                 0.0,
             ],
@@ -394,7 +416,7 @@ impl MagnifyGrade {
 
 /// Magnifies a straight-alpha `f32` frame in place.
 ///
-/// Returns `false` when the buffer or the declared size cannot describe a frame.
+/// Returns `false` for invalid buffers or when the lens needs a larger canvas.
 #[must_use]
 pub fn magnify_frame_f32(
     pixels: &mut [[f32; 4]],
@@ -432,6 +454,13 @@ pub(crate) fn apply_magnify_f32_controlled<E>(
     let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
         return Ok(false);
     };
+    let extent = crate::EffectFrameExtent::new(w, h);
+    if grade
+        .checked_bounds(crate::EffectRasterBounds::from_extent(extent))
+        .is_none_or(|bounds| bounds.extent() != extent)
+    {
+        return Ok(false);
+    }
     checkpoint()?;
     let Some(packet) = grade.projection_packet(w, h) else {
         return Ok(false);
@@ -439,61 +468,121 @@ pub(crate) fn apply_magnify_f32_controlled<E>(
     checkpoint()?;
     let frame = &mut working[..pixel_count];
     let mut staged = frame.to_vec();
-    premultiply_rgba_controlled(&mut staged, checkpoint)?;
-    let (columns, rows) = packet[1..].split_at(width);
-    let band = width * (4096 / width).max(1).min(height);
-    crate::parallel::render_strides_controlled(
-        frame,
-        band,
-        crate::parallel::worker_count(height),
-        |start, block| {
-            for (offset, line) in block.chunks_exact_mut(width).enumerate() {
-                let y = start / width + offset;
-                let row = &rows[y];
-                let range = if grade.shape == MagnifyShape::Circle {
-                    row[4] as usize..row[5] as usize
-                } else {
-                    0..width
-                };
-                for x in range {
-                    let column = &columns[x];
-                    let opacity = projection::opacity(&packet[0], column, row, x, y);
-                    if opacity <= 0. {
-                        continue;
-                    }
-                    let mut sum = [0.; 4];
-                    for j in 0..3 {
-                        let wy = f32::from_bits(row[j + 1]);
-                        if wy == 0. {
+    grade.render(frame, &mut staged, width, &packet, checkpoint)?;
+    Ok(true)
+}
+
+pub(crate) fn execute_magnify_node(
+    source: crate::EffectFloatFrame,
+    grade: MagnifyGrade,
+    control: &mut crate::EffectProcessorControl<'_>,
+) -> Result<crate::EffectFloatFrame, crate::EffectFloatExecutionError> {
+    use crate::{EffectFloatExecutionError, EffectFloatFrameError, EffectRasterBounds};
+    let mut checkpoint = || {
+        control
+            .checkpoint()
+            .map_err(|reason| EffectFloatExecutionError::Stopped { reason })
+    };
+    checkpoint()?;
+    let input = source.extent();
+    if input.is_empty() || grade.is_identity() {
+        return Ok(source);
+    }
+    let bounds = grade
+        .checked_bounds(EffectRasterBounds::from_extent(input))
+        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let mut output = crate::grow_bounds::copy_with_margins(
+        &source,
+        bounds.extent(),
+        bounds.origin().map(i32::unsigned_abs),
+        &mut checkpoint,
+    )?;
+    let packet = grade.projection_packet(input.width(), input.height()).ok_or(
+        EffectFloatFrameError::AllocationUnavailable {
+            required_bytes: usize::try_from(MagnifyGrade::gpu_upload_bytes(
+                bounds.extent().width(),
+                bounds.extent().height(),
+            ))
+            .unwrap_or(usize::MAX),
+        },
+    )?;
+    let (_, _, _, mut staged) = source.into_parts();
+    grade.render(
+        output.allocation_mut(),
+        &mut staged,
+        input.width() as usize,
+        &packet,
+        &mut checkpoint,
+    )?;
+    Ok(output)
+}
+
+impl MagnifyGrade {
+    fn render<E>(
+        self,
+        frame: &mut [[f32; 4]],
+        staged: &mut [[f32; 4]],
+        source_stride: usize,
+        packet: &[[u32; 8]],
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let width = packet[1][5] as usize;
+        let height = frame.len() / width;
+        premultiply_rgba_controlled(staged, checkpoint)?;
+        let (columns, rows) = packet[1..].split_at(width);
+        let band = width * (4096 / width).max(1).min(height);
+        crate::parallel::render_strides_controlled(
+            frame,
+            band,
+            crate::parallel::worker_count(height),
+            |start, block| {
+                for (offset, line) in block.chunks_exact_mut(width).enumerate() {
+                    let y = start / width + offset;
+                    let row = &rows[y];
+                    let range = if self.shape == MagnifyShape::Circle {
+                        row[4] as usize..row[5] as usize
+                    } else {
+                        0..width
+                    };
+                    for x in range {
+                        let column = &columns[x];
+                        let opacity = projection::opacity(&packet[0], column, row, x, y);
+                        if opacity <= 0. {
                             continue;
                         }
-                        let first = (row[0] as usize + j) * width + column[0] as usize;
-                        for i in 0..3 {
-                            let wx = f32::from_bits(column[i + 1]);
-                            if wx == 0. {
+                        let mut sum = [0.; 4];
+                        for j in 0..3 {
+                            let wy = f32::from_bits(row[j + 1]);
+                            if wy == 0. {
                                 continue;
                             }
-                            let weight = wx * wy;
-                            for (dest, value) in sum.iter_mut().zip(staged[first + i]) {
-                                *dest += value * weight;
+                            let first = (row[0] as usize + j) * source_stride + column[0] as usize;
+                            for i in 0..3 {
+                                let wx = f32::from_bits(column[i + 1]);
+                                if wx == 0. {
+                                    continue;
+                                }
+                                let weight = wx * wy;
+                                for (dest, value) in sum.iter_mut().zip(staged[first + i]) {
+                                    *dest += value * weight;
+                                }
                             }
                         }
+                        line[x] = crate::adjustment::blend_rgba_f32_pixel(
+                            line[x],
+                            straight_rgba_from_premultiplied(sum),
+                            opacity,
+                            self.blend_mode,
+                        );
                     }
-                    line[x] = crate::adjustment::blend_rgba_f32_pixel(
-                        line[x],
-                        straight_rgba_from_premultiplied(sum),
-                        opacity,
-                        grade.blend_mode,
-                    );
                 }
-            }
-            Ok::<(), std::convert::Infallible>(())
-        },
-        |never| match never {},
-        &mut *checkpoint,
-    )?;
-    checkpoint()?;
-    Ok(true)
+                Ok::<(), std::convert::Infallible>(())
+            },
+            |never| match never {},
+            &mut *checkpoint,
+        )?;
+        checkpoint()
+    }
 }
 
 #[cfg(test)]
@@ -617,6 +706,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn magnify_expansion_resolves_the_actual_grid_and_checks_overflow() {
+        use crate::{EffectFrameExtent, EffectRasterBounds};
+        let grade = grade(
+            [0.5, 0.5],
+            14.,
+            4.,
+            0.,
+            1.,
+            MagnifyShape::Square,
+            MagnifyScaling::Bilinear,
+            BlendMode::Normal,
+        )
+        .with_reference_grid([18, 18])
+        .unwrap();
+        assert!(grade.with_layer_resize(f32::NAN).is_err());
+        let input = EffectRasterBounds::from_extent(EffectFrameExtent::new(9, 9));
+        let full = grade.with_layer_resize(1.).unwrap();
+        let partial = grade.with_layer_resize(0.5).unwrap();
+        assert_eq!(
+            full.checked_bounds(input),
+            input.checked_expand([3, 3], [0, 0])
+        );
+        assert_eq!(
+            partial.checked_bounds(input),
+            input.checked_expand([2, 2], [0, 0])
+        );
+        assert_eq!(
+            full.checked_bounds(input.checked_outset([1, 2]).unwrap()).unwrap().origin(),
+            [-5, -6]
+        );
+        let empty = EffectRasterBounds::from_extent(EffectFrameExtent::new(0, 6));
+        assert_eq!(full.checked_bounds(empty), Some(empty));
+        let overflow = EffectRasterBounds::from_extent(EffectFrameExtent::new(u32::MAX, 9));
+        assert!(full.checked_bounds(overflow).is_none());
+        let mut pixels = [[1.; 4]; 81];
+        assert!(!magnify_frame_f32(&mut pixels, 9, 9, full));
+        assert_eq!(pixels, [[1.; 4]; 81]);
     }
 
     #[test]

@@ -93,10 +93,11 @@ pub(super) fn temporal_scalar_required_bytes(
                                     ),
                                 )?;
                             }
-                            crate::EffectRenderOp::VectorBlur { .. } => {
-                                working.ensure_transient(frame_bytes.saturating_add(
-                                    crate::GlassHeightPlan::scratch_bytes(demand.frame_extent()),
-                                ))?;
+                            crate::EffectRenderOp::VectorBlur { grade } => {
+                                working
+                                    .ensure_transient(frame_bytes.saturating_add(
+                                        grade.scratch_bytes(demand.frame_extent()),
+                                    ))?;
                             }
                             crate::EffectRenderOp::CameraLensBlur { grade }
                             | crate::EffectRenderOp::DepthBlur {

@@ -27,6 +27,7 @@ pub(super) enum ScalarSpatial<'a> {
     Map(MapKernel<'a>),
     Converter(&'a crate::VrConverterGrade),
     Grow(&'a crate::GrowBoundsGrade),
+    Magnify(&'a crate::MagnifyGrade),
     Upscale(&'a crate::DetailPreservingUpscaleGrade),
     Liquify(&'a crate::liquify::LiquifyFrame),
     Repair(&'a crate::dead_pixel_fixer::DeadPixelGrade),
@@ -59,6 +60,9 @@ impl EffectRenderOp {
         Some(match self {
             Self::VrConverter { grade } => ScalarSpatial::Converter(grade),
             Self::GrowBounds { grade } => ScalarSpatial::Grow(grade),
+            Self::Magnify { grade } if !grade.raster_change().is_identity() => {
+                ScalarSpatial::Magnify(grade)
+            }
             Self::DetailPreservingUpscale { grade } => ScalarSpatial::Upscale(grade),
             Self::Liquify { grade } => ScalarSpatial::Liquify(grade),
             Self::DeadPixelFixer { grade } => ScalarSpatial::Repair(grade),
@@ -74,7 +78,7 @@ impl MapKernel<'_> {
     pub(super) fn execute(
         self,
         frame: EffectFloatFrame,
-        original: EffectFrameExtent,
+        original: crate::EffectRasterStage,
         map: Option<(AuxiliaryFloatFrame<'_>, AuxiliarySampling)>,
         node: EffectGraphNodeId,
         control: &mut EffectProcessorControl<'_>,
@@ -106,7 +110,7 @@ impl ScalarSpatial<'_> {
     pub(super) fn execute(
         self,
         frame: EffectFloatFrame,
-        original: EffectFrameExtent,
+        original: crate::EffectRasterStage,
         node: EffectGraphNodeId,
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<EffectFloatFrame, Error> {
@@ -114,6 +118,7 @@ impl ScalarSpatial<'_> {
             Self::Map(kernel) => kernel.execute(frame, original, None, node, control)?,
             Self::Converter(grade) => crate::apply_vr_converter_controlled(frame, *grade, control)?,
             Self::Grow(grade) => crate::apply_grow_bounds_controlled(&frame, *grade, control)?,
+            Self::Magnify(grade) => crate::magnify::execute_magnify_node(frame, *grade, control)?,
             Self::Upscale(grade) => {
                 crate::apply_detail_preserving_upscale_controlled(frame, *grade, control)?
             }

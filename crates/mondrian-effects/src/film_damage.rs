@@ -80,7 +80,7 @@ pub(crate) fn film_damage_pixels<E: From<EffectFloatFrameError>>(
 
 pub(crate) fn apply_film_damage_controlled(
     frame: EffectFloatFrame,
-    source: EffectFrameExtent,
+    raster_stage: crate::EffectRasterStage,
     grade: FilmDamage,
     control: &mut EffectProcessorControl<'_>,
 ) -> Result<EffectFloatFrame, EffectFloatExecutionError> {
@@ -97,8 +97,7 @@ pub(crate) fn apply_film_damage_controlled(
         EffectAlphaConsumer::StraightCoverageOperation,
         &mut checkpoint,
     )?;
-    let stage = EffectRasterBounds::centered_on(source, frame.extent())
-        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let (source, stage) = raster_stage.bind(frame.extent())?;
     *frame.allocation_mut() =
         film_damage_pixels(frame.view(), source, stage, grade, &mut checkpoint)?;
     frame.set_format_after_write(frame.format().with_alpha(ColorFrameAlpha::StraightCoverage));

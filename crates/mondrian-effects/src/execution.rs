@@ -2274,6 +2274,18 @@ fn execute_scalar_float_graph_on_bank<'a>(
     if matches!(mode, ScalarImageMode::Layout(_)) {
         buffers.admit(0, scope, peak_working_bytes, control)?;
     }
+    // Raster-changing graphs have a single primary chain. Keep its exact
+    // placement across resizes, including half-texel origins, without
+    // changing the integer complete-image ABI.
+    let mut stage_bounds = if compiled.has_raster_growth() {
+        input
+            .map(ScalarImageInput::layout)
+            .transpose()?
+            .and_then(|layout| layout.raster())
+            .map(|(grid, origin)| crate::EffectRasterBounds::placed(grid, origin))
+    } else {
+        None
+    };
     for (step, node_id) in compiled.schedule().ordered_nodes.iter().enumerate() {
         scalar_checkpoint(control)?;
         if let Some(reservations) = reservations {
@@ -2285,6 +2297,17 @@ fn execute_scalar_float_graph_on_bank<'a>(
             .graph()
             .node(*node_id)
             .ok_or_else(|| unsupported_float_graph_node(*node_id, "missing"))?;
+        let input_bounds = stage_bounds;
+        if let Some(bounds) = input_bounds
+            && !node.raster_change().is_identity()
+        {
+            stage_bounds = Some(node.checked_output_bounds(bounds)?);
+        }
+        let stage = |actual, origin| crate::EffectRasterStage {
+            primary: extent,
+            bounds: input_bounds
+                .unwrap_or_else(|| crate::EffectRasterBounds::placed(actual, origin)),
+        };
         // Only the final output can bypass the complete-value buffers. Other
         // nodes still feed the compiled schedule and its original use counts.
         let terminal_coverage = if coverage != crate::EffectProcessorInputRegion::FullFrame
@@ -2618,16 +2641,31 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                 let output_layout =
                                     spatial::output_layout(node, source.layout(), extent)?;
                                 let old_bytes = source.retained_bytes();
+                                let projection_bytes =
+                                    if matches!(op, EffectRenderOp::Magnify { .. }) {
+                                        output_layout.raster().map_or(0, |(grid, _)| {
+                                            crate::adjustment::render_op_tile_scratch_bytes(
+                                                op,
+                                                grid.width(),
+                                                grid.height(),
+                                            )
+                                        })
+                                    } else {
+                                        0
+                                    };
                                 buffers.admit(
-                                    old_bytes.saturating_add(output_layout.pixel_bytes()),
+                                    old_bytes
+                                        .saturating_add(output_layout.pixel_bytes())
+                                        .saturating_add(projection_bytes),
                                     scope,
                                     peak_working_bytes,
                                     control,
                                 )?;
                                 let output = source
                                     .into_image()
-                                    .map(|(frame, _)| {
-                                        kernel.execute(frame, extent, node.id, control)
+                                    .map(|(frame, origin)| {
+                                        let grid = stage(frame.extent(), origin);
+                                        kernel.execute(frame, grid, node.id, control)
                                     })
                                     .transpose()?;
                                 let output = image_values::with_frame(output_layout, output)?;
@@ -2654,13 +2692,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                                             frame.width(),
                                             frame.height(),
                                         );
-                                    let region = if matches!(op, EffectRenderOp::PointTrails { .. })
-                                        && compiled.has_raster_growth()
-                                    {
-                                        region.with_centered_growth()
-                                    } else {
-                                        region
-                                    };
+                                    let region = region.with_stage_bounds(input_bounds);
                                     if !crate::adjustment::apply_render_op_f32_region_controlled(
                                         frame.allocation_mut(),
                                         region,
@@ -3118,10 +3150,12 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         .and_then(|bytes| bytes.checked_add(scratch))
                         .ok_or(crate::EffectFloatFrameError::ExtentOverflow)?;
                     buffers.admit(extra, scope, peak_working_bytes, control)?;
-                    let pixels =
-                        effect.apply_controlled(frame.view(), extent, &rasters, &mut || {
-                            scalar_checkpoint(control)
-                        })?;
+                    let pixels = effect.apply_controlled(
+                        frame.view(),
+                        stage(frame.extent(), origin).bounds,
+                        &rasters,
+                        &mut || scalar_checkpoint(control),
+                    )?;
                     let format =
                         frame.format().with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
                     let output = crate::EffectFloatFrame::from_validated_parts(
@@ -3183,7 +3217,7 @@ fn execute_scalar_float_graph_on_bank<'a>(
                             .with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage);
                         set_image_format(converted, format)?
                     };
-                    let Some((mut frame, _)) = primary.into_image() else {
+                    let Some((mut frame, origin)) = primary.into_image() else {
                         break 'auxiliary_effect image_values::with_frame(output_layout, None)?;
                     };
                     let external = match compiled.graph().node(*auxiliary_id).map(|node| &node.kind)
@@ -3290,9 +3324,10 @@ fn execute_scalar_float_graph_on_bank<'a>(
                         );
                         frame
                     } else if let Some(kernel) = map_kernel {
+                        let grid = stage(frame.extent(), origin);
                         kernel.execute(
                             frame,
-                            extent,
+                            grid,
                             Some((raster, *op_sampling)),
                             node.id,
                             control,
@@ -4193,7 +4228,7 @@ fn project_adjustment_raster(
         .into());
     }
     let [x, y] = bounds.origin_half_pixels().map(i64::unsigned_abs);
-    if [x, y] == [0, 0] {
+    if [x, y] == [0, 0] && extent == canvas {
         return Ok(frame);
     }
     let half_x = !x.is_multiple_of(2);

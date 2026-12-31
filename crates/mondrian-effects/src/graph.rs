@@ -521,6 +521,10 @@ impl EffectGraphNode {
             | EffectGraphNodeKind::DomainEffect {
                 op: EffectRenderOp::GrowBounds { grade }, ..
             } => Outset(grade.output_outset()),
+            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Magnify { grade }, .. }
+            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Magnify { grade }, .. } => {
+                grade.raster_change()
+            }
             EffectGraphNodeKind::AuxiliaryEffect {
                 op: EffectRenderOp::DisplacementMap { grade },
                 ..

@@ -814,6 +814,7 @@ impl EffectGpuSpatialPass {
             Self::DisplacementMap { grade, .. } => Outset(grade.output_outset()),
             Self::VrConverter { grade } => crate::EffectRasterChange::Regrid(grade.output_extent()),
             Self::GrowBounds { grade } => Outset(grade.output_outset()),
+            Self::Magnify { grade } => grade.raster_change(),
             Self::DetailPreservingUpscale { grade } => {
                 crate::EffectRasterChange::Upscale(grade.scale())
             }
@@ -821,11 +822,12 @@ impl EffectGpuSpatialPass {
         }
     }
 
-    /// Integer border growth on each axis, or zero for other raster changes.
+    /// Static symmetric border, or zero for grid-dependent changes.
     pub fn output_outset(&self) -> [u32; 2] {
         match self.raster_change() {
             crate::EffectRasterChange::Outset(outset) => outset,
             crate::EffectRasterChange::Preserve
+            | crate::EffectRasterChange::Magnify(_)
             | crate::EffectRasterChange::Upscale(_)
             | crate::EffectRasterChange::Regrid(_) => [0, 0],
         }

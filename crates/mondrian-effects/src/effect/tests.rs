@@ -16100,7 +16100,7 @@ fn magnify_resolves_project_coordinates_and_budgets_the_actual_grid() {
         .unwrap()
         .descriptor
         .ui_metadata;
-    assert!(ui.initially_disabled && ui.hidden_in_inspector);
+    assert!(!ui.initially_disabled && !ui.hidden_in_inspector);
     let saved: EffectNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
     let compile =
         |node| compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap();
@@ -16291,32 +16291,87 @@ fn magnify_region_offsets_match_a_whole_frame_render() {
 }
 
 #[test]
-fn resize_layer_does_not_change_a_single_bit() {
-    let (width, height) = (21_u32, 17_u32);
-    let mut frames = Vec::new();
-    for resize_layer in [0.0_f32, 1.0] {
-        let effect = author_magnify(&[
-            ("magnification", PropertyValue::Float(400.0)),
-            ("size", PropertyValue::Float(80.0)),
-            ("feather", PropertyValue::Float(10.0)),
-            ("resize_layer", PropertyValue::Float(resize_layer)),
-        ]);
-        let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect("builds the magnify graph");
-        let grade = magnify_op(&graph).expect("authored magnify op");
-        let mut pixels = magnify_source_frame(width, height);
-        render_magnify_op(
-            &EffectRenderOp::Magnify { grade },
-            width,
-            height,
-            &mut pixels,
-        );
-        frames.push(pixels);
-    }
-    assert_eq!(
-        frames[0], frames[1],
-        "resize_layer is lazy and must not touch the rendered frame"
+fn magnify_resize_layer_keeps_the_original_crop_and_prices_the_exterior() {
+    use crate::{
+        EffectExecutionSession, EffectExecutionSessionConfig, EffectFloatFrameView,
+        EffectFrameExtent, EffectProcessorControl, EffectValueFormat, EffectWorkingPrecision,
+    };
+    let extent = EffectFrameExtent::new(9, 9);
+    let pixels = magnify_source_frame(9, 9);
+    let input = EffectFloatFrameView::new(
+        extent,
+        EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            crate::EffectColorDomain::SceneLinearRgb,
+            mondrian_core::ColorFrameAlpha::StraightCoverage,
+        ),
+        mondrian_core::ImageSampling::UNIT_SQUARE,
+        &pixels,
     );
+    for (cx, cy, origin, outside) in [
+        (0., 4., [-3, 0], 48),
+        (8., 4., [0, 0], 59),
+        (4., 0., [0, -3], 4),
+        (4., 8., [0, 0], 103),
+    ] {
+        let compile = |resize| {
+            let node = author_magnify(&[
+                ("centre_x", PropertyValue::Float(cx)),
+                ("centre_y", PropertyValue::Float(cy)),
+                ("magnification", PropertyValue::Float(400.)),
+                ("size", PropertyValue::Float(7.)),
+                ("resize_layer", PropertyValue::Float(resize)),
+            ]);
+            compile_clip_effect_graph(&[node], &[], tt(0), TEST_WORKING_SPACE).unwrap()
+        };
+        let fixed = compile(0.);
+        let graph = compile(1.);
+        assert_ne!(graph.semantic_fingerprint(), fixed.semantic_fingerprint());
+        let bounds = graph.output_raster_bounds(extent).unwrap();
+        assert_eq!(bounds.origin(), origin);
+        assert_eq!(
+            bounds.extent(),
+            if cy == 4. {
+                EffectFrameExtent::new(12, 9)
+            } else {
+                EffectFrameExtent::new(9, 12)
+            }
+        );
+        let peak =
+            crate::estimate_compiled_float_raster_working_bytes(&graph, extent, &[]).unwrap();
+        assert_eq!(peak, (81 + 108) * 16 + 32 * (1 + 12 + 9));
+        let run = |bytes| {
+            EffectExecutionSession::new(EffectExecutionSessionConfig::uncached(bytes))
+                .apply_compiled_rgba_f32(
+                    input,
+                    &graph,
+                    0,
+                    &mut EffectProcessorControl::uncancelled(),
+                )
+        };
+        assert!(matches!(
+            run(peak - 1),
+            Err(crate::EffectFloatExecutionError::AuxiliaryInput(
+                crate::EffectExecutionError::AuxiliaryWorkingSetBudgetExceeded {
+                    required_bytes, ..
+                }
+            )) if required_bytes == peak
+        ));
+        let output = run(peak).unwrap();
+        assert_eq!(output.extent(), bounds.extent());
+        assert_eq!(output.pixels()[outside][3], 0.25);
+        let reference = crate::apply_compiled_effect_graph_rgba_f32(input, &fixed, 0).unwrap();
+        let cropped = crate::apply_compiled_effect_graph_pass_rgba_f32(
+            input,
+            &graph,
+            1.,
+            mondrian_core::EffectPassBlendPolicy::Mix,
+            0,
+        )
+        .unwrap();
+        assert_eq!(cropped.extent(), extent);
+        assert_eq!(reference.pixels(), cropped.pixels());
+    }
 }
 fn remove_color_matting_op(graph: &EffectRenderGraph) -> Option<crate::RemoveColorMattingGrade> {
     graph.nodes.iter().find_map(|node| match &node.kind {

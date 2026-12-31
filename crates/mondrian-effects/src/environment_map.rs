@@ -6,8 +6,7 @@ use crate::{
     vr_sampling::{SphereLayout, SphereSampler},
     AuxiliaryFloatFrame, AuxiliarySampling, EffectAlphaConsumer, EffectColorDomain,
     EffectFloatExecutionError, EffectFloatFrame, EffectFloatFrameError, EffectFloatFrameView,
-    EffectFrameExtent, EffectProcessorControl, EffectRasterBounds, EffectValueFormat,
-    EffectWorkingPrecision,
+    EffectProcessorControl, EffectRasterBounds, EffectValueFormat, EffectWorkingPrecision,
 };
 use mondrian_core::{ColorFrameAlpha, ImageSampling};
 use std::hash::{Hash, Hasher};
@@ -259,7 +258,7 @@ pub fn environment_map_frame_f32(
 
 pub(crate) fn apply_environment_map_controlled(
     input: EffectFloatFrame,
-    source: EffectFrameExtent,
+    raster_stage: crate::EffectRasterStage,
     environment: Option<(AuxiliaryFloatFrame<'_>, AuxiliarySampling)>,
     grade: EnvironmentMapGrade,
     control: &mut EffectProcessorControl<'_>,
@@ -277,8 +276,7 @@ pub(crate) fn apply_environment_map_controlled(
         EffectAlphaConsumer::StraightCoverageOperation,
         &mut checkpoint,
     )?;
-    let bounds = EffectRasterBounds::centered_on(source, input.extent())
-        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let (_, bounds) = raster_stage.bind(input.extent())?;
     *input.allocation_mut() =
         render_environment(input.view(), bounds, environment, grade, &mut checkpoint)?;
     input.set_format_after_write(input.format().with_alpha(ColorFrameAlpha::StraightCoverage));
