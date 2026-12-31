@@ -43,14 +43,18 @@ async fn spatial_chain_radio_waves_profiles_match_raw_and_composited_coverage() 
     });
     let source = key_cleaner_upload(&gpu, &pixels, width, height);
     let target = key_cleaner_scratch(&gpu, width, height, 1);
-    for (shape, profile, quality) in [
-        ("circle", "square", 1_u64),
-        ("polygon", "triangle", 2),
-        ("star", "saw_out", 3),
-        ("star", "saw_in", 4),
-        ("polygon", "gaussian", 7),
-        ("circle", "sine", 11),
-        ("star", "bell", 16),
+    let mut circular_coverage = None;
+    for (shape, profile, quality, sides) in [
+        ("circle", "square", 1_u64, 5.),
+        ("polygon", "triangle", 2, 5.),
+        ("star", "saw_out", 3, 5.),
+        ("star", "saw_in", 4, 5.),
+        ("polygon", "gaussian", 7, 5.),
+        ("circle", "sine", 11, 5.),
+        ("star", "bell", 16, 5.),
+        ("polygon", "square", 1, 64.),
+        ("polygon", "square", 1, 65.),
+        ("polygon", "square", 1, 128.),
     ] {
         let kind = EffectType::RadioWaves;
         let mut node = instantiate_effect_node(kind.clone()).unwrap();
@@ -59,7 +63,7 @@ async fn spatial_chain_radio_waves_profiles_match_raw_and_composited_coverage() 
             ("render_quality", PropertyValue::Enum(quality.to_string())),
             ("reflection", PropertyValue::Float(0.63)),
             ("shape", PropertyValue::Enum(shape.into())),
-            ("sides", PropertyValue::Float(5.)),
+            ("sides", PropertyValue::Float(sides)),
             ("orientation", PropertyValue::Float(27.)),
             ("expansion", PropertyValue::Float(27.)),
             ("position", PropertyValue::Vec2(glam::Vec2::new(8.25, 7.75))),
@@ -117,6 +121,17 @@ async fn spatial_chain_radio_waves_profiles_match_raw_and_composited_coverage() 
             .unwrap();
         gpu.queue.submit(Some(encoder.finish()));
         let raw = key_cleaner_readback(&gpu, &target[0], width, height);
+        if shape == "circle" && profile == "square" {
+            circular_coverage = Some(raw.clone());
+        } else if shape == "polygon" && profile == "square" {
+            // Merely matching the CPU would not detect both paths sending
+            // the same circular record for high-order polygons.
+            let circle = circular_coverage.as_ref().unwrap();
+            assert!(
+                max_spatial_float_error(circle, &raw) > 1e-4,
+                "collapsed {sides} sides into a circle"
+            );
+        }
         let layers = [GpuCompositeSpatialLayer {
             layer: spatial_test_layer(&frame),
             spatial_plan: Some(&pipeline),
@@ -129,7 +144,7 @@ async fn spatial_chain_radio_waves_profiles_match_raw_and_composited_coverage() 
         for (label, image) in [("raw", raw), ("composite", actual)] {
             assert!(image.iter().flatten().all(|v| v.is_finite()));
             let error = max_spatial_float_error(expected.pixels(), &image);
-            eprintln!("Radio Waves {shape} {profile} n={quality} {label} max error {error:e}");
+            eprintln!("Radio Waves {shape} {profile} sides={sides} n={quality} {label} max error {error:e}");
             assert!(error <= 1e-4);
         }
     }
