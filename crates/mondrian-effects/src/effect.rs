@@ -5452,10 +5452,18 @@ fn define_builtin_property(
     if matches!(effect_type, EffectType::IntegratedColor)
         && matches!(
             parameter,
-            "auto_balance" | "high_dynamic_range" | "hsl_show_mask" | "hsl_invert_mask"
+            "basic_enabled"
+                | "creative_enabled"
+                | "curves_enabled"
+                | "hsl_enabled"
+                | "vignette_enabled"
+                | "auto_balance"
+                | "high_dynamic_range"
+                | "hsl_show_mask"
+                | "hsl_invert_mask"
         )
     {
-        // COL-01: the HDR switch and the Stage C Show/Invert Mask switches are
+        // COL-01: section switches and the remaining toggles are
         // Bool static toggles, matching the workbook "all Float/Color rows
         // animate; Bool and Enum rows do not" contract.
         descriptor = descriptor.with_animatable(false);
@@ -6431,6 +6439,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         // unit.
         (EffectType::IntegratedColor, "basic_hdr_white") => ParameterUnit::Nits,
         (EffectType::IntegratedColor, "exposure") => ParameterUnit::Stops,
+        (EffectType::IntegratedColor, "auto_balance_strength") => ParameterUnit::Percent,
         (
             EffectType::IntegratedColor,
             "basic_saturation"

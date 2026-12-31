@@ -1443,6 +1443,17 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
         define_builtin_property(
             properties,
             effect_type,
+            "basic_enabled",
+            GROUP,
+            "启用基本校正",
+            PropertyValue::Bool(true),
+            None,
+            None,
+            None,
+        );
+        define_builtin_property(
+            properties,
+            effect_type,
             "input_lut",
             GROUP,
             "输入 LUT",
@@ -1608,7 +1619,29 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
             None,
             None,
         );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "auto_balance_strength",
+            GROUP,
+            "自动色阶强度",
+            PropertyValue::Float(50.0),
+            Some(0.0),
+            Some(100.0),
+            Some(0.1),
+        );
         const CREATIVE_GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_CREATIVE;
+        define_builtin_property(
+            properties,
+            effect_type,
+            "creative_enabled",
+            CREATIVE_GROUP,
+            "启用创意调色",
+            PropertyValue::Bool(true),
+            None,
+            None,
+            None,
+        );
         define_builtin_enum_property(
             properties,
             effect_type,
@@ -1717,6 +1750,17 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
                 Some(step),
             );
         }
+        define_builtin_property(
+            properties,
+            effect_type,
+            "curves_enabled",
+            "曲线",
+            "启用曲线",
+            PropertyValue::Bool(true),
+            None,
+            None,
+            None,
+        );
         for (key, label) in [
             ("hue_vs_saturation", "色相对饱和度"),
             ("hue_vs_hue", "色相对色相"),
@@ -1734,6 +1778,17 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
             );
         }
         const HSL_GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_HSL;
+        define_builtin_property(
+            properties,
+            effect_type,
+            "hsl_enabled",
+            HSL_GROUP,
+            "启用 HSL 辅助",
+            PropertyValue::Bool(true),
+            None,
+            None,
+            None,
+        );
         for (parameter, label, default) in [
             ("hsl_set_color", "设置颜色", defaults.hsl_set_color),
             ("hsl_add_color", "添加颜色", defaults.hsl_add_color),
@@ -1843,6 +1898,17 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
             );
         }
         const VIGNETTE_GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_VIGNETTE;
+        define_builtin_property(
+            properties,
+            effect_type,
+            "vignette_enabled",
+            VIGNETTE_GROUP,
+            "启用晕影",
+            PropertyValue::Bool(true),
+            None,
+            None,
+            None,
+        );
         for (parameter, label, default, minimum, maximum, step) in [
             (
                 "vignette_amount",
@@ -1893,23 +1959,29 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
     factory: Factory::Prepared(|kind| {
         let path_id = builtin_parameter_id(kind, "input_lut");
         let space_id = builtin_parameter_id(kind, "input_lut_space");
+        let basic_id = builtin_parameter_id(kind, "basic_enabled");
         let balance_id = builtin_parameter_id(kind, "auto_balance");
+        let strength_id = builtin_parameter_id(kind, "auto_balance_strength");
         Arc::new(move |effect, _, resources| {
+            let toggle = |id: &mondrian_core::ParameterId| match effect
+                .evaluate_parameter(id, TimelineTime::ZERO)
+            {
+                Some(PropertyValue::Bool(active)) => Ok(active),
+                _ => Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!("expected static switch {}", id.as_str()),
+                }),
+            };
+            let basic = toggle(&basic_id)?;
+            let balance = toggle(&balance_id)? && basic;
             let cube = match effect.evaluate_resource_parameter(&path_id, TimelineTime::ZERO) {
                 Some(ParameterResourceReference::Unbound) => None,
+                _ if !basic => None,
                 _ => Some(FrozenCube::prepare(effect, resources, &space_id, &path_id)?),
             };
             let input = cube.clone();
-            let balance = match effect.evaluate_parameter(&balance_id, TimelineTime::ZERO) {
-                Some(PropertyValue::Bool(active)) => active,
-                _ => {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: "expected static auto_balance control".into(),
-                    })
-                }
-            };
+            let strength_id = strength_id.clone();
             let evaluator: EffectGraphBuilder = Arc::new(move |effect, context, graph| {
                 if let Some(cube) = &input {
                     cube.append(graph, 1.0, crate::Lut3DOptions::default());
@@ -1917,9 +1989,21 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
                 // Measure after input normalization and before manual controls.
                 // AutoCorrect owns histogram bounds, scratch and transparent samples.
                 if balance {
-                    graph.append_unary(EffectRenderOp::AutoCorrect {
-                        grade: crate::AutoCorrectGrade::default(),
-                    });
+                    let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason,
+                    };
+                    let Some(PropertyValue::Float(strength)) =
+                        effect.evaluate_parameter(&strength_id, context.time)
+                    else {
+                        return Err(invalid("expected auto_balance_strength percentage".into()));
+                    };
+                    let grade = crate::AutoCorrectGrade::with_strength_percent(strength)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    if !grade.is_identity() {
+                        graph.append_unary(EffectRenderOp::AutoCorrect { grade });
+                    }
                 }
                 let stages = crate::integrated_color::integrated_stages(
                     effect,

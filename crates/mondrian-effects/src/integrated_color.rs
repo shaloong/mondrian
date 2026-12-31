@@ -6,7 +6,7 @@
 //! # Workbook scope (Stage A+B+C)
 //!
 //! The COL-01 reference lists 50 controls. Integrated Color
-//! exposes 44 controls. An optional input cube and processing space precede the thirteen
+//! exposes 50 controls, including five independent section switches. An optional input cube and processing space precede the thirteen
 //! Stage A Basic Correction rows under `基本校正` (Basic Correction), the seven
 //! Creative rows, five editable secondary curves, the twelve HSL Secondary rows
 //! under `HSL 辅助` (HSL Secondary) and the four Vignette rows under `晕影`
@@ -15,6 +15,7 @@
 //! | # | key | type | default | hard range | step | unit |
 //! |---:|---|---|---:|---|---:|---|
 //! | 2 | `input_lut` | Resource | unbound | cube | — | — |
+//! | 4 | `auto_balance_strength` | Float | 50 | 0..=100 | 0.1 | % |
 //! | 50 | `auto_balance` | Bool | false | per-frame levels | — | — |
 //! | — | `input_lut_space` | Enum | scene_linear | — | — | — |
 //! | 1 | `high_dynamic_range` | Bool | `false` | — | — | — |
@@ -54,7 +55,7 @@
 //! | 46 | `vignette_roundness` | Float | `0` | `-100..=100` | `0.1` | — |
 //! | 47 | `vignette_feather` | Float | `50` | `0..=100` | `0.1` | — |
 //!
-//! The three Bools, the two Enums and the input resource are non-animatable; all twenty-eight Floats
+//! Switches, menus, curve editors and the input resource are static. The 29 Floats
 //! and the four Color rows are animatable. The workbook has no Brightness row:
 //! row 10 is the single `contrast` control, with "Light" only a group caption.
 //! The Look menu is the Mondrian clean-room eight-profile set (`none`,
@@ -287,7 +288,8 @@ pub const INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
 ];
 
 /// The complete implemented parameter set: Stage A, Stage B and Stage C.
-pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 44] = [
+pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 50] = [
+    "basic_enabled",
     "input_lut",
     "input_lut_space",
     "high_dynamic_range",
@@ -304,6 +306,8 @@ pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 44] = [
     "blacks",
     "hdr_specular",
     "auto_balance",
+    "auto_balance_strength",
+    "creative_enabled",
     "look",
     "look_intensity",
     "faded_film",
@@ -311,11 +315,13 @@ pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 44] = [
     "vibrance",
     "creative_saturation",
     "tint_balance",
+    "curves_enabled",
     "hue_vs_saturation",
     "hue_vs_hue",
     "hue_vs_luma",
     "luma_vs_saturation",
     "saturation_vs_saturation",
+    "hsl_enabled",
     "hsl_set_color",
     "hsl_add_color",
     "hsl_remove_color",
@@ -328,6 +334,7 @@ pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 44] = [
     "hsl_correction_contrast",
     "hsl_correction_sharpen",
     "hsl_correction_saturation",
+    "vignette_enabled",
     "vignette_amount",
     "vignette_midpoint",
     "vignette_roundness",
@@ -2146,7 +2153,7 @@ fn integrated_color_parameter_id(parameter: &str) -> mondrian_core::ParameterId 
 /// Evaluates a Integrated Color node at `time` and validates all accepted controls
 /// for `working_color_space`.
 ///
-/// All 36 controls are required, including currently inactive controls.
+/// All authoring controls are required, including currently inactive controls.
 ///
 /// # Errors
 ///
@@ -2246,7 +2253,56 @@ pub(crate) fn integrated_color_grade_from_node(
         vignette_roundness: number("vignette_roundness")?,
         vignette_feather: number("vignette_feather")?,
     };
-    IntegratedColorGrade::new(parameters, working_color_space)
+    // Validate inactive author values too. Only the frozen processing state
+    // is neutralized, so restoring a section preserves all its keyframes.
+    let mut grade = IntegratedColorGrade::new(parameters, working_color_space)?;
+    let neutral = IntegratedColorParameters::documented_defaults();
+    let p = &mut grade.parameters;
+    if !boolean("basic_enabled")? {
+        p.high_dynamic_range = neutral.high_dynamic_range;
+        p.basic_hdr_white = neutral.basic_hdr_white;
+        p.white_balance = neutral.white_balance;
+        p.temperature = neutral.temperature;
+        p.tint = neutral.tint;
+        p.basic_saturation = neutral.basic_saturation;
+        p.exposure = neutral.exposure;
+        p.contrast = neutral.contrast;
+        p.highlights = neutral.highlights;
+        p.shadows = neutral.shadows;
+        p.whites = neutral.whites;
+        p.blacks = neutral.blacks;
+        p.hdr_specular = neutral.hdr_specular;
+    }
+    if !boolean("creative_enabled")? {
+        p.look = neutral.look;
+        p.look_intensity = neutral.look_intensity;
+        p.faded_film = neutral.faded_film;
+        p.creative_sharpen = neutral.creative_sharpen;
+        p.vibrance = neutral.vibrance;
+        p.creative_saturation = neutral.creative_saturation;
+        p.tint_balance = neutral.tint_balance;
+    }
+    if !boolean("hsl_enabled")? {
+        p.hsl_set_color = neutral.hsl_set_color;
+        p.hsl_add_color = neutral.hsl_add_color;
+        p.hsl_remove_color = neutral.hsl_remove_color;
+        p.hsl_show_mask = neutral.hsl_show_mask;
+        p.hsl_invert_mask = neutral.hsl_invert_mask;
+        p.hsl_denoise = neutral.hsl_denoise;
+        p.hsl_blur = neutral.hsl_blur;
+        p.hsl_correction_temperature = neutral.hsl_correction_temperature;
+        p.hsl_correction_tint = neutral.hsl_correction_tint;
+        p.hsl_correction_contrast = neutral.hsl_correction_contrast;
+        p.hsl_correction_sharpen = neutral.hsl_correction_sharpen;
+        p.hsl_correction_saturation = neutral.hsl_correction_saturation;
+    }
+    if !boolean("vignette_enabled")? {
+        p.vignette_amount = neutral.vignette_amount;
+        p.vignette_midpoint = neutral.vignette_midpoint;
+        p.vignette_roundness = neutral.vignette_roundness;
+        p.vignette_feather = neutral.vignette_feather;
+    }
+    Ok(grade)
 }
 
 /// Keeps Integrated Color authoring errors parameter-named when the generic
@@ -2793,6 +2849,11 @@ pub fn integrated_stages(
         curves: None,
         after: None,
     };
+    match effect.evaluate_parameter(&integrated_color_parameter_id("curves_enabled"), time) {
+        Some(PropertyValue::Bool(false)) => return Ok(fused()),
+        Some(PropertyValue::Bool(true)) => {}
+        _ => return Err(IntegratedColorError::WrongType { parameter: "curves_enabled" }),
+    }
     if values.iter().all(|value| value == &neutral) {
         return Ok(fused());
     }
@@ -3040,17 +3101,22 @@ mod tests {
         assert_eq!(INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS.len(), 13);
         assert_eq!(INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS.len(), 7);
         assert_eq!(INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.len(), 16);
-        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 44);
+        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 50);
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[2..15],
+            &INTEGRATED_COLOR_PARAMETER_IDS[3..16],
             &INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS
         );
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[16..23],
+            &INTEGRATED_COLOR_PARAMETER_IDS[19..26],
             &INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS
         );
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[28..],
+            [
+                &INTEGRATED_COLOR_PARAMETER_IDS[33..45],
+                &INTEGRATED_COLOR_PARAMETER_IDS[46..]
+            ]
+            .concat()
+            .as_slice(),
             &INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS
         );
         assert_eq!(INTEGRATED_COLOR_DEFAULT_GRAY, 192.0 / 255.0);

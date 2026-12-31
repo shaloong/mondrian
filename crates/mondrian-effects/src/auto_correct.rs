@@ -167,6 +167,16 @@ impl AutoCorrectGrade {
         })
     }
 
+    /// Single-frame histogram correction mixed against its input. Keep
+    /// the stand-alone defaults authoritative for all histogram settings.
+    pub(crate) fn with_strength_percent(strength: f32) -> Result<Self, AutoCorrectError> {
+        let strength = validate_field(strength, "auto_balance_strength", 0.0, 100.0)?;
+        Ok(Self {
+            blend_with_original: 100.0 - strength,
+            ..Self::default()
+        })
+    }
+
     /// The authored temporal smoothing in seconds.
     #[must_use]
     pub const fn temporal_smoothing_seconds(self) -> f32 {
