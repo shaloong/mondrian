@@ -1,5 +1,5 @@
-// The immutable geometry and history contain no pixels. Every bound
-// texture is sampled on the device in the stage's original color domain.
+// The immutable geometry and history contain no pixels. Frozen history
+// replaces the label and gradient stages. Surface textures remain live.
 struct Cell {
     info: vec4f,
     vertices: array<vec4f,4>,
@@ -159,7 +159,14 @@ fn project_pieces(@builtin(global_invocation_id) g:vec3u){
     var uv=cells[index].info.xy;
     var mask=0u;
     var pinned=false;
-    if n!=0u{
+    let frozen=data[31].z!=0u;
+    if frozen{
+        let piece=events[index];
+        uv=piece.b.xy;
+        id=u32(piece.b.z);
+        mask=u32(piece.b.w);
+        pinned=piece.a.w==0.;
+    }else if n!=0u{
         id=atomicLoad(&groups[index].parent);
         let label=groups[id].label;
         let inv=reciprocal32(f32(atomicLoad(&groups[id].count)));
@@ -176,21 +183,24 @@ fn project_pieces(@builtin(global_invocation_id) g:vec3u){
     var x=vec3f(1.,0.,0.);
     var y=vec3f(0.,1.,0.);
     var z=vec3f(0.,0.,1.);
-    let has_gradient=(data[4].w&2u)!=0u;
+    let has_gradient=!frozen && (data[4].w&2u)!=0u;
     var level=0.;
     if has_gradient{
         level=clamp(dot3(read_uv(gradient_map,mapped(22u,uv),false).rgb,row(4u).rgb),0.,1.);
     }
     var released=false;
     if !pinned{
-        for(var i=0u;i<data[1].y;i++){
-            let e=events[i];
-            if has_gradient && select(level,1.-level,e.controls.w!=0.)>e.controls.z{continue;}
-            let left=impulse(e.a,e.controls.x,uv,aspect);
-            let right=impulse(e.b,e.controls.y,uv,aspect);
-            if left.w+right.w==0.{continue;}
+        for(var i=0u;i<select(data[1].y,1u,frozen);i++){
+            let e=events[select(i,index,frozen)];
+            var v=e.a.xyz;
+            if !frozen{
+                if has_gradient && select(level,1.-level,e.controls.w!=0.)>e.controls.z{continue;}
+                let left=impulse(e.a,e.controls.x,uv,aspect);
+                let right=impulse(e.b,e.controls.y,uv,aspect);
+                if left.w+right.w==0.{continue;}
+                v=rounded3(left.xyz+right.xyz);
+            }
             released=true;
-            let v=rounded3(left.xyz+right.xyz);
             let a=abs(v);
             let controls=row(6u);
             let j=vec3f(noise_value(3u*id+1u),noise_value(3u*id+2u),noise_value(3u*id+3u));

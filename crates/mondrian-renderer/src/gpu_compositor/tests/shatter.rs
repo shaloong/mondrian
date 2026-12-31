@@ -12,6 +12,36 @@ use mondrian_effects::{
     IDENTITY_AFFINE,
 };
 
+use mondrian_effects::simulation_history::{
+    SimulationHistoryBudget, SimulationHistoryReader, SimulationOccurrence, SimulationRevision,
+    SimulationSample, SimulationSource,
+};
+
+struct DrivingMaps<'a> {
+    custom: AuxiliaryFloatFrame<'a>,
+    gradient: AuxiliaryFloatFrame<'a>,
+}
+impl SimulationHistoryReader for DrivingMaps<'_> {
+    type Error = std::convert::Infallible;
+    fn revision(&mut self, _: SimulationSource) -> Result<Option<SimulationRevision>, Self::Error> {
+        Ok(None)
+    }
+    fn check(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn read(&mut self, request: SimulationSample) -> Result<AuxiliaryFloatFrame<'_>, Self::Error> {
+        let mut map = match request.source.slot {
+            0 => self.custom,
+            1 => self.gradient,
+            _ => panic!("material requested by fracture history"),
+        };
+        if request.time == TimelineTime::ZERO {
+            map.transform = [-1., 0., 1., 0., 1., 0.];
+        }
+        Ok(map)
+    }
+}
+
 fn stage(pattern: Pattern, n: u32, t: f64) -> EffectGpuSpatialPass {
     let grid = Partition::new(pattern, n, 0., [128.; 2]).unwrap();
     let grade = ShatterGrade::new(
@@ -143,37 +173,73 @@ fn spatial_chain_shatter_projects_connected_pieces_and_three_independent_materia
         for key in ["front_mode", "side_mode", "back_mode"] {
             set(key, PropertyValue::Enum("layer".into()));
         }
+        let now = TimelineTime::new(2, 25).unwrap();
         let graph =
-            compile_clip_effect_graph(&[node], &[], TimelineTime::new(2, 25).unwrap(), space)
-                .unwrap();
-        assert_eq!(graph.auxiliary_inputs().len(), 5);
-        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
-            .unwrap()
-            .with_image_sampling(ImageSampling::UNIT_SQUARE);
-        let source = crate::timeline_auxiliary_frame_view(&primary);
-        let reference = EffectExecutionSession::default()
-            .apply_compiled_rgba_f32_with_auxiliary(
-                source,
-                &graph,
-                0,
-                &inputs,
-                &mut EffectProcessorControl::uncancelled(),
+            compile_clip_effect_graph(std::slice::from_ref(&node), &[], now, space).unwrap();
+        use mondrian_core::{Rational, SampleAspectRatio, TimelineTimeRange};
+        use mondrian_effects::{
+            EffectFrameContext, EffectProjectGeometry, LutPreparationCache, PreparedEffectProgram,
+        };
+        let frame = EffectFrameContext::new(
+            Rational::new(25, 1),
+            EffectProjectGeometry::new(35, 21, SampleAspectRatio::SQUARE).unwrap(),
+            TimelineTimeRange::new(TimelineTime::ZERO, TimelineTime::ONE).unwrap(),
+        )
+        .unwrap();
+        let dynamic = PreparedEffectProgram::prepare_hierarchical_with_frame_context(
+            &[node],
+            &[],
+            &[],
+            &[],
+            space,
+            frame,
+            &LutPreparationCache::uncached(),
+        )
+        .unwrap()
+        .evaluate(now)
+        .unwrap();
+        let mut maps = DrivingMaps {
+            custom: inputs[1].raster,
+            gradient: inputs[4].raster,
+        };
+        let bound = dynamic
+            .bind_simulation_history(
+                SimulationOccurrence([19; 32]),
+                &mut SimulationHistoryBudget::new(16 << 20),
+                &mut maps,
             )
             .unwrap();
-        assert!(reference.pixels().iter().any(|p| p[3] > 0.25));
-        assert!(reference
-            .pixels()
-            .iter()
-            .zip(source.pixels())
-            .any(|(a, b)| (a[1] - b[1]).abs() > 0.1));
-        compare_composition(
-            &context,
-            &primary,
-            &pipeline,
-            bindings,
-            reference.pixels(),
-            draws,
-        );
+        assert!(!bound.needs_simulation_history());
+        for (graph, draws) in [(graph, draws), (bound, 2)] {
+            assert_eq!(graph.auxiliary_inputs().len(), 5);
+            let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+                .unwrap()
+                .with_image_sampling(ImageSampling::UNIT_SQUARE);
+            let source = crate::timeline_auxiliary_frame_view(&primary);
+            let reference = EffectExecutionSession::default()
+                .apply_compiled_rgba_f32_with_auxiliary(
+                    source,
+                    &graph,
+                    0,
+                    &inputs,
+                    &mut EffectProcessorControl::uncancelled(),
+                )
+                .unwrap();
+            assert!(reference.pixels().iter().any(|p| p[3] > 0.25));
+            assert!(reference
+                .pixels()
+                .iter()
+                .zip(source.pixels())
+                .any(|(a, b)| (a[1] - b[1]).abs() > 0.1));
+            compare_composition(
+                &context,
+                &primary,
+                &pipeline,
+                bindings,
+                reference.pixels(),
+                draws,
+            );
+        }
     }
 }
 

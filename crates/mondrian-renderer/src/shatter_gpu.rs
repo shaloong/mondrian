@@ -52,8 +52,13 @@ fn storage(grade: &ShatterGrade, c: ShatterControls) -> [u64; 5] {
         u64::from(c.head_count()) * 4,
         std::mem::size_of_val(grade.tiles()) as u64,
         n * BODY_BYTES,
-        GROUP_BYTES * if grade.custom() { n } else { 1 },
-        std::mem::size_of_val(grade.history()) as u64,
+        GROUP_BYTES
+            * if grade.custom() && grade.frozen_releases().is_none() {
+                n
+            } else {
+                1
+            },
+        std::mem::size_of_val(grade.device_events()) as u64,
     ]
 }
 
@@ -65,7 +70,11 @@ fn resources(
     let [width, height] = [extent.width(), extent.height()];
     let pixels = u64::from(width) * u64::from(height);
     let cells = grade.tiles().len() as u64;
-    let probes = cells * grade.history().len() as u64;
+    let probes = if grade.frozen_releases().is_some() {
+        cells
+    } else {
+        cells * grade.history().len() as u64
+    };
     if !c.direct() {
         // The final front-to-back ray may need another traversal per
         // translucent layer. Limit both bin density and projected reach.
@@ -91,7 +100,7 @@ fn resources(
     }
     let draws = if c.direct() {
         1
-    } else if grade.custom() {
+    } else if grade.custom() && grade.frozen_releases().is_none() {
         5
     } else {
         2
@@ -195,7 +204,7 @@ impl ShatterGpu {
             upload(bytemuck::cast_slice(grade.tiles()), tiles),
             workspace(bodies),
             workspace(labels),
-            upload(bytemuck::cast_slice(grade.history()), events),
+            upload(bytemuck::cast_slice(grade.device_events()), events),
         ];
         let views =
             sources.map(|s| s.map_or(primary, |s| s.texture).create_view(&Default::default()));
@@ -215,7 +224,7 @@ impl ShatterGpu {
             &extra,
         );
         if !c.direct() {
-            if grade.custom() {
+            if grade.custom() && grade.frozen_releases().is_none() {
                 for stage in 0..3 {
                     self.stages.dispatch(encoder, &group, stage, groups, 1);
                 }
