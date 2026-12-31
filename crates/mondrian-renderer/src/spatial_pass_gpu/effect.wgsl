@@ -1558,7 +1558,22 @@ fn fs_stabilization_warp(@builtin(position) position: vec4<f32>) -> @location(0)
     if w <= 1.0e-6 {
         return vec4(0.0);
     }
-    let source_uv = vec2(a.x * uv.x + a.y * uv.y + a.z, b.x * uv.x + b.y * uv.y + b.z) / w + vec2(0.5);
+    var z = vec2(a.x * uv.x + a.y * uv.y + a.z, b.x * uv.x + b.y * uv.y + b.z) / w;
+    // The source scan advances at the observed coordinate, after undoing
+    // stabilization and crop. One implicit solve, one coverage-aware filter.
+    if uniforms.aces.w != 0.0 {
+        let m = uniforms.extra1;
+        let velocity = vec2(m.x * z.x + m.y * z.y + uniforms.aces.y,
+                            m.z * z.x + m.w * z.y + uniforms.aces.z);
+        let horizontal = uniforms.aces.w == 1.0;
+        let denom = 1.0 - select(velocity.y, velocity.x, horizontal);
+        if denom <= 0.5 {
+            return vec4(0.0);
+        }
+        let phase = select(z.y, z.x, horizontal) / denom;
+        z += velocity * phase;
+    }
+    let source_uv = z + vec2(0.5);
     if !(all(source_uv >= vec2(-1.0e-6)) && all(source_uv <= vec2(1.0 + 1.0e-6))) {
         return vec4(0.0);
     }

@@ -28241,13 +28241,23 @@ colorspaces:
         // grid. The moving denominator must reach the actual device kernel.
         let mut tracker =
             StabilizationAnalyzer::with_method(settings, StabilizationMethod::Perspective).unwrap();
-        let texture = |amount: f64| {
+        let texture = |amount: f64, roll: f64, pan: f64| {
+            let (sin, cos) = roll.sin_cos();
             let luma = (0..analysis_width * analysis_height)
                 .map(|i| {
                     let x = f64::from(i % analysis_width);
                     let y = f64::from(i / analysis_width);
                     let w = 1. + amount * x * 0.0003;
                     let (x, y) = (x / w, y / w);
+                    let (x, y) = if roll == 0. && pan == 0. {
+                        (x, y)
+                    } else {
+                        let (u, v) = (x - pan - 80., y - 60.);
+                        (
+                            (80. + cos * u + sin * v).max(0.),
+                            (60. - sin * u + cos * v).max(0.),
+                        )
+                    };
                     let ix = x.floor() as u32;
                     let iy = y.floor() as u32;
                     let hash = |a: u32, b: u32| {
@@ -28260,8 +28270,10 @@ colorspaces:
                 .collect();
             TrackingFrame::new(analysis_width, analysis_height, luma).unwrap()
         };
-        tracker.push_frame(TimelineTime::ZERO, texture(0.), false, || false).unwrap();
-        tracker.push_frame(one, texture(1.), false, || false).unwrap();
+        tracker
+            .push_frame(TimelineTime::ZERO, texture(0., 0., 0.), false, || false)
+            .unwrap();
+        tracker.push_frame(one, texture(1., 0., 0.), false, || false).unwrap();
         let projective = tracker.finish(TimelineTime::new(1, 15).unwrap()).unwrap();
         let observed = projective
             .prepare_path(
@@ -28310,6 +28322,23 @@ colorspaces:
             projective,
         )
         .unwrap();
+        let mut roll =
+            StabilizationAnalyzer::with_method(settings, StabilizationMethod::Similarity).unwrap();
+        roll.push_frame(TimelineTime::ZERO, texture(0., 0., 0.), false, || false)
+            .unwrap();
+        roll.push_frame(one, texture(0., 0.024, 6.), false, || false).unwrap();
+        let rotation = StabilizationRecord::new(
+            source,
+            [1; 32],
+            mondrian_core::Rational::FPS_30,
+            settings,
+            [TimelineTime::ZERO, one]
+                .into_iter()
+                .map(SourceSampleTarget::covering)
+                .collect(),
+            roll.finish(TimelineTime::new(1, 15).unwrap()).unwrap(),
+        )
+        .unwrap();
         let two = TimelineTime::new(2, 30).unwrap();
         let mut jitter = StabilizationAnalyzer::new(settings).unwrap();
         for (time, shift) in [(TimelineTime::ZERO, 0), (one, 8), (two, 0)] {
@@ -28355,7 +28384,7 @@ colorspaces:
             ColorFrameAlpha::StraightCoverage,
         );
         let kind = EffectType::Stabilizer;
-        for (model, evidence, result, framing, zoom, margin, should_expose) in [
+        let framing_cases = [
             (
                 "translation",
                 &record,
@@ -28402,7 +28431,35 @@ colorspaces:
                 0.0,
                 false,
             ),
-        ] {
+        ];
+        let scans = ["down", "up", "right", "left"].map(|direction| {
+            (
+                (
+                    "translation",
+                    &record,
+                    "lock",
+                    "show_edges",
+                    100.0,
+                    0.0,
+                    true,
+                ),
+                Some(direction),
+            )
+        });
+        for ((model, evidence, result, framing, zoom, margin, should_expose), direction) in
+            framing_cases.into_iter().map(|case| (case, None)).chain(scans).chain([(
+                (
+                    "similarity",
+                    &rotation,
+                    "lock",
+                    "show_edges",
+                    100.0,
+                    0.0,
+                    true,
+                ),
+                Some("down"),
+            )])
+        {
             let constrained = result == "smooth";
             let mut effect = instantiate_effect_node(kind.clone()).unwrap();
             evidence.store_in_effect(&mut effect).unwrap();
@@ -28410,6 +28467,14 @@ colorspaces:
                 ("method", PropertyValue::Enum(model.to_owned())),
                 ("result", PropertyValue::Enum(result.to_owned())),
                 ("framing", PropertyValue::Enum(framing.to_owned())),
+                (
+                    "readout",
+                    PropertyValue::Float(if direction.is_some() { 80.0 } else { 0.0 }),
+                ),
+                (
+                    "scan_direction",
+                    PropertyValue::Enum(direction.unwrap_or("down").to_owned()),
+                ),
                 ("action_safe_margin", PropertyValue::Float(margin)),
                 ("crop_balance", PropertyValue::Float(25.0)),
                 (
@@ -28431,14 +28496,35 @@ colorspaces:
                 .unwrap();
             assert_eq!(graph.stabilization_sources().collect::<Vec<_>>(), [source]);
             let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
-            if constrained {
-                let [mondrian_effects::EffectGpuStage::Spatial {
-                    pass: mondrian_effects::EffectGpuSpatialPass::StabilizationWarp { warp },
-                    ..
-                }] = pipeline.stages()
-                else {
-                    panic!("missing stabilization pass");
+            let [mondrian_effects::EffectGpuStage::Spatial {
+                pass: mondrian_effects::EffectGpuSpatialPass::StabilizationWarp { warp },
+                ..
+            }] = pipeline.stages()
+            else {
+                panic!("missing stabilization pass");
+            };
+            let scan = warp.scan_controls();
+            if let Some(direction) = direction {
+                let axis = if matches!(direction, "down" | "up") {
+                    2.
+                } else {
+                    1.
                 };
+                let sign = if matches!(direction, "up" | "left") {
+                    -1.
+                } else {
+                    1.
+                };
+                assert_eq!(scan[6], axis);
+                if model == "similarity" {
+                    assert!(scan[3] < -0.006 && scan[4] > 0.012, "{scan:?}");
+                } else {
+                    assert!((scan[0] - sign * 0.04).abs() < 0.001);
+                }
+            } else {
+                assert_eq!(scan, [0.; 7]);
+            }
+            if constrained {
                 let m = warp.gpu_controls();
                 let retained = 0.75 + 0.25 / 1.04;
                 assert!((m[0] - retained).abs() < 1.0e-5);
@@ -28476,7 +28562,7 @@ colorspaces:
                     error = error.max((cpu[channel] * cpu[3] - gpu[channel] * gpu[3]).abs());
                 }
             }
-            eprintln!("stabilization {framing} at {zoom}% zoom, associated Float32 maximum error {error:.9e}");
+            eprintln!("stabilization {framing} at {zoom}% zoom, scan {direction:?}, associated Float32 maximum error {error:.9e}");
             assert!(error <= 1.0e-4);
         }
     }
