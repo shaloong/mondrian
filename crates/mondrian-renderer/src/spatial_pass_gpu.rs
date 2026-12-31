@@ -49,7 +49,7 @@ use mondrian_effects::{
 use wgpu::util::DeviceExt as _;
 
 /// One GPU spatial pass could not be executed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum EffectSpatialGpuError {
     #[error(transparent)]
     DataMatte(#[from] mondrian_effects::data_plane::DataMatteError),
@@ -76,6 +76,8 @@ pub(crate) enum EffectSpatialGpuError {
     VideoCollage(#[from] mondrian_effects::VideoCollageError),
     #[error(transparent)]
     CardDance(#[from] mondrian_effects::CardDanceError),
+    #[error(transparent)]
+    Fog3D(#[from] mondrian_effects::fog3d::Fog3DError),
     #[error(transparent)]
     Caustics(#[from] mondrian_effects::CausticsError),
     #[error(transparent)]
@@ -1868,6 +1870,7 @@ impl EffectSpatialGpu {
                 | EffectGpuSpatialPass::BallAction { .. }
                 | EffectGpuSpatialPass::Caustics { .. }
                 | EffectGpuSpatialPass::CardDance { .. }
+                | EffectGpuSpatialPass::Fog3D { .. }
                 | EffectGpuSpatialPass::PaintBucket { .. }
                 | EffectGpuSpatialPass::EyedropperFill { .. }
                 | EffectGpuSpatialPass::KeyMatte { feather: None, .. }
@@ -2062,7 +2065,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
             EffectGpuSpatialPass::Caustics { .. } => Ok(0),
-            EffectGpuSpatialPass::CardDance { .. } => Ok(0),
+            EffectGpuSpatialPass::CardDance { .. } | EffectGpuSpatialPass::Fog3D { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
@@ -2556,6 +2559,7 @@ impl EffectSpatialGpu {
             }
             EffectGpuSpatialPass::Caustics { .. }
             | EffectGpuSpatialPass::CardDance { .. }
+            | EffectGpuSpatialPass::Fog3D { .. }
             | EffectGpuSpatialPass::VideoCollage { .. } => {
                 return Err(EffectSpatialGpuError::UnsupportedPass(
                     "multi_source_direct_output",

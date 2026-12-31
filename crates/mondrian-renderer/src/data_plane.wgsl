@@ -17,15 +17,6 @@ fn texel(p: vec2u) -> vec4f {
     return textureLoad(data_image, src, 0);
 }
 
-// Move tiny magnitudes into the normal range before differencing them.
-// Integer decomposition also handles adapters that flush denormals in ALU.
-fn scaled_magnitude(bits: u32) -> f32 {
-    if bits < 0x800000u {
-        return f32(bits) * exp2(-85.);
-    }
-    return bitcast<f32>(bits + (64u << 23u));
-}
-
 fn depth_mask(z: u32) -> f32 {
     let cfg = params.selection;
     let negative = (cfg.y & 0x80000000u) != 0u;

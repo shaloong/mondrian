@@ -6,7 +6,7 @@ type Names = &'static [&'static str];
 
 fn layouts(kind: PlaneKind) -> &'static [Names] {
     match kind {
-        PlaneKind::Depth => &[&["Z"]],
+        PlaneKind::Depth | PlaneKind::FogDepth => &[&["Z"]],
         PlaneKind::Coverage => &[&["Coverage"]],
         PlaneKind::TextureUv => &[&["U", "V"], &["UV.X", "UV.Y"]],
         PlaneKind::SurfaceNormal => &[&["N.X", "N.Y", "N.Z"], &["NX", "NY", "NZ"]],
@@ -56,7 +56,9 @@ pub(super) fn select(
         PlaneKind::ObjectId { .. } | PlaneKind::MaterialId { .. }
     );
     let first = channels.iter().enumerate().filter_map(|(index, ch)| {
-        if kind == PlaneKind::Depth && prefix(&ch.name, "N.Z").is_some() {
+        if matches!(kind, PlaneKind::Depth | PlaneKind::FogDepth)
+            && prefix(&ch.name, "N.Z").is_some()
+        {
             return None;
         }
         groups

@@ -42,6 +42,9 @@ fn sequence(kind: EffectType, temporal: bool) -> Sequence {
     };
     if kind == EffectType::DepthMatte {
         set("depth", PropertyValue::Float(5.0));
+    } else if kind == EffectType::Fog3D {
+        set("start_depth", PropertyValue::Float(2.0));
+        set("end_depth", PropertyValue::Float(8.0));
     } else {
         set("channel", PropertyValue::Enum("object".into()));
         set("id", PropertyValue::Int(7));
@@ -290,6 +293,30 @@ fn native_plane_preview_rejects_missing_channels_and_short_grants_and_invalidate
         panic!("{second:?}");
     };
     assert_ne!(first.plan.cache_key, second.plan.cache_key);
+}
+
+#[test]
+fn native_plane_preview_fog_3d_temporal_blend_keeps_measured_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fog.exr");
+    fixture::write_picture(&path, true);
+    let seq = sequence(EffectType::Fog3D, true);
+    let result = run(&path, &seq, &store(1 << 20));
+    let PreviewTimelineResolution::Ready(output) = result else {
+        panic!("{result:?}");
+    };
+    let [ResolvedPreviewElement::Media { frame, .. }] = output.plan.elements.as_slice() else {
+        panic!("expected a temporal output");
+    };
+    let working = frame.working_frame().unwrap();
+    let pixels = &working.frame.rgba_f32().data;
+    for (index, expected) in [(0, [0.8, 0.2, 0.1, 1.]), (fixture::WIDTH - 1, [1.; 4])] {
+        assert!(
+            (0..4).all(|c| (pixels[index][c] - expected[c]).abs() < 1e-6),
+            "{index} {:?}",
+            pixels[index]
+        );
+    }
 }
 
 #[test]

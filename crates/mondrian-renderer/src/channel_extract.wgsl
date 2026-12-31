@@ -1,35 +1,5 @@
 // Same texture layout and exact center convention as data-plane mattes.
 // Every tap is converted before filtering. Integer samples are never blended.
-fn extract_difference(a: f32,b: f32) -> vec2f {
-    let x = bitcast<u32>(a);
-    let y = bitcast<u32>(b);
-    let large = max(x & 0x7fffffffu,y & 0x7fffffffu);
-    if large < 0x20000000u {
-        let ax = scaled_magnitude(x & 0x7fffffffu);
-        let by = scaled_magnitude(y & 0x7fffffffu);
-        return vec2f(rounded(select(ax, -ax, (x >> 31u) != 0u) - select(by,-by,(y >> 31u) != 0u)), -64.);
-    }
-    if large > 0x5f800000u {
-        return vec2f(rounded(rounded(a * exp2(-64.)) - rounded(b * exp2(-64.))),64.);
-    }
-    return vec2f(rounded(a-b),0.);
-}
-
-fn extract_ratio(n:vec2f,d:vec2f)->f32 {
-    // Form a rounded mantissa quotient first, avoiding infinite estimates
-    // on narrow level ranges and subnormal reciprocal estimates.
-    let a = bitcast<u32>(n.x);
-    let b = bitcast<u32>(d.x);
-    let am = bitcast<f32>((a & 0x7fffffu) | 0x3f800000u);
-    let bm = bitcast<f32>((b & 0x7fffffu) | 0x3f800000u);
-    let value = bitcast<u32>(divide(am,bm));
-    let exponent = i32(value>>23u) + i32((a>>23u)&255u) - i32((b>>23u)&255u) + i32(n.y - d.y);
-    let sign = (a^b)&0x80000000u;
-    if exponent > 254 { return bitcast<f32>(sign | 0x7f7fffffu); }
-    if exponent < 1 { return 0.; }
-    return bitcast<f32>(sign | (u32(exponent)<<23u) | (value & 0x7fffffu));
-}
-
 fn extract_depth(sample_bits:u32)->f32 {
     let cfg = params.selection;
     let b = select(cfg.y,cfg.z,cfg.w!=0u);
@@ -40,9 +10,9 @@ fn extract_depth(sample_bits:u32)->f32 {
     if sample_bits == b { return 0.; }
     if sample_bits == w { return 1.; }
     let z = bitcast<f32>(sample_bits);
-    let numerator = extract_difference(z,bitcast<f32>(b));
-    let denominator = extract_difference(bitcast<f32>(w),bitcast<f32>(b));
-    return extract_ratio(numerator,denominator);
+    let numerator = depth_difference(z,bitcast<f32>(b));
+    let denominator = depth_difference(bitcast<f32>(w),bitcast<f32>(b));
+    return depth_ratio(numerator,denominator);
 }
 
 fn extract_id(code: u32)->vec3f {

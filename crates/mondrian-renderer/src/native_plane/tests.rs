@@ -150,6 +150,12 @@ fn native_depth_preserves_zero_and_rejects_invalid_depth_while_clipping_to_origi
     expected[10] = [7.0, 0.0, 0.0, 1.0];
     assert_eq!(plan.decode(|| false).unwrap(), expected);
     assert_eq!(plan.working_set_bytes(), plan.decode_bytes + 12 * 16);
+    let fog = source.plan(PlaneKind::FogDepth).unwrap().decode(|| false).unwrap();
+    expected[5] = [0., 1., 0., 1.];
+    assert_eq!(
+        fog, expected,
+        "only positive infinity is a visible far plane"
+    );
 }
 
 #[test]

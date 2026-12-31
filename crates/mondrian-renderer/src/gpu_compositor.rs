@@ -6208,6 +6208,7 @@ fn spatial_failure_pass(error: &crate::spatial_pass_gpu::EffectSpatialGpuError) 
         crate::spatial_pass_gpu::EffectSpatialGpuError::FieldDepth(_) => "field_depth",
         crate::spatial_pass_gpu::EffectSpatialGpuError::Caustics(_) => "caustics",
         crate::spatial_pass_gpu::EffectSpatialGpuError::CardDance(_) => "card_dance",
+        crate::spatial_pass_gpu::EffectSpatialGpuError::Fog3D(_) => "fog_3d",
         crate::spatial_pass_gpu::EffectSpatialGpuError::VideoCollage(_) => "video_collage",
         crate::spatial_pass_gpu::EffectSpatialGpuError::FilmDamage(_) => "film_damage",
         crate::spatial_pass_gpu::EffectSpatialGpuError::DeadPixelFixer(_) => "dead_pixel_fixer",
@@ -6368,6 +6369,7 @@ mod tests {
     mod film_grain;
     mod find_edges;
     mod flip;
+    mod fog3d;
     mod gamut_limiter;
     mod hsl;
     mod integrated_color;

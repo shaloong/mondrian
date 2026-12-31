@@ -72,6 +72,8 @@ impl DataPlaneGpu {
             concat!(
                 include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
                 "\n",
+                include_str!("depth_range.wgsl"),
+                "\n",
                 include_str!("data_plane.wgsl"),
                 "\n",
                 include_str!("channel_extract.wgsl")

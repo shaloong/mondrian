@@ -201,7 +201,9 @@ fn project(
                     output.extend(range.map(|i| vector(x[i], y[i], z[i])));
                 }
                 [PlaneSamples::Float(depth)] => output.extend(depth[range].iter().map(|&z| {
-                    if z.is_finite() && z >= 0.0 {
+                    if z == f32::INFINITY && kind == PlaneKind::FogDepth {
+                        [0., 1., 0., 1.]
+                    } else if z.is_finite() && z >= 0.0 {
                         [z, 0.0, 0.0, 1.0]
                     } else {
                         [0.0; 4]
