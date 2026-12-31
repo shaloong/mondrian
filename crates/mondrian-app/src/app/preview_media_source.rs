@@ -157,7 +157,9 @@ pub(crate) fn resolve_preview_media_source(
     if !matches!(request.asset.kind, AssetKind::Video | AssetKind::StillImage) {
         return unavailable(&request, PreviewMediaSourceUnavailableReason::NotVideo);
     }
-    if request.source_sample.time().is_negative() {
+    // A held original can have a negative logical handle. If a proxy
+    // is selected the physical key still enforces timed-source bounds.
+    if request.asset.kind != AssetKind::StillImage && request.source_sample.time().is_negative() {
         return unavailable(
             &request,
             PreviewMediaSourceUnavailableReason::NegativeSourceTime {

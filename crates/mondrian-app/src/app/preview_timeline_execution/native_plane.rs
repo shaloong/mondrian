@@ -115,7 +115,7 @@ fn original<'a>(
     let sampling = key.picture_geometry.image_sampling(resolution).map_err(refused)?;
     if frame.presentation_quality() != FramePresentationQuality::Ready
         || key.asset_id != request.asset_id
-        || key.source_sample() != request.source_sample
+        || key.source_sample() != source.physical_sample(request.source_sample)
         || !source.is_still_image()
         || picture.extent != Some(mondrian_timeline::PictureSourceExtent::Still)
         || !picture.fingerprint.authorizes_reuse()

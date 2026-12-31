@@ -295,10 +295,20 @@ pub(super) fn prepare_export_picture_decode<'a>(
     } else {
         decode_limit.unwrap_or(source_resolution)
     };
+    // Keep the logical demand on the plan. The exact same physical sample
+    // must reach both the decode cache and the decoder, including late taps.
+    let timing = match dependency.picture_source_extent {
+        Some(mondrian_timeline::PictureSourceExtent::Still) => {
+            mondrian_media::preview::PictureDecodeTiming::Still
+        }
+        Some(mondrian_timeline::PictureSourceExtent::TimelineRange(_)) | None => {
+            mondrian_media::preview::PictureDecodeTiming::Requested
+        }
+    };
     let request = ExportVideoLayerDecodeRequest {
         asset_id: source.asset_id,
         dependency,
-        source_sample: source.source_sample,
+        source_sample: timing.physical_sample(source.source_sample),
         decode_resolution,
         source_resolution,
         picture_geometry,

@@ -50,10 +50,10 @@ mod seek_index;
 mod videotoolbox;
 
 pub use decode_contract::{
-    CameraRawDecodeIntent, PreviewCompactCpuYuvHint, PreviewDecodeAlphaPresence,
-    PreviewDecodeContractError, PreviewDecodeKey, PreviewDecodePayloadRequirement,
-    PreviewDecodeRepresentation, PreviewDecodeSource, PreviewNativeSurfaceHint,
-    PreviewRepresentationQuality,
+    CameraRawDecodeIntent, PictureDecodeTiming, PreviewCompactCpuYuvHint,
+    PreviewDecodeAlphaPresence, PreviewDecodeContractError, PreviewDecodeKey,
+    PreviewDecodePayloadRequirement, PreviewDecodeRepresentation, PreviewDecodeSource,
+    PreviewNativeSurfaceHint, PreviewRepresentationQuality,
 };
 pub use demux_worker::run_preview_demux_worker;
 pub use seek_index::{

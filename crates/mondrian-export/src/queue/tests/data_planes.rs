@@ -297,6 +297,68 @@ fn export_native_plane_preflight_rejects_missing_channels_and_inconsistent_media
 }
 
 #[test]
+fn export_native_plane_still_picture_decode_keys_canonicalize_only_proven_stills() {
+    use super::super::source_preparation::{
+        prepare_export_picture_decode, ExportPictureDecodeSource,
+    };
+    use mondrian_core::{SourceSampleTarget, TimelineTimeRange};
+    let original = Original::new([depth()], true);
+    let timeline = &original.timeline;
+    let color = timeline
+        .sequence
+        .settings
+        .root_program_color_context(&timeline.color_environment)
+        .unwrap();
+    let (&asset_id, dependency) = timeline.media.iter().next().unwrap();
+    let decode = |extent, source_sample| {
+        let mut record = dependency.clone();
+        record.picture_source_extent = extent;
+        let media = HashMap::from([(asset_id, record)]);
+        let (key, request) = prepare_export_picture_decode(
+            &media,
+            ExportPictureDecodeSource {
+                asset_id,
+                source_sample,
+                alpha_interpretation: AlphaInterpretation::Straight,
+                color_space_override: Some(ColorSpace::LinearRec709),
+                auto_tone_map: false,
+                pixel_aspect_ratio_override: None,
+                field_order_override: None,
+                unit: true,
+            },
+            Some(timeline.sequence.settings.resolution),
+            &color,
+            None,
+            ExportDecodedSourceRoute::CpuWorking,
+        )
+        .unwrap();
+        assert_eq!(key.source_sample, request.source_sample);
+        key
+    };
+    let zero = SourceSampleTarget::covering(TimelineTime::ZERO);
+    let time = TimelineTime::new(4, 24).unwrap();
+    let reverse = SourceSampleTarget::strict_predecessor(time);
+    let still = Some(PictureSourceExtent::Still);
+    let origin = decode(still, zero);
+    assert_eq!(origin.source_sample, zero);
+    for sample in [
+        SourceSampleTarget::covering(time),
+        reverse,
+        SourceSampleTarget::strict_predecessor(TimelineTime::ZERO),
+        SourceSampleTarget::covering(TimelineTime::new(-1, 24).unwrap()),
+    ] {
+        assert_eq!(decode(still, sample), origin);
+    }
+    let range = TimelineTimeRange::new(TimelineTime::ZERO, TimelineTime::ONE).unwrap();
+    for extent in [Some(PictureSourceExtent::TimelineRange(range)), None] {
+        let key = decode(extent, reverse);
+        assert_eq!(key.source_sample, reverse);
+        assert_ne!(key, decode(extent, SourceSampleTarget::covering(time)));
+        assert_ne!(key, decode(extent, zero));
+    }
+}
+
+#[test]
 fn export_native_plane_temporal_demands_share_only_the_original_leaf() {
     let mut echo = instantiate_effect_node(EffectType::Echo).unwrap();
     for (key, value) in [("echo_time", -1. / 24.), ("echo_count", 2.)] {

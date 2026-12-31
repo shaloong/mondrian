@@ -281,6 +281,29 @@ pub enum PreviewDecodeAlphaPresence {
     Unknown,
 }
 
+/// Convert a logical picture demand into the target of a physical decoder.
+/// Only explicit evidence of one original still authorizes indefinite holds.
+/// Timed sources, generated video proxies and unknown sources retain their
+/// requested coordinate and boundary, including strict reverse ownership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PictureDecodeTiming {
+    /// No evidence that the physical stream is a still.
+    Requested,
+    /// One physical image occupies arbitrary logical presentation times.
+    Still,
+}
+
+impl PictureDecodeTiming {
+    /// Lower before constructing a decode cache key. Never retime a Clip,
+    /// an Effect evaluation, a temporal request or its placement.
+    pub const fn physical_sample(self, requested: SourceSampleTarget) -> SourceSampleTarget {
+        match self {
+            Self::Requested => requested,
+            Self::Still => SourceSampleTarget::covering(TimelineTime::ZERO),
+        }
+    }
+}
+
 /// Exact selected absolute file path, revision, and physical video stream.
 ///
 /// Construction requires a process-independent absolute path plus complete
@@ -296,7 +319,7 @@ pub struct PreviewDecodeSource {
     compact_cpu_yuv_hint: Option<PreviewCompactCpuYuvHint>,
     cpu_component_bit_depth: Option<u8>,
     cpu_rgb_sampling: Option<bool>,
-    still_image: bool,
+    timing: PictureDecodeTiming,
     source_extent: Resolution,
 }
 
@@ -461,7 +484,7 @@ impl PreviewDecodeSource {
             compact_cpu_yuv_hint,
             cpu_component_bit_depth: None,
             cpu_rgb_sampling: None,
-            still_image: false,
+            timing: PictureDecodeTiming::Requested,
             source_extent,
         })
     }
@@ -499,10 +522,10 @@ impl PreviewDecodeSource {
     /// Freeze an admitted single-image Asset's physical source family.
     ///
     /// Callers must supply domain evidence; extensions and unknown CPU sources
-    /// do not establish this fact. It selects the existing bounded CPU-still
-    /// Session slot without changing request timing or presentation authority.
+    /// do not establish this fact. A still uses the bounded CPU-still Session
+    /// slot and a single physical sample without changing presentation timing.
     pub fn with_still_image_source(mut self) -> Self {
-        self.still_image = true;
+        self.timing = PictureDecodeTiming::Still;
         self.native_surface_hint = None;
         self.compact_cpu_yuv_hint = None;
         self
@@ -510,7 +533,12 @@ impl PreviewDecodeSource {
 
     /// Whether an admitted Asset established the single-image source family.
     pub const fn is_still_image(&self) -> bool {
-        self.still_image
+        matches!(self.timing, PictureDecodeTiming::Still)
+    }
+
+    /// Select the sample of this physical file for a logical image demand.
+    pub const fn physical_sample(&self, requested: SourceSampleTarget) -> SourceSampleTarget {
+        self.timing.physical_sample(requested)
     }
 
     /// Conservative retained CPU RGBA source bytes per pixel, before working conversion.
@@ -794,6 +822,7 @@ impl PreviewDecodeKey {
         representation: PreviewDecodeRepresentation,
         source_color: PreviewSourceColorContract,
     ) -> Result<Self, PreviewDecodeContractError> {
+        let source_sample = source.physical_sample(source_sample);
         validate_source_sample(source_sample)?;
         validate_representation_for_source(representation, &source, source_color)?;
         Ok(Self {
@@ -845,8 +874,8 @@ impl PreviewDecodeKey {
         &self,
         source_sample: SourceSampleTarget,
     ) -> Result<Self, PreviewDecodeContractError> {
-        // Keep validation identical to the public constructor. In particular,
-        // strict predecessor of the origin is not an image at time zero.
+        // For timed images the strict predecessor of zero remains invalid.
+        let source_sample = self.source.physical_sample(source_sample);
         validate_source_sample(source_sample)?;
         let mut next = self.clone();
         next.source_sample = source_sample;
@@ -1889,6 +1918,59 @@ mod tests {
             ),
             Err(PreviewDecodeContractError::RelativeSourcePath { .. })
         ));
+    }
+
+    #[test]
+    fn still_picture_decode_targets_share_one_physical_key_and_leave_timed_edges_exact() {
+        let unknown = PreviewDecodeSource::from_frozen_cpu_stream(
+            absolute_test_path("media/original.exr"),
+            exact_fingerprint(913),
+            0,
+            Resolution { width: 16, height: 16 },
+        )
+        .unwrap();
+        let still = unknown.clone().with_still_image_source();
+        let key = |source, sample| {
+            PreviewDecodeKey::new(
+                source,
+                sample,
+                PreviewDecodeRepresentation::NativeCpu,
+                source_color(),
+            )
+        };
+        let zero = SourceSampleTarget::covering(TimelineTime::ZERO);
+        let logical = TimelineTime::new(4, 24).unwrap();
+        let reverse = SourceSampleTarget::strict_predecessor(logical);
+        let first = key(still.clone(), reverse).unwrap();
+        let mut keys = std::collections::HashSet::new();
+        for sample in [
+            zero,
+            reverse,
+            SourceSampleTarget::covering(logical),
+            SourceSampleTarget::strict_predecessor(TimelineTime::ZERO),
+            SourceSampleTarget::covering(TimelineTime::new(-1, 24).unwrap()),
+        ] {
+            let next = first.at_source_sample(sample).unwrap();
+            assert_eq!(next, key(still.clone(), sample).unwrap());
+            let request = super::super::PreviewDecodeRequest::from_key(
+                &next,
+                super::super::PreviewDecodeAccessMode::PlaybackCursor,
+            );
+            assert!(request.still_image);
+            assert_eq!(request.source_sample, zero);
+            keys.insert(next);
+        }
+        assert_eq!(keys.len(), 1);
+        let timed = key(unknown.clone(), reverse).unwrap();
+        assert_eq!(timed.source_sample(), reverse);
+        assert_ne!(timed.at_source_sample(zero).unwrap(), first);
+        assert_ne!(
+            timed.at_source_sample(SourceSampleTarget::covering(logical)).unwrap(),
+            timed
+        );
+        assert!(timed
+            .at_source_sample(SourceSampleTarget::strict_predecessor(TimelineTime::ZERO))
+            .is_err());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::app::preview_access_mode::{
 use crate::app::preview_frame_store::{PreviewFrameStoreAdapter, PreviewFrameStoreAdapterConfig};
 use crate::app::preview_processor_feedback::PreviewProcessorFeedbackScope;
 use crate::app::preview_processor_sources::{
-    PreviewProcessorSourceClient, PreviewProcessorSourceRequest, PreviewProcessorSourceWork,
+    PreviewProcessorSourceClient, PreviewProcessorSourceRequest,
 };
 use mondrian_core::{ColorFrameAlpha, MediaFileFingerprint, PropertyValue, TimelineTime};
 use mondrian_effects::{instantiate_effect_node, EffectProcessorControl, EffectType};
@@ -62,7 +62,7 @@ fn sequence(kind: EffectType, temporal: bool) -> Sequence {
     sequence
 }
 
-fn original_frame(path: &Path, request: PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame {
+fn original_key(path: &Path, request: PreviewTimelineMediaRequest) -> MediaPreviewKey {
     let fingerprint = MediaFileFingerprint::capture(path);
     let color = PreviewSourceColorContract::new(
         ColorSpace::LinearRec709,
@@ -71,7 +71,7 @@ fn original_frame(path: &Path, request: PreviewTimelineMediaRequest) -> PreviewT
     let mut key = MediaPreviewKey::test_cpu(
         path.to_owned(),
         fingerprint,
-        request.source_sample.time(),
+        TimelineTime::ZERO,
         SIZE,
         color,
     );
@@ -90,6 +90,16 @@ fn original_frame(path: &Path, request: PreviewTimelineMediaRequest) -> PreviewT
         color,
     )
     .unwrap();
+    assert_eq!(
+        key.source_sample(),
+        mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO)
+    );
+    key
+}
+
+fn original_frame(path: &Path, request: PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame {
+    let color_space = request.input_color.working_color_space;
+    let key = original_key(path, request);
     PreviewTimelineMediaFrame::Ready(
         MediaPreviewFrame::from_working(
             CpuColorFrame::working(WorkingRgbaF32Frame {
@@ -98,7 +108,7 @@ fn original_frame(path: &Path, request: PreviewTimelineMediaRequest) -> PreviewT
                 data: vec![[0.8, 0.2, 0.1, 1.]; SAMPLES],
                 sampling: ImageSampling::UNIT_SQUARE,
                 alpha: ColorFrameAlpha::StraightCoverage,
-                color_space: request.input_color.working_color_space,
+                color_space,
             }),
             SIZE,
             PreviewSemanticIdentity::from_test_fingerprint([71; 32]),
@@ -133,7 +143,9 @@ fn run(
             demand_identity: None,
             direction: mondrian_media::PreviewPlaybackDirection::Forward,
         };
-        let sources = PreviewProcessorSourceWork::from_node_bindings(policy, []);
+        let sources = work
+            .processor_sources(policy, |request| Ok(original_key(path, request)))
+            .unwrap();
         let scope = PreviewProcessorFeedbackScope {
             key: None,
             generation: 42,
