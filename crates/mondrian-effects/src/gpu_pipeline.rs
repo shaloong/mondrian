@@ -573,6 +573,8 @@ pub enum EffectGpuSpatialPass {
     ParticleSystem {
         /// Birth-ordered particles in normalized and physical coordinates.
         particles: Arc<[crate::particle_system::Particle]>,
+        /// Frozen paths for the CPU and device distance queries.
+        paths: Option<Arc<crate::particle_system::WavePaths>>,
         /// Compositing at the requested author time.
         blend: crate::particle_system::ParticleBlend,
         /// A required picture slot for textured ellipses. Absent on procedural kernels.
@@ -2313,10 +2315,11 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::PixelBurst { grade } => {
             Some(EffectGpuSpatialPass::PixelBurst { grade: *grade })
         }
-        EffectRenderOp::ParticleSystem { particles, blend } => {
+        EffectRenderOp::ParticleSystem { particles, blend, paths } => {
             Some(EffectGpuSpatialPass::ParticleSystem {
                 texture: None,
                 particles: Arc::clone(particles),
+                paths: paths.clone(),
                 blend: *blend,
                 sampling: None,
             })

@@ -4,9 +4,10 @@ use crate::{picture_sampling, AuxiliaryFloatFrame, EffectFloatFrameError, Effect
 use glam::Vec2;
 use std::sync::Arc;
 
-/// Only the emitter builder creates these, so a wave or brush cannot acquire a texture.
+/// A picture can supply either particle ink or the contour of a wave.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TexturedParticles {
+    pub(crate) paths: Option<Arc<WavePaths>>,
     pub(crate) particles: Arc<[Particle]>,
     pub(crate) blend: ParticleBlend,
 }
@@ -14,7 +15,7 @@ pub struct TexturedParticles {
 impl TexturedParticles {
     pub(crate) fn scratch_bytes(&self, extent: EffectFrameExtent) -> usize {
         // Index construction keeps a mutable header and a packed copy plus candidates.
-        let records = self.particles.len();
+        let records = projected_record_capacity(&self.particles);
         let tiles = (extent.width().div_ceil(PARTICLE_TILE_SIZE) as usize)
             .saturating_mul(extent.height().div_ceil(PARTICLE_TILE_SIZE) as usize);
         let header = tiles.saturating_add(1);
@@ -22,6 +23,9 @@ impl TexturedParticles {
         let word_cap = PARTICLE_BRUSH_INDEX_BYTES as usize / size_of::<u32>();
         records
             .saturating_mul(size_of::<RasterParticle>())
+            .saturating_add(self.paths.as_ref().map_or(0, |p| {
+                p.retained_bytes().saturating_add(wave_image::CPU_WORK_BYTES)
+            }))
             .saturating_add((working_words.min(word_cap) + header.min(word_cap)) * size_of::<u32>())
     }
 
@@ -44,6 +48,39 @@ impl TexturedParticles {
         }
         checkpoint()?;
         let extent = primary.extent();
+        if let Some(paths) = &self.paths {
+            let mut pixels = Vec::new();
+            pixels
+                .try_reserve_exact(primary.pixels().len())
+                .map_err(|_| ParticleError::Allocation)?;
+            pixels.resize(primary.pixels().len(), [0.; 4]);
+            let settings = paths.image.ok_or(ParticleError::InvalidRaster)?;
+            if self.particles.is_empty() {
+                return Ok(pixels);
+            }
+            if let Some(segments) = settings.trace(*texture, checkpoint)? {
+                let mut resolved = (**paths).clone();
+                resolved.segments = segments;
+                let raster = ParticleRaster::prepare_with_paths(
+                    &self.particles,
+                    extent,
+                    primary.sampling(),
+                    Some(Arc::new(resolved)),
+                )?;
+                raster
+                    .apply_region_f32(
+                        &mut pixels,
+                        EffectPixelRoi::new(0, 0, extent.width(), extent.height()),
+                        self.blend,
+                        checkpoint,
+                    )
+                    .map_err(|error| match error {
+                        ControlledParticleError::Particle(error) => E::from(error),
+                        ControlledParticleError::Caller(error) => error,
+                    })?;
+            }
+            return Ok(pixels);
+        }
         let raster = ParticleRaster::prepare(&self.particles, extent, primary.sampling())?;
         let mut pixels = Vec::new();
         pixels

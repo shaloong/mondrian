@@ -1817,7 +1817,7 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::Glass { .. } => {
             crate::GlassHeightPlan::scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
-        EffectRenderOp::ParticleSystem { particles, blend } => {
+        EffectRenderOp::ParticleSystem { particles, blend, .. } => {
             crate::particle_system::projected_record_capacity(particles)
                 .saturating_mul(std::mem::size_of::<crate::particle_system::RasterParticle>())
                 .saturating_add(if blend.uses_tiled_cpu() && !particles.is_empty() {
@@ -2576,7 +2576,7 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             layout.apply_region_f32_controlled(working, roi, checkpoint).map_err(wrap)?;
             Ok(true)
         }
-        EffectRenderOp::ParticleSystem { particles, blend } => {
+        EffectRenderOp::ParticleSystem { particles, blend, paths } => {
             if !region.is_valid_for(working.len()) {
                 return Err(ControlledRenderOpF32Error::ParticleSystem(
                     ParticleError::InvalidRaster,
@@ -2586,7 +2586,7 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 return Ok(false);
             };
             checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint)?;
-            ParticleRaster::prepare(particles, extent, sampling)
+            ParticleRaster::prepare_with_paths(particles, extent, sampling, paths.clone())
                 .map_err(ControlledRenderOpF32Error::ParticleSystem)?
                 .apply_region_f32(working, roi, *blend, checkpoint)
                 .map_err(|error| match error {

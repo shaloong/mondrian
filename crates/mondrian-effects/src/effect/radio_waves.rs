@@ -4,7 +4,7 @@ use super::{
     builtin_parameter_id, define_builtin_enum_property, define_builtin_property,
     EffectGraphBuildError, PreparedEffectEvaluator,
 };
-use crate::particle_system::{Particle, ParticleBlend, WaveOutline, WaveProfile};
+use crate::particle_system::{Particle, ParticleBlend, WaveOutline, WavePaths, WaveProfile};
 use crate::{EffectNode, EffectRenderOp, EffectType};
 use glam::Vec2;
 use mondrian_core::{
@@ -17,6 +17,17 @@ use mondrian_core::{
 use std::sync::Arc;
 
 const GROUP: &str = "无线电波";
+const CHANNELS: &[(&str, &str)] = &[
+    ("luminance", "亮度"),
+    ("red", "红"),
+    ("green", "绿"),
+    ("blue", "蓝"),
+    ("alpha", "透明度"),
+    ("maximum", "最大值"),
+    ("minimum", "最小值"),
+    ("mean", "平均值"),
+    ("saturation", "饱和度"),
+];
 const TICKS: i64 = 1 << 20;
 const MAX_WAVES: usize = 500_001;
 
@@ -43,7 +54,9 @@ const FADE_IN: usize = 10;
 const FADE_OUT: usize = 11;
 const START_WIDTH: usize = 12;
 const END_WIDTH: usize = 13;
-const CONTROLS: [Control; 14] = [
+const CURVE_SIZE: usize = 14;
+const CURVE_BEND: usize = 15;
+const CONTROLS: [Control; 16] = [
     Control {
         key: "sides",
         label: "边数",
@@ -142,6 +155,20 @@ const CONTROLS: [Control; 14] = [
         range: (1.0, 100.0),
         step: 0.1,
     },
+    Control {
+        key: "curve_size",
+        label: "曲线大小",
+        default: 0.,
+        range: (0., 1.),
+        step: 0.01,
+    },
+    Control {
+        key: "curve_bend",
+        label: "曲线弯曲度",
+        default: 0.,
+        range: (0., 1.),
+        step: 0.01,
+    },
 ];
 
 const PROFILE_OPTIONS: [(&str, &str, WaveProfile); 7] = [
@@ -171,6 +198,18 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
     }
     for (key, label, value) in [
         (
+            "source_layer",
+            "源图层",
+            PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Unbound),
+        ),
+        (
+            "source_center",
+            "源中心",
+            PropertyValue::Vec2(Vec2::splat(0.5)),
+        ),
+        ("invert_input", "反转输入", PropertyValue::Bool(false)),
+        ("mask", "轮廓蒙版", PropertyValue::MaskReference(None)),
+        (
             "position",
             "发射点",
             PropertyValue::Vec2(Vec2::splat(128.0)),
@@ -185,11 +224,43 @@ pub(super) fn define_properties(properties: &mut PropertyBag) {
             properties, &kind, key, GROUP, label, value, None, None, None,
         );
     }
+    for (key, label, value, min, max, step) in [
+        (
+            "value_threshold",
+            "值阈值",
+            PropertyValue::Float(127.),
+            0.,
+            255.,
+            1.,
+        ),
+        ("pre_blur", "预模糊", PropertyValue::Float(0.), 0., 50., 0.1),
+        ("tolerance", "容差", PropertyValue::Float(0.5), 0., 5., 0.1),
+        ("contour", "等高线", PropertyValue::Int(1), 1., 1000., 1.),
+    ] {
+        define_builtin_property(
+            properties,
+            &kind,
+            key,
+            GROUP,
+            label,
+            value,
+            Some(min),
+            Some(max),
+            Some(step),
+        );
+    }
     for (key, label, options) in [
+        ("value_channel", "值通道", CHANNELS),
         (
             "shape",
             "波形",
-            &[("polygon", "多边形"), ("star", "星形"), ("circle", "圆形")][..],
+            &[
+                ("polygon", "多边形"),
+                ("star", "星形"),
+                ("circle", "圆形"),
+                ("mask", "蒙版轮廓"),
+                ("image", "图像轮廓"),
+            ][..],
         ),
         (
             "capture",
@@ -276,6 +347,8 @@ enum RadioWavesError {
     Time(#[from] TimelineTimeError),
     #[error(transparent)]
     Query(#[from] AutomationQueryError),
+    #[error(transparent)]
+    Path(#[from] crate::particle_system::ParticleError),
 }
 
 fn query_time(time: TimelineTime) -> Result<AutomationQueryTime, RadioWavesError> {
@@ -391,7 +464,7 @@ impl RadioWaves {
         let sides = self.control(SIDES, at)?.round();
         let angle = std::f32::consts::PI / sides;
         let (half_angle, edge_ratio) = match shape.as_str() {
-            "circle" => (0.0, 1.0),
+            "circle" | "mask" | "image" => (0.0, 1.0),
             // A folded half-sector costs the same for every side count.
             // R*(1-cos(angle)) remains visible on large, thin wavefronts.
             "polygon" => (angle, angle.cos()),
@@ -441,6 +514,72 @@ impl RadioWaves {
                 color.a * self.control(OPACITY, at)?,
             ],
         })
+    }
+
+    fn paths(
+        &self,
+        waves: &mut Vec<Particle>,
+        now: TimelineTime,
+        track: Option<&crate::MaskComponent>,
+    ) -> Result<Option<Arc<WavePaths>>, RadioWavesError> {
+        use crate::particle_system::wave_paths::PathSpan;
+        let at = query_time(now)?;
+        if track.is_none()
+            && self.controls[CURVE_SIZE].key_times().is_empty()
+            && self.control(CURVE_SIZE, at)? == 0.
+        {
+            return Ok(None);
+        }
+        let birth_mode =
+            matches!(self.capture.evaluate(at)?, PropertyValue::Enum(value) if value == "birth");
+        let mut paths = WavePaths::default();
+        let mut previous_mask: Option<&crate::MaskShape> = None;
+        let mut previous_curve = None;
+        let mut cached = None;
+        let mut written = 0;
+        for i in 0..waves.len() {
+            let p = waves[i];
+            let time = if birth_mode { p.birth } else { now };
+            let wave = p.wave.ok_or(RadioWavesError::Parameter("shape"))?;
+            let span = if let Some(track) = track {
+                if birth_mode || i == 0 {
+                    let shape = track.shape_at(time);
+                    let key = match &shape {
+                        std::borrow::Cow::Borrowed(value) => Some(*value),
+                        std::borrow::Cow::Owned(_) => None,
+                    };
+                    if !previous_mask.zip(key).is_some_and(|(a, b)| std::ptr::eq(a, b)) {
+                        cached = paths.mask(&shape)?;
+                        previous_mask = key;
+                    }
+                }
+                let Some(span) = cached else {
+                    continue;
+                };
+                span
+            } else if wave.half_angle > 0. {
+                let time = query_time(time)?;
+                let size = self.control(CURVE_SIZE, time)?;
+                let bend = self.control(CURVE_BEND, time)?;
+                let key = [wave.half_angle, wave.edge_ratio, size, bend];
+                if previous_curve != Some(key) {
+                    cached = Some(if size == 0. {
+                        PathSpan::default()
+                    } else {
+                        paths.curve(wave, size, bend)?
+                    });
+                    previous_curve = Some(key);
+                }
+                cached.ok_or(RadioWavesError::Parameter("curve_size"))?
+            } else {
+                PathSpan::default()
+            };
+            paths.attach(span)?;
+            waves[written] = p;
+            written += 1;
+        }
+        waves.truncate(written);
+        Ok(paths.has_geometry().then(|| Arc::new(paths)))
     }
 
     fn waves(
@@ -596,6 +735,53 @@ impl RadioWaves {
     }
 }
 
+fn image_contour(
+    effect: &EffectNode,
+    time: TimelineTime,
+    luma: [f32; 3],
+) -> Result<crate::particle_system::wave_image::ImageContour, RadioWavesError> {
+    let get = |key: &'static str| {
+        effect
+            .evaluate_parameter(&builtin_parameter_id(&EffectType::RadioWaves, key), time)
+            .ok_or(RadioWavesError::Parameter(key))
+    };
+    let scalar = |key: &'static str| {
+        get(key)?
+            .as_f32()
+            .filter(|v| v.is_finite())
+            .ok_or(RadioWavesError::Parameter(key))
+    };
+    let PropertyValue::Vec2(center) = get("source_center")? else {
+        return Err(RadioWavesError::Parameter("source_center"));
+    };
+    if !center.is_finite() || center.abs().max_element() > 1024. {
+        return Err(RadioWavesError::Parameter("source_center"));
+    }
+    let PropertyValue::Enum(channel) = get("value_channel")? else {
+        return Err(RadioWavesError::Parameter("value_channel"));
+    };
+    let channel = CHANNELS
+        .iter()
+        .position(|(key, _)| *key == channel)
+        .ok_or(RadioWavesError::Parameter("value_channel"))?;
+    let PropertyValue::Bool(invert) = get("invert_input")? else {
+        return Err(RadioWavesError::Parameter("invert_input"));
+    };
+    let PropertyValue::Int(ordinal @ 1..=1000) = get("contour")? else {
+        return Err(RadioWavesError::Parameter("contour"));
+    };
+    Ok(crate::particle_system::wave_image::ImageContour {
+        center: center.to_array(),
+        channel: channel as u32 + 1,
+        threshold: scalar("value_threshold")?,
+        blur: scalar("pre_blur")?,
+        tolerance: scalar("tolerance")?,
+        invert,
+        ordinal: ordinal as u32,
+        luma,
+    })
+}
+
 fn invalid(effect: &EffectNode, error: RadioWavesError) -> EffectGraphBuildError {
     EffectGraphBuildError::InvalidAuthorState {
         effect_key: effect.effect_type.key(),
@@ -650,10 +836,69 @@ pub(super) fn prepare(
             let origin = context
                 .frame_context
                 .map_or(TimelineTime::ZERO, |frame| frame.available_range().start);
-            let waves =
+            let mut waves =
                 model.waves(origin, context.time).map_err(|error| invalid(effect, error))?;
+            let shape = effect.evaluate_enum_parameter(
+                &builtin_parameter_id(&EffectType::RadioWaves, "shape"),
+                context.time,
+            );
+            if shape.as_deref() == Some("image") {
+                let image = image_contour(
+                    effect,
+                    context.time,
+                    context.working_color_space.luminance_coefficients(),
+                )
+                .map_err(|e| invalid(effect, e))?;
+                let paths =
+                    WavePaths::image(waves.len(), image).map_err(|e| invalid(effect, e.into()))?;
+                let op = crate::MultiSourceEffect::TexturedParticles(
+                    crate::particle_system::TexturedParticles {
+                        particles: waves.into(),
+                        paths: Some(Arc::new(paths)),
+                        blend: ParticleBlend::WaveIsolate,
+                    },
+                );
+                let id = builtin_parameter_id(&EffectType::RadioWaves, "source_layer");
+                let ports = super::visual_source_ports(graph, effect, &op, [&id])?;
+                if ports[0].is_some() {
+                    graph.append_multi_source(op, ports);
+                }
+                return Ok(());
+            }
+            let track = if shape.as_deref() == Some("mask") {
+                let selected = effect
+                    .evaluate_mask_reference_parameter(&builtin_parameter_id(
+                        &EffectType::RadioWaves,
+                        "mask",
+                    ))
+                    .ok_or_else(|| invalid(effect, RadioWavesError::Parameter("mask")))?;
+                let Some(id) = selected else {
+                    return Ok(());
+                };
+                let mask = graph.resolve_effect_mask_track(id).map_err(|error| {
+                    EffectGraphBuildError::InvalidAuthorState {
+                        effect_id: effect.id,
+                        effect_key: effect.effect_type.key(),
+                        reason: error.to_string(),
+                    }
+                })?;
+                if mask
+                    .shape_keyframes()
+                    .iter()
+                    .any(|k| matches!(k.shape, crate::MaskShape::Path { closed: false, .. }))
+                {
+                    return Err(invalid(effect, RadioWavesError::Parameter("closed mask")));
+                }
+                Some(mask)
+            } else {
+                None
+            };
+            let paths = model
+                .paths(&mut waves, context.time, track)
+                .map_err(|error| invalid(effect, error))?;
             graph.append_unary(EffectRenderOp::ParticleSystem {
                 particles: waves.into(),
+                paths,
                 blend: ParticleBlend::WaveIsolate,
             });
             Ok(())
@@ -723,13 +968,23 @@ mod tests {
     }
 
     fn waves(graph: &CompiledEffectGraph) -> &[Particle] {
-        graph.graph().nodes.iter().find_map(|node| match &node.kind {
-            EffectGraphNodeKind::UnaryEffect {
-                op: EffectRenderOp::ParticleSystem { particles, blend: ParticleBlend::WaveIsolate },
-                ..
-            } => Some(particles.as_ref()),
-            _ => None,
-        }).expect("Radio Waves always generates transparent coverage")
+        graph
+            .graph()
+            .nodes
+            .iter()
+            .find_map(|node| match &node.kind {
+                EffectGraphNodeKind::UnaryEffect {
+                    op:
+                        EffectRenderOp::ParticleSystem {
+                            particles,
+                            blend: ParticleBlend::WaveIsolate,
+                            ..
+                        },
+                    ..
+                } => Some(particles.as_ref()),
+                _ => None,
+            })
+            .expect("Radio Waves always generates transparent coverage")
     }
 
     #[test]
@@ -836,9 +1091,183 @@ mod tests {
     }
 
     #[test]
+    fn radio_waves_bind_masks_at_birth_and_preserve_their_contours_across_seeks() {
+        use mondrian_core::mask_data::{MaskParticipation, MaskShapeInterpolation};
+        let mut mask = crate::MaskComponent::new(
+            "Wave".into(),
+            crate::MaskEvaluation {
+                shape: crate::MaskShape::Rectangle {
+                    x: 0.,
+                    y: 0.,
+                    width: 1.,
+                    height: 0.5,
+                    corner_radius: 0.,
+                },
+                ..Default::default()
+            },
+        );
+        mask.participation = MaskParticipation::EffectOnly;
+        mask.set_shape_animation_enabled(true, TimelineTime::ZERO).unwrap();
+        mask.write_shape(
+            time(3, 2),
+            crate::MaskShape::Rectangle {
+                x: 0.,
+                y: 0.,
+                width: 0.5,
+                height: 1.,
+                corner_radius: 0.,
+            },
+            MaskShapeInterpolation::Hold,
+        )
+        .unwrap();
+        let mut node = instantiate_effect_node(EffectType::RadioWaves).unwrap();
+        set(&mut node, "shape", PropertyValue::Enum("mask".into()));
+        set(
+            &mut node,
+            "mask",
+            PropertyValue::MaskReference(Some(mask.id)),
+        );
+        let build = |node: &EffectNode| {
+            PreparedEffectProgram::prepare(
+                std::slice::from_ref(node),
+                std::slice::from_ref(&mask),
+                WorkingColorSpace::LinearRec709,
+            )
+            .unwrap()
+        };
+        set(&mut node, "capture", PropertyValue::Enum("birth".into()));
+        let first = build(&node);
+        let at = time(11, 4);
+        let graph = first.evaluate(at).unwrap();
+        assert_eq!(waves(&graph).len(), 2);
+        let _ = first.evaluate(time(1, 1)).unwrap();
+        assert_eq!(graph.identity(), first.evaluate(at).unwrap().identity());
+        set(&mut node, "capture", PropertyValue::Enum("current".into()));
+        let current = build(&node).evaluate(at).unwrap();
+        assert_ne!(graph.identity(), current.identity());
+        let render = |graph: &CompiledEffectGraph| {
+            let pipeline = crate::lower_effect_graph_to_gpu_pipeline(graph).unwrap();
+            let [crate::EffectGpuStage::Spatial {
+                pass: crate::EffectGpuSpatialPass::ParticleSystem { particles, paths, .. },
+                ..
+            }] = pipeline.stages()
+            else {
+                panic!()
+            };
+            assert!(paths.is_some());
+            let raster = crate::particle_system::ParticleRaster::prepare_with_paths(
+                particles,
+                crate::EffectFrameExtent::new(256, 256),
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+                paths.clone(),
+            )
+            .unwrap();
+            let mut pixels = vec![[0.; 4]; 256 * 256];
+            raster
+                .apply_region_f32(
+                    &mut pixels,
+                    crate::EffectPixelRoi::new(0, 0, 256, 256),
+                    ParticleBlend::WaveIsolate,
+                    || Ok::<_, ()>(()),
+                )
+                .unwrap();
+            pixels
+        };
+        assert_ne!(render(&graph), render(&current));
+        assert!(
+            PreparedEffectProgram::prepare(&[node], &[], WorkingColorSpace::LinearRec709).is_err()
+        );
+    }
+
+    #[test]
+    fn radio_waves_image_port_requires_a_retimed_map_and_clears_missing_contours() {
+        use crate::{
+            lower_effect_graph_to_gpu_pipeline, AuxiliaryFloatFrame, AuxiliaryFloatInput,
+            AuxiliaryPolicy, AuxiliaryResolution, AuxiliaryRole, EffectColorDomain,
+            EffectExecutionSession, EffectFloatFrameView, EffectFrameExtent, EffectGpuSpatialPass,
+            EffectGpuStage, EffectProcessorControl, EffectValueFormat, EffectWorkingPrecision,
+        };
+        use mondrian_core::{
+            AssetId, ColorFrameAlpha, ImageSampling, VisualSourceReference, VisualSourceRetime,
+        };
+        let mut node = instantiate_effect_node(EffectType::RadioWaves).unwrap();
+        let time_offset = time(-1, 24);
+        for (key, value) in [
+            ("shape", PropertyValue::Enum("image".into())),
+            ("position", PropertyValue::Vec2(Vec2::splat(14.))),
+            ("expansion", PropertyValue::Float(16.)),
+            (
+                "source_layer",
+                PropertyValue::VisualSource(VisualSourceReference::Asset {
+                    asset_id: AssetId::new(),
+                    retime: VisualSourceRetime { time_offset, ..Default::default() },
+                }),
+            ),
+        ] {
+            set(&mut node, key, value);
+        }
+        let evaluate = |node: &EffectNode| {
+            PreparedEffectProgram::prepare(
+                std::slice::from_ref(node),
+                &[],
+                WorkingColorSpace::LinearRec709,
+            )
+            .unwrap()
+            .evaluate(time(7, 4))
+            .unwrap()
+        };
+        let graph = evaluate(&node);
+        let ports = graph.auxiliary_inputs();
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].role(), AuxiliaryRole::Map);
+        assert_eq!(ports[0].time_offset(), time_offset);
+        assert!(matches!(
+            lower_effect_graph_to_gpu_pipeline(&graph).unwrap().stages(),
+            [EffectGpuStage::Spatial {
+                pass: EffectGpuSpatialPass::ParticleSystem { texture: Some(0), paths: Some(_), .. },
+                ..
+            }]
+        ));
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let sampling = ImageSampling::UNIT_SQUARE;
+        let primary = [[0.6; 4]; 28 * 28];
+        let source =
+            EffectFloatFrameView::new(EffectFrameExtent::new(28, 28), format, sampling, &primary);
+        let white = [[1.; 4]; 6];
+        let input = AuxiliaryFloatInput {
+            slot: 0,
+            raster: AuxiliaryFloatFrame::new(
+                EffectFloatFrameView::new(EffectFrameExtent::new(2, 3), format, sampling, &white),
+                AuxiliaryPolicy::new(AuxiliaryResolution::Authored),
+            ),
+        };
+        let render = |graph: &CompiledEffectGraph, inputs: &[AuxiliaryFloatInput<'_>]| {
+            EffectExecutionSession::default().apply_compiled_rgba_f32_with_auxiliary(
+                source,
+                graph,
+                0,
+                inputs,
+                &mut EffectProcessorControl::uncancelled(),
+            )
+        };
+        assert!(render(&graph, &[]).is_err());
+        let frame = render(&graph, std::slice::from_ref(&input)).unwrap();
+        assert!(frame.pixels().iter().any(|p| p[3] > 0.9));
+        assert!(frame.pixels().contains(&[0.; 4]));
+        set(&mut node, "contour", PropertyValue::Int(2));
+        let second = evaluate(&node);
+        assert_ne!(graph.identity(), second.identity());
+        assert!(render(&second, &[input]).unwrap().pixels().iter().all(|p| *p == [0.; 4]));
+    }
+
+    #[test]
     fn radio_waves_requires_the_complete_stroke_controls_and_hashes_their_values() {
         let fresh = instantiate_effect_node(EffectType::RadioWaves).unwrap();
-        assert_eq!(fresh.properties.iter().count(), 21);
+        assert_eq!(fresh.properties.iter().count(), 32);
         let keys = ["profile", "render_quality", "reflection"];
         for missing in 1..8 {
             let mut malformed = fresh.clone();

@@ -1511,6 +1511,8 @@ pub enum EffectRenderOp {
     ParticleSystem {
         /// Birth-ordered particles in normalized and physical coordinates.
         particles: Arc<[crate::particle_system::Particle]>,
+        /// Frozen path geometry for non-analytic wavefronts.
+        paths: Option<Arc<crate::particle_system::WavePaths>>,
         /// Compositing mode at the requested author time.
         blend: crate::particle_system::ParticleBlend,
     },
@@ -2278,9 +2280,10 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Stroke { grade } => {
                 formatter.debug_struct("Stroke").field("grade", grade).finish()
             }
-            Self::ParticleSystem { particles, blend } => formatter
+            Self::ParticleSystem { particles, blend, paths } => formatter
                 .debug_struct("ParticleSystem")
                 .field("particles", &particles.len())
+                .field("path_bytes", &paths.as_ref().map(|p| p.retained_bytes()))
                 .field("blend", blend)
                 .finish(),
             Self::MaskPathStroke { geometry } => {
@@ -5503,6 +5506,7 @@ fn define_builtin_enum_property(
             | (EffectType::DepthBlur, "depth_source")
             | (EffectType::MultiIdMatte, "mode")
             | (EffectType::VideoCollage, "playback")
+            | (EffectType::RadioWaves, "shape")
             | (EffectType::IdMatte | EffectType::ChannelExtract, "channel")
     ) {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
@@ -5808,12 +5812,17 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::WriteOn, "position" | "size") => ParameterUnit::Pixels,
         (EffectType::WriteOn, "duration" | "spacing") => ParameterUnit::TimelineTime,
         (EffectType::WriteOn, "hardness" | "opacity") => ParameterUnit::Normalized,
-        (EffectType::RadioWaves, "position" | "start_width" | "end_width") => ParameterUnit::Pixels,
+        (EffectType::RadioWaves, "position" | "start_width" | "end_width" | "pre_blur") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::RadioWaves, "source_center") => ParameterUnit::Normalized,
         (EffectType::RadioWaves, "orientation" | "direction") => ParameterUnit::Degrees,
         (EffectType::RadioWaves, "lifespan" | "fade_in" | "fade_out") => {
             ParameterUnit::TimelineTime
         }
-        (EffectType::RadioWaves, "opacity" | "reflection") => ParameterUnit::Normalized,
+        (EffectType::RadioWaves, "opacity" | "reflection" | "curve_size" | "curve_bend") => {
+            ParameterUnit::Normalized
+        }
         (EffectType::Scribble, "opacity" | "curvature" | "curvature_variation") => {
             ParameterUnit::Normalized
         }
@@ -6946,6 +6955,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::ChannelExtract
         | EffectType::AmbientOcclusion
         | EffectType::ParticleSystem
+        | EffectType::RadioWaves
         | EffectType::WaveWorld
         | EffectType::Fog3D
         | EffectType::DepthBlur
@@ -6999,7 +7009,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_linear
         },
-        EffectType::WriteOn | EffectType::RadioWaves => EffectExecutionContract {
+        EffectType::WriteOn => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_linear
         },

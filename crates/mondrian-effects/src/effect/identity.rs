@@ -874,8 +874,9 @@ impl EffectRenderOp {
                     cell.map(f32::to_bits).hash(state);
                 }
             }
-            EffectRenderOp::ParticleSystem { particles, blend } => {
+            EffectRenderOp::ParticleSystem { particles, blend, paths } => {
                 blend.hash(state);
+                paths.hash(state);
                 particles.len().hash(state);
                 for particle in &**particles {
                     particle.hash_signature(state);

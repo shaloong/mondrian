@@ -120,6 +120,7 @@ impl WaveOutline {
         particle: &super::RasterParticle,
         delta: [f32; 2],
         samples: &[[f32; 4]],
+        path: &[[f32; 4]],
     ) -> f32 {
         let [cosine, sine] = particle.orientation;
         let edge = particle.wave_edge;
@@ -127,8 +128,16 @@ impl WaveOutline {
         for &[ox, oy, aa, _] in samples {
             let dx = delta[0] + ox;
             let dy = delta[1] + oy;
-            let point = [cosine * dx + sine * dy, cosine * dy - sine * dx];
-            weight += self.sample(self.distance(particle.radius, point, edge), aa);
+            let mut point = [cosine * dx + sine * dy, cosine * dy - sine * dx];
+            let d = if path.is_empty() {
+                self.distance(particle.radius, point, edge)
+            } else {
+                if particle.reflected {
+                    point[1] = -point[1];
+                }
+                super::wave_paths::distance(point, particle.radius, self.half_angle, path)
+            };
+            weight += self.sample(d, aa);
         }
         weight / samples.len() as f32
     }

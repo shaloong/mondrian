@@ -872,8 +872,11 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
         EffectRenderOp::MotionWarp { grade } => grade.retained_bytes(),
         EffectRenderOp::PointTrails { grade } => grade.retained_bytes(),
         EffectRenderOp::Glass { lighting: Some(lighting), .. } => lighting.retained_bytes(),
-        EffectRenderOp::ParticleSystem { particles, .. } => std::mem::size_of::<EffectRenderOp>()
-            .saturating_add(std::mem::size_of_val(particles.as_ref())),
+        EffectRenderOp::ParticleSystem { particles, paths, .. } => {
+            std::mem::size_of::<EffectRenderOp>()
+                .saturating_add(std::mem::size_of_val(particles.as_ref()))
+                .saturating_add(paths.as_ref().map_or(0, |p| p.retained_bytes()))
+        }
         EffectRenderOp::Custom { key, params, cache_key, processor, .. } => {
             let params_bytes = serde_json::to_vec(params).map_or(512, |bytes| bytes.len().max(512));
             std::mem::size_of::<EffectRenderOp>()

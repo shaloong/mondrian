@@ -468,6 +468,7 @@ pub(super) fn prepare(
             if !particles.is_empty() || model.blend.clears_unpainted() {
                 graph.append_unary(EffectRenderOp::ParticleSystem {
                     particles: particles.into(),
+                    paths: None,
                     blend: model.blend,
                 });
             }

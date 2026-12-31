@@ -28,7 +28,7 @@ pub enum MultiSourceEffect {
     TimeDisplacement(crate::time_displacement::TimeDisplacementGrade),
     /// A simulated field with one optional animated ground.
     WaveWorld(Arc<crate::wave_world::WaveWorldGrade>),
-    /// Live ellipses with a required, current-frame texture.
+    /// Live particles using a retimed picture for ink or a traced wave contour.
     TexturedParticles(crate::particle_system::TexturedParticles),
     /// Native depth followed by an optional color gradient.
     Fog3D(crate::fog3d::Fog3DGrade),
@@ -71,6 +71,7 @@ impl MultiSourceEffect {
             Self::TimeDisplacement(grade) => EffectRenderOp::TimeDisplacement { grade: *grade },
             Self::TexturedParticles(p) => EffectRenderOp::ParticleSystem {
                 particles: Arc::clone(&p.particles),
+                paths: p.paths.clone(),
                 blend: p.blend,
             },
             Self::WaveWorld(grade) => EffectRenderOp::WaveWorld { grade: Arc::clone(grade) },
@@ -142,8 +143,12 @@ impl MultiSourceEffect {
                 MultiSourcePort::RequiredVisual(AuxiliaryRole::Map, grade.sampling()),
                 MultiSourcePort::TimeResult,
             ][index],
-            Self::TexturedParticles(_) => MultiSourcePort::RequiredVisual(
-                AuxiliaryRole::Layer,
+            Self::TexturedParticles(p) => MultiSourcePort::RequiredVisual(
+                if p.paths.is_some() {
+                    AuxiliaryRole::Map
+                } else {
+                    AuxiliaryRole::Layer
+                },
                 crate::AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP,
             ),
             Self::WaveWorld(_) => Visual(AuxiliaryRole::Map),
@@ -306,6 +311,7 @@ impl MultiSourceEffect {
             }
             Self::TexturedParticles(p) => EffectGpuSpatialPass::ParticleSystem {
                 particles: Arc::clone(&p.particles),
+                paths: p.paths.clone(),
                 blend: p.blend,
                 sampling: None,
                 texture: slots[0],

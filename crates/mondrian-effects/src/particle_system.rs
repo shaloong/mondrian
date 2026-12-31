@@ -11,8 +11,11 @@ mod mask_emitter;
 mod texture;
 pub use texture::TexturedParticles;
 mod wave;
+pub mod wave_image;
+pub(crate) mod wave_paths;
 use wave::WaveSamples;
 pub use wave::{WaveOutline, WaveProfile};
+pub use wave_paths::WavePaths;
 
 const EMISSION_HZ: i128 = 120;
 const SUBTICKS: i128 = 64;
@@ -300,6 +303,7 @@ pub(crate) fn graph_builder() -> crate::EffectGraphBuilder {
         if !particles.is_empty() {
             let op = crate::MultiSourceEffect::TexturedParticles(TexturedParticles {
                 particles: particles.into(),
+                paths: None,
                 blend,
             });
             let ports = crate::effect::visual_source_ports(graph, effect, &op, [texture_id])?;
@@ -785,6 +789,10 @@ pub struct RasterParticle {
     wave_band: [f32; 2],
     /// Physical endpoint of a folded wave sector, shared with the device.
     pub wave_edge: [f32; 2],
+    /// First segment and count in the shared path table. Zero count is analytic.
+    pub path: [u32; 2],
+    /// Reflection reverses handedness for asymmetric custom outlines.
+    pub reflected: bool,
 }
 
 /// The actual-grid geometry used for both clipped CPU draws and device indexing.
@@ -795,6 +803,7 @@ pub struct ParticleRaster {
     antialias_radius: f32,
     particles: Vec<RasterParticle>,
     wave_samples: WaveSamples,
+    paths: Option<std::sync::Arc<WavePaths>>,
 }
 
 /// Packed offsets followed by birth-ordered particle indices for each tile.
@@ -828,6 +837,19 @@ impl ParticleRaster {
         extent: EffectFrameExtent,
         sampling: ImageSampling,
     ) -> Result<Self, ParticleError> {
+        Self::prepare_with_paths(particles, extent, sampling, None)
+    }
+
+    /// Bind any frozen wave contours to the same birth-ordered particle set.
+    pub fn prepare_with_paths(
+        particles: &[Particle],
+        extent: EffectFrameExtent,
+        sampling: ImageSampling,
+        paths: Option<std::sync::Arc<WavePaths>>,
+    ) -> Result<Self, ParticleError> {
+        if paths.as_ref().is_some_and(|p| p.spans.len() != particles.len()) {
+            return Err(ParticleError::InvalidRaster);
+        }
         let scale = sampling.render_scale().map(|ratio| ratio.num as f64 / ratio.den as f64);
         let par = sampling.sample_aspect_ratio();
         let par = f64::from(par.numerator()) / f64::from(par.denominator());
@@ -844,6 +866,7 @@ impl ParticleRaster {
             antialias_radius,
             particles: Vec::new(),
             wave_samples: WaveSamples::default(),
+            paths,
         };
         if extent.is_empty() {
             return Ok(output);
@@ -853,7 +876,8 @@ impl ParticleRaster {
             .particles
             .try_reserve_exact(capacity)
             .map_err(|_| ParticleError::Allocation)?;
-        for p in particles {
+        for (ordinal, p) in particles.iter().enumerate() {
+            let span = output.paths.as_ref().map(|paths| paths.spans[ordinal]).unwrap_or_default();
             if !p
                 .anchor
                 .iter()
@@ -907,8 +931,14 @@ impl ParticleRaster {
             };
             let wave_edge = p.wave.map_or([0.; 2], |wave| wave.edge(p.radius));
             let wave_band = p.wave.map_or([0.0; 2], |wave| {
-                let inner = wave.inner_radius(p.radius, wave_edge);
-                let outer = p.radius * wave.edge_ratio.max(1.0);
+                let [inner, outer] = if span.range[1] > 0 {
+                    span.band.map(|r| r * p.radius)
+                } else {
+                    [
+                        wave.inner_radius(p.radius, wave_edge),
+                        p.radius * wave.edge_ratio.max(1.0),
+                    ]
+                };
                 // A subcell center and its own support can each lie up to
                 // one pixel half-diagonal away from the nominal center.
                 let reach = if wave.quality == 1 {
@@ -926,7 +956,8 @@ impl ParticleRaster {
             };
             let mut emit = |center: [f64; 2],
                             orientation: [f32; 2],
-                            color: [f32; 4]|
+                            color: [f32; 4],
+                            reflected: bool|
              -> Result<(), ParticleError> {
                 let limits = std::array::from_fn::<_, 2, _>(|i| {
                     let r = support / physical[i];
@@ -953,11 +984,13 @@ impl ParticleRaster {
                         wave: p.wave,
                         wave_band,
                         wave_edge,
+                        path: span.range,
+                        reflected,
                     });
                 }
                 Ok(())
             };
-            emit(center, p.orientation, p.color)?;
+            emit(center, p.orientation, p.color, false)?;
             if let Some(wave) = p.wave.filter(|wave| wave.reflection > 0.)
                 && (0..2).all(|i| center[i] >= 0. && center[i] <= f64::from(limits[i]))
             {
@@ -973,7 +1006,7 @@ impl ParticleRaster {
                         image[axis] -= 2. * distance;
                         let mut orientation = p.orientation;
                         orientation[axis] = -orientation[axis];
-                        emit(image, orientation, color)?;
+                        emit(image, orientation, color, true)?;
                     }
                 }
             }
@@ -1051,7 +1084,8 @@ impl ParticleRaster {
         };
         let mut offsets = zeros(header as usize)?;
         let mut total_tests = 0_u64;
-        let quality = self.wave_samples.entries().len().max(1) as u64;
+        let quality =
+            self.wave_samples.entries().len().max(1) as u64 * u64::from(self.wave_distance_cost());
         for p in &self.particles {
             checkpoint().map_err(ControlledParticleError::Caller)?;
             let (xs, ys) = tile_span(p.bounds);
@@ -1124,6 +1158,21 @@ impl ParticleRaster {
     /// wave sample. The fourth component is reserved for alignment.
     pub fn wave_samples(&self) -> &[[f32; 4]] {
         self.wave_samples.entries()
+    }
+
+    /// Immutable segment endpoints packed after the subpixel sample grid.
+    pub fn wave_segments(&self) -> &[[f32; 4]] {
+        self.paths.as_ref().map_or(&[], |paths| paths.segments.as_slice())
+    }
+
+    /// Optional live picture whose selected contour is built on the device.
+    pub fn wave_image(&self) -> Option<wave_image::ImageContour> {
+        self.paths.as_ref().and_then(|p| p.image)
+    }
+
+    /// Upper bound on the number of distance queries for one sample.
+    pub fn wave_distance_cost(&self) -> u32 {
+        self.paths.as_ref().map_or(1, |paths| paths.max_cost.max(1) as u32)
     }
 
     /// Visible particles in the same order used for per-pixel blending.
@@ -1214,7 +1263,13 @@ impl ParticleRaster {
                 * (radius * radius / (aa * aa)).min(1.0);
         }
         if let Some(wave) = particle.wave {
-            return wave.coverage(particle, [dx, dy], self.wave_samples.entries());
+            let [base, count] = particle.path.map(|v| v as usize);
+            return wave.coverage(
+                particle,
+                [dx, dy],
+                self.wave_samples.entries(),
+                &self.wave_segments()[base..base + count],
+            );
         }
         let [cosine, sine] = particle.orientation;
         let x = cosine * dx + sine * dy;

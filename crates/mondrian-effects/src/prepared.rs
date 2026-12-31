@@ -914,39 +914,6 @@ fn specialize_builtin_definition(
             roi_propagation:EffectRoiPropagation::PixelLocal,
             ..contract
         },
-        crate::EffectType::SetMatte
-        | crate::EffectType::Glass
-        | crate::EffectType::VectorBlur
-        | crate::EffectType::CameraLensBlur
-        | crate::EffectType::DepthBlur
-        | crate::EffectType::LightingEffects
-        | crate::EffectType::Caustics
-        | crate::EffectType::CardField
-        | crate::EffectType::Fog3D
-        | crate::EffectType::EnvironmentMap
-        | crate::EffectType::Shatter
-        | crate::EffectType::Foam
-        | crate::EffectType::ParticleSystem
-        | crate::EffectType::WaveWorld => {
-            // A fixed bank of independent visual sources is sampled in
-            // parallel. Merge offsets, never accumulate one port onto another.
-            let temporal_input = effect
-                .properties
-                .iter()
-                .filter_map(|(_, property)| match property.static_value() {
-                    PropertyValue::VisualSource(reference) => reference.retime(),
-                    _ => None,
-                })
-                .fold(
-                    EffectTemporalInputExtent::CURRENT_FRAME,
-                    |extent, retime| {
-                        extent.merge(crate::graph::temporal_input_extent_for_sample_offset(
-                            retime.time_offset,
-                        ))
-                    },
-                );
-            EffectExecutionContract { temporal_input, ..contract }
-        }
         crate::EffectType::VideoCollage => {
             let Ok(sources) = crate::video_collage::video_collage_sources(effect) else {
                 return definition;
@@ -966,6 +933,26 @@ fn specialize_builtin_definition(
                     |extent, offset| {
                         extent.merge(crate::graph::temporal_input_extent_for_sample_offset(
                             offset,
+                        ))
+                    },
+                );
+            EffectExecutionContract { temporal_input, ..contract }
+        }
+        _ if contract.topology == EffectGraphTopology::GeneralDag => {
+            // A fixed bank of independent visual sources is sampled in
+            // parallel. Merge offsets, never accumulate one port onto another.
+            let temporal_input = effect
+                .properties
+                .iter()
+                .filter_map(|(_, property)| match property.static_value() {
+                    PropertyValue::VisualSource(reference) => reference.retime(),
+                    _ => None,
+                })
+                .fold(
+                    contract.temporal_input,
+                    |extent, retime| {
+                        extent.merge(crate::graph::temporal_input_extent_for_sample_offset(
+                            retime.time_offset,
                         ))
                     },
                 );
