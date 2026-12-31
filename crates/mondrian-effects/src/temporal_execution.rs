@@ -2772,6 +2772,25 @@ fn execute_prepared_scalar_on_bank<'source, 'aux>(
         return Ok(output);
     }
 
+    // Splitting only reduces work when it can shrink the source ROI. A
+    // full-frame contract keeps every input and all kernel scratch live
+    // for every tile. Retaining a separate assembly raster can only raise
+    // that peak. Report the direct requirement, including provider coverage.
+    // Use the contract, not the current input ROI: a pixel-local request
+    // may also cover the whole frame before a split.
+    if compiled
+        .execution_envelope()
+        .aggregate()
+        .roi_propagation
+        .covers(crate::EffectRoiPropagation::FullFrame)
+    {
+        processor_input_checkpoint(request, control)?;
+        return Err(EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+            required_bytes: direct_required,
+            budget_bytes: budget,
+        });
+    }
+
     execute_tiled_temporal_f32(
         scope,
         control,
@@ -7773,6 +7792,57 @@ mod tests {
                 budget_bytes: exact_peak - 1,
             }
         );
+    }
+
+    #[test]
+    fn full_frame_temporal_refusal_reports_the_direct_peak_without_an_assembly_plane() {
+        let offset = TimelineTime::new(1, 2).unwrap();
+        let extent = EffectFrameExtent::new(17, 11);
+        let peak = 2 * 17 * 11 * std::mem::size_of::<[f32; 4]>();
+        for policy in [
+            EffectRoiPropagation::FullFrame,
+            EffectRoiPropagation::UnknownRequiresFullFrame,
+        ] {
+            let graph = bind_linear(
+                [crate::EffectRenderOp::TemporalFrameBlend {
+                    sample_offset: past_offset(offset),
+                    mix: 0.5,
+                }],
+                temporal_contract(offset, policy),
+            );
+            for roi in [extent.full_frame_roi(), EffectPixelRoi::new(4, 2, 3, 5)] {
+                let request = EffectTemporalExecutionRequest::new(
+                    43,
+                    EffectExecutionContinuity::Continuous,
+                    TimelineTime::ONE,
+                    extent,
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                    roi,
+                    ExecutionCancellationToken::new(),
+                );
+                let run = |budget, provider: &mut GradientProvider| {
+                    EffectExecutionSession::new(EffectExecutionSessionConfig::uncached(budget))
+                        .execute_temporal_f32(&graph, &request, provider)
+                };
+                let mut provider = GradientProvider::new(extent);
+                assert_eq!(
+                    run(peak - 1, &mut provider).expect_err("one byte short"),
+                    EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                        required_bytes: peak,
+                        budget_bytes: peak - 1
+                    }
+                );
+                assert!(provider.requests.is_empty());
+                let output = run(peak, &mut provider).unwrap();
+                assert_eq!(output.peak_working_bytes(), peak);
+                assert_eq!(output.execution_tiles(), 1);
+                assert_eq!(output.provider_requests(), 2);
+                assert!(provider
+                    .requests
+                    .iter()
+                    .all(|request| request.input_roi().region() == extent.full_frame_roi()));
+            }
+        }
     }
 
     #[test]
