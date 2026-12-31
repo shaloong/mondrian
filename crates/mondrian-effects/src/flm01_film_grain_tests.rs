@@ -1,32 +1,19 @@
-//! FLM-01 Film Grain Stage A+B+C+D additive v2 dialect: schema, frozen legacy,
-//! structural dialect selection, validation, hashing, CPU graph execution,
-//! placement, RGB channel balance, routing and golden vectors.
-//!
-//! This is the disclosed Mondrian clean-room contract: deterministic
-//! hash-lattice grain sampled at frame-absolute pixel centres, five disclosed
-//! blend equations, a triangular tone basis, channel strength/size fields,
-//! saturation/tint, a compiled animation fade and the Stage-B per-channel RGB
-//! tonal-balance block. Stage C matte/mask schema/legacy compatibility and its
-//! graph and pixel contracts are exercised in `flm01_film_grain_stage_c_tests`;
-//! the Stage D preset menu and viewer-only preview-region contracts live in
-//! `flm01_film_grain_stage_d_tests`. Stage D implements all 46 workbook
-//! rows (43 output rows and three viewer controls). Reference matching
-//! requires a separate source analysis stage.
+//! Film grain authoring, graph execution, hashing and independent pixel oracles.
+//! The 49 controls are validated together, including on inactive branches.
 
 use std::hash::Hasher;
 
 use crate::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_rgba_f32, build_effect_render_graph,
     compile_clip_effect_graph, compile_reference_effect_graph,
-    compiled_effect_graph_supports_rgba_f32, effect_definition, film_grain_dialect,
-    film_grain_frame_f32, film_grain_grade_from_node, film_grain_stage_c_from_node,
-    film_grain_stage_d_from_node, grain_uses_film_grain_dialect, instantiate_effect_node,
-    lower_effect_graph_to_gpu_plan, EffectColorDomain, EffectDeterminism, EffectExecutionModes,
-    EffectFloatFrameView, EffectFrameContext, EffectFrameExtent, EffectGraphBuildError,
-    EffectGraphNodeId, EffectGraphNodeKind, EffectNode, EffectNodeExt, EffectProcessingBackend,
-    EffectProjectGeometry, EffectRenderGraph, EffectRenderOp, EffectRenderPlan,
-    EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
-    EffectWorkingPrecision, FilmGrainBlendMode, FilmGrainDialect, FilmGrainError, FilmGrainGrade,
+    compiled_effect_graph_supports_rgba_f32, effect_definition, film_grain_frame_f32,
+    film_grain_grade_from_node, film_grain_stage_c_from_node, film_grain_stage_d_from_node,
+    instantiate_effect_node, lower_effect_graph_to_gpu_plan, EffectColorDomain, EffectDeterminism,
+    EffectExecutionModes, EffectFloatFrameView, EffectFrameContext, EffectFrameExtent,
+    EffectGraphBuildError, EffectGraphNodeId, EffectGraphNodeKind, EffectNode, EffectNodeExt,
+    EffectProcessingBackend, EffectProjectGeometry, EffectRenderGraph, EffectRenderOp,
+    EffectRenderPlan, EffectRoiPropagation, EffectTemporalInputExtent, EffectType,
+    EffectValueFormat, EffectWorkingPrecision, FilmGrainBlendMode, FilmGrainError, FilmGrainGrade,
     FilmGrainMatteChannel, FilmGrainMatteCombination, FilmGrainMatteSize, FilmGrainParameters,
     FilmGrainStageC, FilmGrainStageD, GrainColorMatchMode, LutPreparationCache,
     PreparedEffectProgram, FILM_GRAIN_DEFAULT_ANIMATION_SMOOTHLY,
@@ -38,7 +25,7 @@ use crate::{
     FILM_GRAIN_DEFAULT_MATTE_BLUR, FILM_GRAIN_DEFAULT_MIDPOINT, FILM_GRAIN_DEFAULT_PREVIEW_HEIGHT,
     FILM_GRAIN_DEFAULT_PREVIEW_WIDTH, FILM_GRAIN_DEFAULT_RANDOM_SEED,
     FILM_GRAIN_DEFAULT_SATURATION, FILM_GRAIN_DEFAULT_SOFTNESS, FILM_GRAIN_DEFAULT_TINT_AMOUNT,
-    FILM_GRAIN_DEFAULT_TINT_COLOR, FILM_GRAIN_DEFAULT_TONE_WEIGHT, FILM_GRAIN_LEGACY_PARAMETER_IDS,
+    FILM_GRAIN_DEFAULT_TINT_COLOR, FILM_GRAIN_DEFAULT_TONE_WEIGHT,
     FILM_GRAIN_MAX_ANIMATION_SMOOTHLY, FILM_GRAIN_MAX_ANIMATION_SPEED, FILM_GRAIN_MAX_ASPECT_RATIO,
     FILM_GRAIN_MAX_BLEND_AMOUNT, FILM_GRAIN_MAX_CHANNEL_BALANCE, FILM_GRAIN_MAX_CHANNEL_SIZE,
     FILM_GRAIN_MAX_CHANNEL_STRENGTH, FILM_GRAIN_MAX_GRAIN_SIZE, FILM_GRAIN_MAX_INTENSITY,
@@ -99,81 +86,39 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
     effect
 }
 
-/// Removes the seven Stage D descriptors from a fresh bag, producing the
-/// preserved 44-property Stage-C shape.
-fn stage_c_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    remove_stage_d(&fresh_node(params))
-}
-
-fn remove_stage_d(effect: &EffectNode) -> EffectNode {
-    let mut value = serde_json::to_value(effect).expect("serialize Grain");
-    let bag = value["properties"]["properties"].as_object_mut().expect("property map");
-    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
-        let expected = id(parameter);
-        let stored_path = effect
-            .properties
-            .iter()
-            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
-            .map(|(path, _)| path)
-            .unwrap_or_else(|| panic!("stored Stage D path for {parameter}"));
-        assert!(
-            bag.remove(stored_path).is_some(),
-            "remove stored Stage D {parameter}"
+fn obsolete_subset(keys: &[&str]) -> EffectNode {
+    let mut node = EffectNode::new(EffectType::Grain);
+    for &name in keys {
+        let value = if name == "amount" { 0.25 } else { 4.0 };
+        node.properties.define(
+            mondrian_core::automation::PropertyDescriptor::new(path(name), name, float(value))
+                .with_parameter_id(id(name)),
         );
     }
-    serde_json::from_value(value).expect("deserialize Stage-C bag")
+    node
 }
 
-/// Builds an explicit 33-property Stage-A/B bag: fresh Stage C and Stage D keys
-/// are stripped so the bag has no Stage C key and must remain valid without
-/// matte nodes.
-fn stage_ab_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    stage_ab_with_c_keys(params, &[])
+fn require_invalid_layout(node: &EffectNode) {
+    assert!(matches!(
+        film_grain_grade_from_node(node, tt(0), None),
+        Err(FilmGrainError::InvalidLayout(_))
+    ));
+    assert!(matches!(
+        film_grain_stage_c_from_node(node, tt(0)),
+        Err(FilmGrainError::InvalidLayout(_))
+    ));
+    assert!(matches!(
+        film_grain_stage_d_from_node(node, tt(0)),
+        Err(FilmGrainError::InvalidLayout(_))
+    ));
 }
 
-/// Builds a 33-property Stage-A/B bag plus only the listed Stage C keys. This is
-/// useful for proving that any Stage C key selects the complete 44-property shape.
-fn stage_ab_with_c_keys(params: &[(&str, PropertyValue)], keep_stage_c: &[&str]) -> EffectNode {
-    let mut effect = stage_c_node(params);
-    for parameter in FILM_GRAIN_STAGE_C_PARAMETER_IDS {
-        if !keep_stage_c.contains(&parameter) {
-            effect = remove(&effect, parameter);
-        }
-    }
-    effect
+fn controls() -> impl Iterator<Item = &'static str> {
+    FILM_GRAIN_V2_PARAMETER_IDS
+        .into_iter()
+        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+        .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS)
 }
-
-fn legacy_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::Grain);
-    effect.properties = crate::effect::legacy_grain_properties();
-    for (parameter, value) in params {
-        effect
-            .set_static_value_by_parameter(&id(parameter), value.clone())
-            .expect("set legacy param");
-    }
-    effect
-}
-
-/// Builds an explicit legacy amount/size subset (any saved subset is legal).
-fn legacy_subset(params: &[(&str, PropertyValue)], keep: &[&str]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::Grain);
-    effect.properties = crate::effect::legacy_grain_properties();
-    for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS {
-        if !keep.contains(&parameter) {
-            assert!(
-                effect.properties.remove_property(&path(parameter)).is_some(),
-                "remove legacy {parameter}"
-            );
-        }
-    }
-    for (parameter, value) in params {
-        effect
-            .set_static_value_by_parameter(&id(parameter), value.clone())
-            .expect("set legacy subset param");
-    }
-    effect
-}
-
 fn remove(effect: &EffectNode, parameter: &str) -> EffectNode {
     let mut value = serde_json::to_value(effect).expect("serialize effect");
     let bag = value
@@ -205,28 +150,12 @@ fn replace(effect: &EffectNode, parameter: &str, value: serde_json::Value) -> Ef
     serde_json::from_value(serialized).expect("deserialize replacement effect")
 }
 
-/// Adds an unexpected stored property under a bogus canonical-looking path. The
-/// copied descriptor keeps its original parameter identity, so the bag is both
-/// non-canonical and duplicate-identity.
-fn with_extra_key(effect: &EffectNode) -> EffectNode {
-    let mut value = serde_json::to_value(effect).expect("serialize effect");
-    let amount = value["properties"]["properties"][path("amount")].clone();
-    value["properties"]["properties"]
-        .as_object_mut()
-        .expect("property object")
-        .insert(path("bogus"), amount);
-    serde_json::from_value(value).expect("deserialize extra-key effect")
-}
-
-/// Inserts one fresh Stage C property into another Grain bag by stored path.
-fn with_fresh_property(base: &EffectNode, fresh: &EffectNode, parameter: &str) -> EffectNode {
-    let mut value = serde_json::to_value(base).expect("serialize base");
-    let fresh_value = serde_json::to_value(fresh).expect("serialize fresh");
-    value["properties"]["properties"].as_object_mut().expect("property map").insert(
-        path(parameter),
-        fresh_value["properties"]["properties"][path(parameter)].clone(),
-    );
-    serde_json::from_value(value).expect("deserialize inserted Stage C property")
+fn duplicate_intensity(effect: &EffectNode) -> EffectNode {
+    let mut value = serde_json::to_value(effect).unwrap();
+    let bag = value["properties"]["properties"].as_object_mut().unwrap();
+    let duplicate = bag.get(&path("intensity")).unwrap().clone();
+    bag.insert(path("duplicate"), duplicate);
+    serde_json::from_value(value).unwrap()
 }
 
 fn build(effect: &EffectNode) -> Result<EffectRenderGraph, EffectGraphBuildError> {
@@ -260,7 +189,7 @@ fn film_grain_op_count(graph: &EffectRenderGraph) -> usize {
         .count()
 }
 
-fn legacy_op(graph: &EffectRenderGraph) -> Option<f32> {
+fn point_op(graph: &EffectRenderGraph) -> Option<f32> {
     graph.nodes.iter().find_map(|node| match &node.kind {
         EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Grain { amount }, .. }
         | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Grain { amount }, .. } => {
@@ -345,7 +274,15 @@ fn run_frame_in(
 ) -> Vec<[f32; 4]> {
     let compiled = compile_clip_effect_graph(std::slice::from_ref(effect), &[], time, working)
         .expect("compile run");
-    assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
+    run_compiled(&compiled, pixels, width, height)
+}
+fn run_compiled(
+    compiled: &crate::CompiledEffectGraph,
+    pixels: &[[f32; 4]],
+    width: u32,
+    height: u32,
+) -> Vec<[f32; 4]> {
+    assert!(compiled_effect_graph_supports_rgba_f32(compiled));
     let view = EffectFloatFrameView::new(
         EffectFrameExtent::new(width, height),
         EffectValueFormat::new(
@@ -356,7 +293,7 @@ fn run_frame_in(
         ImageSampling::UNIT_SQUARE,
         pixels,
     );
-    apply_compiled_effect_graph_rgba_f32(view, &compiled, 0)
+    apply_compiled_effect_graph_rgba_f32(view, compiled, 0)
         .expect("execute")
         .pixels()
         .to_vec()
@@ -380,20 +317,7 @@ fn run_ops(
 ) -> Vec<[f32; 4]> {
     let compiled = compile_reference_effect_graph(&EffectRenderPlan { ops })
         .expect("reference compiled graph");
-    let view = EffectFloatFrameView::new(
-        EffectFrameExtent::new(width, height),
-        EffectValueFormat::new(
-            EffectWorkingPrecision::Float32,
-            EffectColorDomain::SceneLinearRgb,
-            ColorFrameAlpha::StraightCoverage,
-        ),
-        ImageSampling::UNIT_SQUARE,
-        pixels,
-    );
-    apply_compiled_effect_graph_rgba_f32(view, &compiled, 0)
-        .expect("execute reference graph")
-        .pixels()
-        .to_vec()
+    run_compiled(&compiled, pixels, width, height)
 }
 
 fn test_frame(width: usize, height: usize) -> Vec<[f32; 4]> {
@@ -440,21 +364,14 @@ fn default_parameters() -> FilmGrainParameters {
 }
 
 // ---------------------------------------------------------------------------
-// Schema and frozen legacy
+// Schema and placement
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
+fn film_grain_schema_has_exactly_49_controls_in_order() {
     let fresh = EffectNode::with_defaults(EffectType::Grain);
     let ordered = default_grouped_schema();
-    let mut expected_order = vec![
-        (
-            "amount".to_owned(),
-            "颗粒强度".to_owned(),
-            "颗粒".to_owned(),
-        ),
-        ("size".to_owned(), "颗粒尺寸".to_owned(), "颗粒".to_owned()),
-    ];
+    let mut expected_order = Vec::with_capacity(49);
     let labels = [
         ("intensity", "强度"),
         ("grain_size", "颗粒大小"),
@@ -515,22 +432,24 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
     }
     assert_eq!(
         ordered, expected_order,
-        "legacy rows first, then 31 Stage-A/B rows, then 11 Stage C rows, then 7 Stage D rows"
+        "31 grain controls, 11 matte controls, 7 preset and preview controls"
     );
-    assert_eq!(ordered.len(), 51);
-    assert_eq!(fresh.properties.iter().count(), 51);
+    assert_eq!(ordered.len(), 49);
+    assert_eq!(fresh.properties.iter().count(), 49);
     assert_eq!(
         instantiate_effect_node(EffectType::Grain)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        51
+        49
     );
 
     // No synonym/placeholder keys for the Stage D or Stage C controls: the
     // chosen keys are `preset` and the `preview_*` rows only.
     for absent in [
+        "amount",
+        "size",
         "center",
         "width",
         "height",
@@ -551,13 +470,6 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
             "Stage A/B/C/D must not add placeholder or synonym key {absent}"
         );
     }
-    // The new Size key is distinct from the legacy `size` ID.
-    assert_ne!(id("grain_size"), id("size"));
-    assert_eq!(
-        id("amount").as_str(),
-        "mondrian.effect.builtin.grain.amount"
-    );
-    assert_eq!(id("size").as_str(), "mondrian.effect.builtin.grain.size");
     assert_eq!(
         id("grain_size").as_str(),
         "mondrian.effect.builtin.grain.grain_size"
@@ -572,10 +484,7 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
             .schema
             .clone()
     };
-    // Legacy and Stage A/B rows stay all-unitless; every fresh row reuses the
-    // existing 颗粒 group and the builtin label address shape.
-    for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS.into_iter().chain(FILM_GRAIN_V2_PARAMETER_IDS)
-    {
+    for parameter in FILM_GRAIN_V2_PARAMETER_IDS {
         let schema = row(parameter);
         assert_eq!(
             schema.parameter_id.as_str(),
@@ -1169,29 +1078,7 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
     assert_eq!(row("preview_width").unit, ParameterUnit::Pixels);
     assert_eq!(row("preview_height").unit, ParameterUnit::Pixels);
 
-    // Frozen legacy schema is exactly the original two descriptors; no v2 IDs.
-    let legacy = crate::effect::legacy_grain_properties();
-    assert_eq!(legacy.iter().count(), 2);
-    for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS {
-        assert_eq!(
-            legacy.property(&path(parameter)).expect("legacy descriptor").descriptor,
-            fresh
-                .properties
-                .property(&path(parameter))
-                .expect("fresh legacy row")
-                .descriptor
-        );
-    }
-    for parameter in FILM_GRAIN_V2_PARAMETER_IDS
-        .into_iter()
-        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
-        .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS)
-    {
-        assert!(
-            legacy.property(&path(parameter)).is_none(),
-            "legacy Grain must not carry {parameter}"
-        );
-    }
+    assert_eq!(controls().count(), 49);
     assert_eq!(
         EffectType::Grain.key(),
         "builtin.grain",
@@ -1202,7 +1089,7 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
     assert_eq!(
         definition.execution_contract().execution_modes,
         EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-        "legacy and fresh dialects both support CPU and GPU Float32"
+        "film grain supports both CPU and GPU Float32"
     );
 
     // The fresh default is non-identity and compiles to the new op.
@@ -1211,62 +1098,33 @@ fn fresh_film_grain_schema_has_legacy_rows_plus_49_stage_abcd_rows_in_order() {
 }
 
 #[test]
-fn legacy_amount_and_size_subsets_are_frozen_across_schema_serialization_op_hash_route_and_pixels()
-{
-    let amount_only = legacy_subset(&[("amount", float(0.25))], &["amount"]);
-    let both = legacy_subset(
-        &[("amount", float(0.25)), ("size", float(4.0))],
-        &["amount", "size"],
-    );
-    let size_only = legacy_subset(&[("size", float(4.0))], &["size"]);
-
-    // Structural classification and old op emission.
-    assert!(!grain_uses_film_grain_dialect(&amount_only));
-    assert!(!grain_uses_film_grain_dialect(&both));
-    assert!(!grain_uses_film_grain_dialect(&size_only));
-    assert_eq!(
-        film_grain_dialect(&amount_only),
-        Ok(FilmGrainDialect::Legacy)
-    );
-    assert_eq!(film_grain_dialect(&size_only), Ok(FilmGrainDialect::Legacy));
-    assert_eq!(
-        film_grain_grade_from_node(&amount_only, tt(0), None),
-        Ok(None)
-    );
-    assert_eq!(film_grain_grade_from_node(&both, tt(0), None), Ok(None));
-
-    let amount_graph = build(&amount_only).expect("legacy amount compiles");
-    assert_eq!(legacy_op(&amount_graph), Some(0.25));
+fn direct_point_grain_has_independent_hash_pixel_and_gpu_contracts() {
+    let mut builder = crate::EffectGraphBuilderState::new();
+    builder.append_unary(EffectRenderOp::Grain { amount: 0.25 });
+    let amount_graph = builder.finish();
+    assert_eq!(point_op(&amount_graph), Some(0.25));
     assert_eq!(film_grain_op(&amount_graph), None);
     assert_eq!(film_grain_op_count(&amount_graph), 0);
-    // `size` is inert: storing it changes neither op, signature nor pixels.
-    let both_graph = build(&both).expect("legacy amount+size compiles");
-    assert_eq!(legacy_op(&both_graph), Some(0.25));
-    assert_eq!(signature(&amount_only), signature(&both));
-    // `size`-only and empty legacy bags emit no op (amount falls back to zero).
-    assert!(legacy_op(&build(&size_only).expect("size-only compiles")).is_none());
-    assert!(legacy_op(&build(&legacy_node(&[])).expect("empty legacy compiles")).is_none());
-
-    // Frozen tag/cost/scratch/requirements of the old opacity op.
-    let legacy_grade_op = EffectRenderOp::Grain { amount: 0.25 };
-    assert_eq!(hash_tag(&legacy_grade_op), 5, "legacy hash tag stays 5");
-    assert_eq!(shape_tag(&legacy_grade_op), 6, "legacy shape tag stays 6");
-    assert_eq!(legacy_grade_op.estimated_cost(), 2);
+    let compiled = crate::compile_reference_render_graph(amount_graph).unwrap();
+    let point_grade_op = EffectRenderOp::Grain { amount: 0.25 };
+    assert_eq!(hash_tag(&point_grade_op), 5, "point hash tag stays 5");
+    assert_eq!(shape_tag(&point_grade_op), 6, "point shape tag stays 6");
+    assert_eq!(point_grade_op.estimated_cost(), 2);
     assert_eq!(
-        crate::adjustment::render_op_f32_scratch_frames(&legacy_grade_op),
+        crate::adjustment::render_op_f32_scratch_frames(&point_grade_op),
         0
     );
     assert_eq!(
-        crate::adjustment::render_op_f32_scratch_frame_upper_bound(&legacy_grade_op),
+        crate::adjustment::render_op_f32_scratch_frame_upper_bound(&point_grade_op),
         0
     );
-    let requirements = crate::graph::render_op_requirements(&legacy_grade_op);
+    let requirements = crate::graph::render_op_requirements(&point_grade_op);
     assert_eq!(
         requirements.execution_modes,
         EffectExecutionModes::CPU_U8
             .union(EffectExecutionModes::CPU_F32)
             .union(EffectExecutionModes::GPU_F32),
-        "legacy Grain keeps its raw CPU U8 path plus CPU/GPU Float32"
+        "point Grain keeps its raw CPU U8 path plus CPU/GPU Float32"
     );
     assert_eq!(requirements.determinism, EffectDeterminism::FrameSeeded);
     assert_eq!(
@@ -1277,48 +1135,39 @@ fn legacy_amount_and_size_subsets_are_frozen_across_schema_serialization_op_hash
         requirements.temporal_input,
         EffectTemporalInputExtent::CURRENT_FRAME
     );
-    assert!(crate::gpu_pipeline::spatial_pass_for(&legacy_grade_op).is_none());
+    assert!(crate::gpu_pipeline::spatial_pass_for(&point_grade_op).is_none());
 
-    // Legacy CPU f32 pixels match both the old op reference and the old
-    // unsigned-noise formula bit-for-bit (frozen legacy behavior).
+    // Check all four channels bit for bit against independent unsigned noise.
     let width = 13u32;
     let height = 11u32;
     let pixels = test_frame(width as usize, height as usize);
-    let actual = run_frame(&amount_only, &pixels, width, height, tt(0));
-    let reference = run_ops(vec![legacy_grade_op.clone()], &pixels, width, height);
-    assert_eq!(actual, reference, "legacy node path stays the old op path");
-    let legacy_expected = legacy_expected_pixels(&pixels, width as usize, height as usize, 0.25, 0);
-    for (index, (expected, observed)) in legacy_expected.iter().zip(&actual).enumerate() {
+    let actual = run_compiled(&compiled, &pixels, width, height);
+    let reference = run_ops(vec![point_grade_op.clone()], &pixels, width, height);
+    assert_eq!(actual, reference, "explicit graph and linear plan agree");
+    let point_expected = point_expected_pixels(&pixels, width as usize, height as usize, 0.25, 0);
+    for (index, (expected, observed)) in point_expected.iter().zip(&actual).enumerate() {
         for channel in 0..4 {
             assert_eq!(
                 observed[channel].to_bits(),
                 expected[channel].to_bits(),
-                "legacy pixel {index} channel {channel} is frozen"
+                "point pixel {index} channel {channel} is frozen"
             );
         }
     }
 
-    // Legacy raw RGBA8 path still transforms pixels (clamped old path).
-    let strong = legacy_subset(&[("amount", float(1.0))], &["amount"]);
-    let strong_graph = build(&strong).expect("strong legacy compiles");
-    let strong_op = EffectRenderOp::Grain {
-        amount: legacy_op(&strong_graph).expect("legacy amount op"),
-    };
+    let strong_op = EffectRenderOp::Grain { amount: 1.0 };
     let mut raw = vec![0u8, 64, 128, 255, 255, 40, 90, 0, 10, 20, 30, 1];
     let raw_before = raw.clone();
-    crate::adjustment::apply_render_op(&mut raw, 3, 1, &strong_op, 0).expect("legacy raw u8");
+    crate::adjustment::apply_render_op(&mut raw, 3, 1, &strong_op, 0).expect("point raw u8");
     assert_ne!(
         raw, raw_before,
-        "legacy raw RGBA8 path still transforms pixels"
+        "point raw RGBA8 path still transforms pixels"
     );
     assert_eq!(
         raw[7], 0,
-        "alpha 0 pixel is untouched by the legacy raw path"
+        "alpha 0 pixel is untouched by the point raw path"
     );
 
-    // Legacy GPU admission and fused point lowering are unchanged.
-    let compiled = compile_clip_effect_graph(std::slice::from_ref(&amount_only), &[], tt(0), WS)
-        .expect("legacy compile");
     assert!(compiled
         .execution_envelope()
         .admit_single_frame_backend(
@@ -1326,68 +1175,86 @@ fn legacy_amount_and_size_subsets_are_frozen_across_schema_serialization_op_hash
             EffectWorkingPrecision::Float32
         )
         .is_ok());
-    let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("legacy GPU plan");
+    let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("point GPU plan");
     assert!(matches!(
         plan.operations(),
         [crate::EffectGpuPointOp::Grain { amount }] if *amount == 0.25
     ));
-
-    // Serialization: amount-only keeps exactly one row, both keeps two; reopening
-    // never backfills v2 keys and reproduces op, signature and pixels.
-    let json = serde_json::to_value(&amount_only).expect("serialize amount-only legacy");
-    let bag = json["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 1);
-    assert!(bag.contains_key(&path("amount")));
-    for parameter in FILM_GRAIN_V2_PARAMETER_IDS.into_iter().chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
-    {
-        assert!(
-            !bag.contains_key(&path(parameter)),
-            "legacy JSON grew {parameter}"
-        );
-    }
-    let reopened: EffectNode = serde_json::from_value(json).expect("reopen legacy");
-    assert_eq!(reopened.properties.iter().count(), 1);
-    assert_eq!(signature(&reopened), signature(&amount_only));
-    assert_eq!(run_frame(&reopened, &pixels, width, height, tt(0)), actual);
-    let both_json = serde_json::to_value(&both).expect("serialize both legacy");
-    assert_eq!(
-        both_json["properties"]["properties"].as_object().expect("property map").len(),
-        2
-    );
-    let both_reopened: EffectNode = serde_json::from_value(both_json).expect("reopen both");
-    assert_eq!(
-        legacy_op(&build(&both_reopened).expect("reopened both compiles")),
-        Some(0.25)
-    );
-
-    // Prepared schema gate: valid legacy subsets and fresh bags pass; a tampered
-    // legacy descriptor fails against the frozen contract, not the fresh v2 one.
-    let definition = effect_definition(&EffectType::Grain).expect("definition");
-    for legal in [
-        &amount_only,
-        &both,
-        &size_only,
-        &legacy_node(&[]),
-        &fresh_node(&[]),
-        &stage_ab_node(&[]),
-    ] {
-        crate::prepared::validate_effect_schema_in_project(legal, &definition, None)
-            .expect("legal Grain bag validates");
-    }
-    let mut tampered = serde_json::to_value(&amount_only).expect("serialize legacy");
-    tampered["properties"]["properties"][path("amount")]["descriptor"]["schema"]["default_value"] =
-        serde_json::json!({"Float": 0.5});
-    let tampered: EffectNode =
-        serde_json::from_value(tampered).expect("deserialize tampered legacy");
-    let error = crate::prepared::validate_effect_schema_in_project(&tampered, &definition, None)
-        .expect_err("tampered legacy schema must fail");
-    invalid(&error, "frozen contract");
-    invalid(&error, "amount");
 }
 
-/// Re-implementation of the frozen legacy Grain unsigned-noise formula, used as
-/// an independent oracle so the legacy pixels stay pinned across refactors.
-fn legacy_grain_noise(x: u32, y: u32, frame_seed: i64) -> f32 {
+#[test]
+fn partial_grain_subsets_are_rejected_after_reopening_and_placement() {
+    let fresh = fresh_node(&[]);
+    let definition = effect_definition(&EffectType::Grain).unwrap();
+    crate::prepared::validate_effect_schema_in_project(&fresh, &definition, None).unwrap();
+    for keys in [
+        &[][..],
+        &["amount"][..],
+        &["size"][..],
+        &["amount", "size"][..],
+    ] {
+        let node = obsolete_subset(keys);
+        let json = serde_json::to_value(&node).unwrap();
+        let bag = json["properties"]["properties"].as_object().unwrap();
+        assert_eq!(bag.len(), keys.len());
+        assert!(keys.iter().all(|key| bag.contains_key(&path(key))));
+        let mut reopened: EffectNode = serde_json::from_value(json).unwrap();
+        for placed in [false, true] {
+            if placed {
+                reopened.instantiate_for_clip("颗粒".to_owned());
+            }
+            assert_eq!(reopened.properties.iter().count(), keys.len());
+            require_invalid_layout(&reopened);
+            let err =
+                crate::prepared::validate_effect_schema_in_project(&reopened, &definition, None)
+                    .unwrap_err();
+            invalid(&err, "missing:");
+            invalid(&err, "intensity");
+            invalid(&build(&reopened).unwrap_err(), "intensity");
+        }
+        let mut mixed = fresh.clone();
+        for &key in keys {
+            mixed.properties.upsert(node.properties.property(&path(key)).unwrap().clone());
+            require_invalid_layout(&mixed);
+            invalid(&build(&mixed).unwrap_err(), key);
+        }
+    }
+    let mut staged = obsolete_subset(&["amount", "size"]);
+    for (block, count) in [
+        (&FILM_GRAIN_V2_PARAMETER_IDS[..], 33),
+        (&FILM_GRAIN_STAGE_C_PARAMETER_IDS[..], 44),
+        (&FILM_GRAIN_STAGE_D_PARAMETER_IDS[..], 51),
+    ] {
+        for &name in block {
+            staged
+                .properties
+                .upsert(fresh.properties.property(&path(name)).unwrap().clone());
+        }
+        assert_eq!(staged.properties.iter().count(), count);
+        let mut placed = staged.clone();
+        placed.instantiate_for_clip("颗粒".to_owned());
+        for variant in [&staged, &placed] {
+            require_invalid_layout(variant);
+            let err = build(variant).unwrap_err();
+            invalid(&err, ".amount");
+            invalid(&err, ".size");
+            if count < 49 {
+                invalid(&err, "preset");
+            }
+        }
+    }
+    let mut tampered = serde_json::to_value(&fresh).unwrap();
+    tampered["properties"]["properties"][path("intensity")]["descriptor"]["schema"]
+        ["default_value"] = serde_json::json!({"Float":0.5});
+    let tampered: EffectNode = serde_json::from_value(tampered).unwrap();
+    let error = crate::prepared::validate_effect_schema_in_project(&tampered, &definition, None)
+        .unwrap_err();
+    invalid(&error, "differs from the bound definition");
+    invalid(&error, "intensity");
+}
+
+/// Independent oracle for the point grain operation.
+fn point_grain_noise(x: u32, y: u32, frame_seed: i64) -> f32 {
     let mut value = x
         .wrapping_mul(1973)
         .wrapping_add(y.wrapping_mul(9277))
@@ -1399,7 +1266,7 @@ fn legacy_grain_noise(x: u32, y: u32, frame_seed: i64) -> f32 {
     (value as f32 / u32::MAX as f32) * 2.0 - 1.0
 }
 
-fn legacy_expected_pixels(
+pub(super) fn point_expected_pixels(
     pixels: &[[f32; 4]],
     width: usize,
     height: usize,
@@ -1413,7 +1280,7 @@ fn legacy_expected_pixels(
             if pixel[3].clamp(0.0, 1.0) <= 0.0 {
                 continue;
             }
-            let noise = legacy_grain_noise(x as u32, y as u32, frame_seed) * amount * 0.18;
+            let noise = point_grain_noise(x as u32, y as u32, frame_seed) * amount * 0.18;
             pixel[0] += noise;
             pixel[1] += noise;
             pixel[2] += noise;
@@ -1429,20 +1296,18 @@ fn legacy_expected_pixels(
 #[test]
 fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     let fresh = fresh_node(&[]);
-    assert!(grain_uses_film_grain_dialect(&fresh));
-    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::StageD));
     assert_eq!(
         film_grain_grade_from_node(&fresh, tt(0), None),
-        Ok(Some(FilmGrainGrade::default()))
+        Ok(FilmGrainGrade::default())
     );
     assert_eq!(
         film_grain_stage_c_from_node(&fresh, tt(0)),
-        Ok(Some(FilmGrainStageC::default())),
+        Ok(FilmGrainStageC::default()),
         "fresh defaults carry the inert all-black matte controls"
     );
     assert_eq!(
         film_grain_stage_d_from_node(&fresh, tt(0)),
-        Ok(Some(FilmGrainStageD::default())),
+        Ok(FilmGrainStageD::default()),
         "fresh defaults carry preset none and view final"
     );
     let graph = build(&fresh).expect("default fresh Grain compiles");
@@ -1454,9 +1319,9 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
         "blend_amount = 0 appends no matte/MatteMix nodes to the Stage-B graph"
     );
     assert_eq!(
-        legacy_op(&graph),
+        point_op(&graph),
         None,
-        "fresh default must not emit the legacy op"
+        "fresh default must not emit the point op"
     );
 
     let width = 19u32;
@@ -1502,56 +1367,11 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     }
     assert_ne!(actual, pixels, "the fresh default is non-identity");
 
-    // Preserved Stage-C compatibility: stripping only the 7 Stage D keys leaves
-    // the 44-property bag, still valid, with the identical graph, signature and
-    // pixels as the fresh Stage-D default.
-    let stage_c = stage_c_node(&[]);
-    assert!(grain_uses_film_grain_dialect(&stage_c));
-    assert_eq!(film_grain_dialect(&stage_c), Ok(FilmGrainDialect::StageC));
-    assert_eq!(film_grain_stage_d_from_node(&stage_c, tt(0)), Ok(None));
-    assert_eq!(
-        film_grain_grade_from_node(&stage_c, tt(0), None),
-        Ok(Some(FilmGrainGrade::default()))
-    );
-    assert_eq!(stage_c.properties.iter().count(), 44);
-    let stage_c_graph = build(&stage_c).expect("preserved Stage-C bag compiles");
-    assert_eq!(stage_c_graph.nodes.len(), 2);
-    assert_eq!(signature(&stage_c), signature(&fresh));
-    assert_eq!(run_frame(&stage_c, &pixels, width, height, tt(0)), actual);
-    let definition = effect_definition(&EffectType::Grain).expect("definition");
-    crate::prepared::validate_effect_schema_in_project(&stage_c, &definition, None)
-        .expect("44-property Stage-C bag remains valid");
-
-    // Preserved Stage-A/B compatibility: stripping the 11 Stage C keys (and the
-    // 7 Stage D keys) leaves exactly the old 33-property bag, still valid, with
-    // the identical graph, signature and pixels as the fresh Stage-D default.
-    let stage_ab = stage_ab_node(&[]);
-    assert!(grain_uses_film_grain_dialect(&stage_ab));
-    assert_eq!(film_grain_dialect(&stage_ab), Ok(FilmGrainDialect::StageAb));
-    assert_eq!(film_grain_stage_c_from_node(&stage_ab, tt(0)), Ok(None));
-    assert_eq!(
-        film_grain_grade_from_node(&stage_ab, tt(0), None),
-        Ok(Some(FilmGrainGrade::default()))
-    );
-    assert_eq!(stage_ab.properties.iter().count(), 33);
-    let stage_ab_graph = build(&stage_ab).expect("preserved Stage-A/B bag compiles");
-    assert_eq!(stage_ab_graph.nodes.len(), 2);
-    assert_eq!(signature(&stage_ab), signature(&fresh));
-    assert_eq!(run_frame(&stage_ab, &pixels, width, height, tt(0)), actual);
-    crate::prepared::validate_effect_schema_in_project(&stage_ab, &definition, None)
-        .expect("33-property Stage-A/B bag remains valid");
-
-    // The fresh bag serializes all 51 rows; reopening reproduces op, signature
-    // and pixels. The legacy amount/size are carried but inert in v2.
+    // Persistence keeps every authored control and the same compiled output.
     let serialized = serde_json::to_value(&fresh).expect("serialize fresh");
     let bag = serialized["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 51);
-    for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS
-        .into_iter()
-        .chain(FILM_GRAIN_V2_PARAMETER_IDS)
-        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
-        .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS)
-    {
+    assert_eq!(bag.len(), 49);
+    for parameter in controls() {
         assert!(
             bag.contains_key(&path(parameter)),
             "fresh JSON missing {parameter}"
@@ -1559,48 +1379,26 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     }
     let reopened: EffectNode =
         serde_json::from_value(serialized).expect("deserialize fresh v2 node");
-    assert_eq!(reopened.properties.iter().count(), 51);
-    assert_eq!(film_grain_dialect(&reopened), Ok(FilmGrainDialect::StageD));
+    assert_eq!(reopened.properties.iter().count(), 49);
     assert_eq!(node_grade(&reopened), FilmGrainGrade::default());
     assert_eq!(signature(&reopened), signature(&fresh));
     assert_eq!(run_frame(&reopened, &pixels, width, height, tt(0)), actual);
 
-    // Inert legacy amount/size: editing them changes neither grade, hash,
-    // signature nor pixels.
-    let inert = fresh_node(&[("amount", float(1.0)), ("size", float(4.0))]);
-    assert_eq!(node_grade(&inert), FilmGrainGrade::default());
-    assert_eq!(signature(&inert), signature(&fresh));
-    assert_eq!(run_frame(&inert, &pixels, width, height, tt(0)), actual);
-
-    // Fresh default differs from the frozen legacy default (which emits nothing)
-    // and from legacy amount=0.25.
-    let legacy_default = legacy_node(&[]);
-    assert!(legacy_op(&build(&legacy_default).expect("legacy default compiles")).is_none());
-    assert_ne!(signature(&fresh), signature(&legacy_default));
-    assert_ne!(actual, pixels);
-    let legacy_quarter = legacy_node(&[("amount", float(0.25))]);
-    assert_ne!(signature(&fresh), signature(&legacy_quarter));
-
-    // A fresh v2 node with zero intensity is the exact identity: no op is
-    // emitted, and setting the inert legacy amount cannot resurrect legacy.
+    // An identity grade cannot resurrect the point operation.
     let identity = fresh_node(&[("intensity", float(0.0))]);
     assert_eq!(
         film_grain_grade_from_node(&identity, tt(0), None).expect("identity grade"),
-        Some(
-            FilmGrainGrade::new(
-                FilmGrainParameters { intensity: 0.0, ..Default::default() },
-                0.0
-            )
-            .expect("identity grade")
+        FilmGrainGrade::new(
+            FilmGrainParameters { intensity: 0.0, ..Default::default() },
+            0.0
         )
+        .expect("identity grade")
     );
     let identity_graph = build(&identity).expect("identity compiles");
     assert_eq!(film_grain_op(&identity_graph), None);
-    assert_eq!(legacy_op(&identity_graph), None);
-    let identity_with_amount = fresh_node(&[("intensity", float(0.0)), ("amount", float(1.0))]);
-    let identity_amount_graph = build(&identity_with_amount).expect("identity+amount compiles");
-    assert_eq!(film_grain_op(&identity_amount_graph), None);
-    assert_eq!(legacy_op(&identity_amount_graph), None);
+    assert_eq!(point_op(&identity_graph), None);
+    assert_ne!(signature(&identity), signature(&fresh));
+    assert_eq!(run_frame(&identity, &pixels, width, height, tt(0)), pixels);
     // An identity grade skips the whole matte block even with a positive
     // Amount, a matching colour and a bound layer would otherwise be active.
     let identity_with_stage_c = fresh_node(&[
@@ -1611,7 +1409,6 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
     assert_eq!(
         film_grain_stage_c_from_node(&identity_with_stage_c, tt(0))
             .expect("valid inert Stage C metadata")
-            .expect("Stage-C bag")
             .blend_amount,
         100.0
     );
@@ -1622,218 +1419,30 @@ fn fresh_default_emits_one_film_grain_op_and_cpu_pixels_match_frame_kernel() {
 }
 
 // ---------------------------------------------------------------------------
-// Structural dialect selection and fail-closed malformed bags
+// Invalid control sets
 // ---------------------------------------------------------------------------
 
 #[test]
-fn dialect_selection_is_structural_and_requires_the_complete_fresh_bag() {
+fn film_grain_requires_each_control_and_distinct_parameter_identities() {
     let fresh = fresh_node(&[]);
-    let legacy = legacy_node(&[("amount", float(0.25))]);
-    let empty_legacy = legacy_subset(&[], &[]);
-
-    // Any single missing fresh key fails closed; removing a v2 key keeps the
-    // bag structurally v2 (predicate true) even though it no longer validates.
-    for parameter in FILM_GRAIN_V2_PARAMETER_IDS {
-        let partial = remove(&fresh, parameter);
-        assert!(
-            grain_uses_film_grain_dialect(&partial),
-            "missing {parameter} stays v2 for the Inspector"
-        );
-        assert_eq!(
-            film_grain_dialect(&partial),
-            Err(FilmGrainError::MissingParameter { parameter }),
-            "missing {parameter}"
-        );
-        let error = build(&partial).expect_err("partial v2 bag must fail");
-        invalid(&error, "film grain");
-        invalid(&error, parameter);
-        assert!(
-            film_grain_grade_from_node(&partial, tt(0), None).is_err(),
-            "grade for missing {parameter} must fail"
-        );
+    for name in controls() {
+        let partial = remove(&fresh, name);
+        require_invalid_layout(&partial);
+        let err = build(&partial).unwrap_err();
+        invalid(&err, "missing:");
+        invalid(&err, name);
     }
-    for parameter in FILM_GRAIN_STAGE_C_PARAMETER_IDS {
-        let partial = remove(&fresh, parameter);
-        assert!(
-            grain_uses_film_grain_dialect(&partial),
-            "missing Stage C {parameter} stays v2 for the Inspector"
-        );
-        assert_eq!(
-            film_grain_dialect(&partial),
-            Err(FilmGrainError::MissingParameter { parameter }),
-            "missing Stage C {parameter}"
-        );
-        let error = build(&partial).expect_err("partial Stage C bag must fail");
-        invalid(&error, "film grain");
-        invalid(&error, parameter);
-        assert!(
-            film_grain_grade_from_node(&partial, tt(0), None).is_err(),
-            "grade for missing Stage C {parameter} must fail"
-        );
-        assert_eq!(
-            film_grain_stage_c_from_node(&partial, tt(0)),
-            Err(FilmGrainError::MissingParameter { parameter })
-        );
-    }
-    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
-        let partial = remove(&fresh, parameter);
-        assert!(
-            grain_uses_film_grain_dialect(&partial),
-            "missing Stage D {parameter} stays v2 for the Inspector"
-        );
-        assert_eq!(
-            film_grain_dialect(&partial),
-            Err(FilmGrainError::MissingParameter { parameter }),
-            "missing Stage D {parameter}"
-        );
-        let error = build(&partial).expect_err("partial Stage D bag must fail");
-        invalid(&error, "film grain");
-        invalid(&error, parameter);
-        assert!(
-            film_grain_grade_from_node(&partial, tt(0), None).is_err(),
-            "grade for missing Stage D {parameter} must fail"
-        );
-        assert_eq!(
-            film_grain_stage_d_from_node(&partial, tt(0)),
-            Err(FilmGrainError::MissingParameter { parameter })
-        );
-    }
-    // Both legacy rows are mandatory in the fresh v2 bag (inert but stored).
-    for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS {
-        let partial = remove(&fresh, parameter);
-        assert_eq!(
-            film_grain_dialect(&partial),
-            Err(FilmGrainError::MissingParameter { parameter })
-        );
-        let error = build(&partial).expect_err("missing legacy row in v2 must fail");
-        invalid(&error, parameter);
-    }
-
-    // Extra / duplicate keys fail closed on both dialects; any v2 key keeps a
-    // bag v2, and a non-canonical legacy bag is not accepted as legacy.
-    for (effect, label) in [
-        (with_extra_key(&fresh), "fresh extra"),
-        (with_extra_key(&legacy), "legacy extra"),
+    // Extra row and count-preserving replacement both carry a duplicate identity.
+    for duplicate in [
+        duplicate_intensity(&fresh),
+        duplicate_intensity(&remove(&fresh, "preset")),
     ] {
-        assert_eq!(
-            film_grain_dialect(&effect),
-            Err(FilmGrainError::MixedDialect),
-            "{label}"
-        );
-        let error = build(&effect).expect_err("extra key must fail");
-        invalid(&error, "legacy amount/size subset");
-        invalid(&error, "fresh 51-property v2 bag");
+        require_invalid_layout(&duplicate);
+        invalid(&build(&duplicate).unwrap_err(), "duplicate parameter");
     }
-
-    // Preserved Stage-A/B bags (exactly legacy + 31, no Stage C key) remain
-    // valid and compile with the unchanged FilmGrain op and no matte nodes.
-    let stage_ab = stage_ab_node(&[]);
-    assert_eq!(film_grain_dialect(&stage_ab), Ok(FilmGrainDialect::StageAb));
-    assert_eq!(film_grain_stage_c_from_node(&stage_ab, tt(0)), Ok(None));
-    let definition = effect_definition(&EffectType::Grain).expect("definition");
-    crate::prepared::validate_effect_schema_in_project(&stage_ab, &definition, None)
-        .expect("Stage-A/B bag validates against 33-property shape");
-    let stage_ab_changed = stage_ab_node(&[("intensity", float(2.0))]);
-    assert_eq!(
-        film_grain_dialect(&stage_ab_changed),
-        Ok(FilmGrainDialect::StageAb)
-    );
-    let changed_graph = build(&stage_ab_changed).expect("non-default Stage-A/B compiles");
-    assert_eq!(film_grain_op_count(&changed_graph), 1);
-    assert!(film_grain_stage_c_from_node(&stage_ab_changed, tt(0)).is_ok());
-    assert_eq!(
-        film_grain_stage_c_from_node(&stage_ab_changed, tt(0)),
-        Ok(None)
-    );
-
-    // A 33-property bag plus only a subset of Stage C keys selects Stage C and
-    // fails closed naming the first missing Stage C parameter.
-    let stage_ab_with_subset =
-        stage_ab_with_c_keys(&[("blend_amount", float(50.0))], &["blend_amount"]);
-    assert!(grain_uses_film_grain_dialect(&stage_ab_with_subset));
-    assert_eq!(
-        film_grain_dialect(&stage_ab_with_subset),
-        Err(FilmGrainError::MissingParameter { parameter: "matte_combination" })
-    );
-    let error = build(&stage_ab_with_subset).expect_err("33 + subset Stage C must fail");
-    invalid(&error, "matte_combination");
-
-    // Adding any Stage C key to a legacy bag selects Stage C and fails as
-    // incomplete rather than silently keeping the legacy dialect.
-    let legacy_for_mix = legacy_node(&[("amount", float(0.25))]);
-    let legacy_with_stage_c = with_fresh_property(&legacy_for_mix, &fresh, "blend_amount");
-    assert!(grain_uses_film_grain_dialect(&legacy_with_stage_c));
-    assert_eq!(
-        film_grain_dialect(&legacy_with_stage_c),
-        Err(FilmGrainError::MissingParameter { parameter: "intensity" })
-    );
-    let error = build(&legacy_with_stage_c).expect_err("legacy + Stage C key must fail closed");
-    invalid(&error, "intensity");
-
-    // Any Stage D key selects the fresh 51-property shape, even when the
-    // preserved 44-property Stage-C, 33-property Stage-A/B or legacy bag only
-    // carries `preset`; the first missing canonical descriptor is named.
-    let stage_c = stage_c_node(&[]);
-    let stage_c_with_preset = with_fresh_property(&stage_c, &fresh, "preset");
-    assert!(grain_uses_film_grain_dialect(&stage_c_with_preset));
-    assert_eq!(
-        film_grain_dialect(&stage_c_with_preset),
-        Err(FilmGrainError::MissingParameter { parameter: "view" })
-    );
-    invalid(
-        &build(&stage_c_with_preset).expect_err("44 + Stage D subset must fail"),
-        "view",
-    );
-    let stage_ab_with_preset = with_fresh_property(&stage_ab, &fresh, "preset");
-    assert!(grain_uses_film_grain_dialect(&stage_ab_with_preset));
-    assert_eq!(
-        film_grain_dialect(&stage_ab_with_preset),
-        Err(FilmGrainError::MissingParameter { parameter: "blend_amount" })
-    );
-    invalid(
-        &build(&stage_ab_with_preset).expect_err("33 + Stage D subset must fail"),
-        "blend_amount",
-    );
-    let legacy_with_preset = with_fresh_property(&legacy_for_mix, &fresh, "preset");
-    assert!(grain_uses_film_grain_dialect(&legacy_with_preset));
-    assert_eq!(
-        film_grain_dialect(&legacy_with_preset),
-        Err(FilmGrainError::MissingParameter { parameter: "intensity" })
-    );
-    invalid(
-        &build(&legacy_with_preset).expect_err("legacy + Stage D key must fail"),
-        "intensity",
-    );
-
-    // Legacy subsets (amount-only, size-only, both, empty) stay legacy; adding
-    // any v2 key to such a bag selects v2 and then fails as incomplete.
-    for (subset, label) in [
-        (legacy_subset(&[], &["amount"]), "amount-only"),
-        (legacy_subset(&[], &["size"]), "size-only"),
-        (legacy_subset(&[], &["amount", "size"]), "both"),
-        (empty_legacy.clone(), "empty"),
-    ] {
-        assert_eq!(
-            film_grain_dialect(&subset),
-            Ok(FilmGrainDialect::Legacy),
-            "{label}"
-        );
-    }
-    // Add the single v2 key `intensity` by round-tripping one fresh property.
-    let legacy_with_one_v2 = with_fresh_property(&legacy_for_mix, &fresh, "intensity");
-    assert!(grain_uses_film_grain_dialect(&legacy_with_one_v2));
-    assert_eq!(
-        film_grain_dialect(&legacy_with_one_v2),
-        Err(FilmGrainError::MissingParameter { parameter: "grain_size" })
-    );
-    let error = build(&legacy_with_one_v2).expect_err("legacy + v2 key must fail closed");
-    invalid(&error, "film grain");
-
-    // Wrong effect type is rejected by the Grain-specific helpers.
     let other = EffectNode::with_defaults(EffectType::GaussianBlur);
-    assert!(!grain_uses_film_grain_dialect(&other));
     assert_eq!(
-        film_grain_dialect(&other),
+        film_grain_stage_c_from_node(&other, tt(0)),
         Err(FilmGrainError::WrongEffectType)
     );
     assert_eq!(
@@ -2510,7 +2119,7 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
     assert_eq!(max_grade.sample_index(), 0);
     assert_eq!(
         film_grain_stage_c_from_node(&maximum, tt(0)),
-        Ok(Some(FilmGrainStageC {
+        Ok(FilmGrainStageC {
             blend_amount: 100.0,
             matte_combination: FilmGrainMatteCombination::Screen,
             matte_blur: 100.0,
@@ -2522,7 +2131,7 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
             matte_source: VisualSourceReference::Unbound,
             matte_channel: FilmGrainMatteChannel::InvertedAlpha,
             matte_size: FilmGrainMatteSize::Stretch,
-        }))
+        })
     );
     // Minimum-strength probes that are not identity: zero sizes, zero midpoint,
     // frozen speed, seed 10000, one active strength and highlight tone only.
@@ -2573,7 +2182,7 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
     assert!(!min_grade.is_identity());
     assert_eq!(
         film_grain_stage_c_from_node(&minimum, tt(0)),
-        Ok(Some(FilmGrainStageC {
+        Ok(FilmGrainStageC {
             blend_amount: 0.0,
             matte_combination: FilmGrainMatteCombination::Multiply,
             matte_blur: 0.0,
@@ -2585,16 +2194,16 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
             matte_source: VisualSourceReference::Unbound,
             matte_channel: FilmGrainMatteChannel::Intensity,
             matte_size: FilmGrainMatteSize::Center,
-        }))
+        })
     );
 }
 
 // ---------------------------------------------------------------------------
-// Hash sensitivity: all 31 controls + compiled time, inert legacy rows
+// Hash sensitivity of all 31 grain controls and compiled time
 // ---------------------------------------------------------------------------
 
 #[test]
-fn hash_includes_all_31_controls_and_compiled_time_and_ignores_inert_legacy_rows() {
+fn hash_includes_all_31_grain_controls_and_compiled_time() {
     let default = fresh_node(&[]);
     let default_grade = node_grade(&default);
     let default_signature = signature(&default);
@@ -2725,9 +2334,8 @@ fn hash_includes_all_31_controls_and_compiled_time_and_ignores_inert_legacy_rows
         at_one_second_signature, default_signature,
         "the compiled time state must change the compiled clip signature"
     );
-    let fallback_one_second = film_grain_grade_from_node(&default, one_second(), None)
-        .expect("fallback grade")
-        .expect("v2 grade");
+    let fallback_one_second =
+        film_grain_grade_from_node(&default, one_second(), None).expect("fallback grade");
     assert_eq!(fallback_one_second.sample_index(), 24);
     assert_eq!(fallback_one_second.next_sample_index(), 25);
     let zero_seconds_grade = node_grade(&default);
@@ -2736,9 +2344,8 @@ fn hash_includes_all_31_controls_and_compiled_time_and_ignores_inert_legacy_rows
         op_hash_bytes(&EffectRenderOp::FilmGrain { grade: zero_seconds_grade })
     );
 
-    // Legacy amount and size are inert in v2: editing them changes neither the
-    // grade, hash bytes, signature nor pixels.
-    let inert = fresh_node(&[("amount", float(1.0)), ("size", float(4.0))]);
+    // Inactive matte controls are not part of the evaluated grain.
+    let inert = fresh_node(&[("match_mode", menu("off")), ("matte_blur", float(100.0))]);
     assert_eq!(node_grade(&inert), default_grade);
     assert_eq!(signature(&inert), default_signature);
     assert_eq!(
@@ -2797,17 +2404,17 @@ fn film_grain_tags_cost_scratch_requirements_names_and_gpu_spatial_admission() {
         0
     );
 
-    // The legacy pair keeps its old tags/cost/scratch; new pair is distinct.
-    let legacy_op = EffectRenderOp::Grain { amount: 0.25 };
-    assert_eq!(hash_tag(&legacy_op), 5);
-    assert_eq!(shape_tag(&legacy_op), 6);
-    assert_eq!(legacy_op.estimated_cost(), 2);
+    // Point grain has an independent identity and resource contract.
+    let point_op = EffectRenderOp::Grain { amount: 0.25 };
+    assert_eq!(hash_tag(&point_op), 5);
+    assert_eq!(shape_tag(&point_op), 6);
+    assert_eq!(point_op.estimated_cost(), 2);
     assert_eq!(
-        crate::adjustment::render_op_f32_scratch_frames(&legacy_op),
+        crate::adjustment::render_op_f32_scratch_frames(&point_op),
         0
     );
-    assert_ne!(hash_tag(&op), hash_tag(&legacy_op));
-    assert_ne!(shape_tag(&op), shape_tag(&legacy_op));
+    assert_ne!(hash_tag(&op), hash_tag(&point_op));
+    assert_ne!(shape_tag(&op), shape_tag(&point_op));
     for consumed in [1u8, 2, 5, 6, 194, 195, 196] {
         assert_ne!(
             hash_tag(&op),
@@ -2854,14 +2461,14 @@ fn film_grain_tags_cost_scratch_requirements_names_and_gpu_spatial_admission() {
     assert_eq!(crate::execution::effect_render_op_name(&op), "film_grain");
     assert_eq!(crate::gpu_plan::operation_name(&op), "film_grain");
     assert_eq!(crate::temporal_execution::render_op_name(&op), "film_grain");
-    assert_eq!(crate::execution::effect_render_op_name(&legacy_op), "grain");
-    assert_eq!(crate::gpu_plan::operation_name(&legacy_op), "grain");
+    assert_eq!(crate::execution::effect_render_op_name(&point_op), "grain");
+    assert_eq!(crate::gpu_plan::operation_name(&point_op), "grain");
     assert_eq!(
-        crate::temporal_execution::render_op_name(&legacy_op),
+        crate::temporal_execution::render_op_name(&point_op),
         "grain"
     );
 
-    // The dedicated pass must never lower to the legacy fused point kind.
+    // The lattice pass has no fused point representation.
     let lowered = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
         .expect_err("Film Grain must not lower to a GPU point op");
     assert!(matches!(
@@ -2929,18 +2536,16 @@ fn film_grain_tags_cost_scratch_requirements_names_and_gpu_spatial_admission() {
         0
     );
 
-    // Legacy Grain still gets GPU admission and lowers to the old fused point.
-    let legacy = legacy_node(&[("amount", float(0.25))]);
-    let legacy_compiled = compile_clip_effect_graph(std::slice::from_ref(&legacy), &[], tt(0), WS)
-        .expect("legacy Grain compile");
-    assert!(legacy_compiled
+    let point_compiled =
+        compile_reference_effect_graph(&EffectRenderPlan { ops: vec![point_op] }).unwrap();
+    assert!(point_compiled
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32
         )
         .is_ok());
-    let plan = lower_effect_graph_to_gpu_plan(&legacy_compiled).expect("legacy GPU plan");
+    let plan = lower_effect_graph_to_gpu_plan(&point_compiled).expect("point GPU plan");
     assert!(matches!(
         plan.operations(),
         [crate::EffectGpuPointOp::Grain { amount }] if *amount == 0.25
@@ -2958,9 +2563,7 @@ fn frame_context_resolves_the_compiled_frame_coordinate_and_animation() {
 
     // Without an explicit frame grid the documented 24 fps fallback is used:
     // 1 second -> frame coordinate 24 -> k=24, k+1=25.
-    let fallback = film_grain_grade_from_node(&fresh, at_one_second, None)
-        .expect("fallback grade")
-        .expect("v2 grade");
+    let fallback = film_grain_grade_from_node(&fresh, at_one_second, None).expect("fallback grade");
     assert_eq!(fallback.sample_index(), 24);
     assert_eq!(fallback.next_sample_index(), 25);
     assert_eq!(fallback.blend_weight(), 0.0);
@@ -2971,9 +2574,8 @@ fn frame_context_resolves_the_compiled_frame_coordinate_and_animation() {
         TimelineTime::ZERO,
         TimelineTime::new(2, 1).expect("two seconds"),
     );
-    let gridded = film_grain_grade_from_node(&fresh, at_one_second, Some(ctx))
-        .expect("gridded grade")
-        .expect("v2 grade");
+    let gridded =
+        film_grain_grade_from_node(&fresh, at_one_second, Some(ctx)).expect("gridded grade");
     assert_eq!(gridded.sample_index(), 25);
     assert_eq!(gridded.next_sample_index(), 26);
     assert_ne!(gridded, fallback);
@@ -3047,17 +2649,15 @@ fn frame_context_resolves_the_compiled_frame_coordinate_and_animation() {
     // is 24.0 too (w=0) but a half-frame time 0.02s resolves to 0.5 at 25 fps.
     let half_frame = TimelineTime::new(1, 50).expect("half a 25fps frame");
     let smooth = fresh_node(&[("animation_smoothly", float(1.0))]);
-    let smooth_ctx = film_grain_grade_from_node(&smooth, half_frame, Some(ctx))
-        .expect("smooth context grade")
-        .expect("v2 grade");
+    let smooth_ctx =
+        film_grain_grade_from_node(&smooth, half_frame, Some(ctx)).expect("smooth context grade");
     assert_eq!(
         (smooth_ctx.sample_index(), smooth_ctx.next_sample_index()),
         (0, 1)
     );
     assert_eq!(smooth_ctx.blend_weight().to_bits(), 0.5_f32.to_bits());
-    let smooth_fallback = film_grain_grade_from_node(&smooth, half_frame, None)
-        .expect("smooth fallback grade")
-        .expect("v2 grade");
+    let smooth_fallback =
+        film_grain_grade_from_node(&smooth, half_frame, None).expect("smooth fallback grade");
     assert_eq!(smooth_fallback.sample_index(), 0);
     assert!((smooth_fallback.blend_weight() - 0.48).abs() < 1.0e-6);
 }
@@ -3067,7 +2667,7 @@ fn frame_context_resolves_the_compiled_frame_coordinate_and_animation() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_handling() {
+fn placement_namespacing_keeps_evaluation_and_rejects_missing_controls() {
     let mut fresh = fresh_node(&[]);
     fresh.instantiate_for_clip("颗粒".to_owned());
     assert!(
@@ -3075,8 +2675,7 @@ fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_han
             && !stored_path.starts_with("effect.grain.")),
         "clip placement must namespace authoring paths"
     );
-    assert!(grain_uses_film_grain_dialect(&fresh));
-    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::StageD));
+    assert_eq!(fresh.properties.iter().count(), 49);
     let definition = effect_definition(&EffectType::Grain).expect("definition");
     crate::prepared::validate_effect_schema_in_project(&fresh, &definition, None)
         .expect("placed fresh node validates");
@@ -3098,9 +2697,8 @@ fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_han
     placed_stage_c
         .set_static_value_by_parameter(&id("match_mode"), menu("red"))
         .expect("set placed match_mode");
-    let placed_stage_c_parsed = film_grain_stage_c_from_node(&placed_stage_c, tt(0))
-        .expect("placed Stage C validates")
-        .expect("placed Stage-C bag");
+    let placed_stage_c_parsed =
+        film_grain_stage_c_from_node(&placed_stage_c, tt(0)).expect("placed Stage C validates");
     assert_eq!(
         placed_stage_c_parsed,
         FilmGrainStageC {
@@ -3115,54 +2713,23 @@ fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_han
     }));
     assert_ne!(signature(&placed_stage_c), signature(&fresh));
 
-    // A placed preserved Stage-A/B bag still selects StageAb and shows the
-    // no-matte behavior; namespacing does not turn it into Stage C.
-    let mut placed_stage_ab = stage_ab_node(&[]);
-    placed_stage_ab.instantiate_for_clip("颗粒".to_owned());
-    assert!(grain_uses_film_grain_dialect(&placed_stage_ab));
+    let pixels = test_frame(11, 7);
     assert_eq!(
-        film_grain_dialect(&placed_stage_ab),
-        Ok(FilmGrainDialect::StageAb)
+        run_frame(&fresh, &pixels, 11, 7, tt(0)),
+        run_frame(&fresh_node(&[]), &pixels, 11, 7, tt(0))
     );
-    assert_eq!(
-        film_grain_stage_c_from_node(&placed_stage_ab, tt(0)),
-        Ok(None)
-    );
-    crate::prepared::validate_effect_schema_in_project(&placed_stage_ab, &definition, None)
-        .expect("placed Stage-A/B node validates");
-    assert_eq!(signature(&placed_stage_ab), signature(&fresh_node(&[])));
-    // Setting the inert placed legacy amount does not change the grade.
-    let mut placed_inert = fresh.clone();
-    placed_inert
-        .set_static_value_by_parameter(&id("amount"), float(1.0))
-        .expect("set placed inert amount");
-    assert_eq!(node_grade(&placed_inert), placed_grade);
-    assert_eq!(signature(&placed_inert), signature(&fresh));
-
-    // A placed legacy subset keeps the frozen dialect and old amount op.
-    let mut legacy = legacy_node(&[("amount", float(0.5))]);
-    legacy.instantiate_for_clip("颗粒".to_owned());
-    assert!(!grain_uses_film_grain_dialect(&legacy));
-    assert_eq!(film_grain_dialect(&legacy), Ok(FilmGrainDialect::Legacy));
-    crate::prepared::validate_effect_schema_in_project(&legacy, &definition, None)
-        .expect("placed legacy node validates");
-    let legacy_graph = build(&legacy).expect("placed legacy compiles");
-    assert_eq!(legacy_op(&legacy_graph), Some(0.5));
-    assert_eq!(film_grain_op(&legacy_graph), None);
-    let width = 9u32;
-    let height = 5u32;
-    let pixels = test_frame(width as usize, height as usize);
-    assert_eq!(
-        run_frame(&legacy, &pixels, width, height, tt(0)),
-        run_frame(
-            &legacy_node(&[("amount", float(0.5))]),
-            &pixels,
-            width,
-            height,
-            tt(0)
-        ),
-        "placement changes no legacy pixels"
-    );
+    let mut partial = fresh.clone();
+    let target = id("matte_blur");
+    let address = partial
+        .properties
+        .iter()
+        .find(|(_, p)| p.descriptor.parameter_id() == &target)
+        .unwrap()
+        .0
+        .to_owned();
+    partial.properties.remove_property(&address).unwrap();
+    require_invalid_layout(&partial);
+    invalid(&build(&partial).unwrap_err(), "matte_blur");
 }
 
 // ---------------------------------------------------------------------------

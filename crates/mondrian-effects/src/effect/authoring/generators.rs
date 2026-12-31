@@ -1428,9 +1428,6 @@ pub(super) static GRID: Builtin = Builtin {
 
 pub(super) static CIRCLE_ELLIPSE: Builtin = Builtin {
     define: |properties, effect_type| {
-        // Fresh nodes author the additive v2 dialect: two semi-axes, the
-        // five-mode Edge menu and the active Contextual Slider. Legacy
-        // stored bags keep `legacy_circle_ellipse_properties`.
         define_builtin_property(
             properties,
             effect_type,
@@ -1576,111 +1573,17 @@ pub(super) static CIRCLE_ELLIPSE: Builtin = Builtin {
                 .collect(),
         );
     },
-    factory: Factory::Frame(|effect_type| {
-        let center_id = builtin_parameter_id(effect_type, "center");
-        let radius_id = builtin_parameter_id(effect_type, "radius");
-        let edge_id = builtin_parameter_id(effect_type, "edge");
-        let context_slider_id = builtin_parameter_id(effect_type, "context_slider");
-        let feather_outer_id = builtin_parameter_id(effect_type, "feather_outer");
-        let feather_inner_id = builtin_parameter_id(effect_type, "feather_inner");
-        let invert_id = builtin_parameter_id(effect_type, "invert");
-        let colour_id = builtin_parameter_id(effect_type, "color");
-        let opacity_id = builtin_parameter_id(effect_type, "opacity");
-        let blend_mode_id = builtin_parameter_id(effect_type, "blend_mode");
-        Arc::new(move |effect, context, graph| {
-            let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            };
-            // Additive dialect: v2-exclusive keys select the homothetic
-            // ellipse generator; a legacy bag falls through to the frozen
-            // v1 builder below.
-            if circle_ellipse_dialect(effect).map_err(&invalid)? == CircleEllipseDialect::V2 {
-                let grade = circle_ellipse_v2_parameters(effect, &context).map_err(&invalid)?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::CircleEllipseV2 { grade });
+    factory: Factory::Frame(|_| {
+        Arc::new(|effect, context, graph| {
+            let grade = circle_ellipse_parameters(effect, &context).map_err(|reason| {
+                EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
                 }
-                return Ok(());
-            }
-            let point = |parameter_id: &ParameterId,
-                         name: &str,
-                         fallback: [f32; 2]|
-             -> Result<[f32; 2], EffectGraphBuildError> {
-                match effect.evaluate_parameter(parameter_id, context.time) {
-                    Some(PropertyValue::Vec2(point)) => Ok([point.x, point.y]),
-                    Some(PropertyValue::DoubleVec2(point)) => {
-                        Ok([point[0] as f32, point[1] as f32])
-                    }
-                    Some(_) => Err(invalid(format!("circle {name} must be a point"))),
-                    None => Ok(fallback),
-                }
-            };
-            let invert = match effect.evaluate_parameter(&invert_id, context.time) {
-                Some(PropertyValue::Bool(value)) => value,
-                Some(_) => {
-                    return Err(invalid("circle invert must be a boolean".to_owned()));
-                }
-                None => false,
-            };
-            let colour = match effect.evaluate_parameter(&colour_id, context.time) {
-                Some(PropertyValue::Color(color)) => [color.r, color.g, color.b],
-                Some(_) => {
-                    return Err(invalid("circle colour must be a colour".to_owned()));
-                }
-                None => [1.0, 1.0, 1.0],
-            };
-            let blend_mode = match effect.evaluate_parameter(&blend_mode_id, context.time) {
-                Some(PropertyValue::Enum(key)) => crate::fractal_noise::blend_mode_from_key(&key)
-                    .ok_or_else(|| {
-                    invalid(format!("circle blend mode {key} is not a declared option"))
-                })?,
-                Some(_) => {
-                    return Err(invalid(
-                        "circle blend mode must be an enumeration".to_owned(),
-                    ));
-                }
-                None => mondrian_core::BlendMode::Normal,
-            };
-            // Lazy context slider (design R3): read it so animations on the
-            // parameter stay well-formed, then drop it. It deliberately does
-            // not reach the grade, the uniform or the effect cache key.
-            let context_slider = effect.evaluate_f32_parameter(
-                &context_slider_id,
-                context.time,
-                crate::CIRCLE_ELLIPSE_DEFAULT_CONTEXT_SLIDER,
-            );
-            debug_assert!(
-                (0.0..=crate::CIRCLE_ELLIPSE_MAX_CONTEXT_SLIDER).contains(&context_slider),
-                "circle context slider left its authoring range"
-            );
-            let _ = context_slider;
-            let grade = crate::CircleEllipseGrade::new(
-                point(&center_id, "centre", crate::CIRCLE_ELLIPSE_DEFAULT_CENTER)?,
-                effect.evaluate_f32_parameter(
-                    &radius_id,
-                    context.time,
-                    crate::CIRCLE_ELLIPSE_DEFAULT_RADIUS,
-                ),
-                effect.evaluate_f32_parameter(
-                    &edge_id,
-                    context.time,
-                    crate::CIRCLE_ELLIPSE_DEFAULT_EDGE,
-                ),
-                effect.evaluate_f32_parameter(&feather_outer_id, context.time, 0.0),
-                effect.evaluate_f32_parameter(&feather_inner_id, context.time, 0.0),
-                invert,
-                colour,
-                effect.evaluate_f32_parameter(
-                    &opacity_id,
-                    context.time,
-                    crate::CIRCLE_ELLIPSE_DEFAULT_OPACITY,
-                ),
-                blend_mode,
-            )
-            .map_err(|error| invalid(error.to_string()))?;
+            })?;
             if !grade.is_identity() {
-                graph.append_unary(EffectRenderOp::CircleEllipse { grade });
+                graph.append_unary(EffectRenderOp::CircleEllipseV2 { grade });
             }
             Ok(())
         })

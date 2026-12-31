@@ -234,8 +234,6 @@ pub const VISUAL_EFFECT_SET_PARAMETER_VALUE: &str = "set_parameter_value";
 pub const VISUAL_EFFECT_EDIT_NUMERIC_CURVE: &str = "edit_numeric_curve";
 /// External action name for toggling a key at the current Effect author time.
 pub const VISUAL_EFFECT_TOGGLE_CURRENT_KEY: &str = "toggle_current_key";
-/// External action name for atomically upgrading a legacy Vignette instance.
-pub const VISUAL_EFFECT_USE_CONTROLLED_VIGNETTE: &str = "use_controlled_vignette";
 /// External action name for resetting the twelve Channel Mixer weights to identity.
 pub const VISUAL_EFFECT_RESET_CHANNEL_MIXER_MATRIX: &str = "reset_channel_mixer_matrix";
 
@@ -502,8 +500,6 @@ pub enum VisualEffectProductAction {
     EditNumericCurve(Box<VisualEffectEditNumericCurvePayload>),
     /// Toggle a key at the current author time without lossy UI time quantization.
     ToggleCurrentKey(VisualEffectParameterTargetPayload),
-    /// Upgrade one legacy Vignette by materializing all five controlled keys together.
-    UseControlledVignette(VisualEffectTargetPayload),
     /// Reset the twelve Channel Mixer weights to identity as one author transaction.
     ResetChannelMixerMatrix(VisualEffectTargetPayload),
 }
@@ -1338,11 +1334,6 @@ impl ProductAction {
                         namespace, name, payload,
                     )?),
                 ))),
-                VISUAL_EFFECT_USE_CONTROLLED_VIGNETTE => Ok(Some(Self::VisualEffect(
-                    VisualEffectProductAction::UseControlledVignette(decode_payload(
-                        namespace, name, payload,
-                    )?),
-                ))),
                 VISUAL_EFFECT_RESET_CHANNEL_MIXER_MATRIX => Ok(Some(Self::VisualEffect(
                     VisualEffectProductAction::ResetChannelMixerMatrix(decode_payload(
                         namespace, name, payload,
@@ -2038,11 +2029,6 @@ impl ProductAction {
             Self::VisualEffect(VisualEffectProductAction::ToggleCurrentKey(payload)) => (
                 VISUAL_EFFECT_NAMESPACE,
                 VISUAL_EFFECT_TOGGLE_CURRENT_KEY,
-                serde_json::json!(payload),
-            ),
-            Self::VisualEffect(VisualEffectProductAction::UseControlledVignette(payload)) => (
-                VISUAL_EFFECT_NAMESPACE,
-                VISUAL_EFFECT_USE_CONTROLLED_VIGNETTE,
                 serde_json::json!(payload),
             ),
             Self::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(payload)) => (
@@ -4264,15 +4250,6 @@ impl<'a> ProductActionAvailability<'a> {
                     &payload.parameter,
                 )
             }
-            VisualEffectProductAction::UseControlledVignette(payload) => {
-                visual_effect_target(sequence, payload.clip_id, payload.effect_id).is_some_and(
-                    |target| {
-                        target.track_unlocked
-                            && target.effect.effect_type == mondrian_effects::EffectType::Vignette
-                            && !mondrian_effects::vignette::vignette_is_controlled(target.effect)
-                    },
-                )
-            }
             VisualEffectProductAction::ResetChannelMixerMatrix(payload) => {
                 visual_effect_target(sequence, payload.clip_id, payload.effect_id).is_some_and(
                     |target| {
@@ -5385,9 +5362,6 @@ mod tests {
             ))),
             ProductAction::VisualEffect(VisualEffectProductAction::ToggleCurrentKey(
                 VisualEffectParameterTargetPayload { clip_id, effect_id, parameter },
-            )),
-            ProductAction::VisualEffect(VisualEffectProductAction::UseControlledVignette(
-                VisualEffectTargetPayload { clip_id, effect_id },
             )),
             ProductAction::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(
                 VisualEffectTargetPayload { clip_id, effect_id },

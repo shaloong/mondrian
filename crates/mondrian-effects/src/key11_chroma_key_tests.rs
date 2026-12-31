@@ -1,6 +1,4 @@
-//! Schema, compatibility, graph and CPU execution contracts for the KEY-11
-//! six-control Chroma Key workbook dialect. Exhaustive algebra lives in
-//! `chroma_key.rs`; these tests pin authoring, legacy preservation and pixels.
+//! Six-control Chroma Key schema, graph execution and color-selection parity.
 
 use std::collections::HashMap;
 
@@ -43,10 +41,37 @@ fn workbook(parameters: &[(&str, PropertyValue)]) -> EffectNode {
     effect
 }
 
-fn legacy_node() -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::ChromaKey);
-    effect.properties = crate::effect::legacy_chroma_key_properties();
+fn four_control_node() -> EffectNode {
+    let mut effect = workbook(&[]);
+    for key in ["threshold", "cutoff", "smoothing"] {
+        effect.properties.remove_property(&property_path(key)).unwrap();
+    }
+    effect.properties.define(
+        mondrian_core::automation::PropertyDescriptor::new(
+            property_path("invert"),
+            "Invert",
+            PropertyValue::Bool(false),
+        )
+        .with_parameter_id(property_id("invert")),
+    );
     effect
+}
+
+fn color_selection(invert: bool) -> std::sync::Arc<crate::CompiledEffectGraph> {
+    let mut graph = crate::EffectGraphBuilderState::new();
+    let source = graph.current_output();
+    let matte = graph.append_unary_in_domain(
+        EffectRenderOp::ChromaKey {
+            keyer: crate::PreparedChromaKey::new(Color::from_hex(0x00ff00), 0.2, 0.1).unwrap(),
+        },
+        crate::EffectColorDomainContract {
+            input: crate::EffectColorDomain::SceneLinearRgb,
+            output: crate::EffectColorDomain::AlphaMask,
+        },
+    );
+    let output = graph.add_mask(source, matte, invert, crate::MaskOp::Add);
+    graph.set_current_output(output);
+    crate::compile_reference_render_graph(graph.finish()).unwrap()
 }
 
 fn remove_parameter(effect: &EffectNode, parameter: &str) -> EffectNode {
@@ -143,7 +168,15 @@ fn run_frame_at(
     let compiled =
         compile_clip_effect_graph(std::slice::from_ref(effect), &[], time, TEST_WORKING_SPACE)
             .expect("compile workbook Chroma Key");
-    assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
+    run_compiled(&compiled, pixels, width, height)
+}
+fn run_compiled(
+    compiled: &crate::CompiledEffectGraph,
+    pixels: &[[f32; 4]],
+    width: u32,
+    height: u32,
+) -> Vec<[f32; 4]> {
+    assert!(compiled_effect_graph_supports_rgba_f32(compiled));
     let format = EffectValueFormat::new(
         EffectWorkingPrecision::Float32,
         crate::EffectColorDomain::SceneLinearRgb,
@@ -155,7 +188,7 @@ fn run_frame_at(
         ImageSampling::UNIT_SQUARE,
         pixels,
     );
-    apply_compiled_effect_graph_rgba_f32(view, &compiled, 0)
+    apply_compiled_effect_graph_rgba_f32(view, compiled, 0)
         .expect("execute workbook Chroma Key Float32 graph")
         .pixels()
         .to_vec()
@@ -286,7 +319,7 @@ fn workbook_schema_has_six_ordered_properties_defaults_ranges_units_and_menu() {
 }
 
 #[test]
-fn default_workbook_admits_gpu_and_matches_legacy_default_pixels() {
+fn default_key_matches_direct_color_selection_and_admits_gpu() {
     let effect = workbook(&[]);
     let graph = built_graph(&effect);
     assert_eq!(workbook_keyers(&graph).len(), 1);
@@ -330,45 +363,34 @@ fn default_workbook_admits_gpu_and_matches_legacy_default_pixels() {
         [0.4, 0.6, 0.2, 0.75],
     ];
     let actual = run_frame(&effect, &input, input.len() as u32, 1);
-    let legacy = run_frame(&legacy_node(), &input, input.len() as u32, 1);
-    assert_eq!(
-        actual, legacy,
-        "default workbook must equal legacy default output"
-    );
+    let direct = color_selection(true);
+    let expected = run_compiled(&direct, &input, input.len() as u32, 1);
+    assert_eq!(actual, expected);
     assert_eq!(actual[0][3], 0.0, "default green is fully keyed");
     assert_eq!(actual[2][3], 1.0, "red stays opaque");
 
-    let legacy_graph = built_graph(&legacy_node());
-    assert!(
-        graph_ops(&legacy_graph)
-            .iter()
-            .any(|op| matches!(op, EffectRenderOp::ChromaKey { .. })),
-        "explicit legacy bag keeps the old op"
-    );
-    assert!(workbook_keyers(&legacy_graph).is_empty());
+    assert!(graph_ops(direct.graph())
+        .iter()
+        .any(|op| matches!(op, EffectRenderOp::ChromaKey { .. })));
+    assert!(workbook_keyers(direct.graph()).is_empty());
 }
 
 #[test]
 fn chroma_key_graph_lowers_only_complete_selection_mask_pairs() {
     use crate::{EffectGpuSpatialPass, EffectGpuStage, GpuMatteSelection};
-    for (mode, legacy, invert, halo) in [
+    for (mode, direct, invert, halo) in [
         ("none", false, true, 0),
         ("low", false, true, 3),
         ("high", false, true, 3),
         ("none", true, true, 0),
         ("none", true, false, 0),
     ] {
-        let effect = if legacy {
-            let mut effect = legacy_node();
-            effect
-                .set_static_value_by_parameter(&property_id("invert"), PropertyValue::Bool(!invert))
-                .unwrap();
-            effect
+        let compiled = if direct {
+            color_selection(invert)
         } else {
-            workbook(&[("smoothing", PropertyValue::Enum(mode.into()))])
+            let effect = workbook(&[("smoothing", PropertyValue::Enum(mode.into()))]);
+            compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap()
         };
-        let compiled =
-            compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE).unwrap();
         let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
         let [EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
             panic!("a closed key must consume its own mask")
@@ -377,7 +399,7 @@ fn chroma_key_graph_lowers_only_complete_selection_mask_pairs() {
             panic!("expected key selection")
         };
         assert_eq!(*actual, invert);
-        assert_eq!(matches!(producer, GpuMatteSelection::ChromaKey(_)), legacy);
+        assert_eq!(matches!(producer, GpuMatteSelection::ChromaKey(_)), direct);
         assert_eq!(producer.gpu_controls_size(), 48);
         assert_eq!(producer.gpu_pass_count(), 1);
         assert_eq!(feather.is_some(), halo > 0);
@@ -512,7 +534,7 @@ fn threshold_cutoff_and_smoothing_change_pixels_only_through_the_workbook_op() {
 }
 
 #[test]
-fn workbook_dialect_rejects_incomplete_mixed_bad_types_unknown_smoothing_and_out_of_range() {
+fn chroma_key_rejects_incomplete_mixed_bad_types_unknown_smoothing_and_out_of_range() {
     let base = workbook(&[]);
     for parameter in [
         "key_color",
@@ -528,13 +550,10 @@ fn workbook_dialect_rejects_incomplete_mixed_bad_types_unknown_smoothing_and_out
             TEST_WORKING_SPACE,
         )
         .expect_err("incomplete workbook bag must fail");
-        assert_invalid_author(
-            &error,
-            "exactly key_color, similarity, blend, threshold, cutoff and smoothing",
-        );
+        assert_invalid_author(&error, parameter);
     }
     let mut mixed = workbook(&[]);
-    for (_, property) in crate::effect::legacy_chroma_key_properties().iter() {
+    for (_, property) in four_control_node().properties.iter() {
         if property.descriptor.parameter_id().as_str().ends_with(".invert") {
             mixed.properties.upsert(property.clone());
         }
@@ -542,7 +561,7 @@ fn workbook_dialect_rejects_incomplete_mixed_bad_types_unknown_smoothing_and_out
     assert_invalid_author(
         &build_effect_render_graph(&[mixed], tt(0), TEST_WORKING_SPACE)
             .expect_err("legacy invert cannot mix into workbook"),
-        "must not be mixed with legacy invert",
+        ".invert",
     );
 
     let cases: Vec<(&str, serde_json::Value, &str)> = vec![
@@ -614,30 +633,27 @@ fn workbook_dialect_rejects_incomplete_mixed_bad_types_unknown_smoothing_and_out
 }
 
 #[test]
-fn legacy_four_key_bag_remains_legacy_serializable_and_prepared_valid() {
-    let legacy = legacy_node();
-    assert_eq!(legacy.properties.iter().count(), 4);
-    let graph = built_graph(&legacy);
-    assert!(workbook_keyers(&graph).is_empty());
-    assert!(graph_ops(&graph)
-        .iter()
-        .any(|op| matches!(op, EffectRenderOp::ChromaKey { .. })));
-    let document = serde_json::to_vec(&legacy).expect("serialize legacy Chroma Key");
-    let reopened: EffectNode = serde_json::from_slice(&document).expect("reopen legacy Chroma Key");
-    assert_eq!(reopened.properties.iter().count(), 4);
-    assert!(workbook_keyers(&built_graph(&reopened)).is_empty());
-    let definition = crate::effect_definition(&EffectType::ChromaKey).expect("definition");
-    crate::prepared::validate_effect_schema_in_project(&legacy, &definition, None)
-        .expect("frozen legacy schema validates");
+fn chroma_key_requires_the_full_schema_on_project_load_and_render() {
+    let node = four_control_node();
+    assert_eq!(node.properties.iter().count(), 4);
+    let document = serde_json::to_vec(&node).unwrap();
+    let reopened: EffectNode = serde_json::from_slice(&document).unwrap();
+    let definition = crate::effect_definition(&EffectType::ChromaKey).unwrap();
+    let error = crate::prepared::validate_effect_schema_in_project(&reopened, &definition, None)
+        .unwrap_err();
+    for key in ["threshold", "cutoff", "smoothing", "invert"] {
+        assert_invalid_author(&error, key);
+    }
+    assert_invalid_author(
+        &build_effect_render_graph(&[reopened], tt(0), TEST_WORKING_SPACE).unwrap_err(),
+        "invert",
+    );
     crate::prepared::validate_effect_schema_in_project(&workbook(&[]), &definition, None)
         .expect("fresh workbook schema validates");
     let missing = remove_parameter(&workbook(&[]), "smoothing");
     let error = crate::prepared::validate_effect_schema_in_project(&missing, &definition, None)
         .expect_err("partial workbook schema must fail prepared validation");
-    assert_invalid_author(
-        &error,
-        "exactly key_color, similarity, blend, threshold, cutoff and smoothing",
-    );
+    assert_invalid_author(&error, "smoothing");
 }
 
 #[test]

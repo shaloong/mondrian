@@ -18,11 +18,9 @@ impl SplitView {
         time: TimelineTime,
         viewer: bool,
     ) -> Result<Self, ThreeWayColorError> {
-        // Dialect admission already proved that the three controls are all
-        // present or all absent. Older descriptors have no split controls.
         let [toggle, layout, percentage] = &*PREVIEW_IDS;
         let Some(toggle) = effect.evaluate_parameter(toggle, time) else {
-            return Ok(Self::Full);
+            return Err(ThreeWayColorError::MissingParameter { parameter: "split_view" });
         };
         let PropertyValue::Bool(enabled) = toggle else {
             return Err(ThreeWayColorError::WrongType { parameter: "split_view" });

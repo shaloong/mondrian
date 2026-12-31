@@ -7,7 +7,7 @@ use crate::{
     compiled_effect_graph_supports_rgba_f32, EffectFloatFrameView, EffectFrameExtent,
     EffectGraphBuildError, EffectGraphNodeKind, EffectNode, EffectNodeExt, EffectProcessingBackend,
     EffectRenderGraph, EffectRenderOp, EffectType, EffectValueFormat, EffectWorkingPrecision,
-    WhiteBalanceGrade, WhiteBalanceWorkbookGrade,
+    WhiteBalanceWorkbookGrade,
 };
 use mondrian_core::{
     automation::Keyframe, Color, ColorFrameAlpha, ImageSampling, ParameterUnit, PropertyValue,
@@ -28,16 +28,6 @@ fn workbook(params: &[(&str, PropertyValue)]) -> EffectNode {
     let mut effect = EffectNode::with_defaults(EffectType::WhiteBalance);
     for (p, v) in params {
         effect.set_static_value_by_parameter(&id(p), v.clone()).expect("set");
-    }
-    effect
-}
-fn legacy_node() -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::WhiteBalance);
-    effect.properties = crate::effect::legacy_white_balance_properties();
-    for (p, v) in [("temperature", 0.5), ("tint", -0.25)] {
-        effect
-            .set_static_value_by_parameter(&id(p), PropertyValue::Float(v))
-            .expect("legacy set");
     }
     effect
 }
@@ -253,31 +243,13 @@ fn white_balance_fingerprint_includes_the_working_rgb_transform() {
 }
 
 #[test]
-fn legacy_two_key_bag_keeps_old_grade_hash_gpu_and_prepared_schema() {
-    let legacy = legacy_node();
-    assert_eq!(legacy.properties.iter().count(), 2);
-    let graph = build(&legacy).unwrap();
-    assert!(grades(&graph).is_empty());
-    let old = ops(&graph)
-        .into_iter()
-        .find_map(|op| match op {
-            EffectRenderOp::WhiteBalance { grade } => Some(*grade),
-            _ => None,
-        })
-        .expect("legacy WhiteBalance op");
-    assert_eq!(old, WhiteBalanceGrade::new(0.5, -0.25, WS).unwrap());
-    let compiled =
-        compile_clip_effect_graph(std::slice::from_ref(&legacy), &[], tt(0), WS).unwrap();
-    assert!(compiled
-        .execution_envelope()
-        .admit_single_frame_backend(
-            EffectProcessingBackend::Gpu,
-            EffectWorkingPrecision::Float32
-        )
-        .is_ok());
+fn white_balance_requires_the_complete_authoring_schema() {
     let p = crate::effect_definition(&EffectType::WhiteBalance).unwrap();
-    crate::prepared::validate_effect_schema_in_project(&legacy, &p, None)
-        .expect("frozen legacy validates");
+    let partial = remove(&remove(&workbook(&[]), "strength"), "sample_color");
+    invalid(
+        &crate::prepared::validate_effect_schema_in_project(&partial, &p, None).unwrap_err(),
+        "strength",
+    );
     crate::prepared::validate_effect_schema_in_project(&workbook(&[]), &p, None)
         .expect("workbook validates");
 }
@@ -286,12 +258,8 @@ fn legacy_two_key_bag_keeps_old_grade_hash_gpu_and_prepared_schema() {
 fn malformed_partial_mixed_and_out_of_range_workbook_values_fail_closed_with_endpoints() {
     let base = workbook(&[]);
     for p in ["temperature", "tint", "strength", "sample_color"] {
-        invalid(
-            &build(&remove(&base, p)).unwrap_err(),
-            "exactly temperature, tint, strength and sample_color",
-        );
+        invalid(&build(&remove(&base, p)).unwrap_err(), p);
     }
-    // Adding the retired? no retired key here: any unexpected extra parameter is rejected.
     let cases = [
         (
             "temperature",

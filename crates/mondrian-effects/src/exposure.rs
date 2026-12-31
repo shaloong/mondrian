@@ -1,5 +1,4 @@
-//! Validated exposure / offset / gamma grade used by the additive
-//! `basic_correction` v2 dialect.
+//! Validated exposure, offset and gamma stages for Basic Correction.
 //!
 //! All scalar arithmetic is f32. The direct path is scene-linear; the optional
 //! bypass path is an explicitly Mondrian-defined, odd-symmetric extension of
@@ -12,14 +11,11 @@ use mondrian_core::{ParameterId, PropertyValue, TimelineTime};
 use crate::coverage::has_positive_coverage;
 use crate::{EffectNode, EffectType};
 
-/// Stable ids of the legacy Basic Correction properties.
-pub const BASIC_CORRECTION_LEGACY_PARAMETER_IDS: [&str; 3] = ["exposure", "contrast", "saturation"];
-
-/// The structural v2 marker. Its presence selects the exposure dialect.
+/// Channel selection for the exposure grade.
 pub const EXPOSURE_CHANNELS_PARAMETER: &str = "exposure_channels";
 
-/// The non-legacy Basic Correction v2 properties in display order.
-pub const EXPOSURE_V2_PARAMETER_IDS: [&str; 14] = [
+/// Exposure controls in display order.
+pub const EXPOSURE_PARAMETER_IDS: [&str; 14] = [
     "exposure_channels",
     "master_exposure",
     "master_offset",
@@ -36,7 +32,7 @@ pub const EXPOSURE_V2_PARAMETER_IDS: [&str; 14] = [
     "bypass_linear_light",
 ];
 
-/// Inclusive hard ranges for the exposure v2 numeric controls.
+/// Inclusive hard ranges for the exposure numeric controls.
 pub const EXPOSURE_STOPS_MIN: f32 = -100.0;
 pub const EXPOSURE_STOPS_MAX: f32 = 100.0;
 pub const EXPOSURE_OFFSET_MIN: f32 = -2.0;
@@ -47,7 +43,7 @@ pub const EXPOSURE_GAMMA_MAX: f32 = 10.0;
 /// Bypass-path extended-domain clamp endpoint; equal to `f32::MAX`.
 pub const EXPOSURE_F32_MAX: f32 = 3.402_823_5e38;
 
-/// Channel-stage selection for exposure v2.
+/// Channel-stage selection for exposure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExposureChannels {
     Master,
@@ -76,7 +72,7 @@ impl ExposureChannels {
     }
 }
 
-/// Stable identities for the twelve numeric exposure v2 controls.
+/// Stable identities for the twelve numeric exposure controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExposureStageNumber {
     MasterExposure,
@@ -421,7 +417,7 @@ pub struct ExposureGpuControls {
     pub blue: [f32; 3],
 }
 
-/// A fully validated exposure v2 grade.
+/// A fully validated exposure grade.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExposureGrade {
     channels: ExposureChannels,
@@ -631,155 +627,77 @@ pub fn apply_exposure_grade_rgba_f32_controlled<E>(
     checkpoint()
 }
 
-/// Structural v2 sentinel test. This checks property *presence* only.
-pub fn basic_correction_uses_exposure_dialect(effect: &EffectNode) -> bool {
-    effect.effect_type == EffectType::BasicCorrection
-        && effect.properties.iter().any(|(_, property)| {
-            property.descriptor.parameter_id() == &builtin_parameter_id(EXPOSURE_CHANNELS_PARAMETER)
-        })
-}
-
-fn has_any_exposure_v2_parameter(effect: &EffectNode) -> Option<&'static str> {
-    for parameter in EXPOSURE_V2_PARAMETER_IDS {
-        let id = builtin_parameter_id(parameter);
-        if effect
-            .properties
-            .iter()
-            .any(|(_, property)| property.descriptor.parameter_id() == &id)
-        {
-            return Some(parameter);
-        }
-    }
-    None
-}
-
-fn v2_value(
+fn read_value(
     effect: &EffectNode,
     time: TimelineTime,
     parameter: &str,
-) -> Result<Option<PropertyValue>, ExposureError> {
-    let id = builtin_parameter_id(parameter);
-    if !effect
-        .properties
-        .iter()
-        .any(|(_, property)| property.descriptor.parameter_id() == &id)
-    {
-        return Ok(None);
-    }
+) -> Result<PropertyValue, ExposureError> {
     effect
-        .evaluate_parameter(&id, time)
-        .map(Some)
-        .ok_or_else(|| ExposureError::new(parameter, "present property could not be evaluated"))
+        .evaluate_parameter(&builtin_parameter_id(parameter), time)
+        .ok_or_else(|| ExposureError::new(parameter, "required property is missing or unevaluable"))
 }
 
-fn v2_number(
+fn read_number(
     effect: &EffectNode,
     time: TimelineTime,
     number: ExposureStageNumber,
 ) -> Result<f32, ExposureError> {
-    match v2_value(effect, time, number.parameter_name())? {
-        None => Ok(number.neutral()),
-        Some(PropertyValue::Float(value)) => validate_number(number, value),
-        Some(_) => Err(ExposureError::number(
+    match read_value(effect, time, number.parameter_name())? {
+        PropertyValue::Float(value) => validate_number(number, value),
+        _ => Err(ExposureError::number(
             number,
             "expected a Float property value",
         )),
     }
 }
 
-fn v2_stage(
+fn read_stage(
     effect: &EffectNode,
     time: TimelineTime,
     numbers: [ExposureStageNumber; 3],
 ) -> Result<ExposureStage, ExposureError> {
     ExposureStage::from_numbers(
-        v2_number(effect, time, numbers[0])?,
-        v2_number(effect, time, numbers[1])?,
-        v2_number(effect, time, numbers[2])?,
+        read_number(effect, time, numbers[0])?,
+        read_number(effect, time, numbers[1])?,
+        read_number(effect, time, numbers[2])?,
         numbers,
     )
 }
 
-fn v2_channels(effect: &EffectNode, time: TimelineTime) -> Result<ExposureChannels, ExposureError> {
-    match v2_value(effect, time, EXPOSURE_CHANNELS_PARAMETER)? {
-        None => Ok(ExposureChannels::Master),
-        Some(PropertyValue::Enum(key)) => ExposureChannels::from_key(&key),
-        Some(_) => Err(ExposureError::new(
+fn read_channels(
+    effect: &EffectNode,
+    time: TimelineTime,
+) -> Result<ExposureChannels, ExposureError> {
+    match read_value(effect, time, EXPOSURE_CHANNELS_PARAMETER)? {
+        PropertyValue::Enum(key) => ExposureChannels::from_key(&key),
+        _ => Err(ExposureError::new(
             EXPOSURE_CHANNELS_PARAMETER,
             "expected an Enum property value",
         )),
     }
 }
 
-fn v2_bypass(effect: &EffectNode, time: TimelineTime) -> Result<bool, ExposureError> {
-    match v2_value(effect, time, "bypass_linear_light")? {
-        None => Ok(false),
-        Some(PropertyValue::Bool(value)) => Ok(value),
-        Some(_) => Err(ExposureError::new(
+fn read_bypass(effect: &EffectNode, time: TimelineTime) -> Result<bool, ExposureError> {
+    match read_value(effect, time, "bypass_linear_light")? {
+        PropertyValue::Bool(value) => Ok(value),
+        _ => Err(ExposureError::new(
             "bypass_linear_light",
             "expected a Bool property value",
         )),
     }
 }
 
-/// Outcome of the structural dialect check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BasicCorrectionDialect {
-    /// No v2 properties are present: evaluate through the legacy color grade.
-    Legacy,
-    /// The sentinel is present: evaluate (and validate) the exposure dialect.
-    Exposure,
-}
-
-/// Classify a Basic Correction node by property presence. A new non-sentinel
-/// property without the sentinel is a malformed partial v2 node and errors.
-pub fn basic_correction_dialect(
-    effect: &EffectNode,
-) -> Result<BasicCorrectionDialect, ExposureError> {
-    if basic_correction_uses_exposure_dialect(effect) {
-        return Ok(BasicCorrectionDialect::Exposure);
-    }
-    if let Some(parameter) = has_any_exposure_v2_parameter(effect) {
-        return Err(ExposureError::new(
-            parameter,
-            "exposure v2 property is present without the exposure_channels sentinel",
-        ));
-    }
-    Ok(BasicCorrectionDialect::Legacy)
-}
-
-/// Evaluate and validate the v2 exposure dialect from a node.
-///
-/// Returns `Ok(None)` for an unmarked legacy node. A malformed partial v2
-/// node, or any invalid sentinel/value, returns a parameter-specific error;
-/// it never falls back to legacy evaluation.
+/// Evaluate all required controls, including channels inactive at this time.
 pub fn exposure_grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
-) -> Result<Option<ExposureGrade>, ExposureError> {
-    match basic_correction_dialect(effect)? {
-        BasicCorrectionDialect::Legacy => Ok(None),
-        BasicCorrectionDialect::Exposure => Ok(Some(exposure_grade_from_v2_node(effect, time)?)),
-    }
-}
-
-/// Evaluate and validate a node that must carry the v2 sentinel.
-pub fn exposure_grade_from_v2_node(
-    effect: &EffectNode,
-    time: TimelineTime,
 ) -> Result<ExposureGrade, ExposureError> {
-    if !basic_correction_uses_exposure_dialect(effect) {
-        return Err(ExposureError::new(
-            EXPOSURE_CHANNELS_PARAMETER,
-            "exposure v2 requires the exposure_channels sentinel",
-        ));
-    }
-    let channels = v2_channels(effect, time)?;
-    let master = v2_stage(effect, time, MASTER_NUMBERS)?;
-    let red = v2_stage(effect, time, RED_NUMBERS)?;
-    let green = v2_stage(effect, time, GREEN_NUMBERS)?;
-    let blue = v2_stage(effect, time, BLUE_NUMBERS)?;
-    let bypass_linear_light = v2_bypass(effect, time)?;
+    let channels = read_channels(effect, time)?;
+    let master = read_stage(effect, time, MASTER_NUMBERS)?;
+    let red = read_stage(effect, time, RED_NUMBERS)?;
+    let green = read_stage(effect, time, GREEN_NUMBERS)?;
+    let blue = read_stage(effect, time, BLUE_NUMBERS)?;
+    let bypass_linear_light = read_bypass(effect, time)?;
     ExposureGrade::new(channels, master, red, green, blue, bypass_linear_light)
 }
 

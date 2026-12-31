@@ -881,27 +881,12 @@ pub enum EffectRenderOp {
     HighlightRecovery {
         grade: crate::HighlightRecoveryGrade,
     },
-    /// COL-14 Stage-A Shadow/Highlight additive v2 on
-    /// `builtin.highlight_recovery`: a validated clean-room Float32 grade.
-    ///
-    /// The legacy `HighlightRecovery` op above keeps hash tag 17, shape tag 18,
-    /// its cost/CPU+GPU admission and its pixels. This op takes hash/shape tag
-    /// 198. Its twelve effective controls plus the
-    /// working-space luma coefficients are exactly the validated grade; the
-    /// legacy `threshold`/`rolloff`/`strength` are inert.
+    /// Current-frame Shadow/Highlight, with spatially filtered tonal masks.
     ShadowHighlight {
-        /// Validated Stage-A parameters compiled for one working colour space.
+        /// Validated controls and working-space luminance coefficients.
         grade: crate::ShadowHighlightGrade,
     },
-    /// COL-14 Stage-B Shadow/Highlight: bounded temporal auto-amount smoothing
-    /// plus scene detection over an exact current/past/future sample window.
-    ///
-    /// CPU and GPU Float32, FullFrame, deterministic. Hash/shape tag 200.
-    /// `grade` carries the fourteen validated workbook
-    /// controls (the full bag is seventeen descriptors including the three
-    /// inert legacy rows); `plan` is the resolved COL-18 bounded symmetric
-    /// window. The temporal-off Stage-A bag keeps the separate `ShadowHighlight`
-    /// op (tag 198).
+    /// Shadow/Highlight with bounded temporal smoothing of automatic amounts.
     ShadowHighlightTemporal {
         /// All fourteen workbook controls resolved at the output instant.
         grade: crate::ShadowHighlightGrade,
@@ -947,7 +932,7 @@ pub enum EffectRenderOp {
     ChromaKey {
         keyer: crate::PreparedChromaKey,
     },
-    /// Six-control workbook Chroma Key matte (legacy `ChromaKey` stays apart).
+    /// Chromaticity selection with a shadow gate and optional matte smoothing.
     ChromaKeyWorkbook {
         keyer: crate::PreparedChromaKeyWorkbook,
     },
@@ -974,24 +959,15 @@ pub enum EffectRenderOp {
         intensity: f32,
         feather: f32,
     },
-    /// Builtin Vignette controlled dialect (FLM-04), CPU Float32 only.
-    ///
-    /// This is additive: the legacy `Vignette` op above keeps its old CPU/GPU
-    /// kernels and hash. A controlled op is selected structurally by the
-    /// presence of at least one of the five FLM-04 properties on the node.
+    /// Vignette with camera falloff and highlight protection.
     VignetteControlled {
         grade: crate::VignettePrepared,
     },
+    /// Fixed radial channel offsets for direct graph composition.
     ChromaticAberration {
         amount: f32,
     },
-    /// Prism Blur v2 additive dialect for `builtin.chromatic_aberration`
-    /// (STY-17) uses full-frame Float32 processing on either backend.
-    ///
-    /// The legacy `ChromaticAberration { amount }` op above keeps its hash tag
-    /// 4, shape tag 5, old kernel and old pixels. This op takes hash/shape tag
-    /// 195. Its seven effective numeric controls are exactly the validated
-    /// grade; the legacy `amount` is inert and never part of the payload.
+    /// Prism Blur combines radial dispersion, Gaussian blur and a vignette.
     PrismBlur {
         /// Validated canonical grade: `position` plus five optical scalars.
         grade: crate::PrismBlurGrade,
@@ -4043,7 +4019,6 @@ impl EffectDefinition {
         &self.category_path
     }
 
-    #[cfg(test)]
     pub(crate) fn default_properties(&self) -> &PropertyBag {
         &self.default_properties
     }
@@ -4572,7 +4547,7 @@ impl EffectNodeExt for EffectNode {
 
 // PropertyHost impl for EffectNode moved to mondrian_core::effect_data
 
-fn default_properties_for(effect_type: EffectType) -> PropertyBag {
+pub(crate) fn default_properties_for(effect_type: EffectType) -> PropertyBag {
     authoring::properties(&effect_type)
 }
 
@@ -5698,509 +5673,6 @@ fn lut_processing_domain(key: &str) -> Option<EffectColorDomain> {
     }
 }
 
-/// Persisted legacy Luma Key contract, kept for schema validation after fresh
-/// nodes moved to the workbook dialect.
-pub(crate) fn legacy_luma_key_properties() -> PropertyBag {
-    let effect_type = EffectType::LumaKey;
-    let mut properties = PropertyBag::default();
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "threshold",
-        "亮度键",
-        "阈值",
-        PropertyValue::Float(0.5),
-        Some(0.0),
-        Some(1.0),
-        Some(0.01),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "softness",
-        "亮度键",
-        "柔化",
-        PropertyValue::Float(0.1),
-        Some(0.0),
-        Some(1.0),
-        Some(0.01),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "invert",
-        "亮度键",
-        "保留暗部",
-        PropertyValue::Bool(false),
-        None,
-        None,
-        None,
-    );
-    properties
-}
-
-/// Persisted legacy Chroma Key contract (four keys including invert), kept
-/// for schema validation after fresh nodes moved to the six-key dialect.
-pub(crate) fn legacy_chroma_key_properties() -> PropertyBag {
-    let effect_type = EffectType::ChromaKey;
-    let mut properties = PropertyBag::default();
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "key_color",
-        "抠像",
-        "抠像颜色",
-        PropertyValue::Color(Color::from_hex(0x00FF00)),
-        None,
-        None,
-        None,
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "similarity",
-        "抠像",
-        "相似度",
-        PropertyValue::Float(0.2),
-        Some(0.0),
-        Some(1.0),
-        Some(0.01),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "blend",
-        "抠像",
-        "边缘混合",
-        PropertyValue::Float(0.1),
-        Some(0.0),
-        Some(1.0),
-        Some(0.01),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "invert",
-        "抠像",
-        "保留键色",
-        PropertyValue::Bool(false),
-        None,
-        None,
-        None,
-    );
-    properties
-}
-
-/// Frozen legacy White Balance schema: normalized ±1 creative temperature/tint.
-pub(crate) fn legacy_white_balance_properties() -> PropertyBag {
-    let effect_type = EffectType::WhiteBalance;
-    let mut properties = PropertyBag::default();
-    for (parameter, name, default, min, max, step) in [
-        ("temperature", "色温", 0.0, -1.0, 1.0, 0.01),
-        ("tint", "色调", 0.0, -1.0, 1.0, 0.01),
-    ] {
-        define_builtin_property(
-            &mut properties,
-            &effect_type,
-            parameter,
-            "白平衡",
-            name,
-            PropertyValue::Float(default),
-            Some(min),
-            Some(max),
-            Some(step),
-        );
-    }
-    properties
-}
-
-/// Frozen legacy Circle & Ellipse schema: one radius, numeric 1..=5 edge width
-/// and a lazy Contextual Slider. Old stored bags are validated against exactly
-/// these ten descriptors and are never backfilled with v2 fields.
-pub(crate) fn legacy_circle_ellipse_properties() -> PropertyBag {
-    let effect_type = EffectType::CircleEllipse;
-    let mut properties = PropertyBag::default();
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "center",
-        "圆形与椭圆",
-        "中心",
-        PropertyValue::Vec2(glam::Vec2::new(
-            crate::CIRCLE_ELLIPSE_DEFAULT_CENTER[0],
-            crate::CIRCLE_ELLIPSE_DEFAULT_CENTER[1],
-        )),
-        Some(-f64::from(crate::CIRCLE_ELLIPSE_MAX_COORDINATE)),
-        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_COORDINATE)),
-        Some(1.0),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "radius",
-        "圆形与椭圆",
-        "半径",
-        PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_RADIUS),
-        Some(-f64::from(crate::CIRCLE_ELLIPSE_MAX_RADIUS)),
-        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_RADIUS)),
-        Some(1.0),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "edge",
-        "圆形与椭圆",
-        "边缘",
-        PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_EDGE),
-        Some(f64::from(crate::CIRCLE_ELLIPSE_MIN_EDGE)),
-        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_EDGE)),
-        Some(1.0),
-    );
-    // Lazy parameter: the legacy schema exposes it and the legacy builder reads
-    // it, but it never reaches the grade, the uniform or the cache key.
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "context_slider",
-        "圆形与椭圆",
-        "上下文滑块",
-        PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_CONTEXT_SLIDER),
-        Some(0.0),
-        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_CONTEXT_SLIDER)),
-        Some(1.0),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "feather_outer",
-        "圆形与椭圆",
-        "外侧羽化",
-        PropertyValue::Float(0.0),
-        Some(0.0),
-        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_FEATHER)),
-        Some(1.0),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "feather_inner",
-        "圆形与椭圆",
-        "内侧羽化",
-        PropertyValue::Float(0.0),
-        Some(0.0),
-        Some(f64::from(crate::CIRCLE_ELLIPSE_MAX_FEATHER)),
-        Some(1.0),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "invert",
-        "圆形与椭圆",
-        "反转",
-        PropertyValue::Bool(false),
-        None,
-        None,
-        None,
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "color",
-        "圆形与椭圆",
-        "颜色",
-        PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
-        None,
-        None,
-        None,
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "opacity",
-        "圆形与椭圆",
-        "不透明度",
-        PropertyValue::Float(crate::CIRCLE_ELLIPSE_DEFAULT_OPACITY),
-        Some(0.0),
-        Some(f64::from(crate::CIRCLE_ELLIPSE_DEFAULT_OPACITY)),
-        Some(1.0),
-    );
-    define_builtin_enum_property(
-        &mut properties,
-        &effect_type,
-        "blend_mode",
-        "圆形与椭圆",
-        "混合模式",
-        "normal",
-        mondrian_core::display_labels::blend_mode_options()
-            .iter()
-            .filter_map(|option| {
-                let mode = option.mode?;
-                if matches!(mode, mondrian_core::BlendMode::Dissolve) {
-                    return None;
-                }
-                let key = crate::fractal_noise::blend_mode_key(mode);
-                Some(ParameterEnumOption::new(
-                    key,
-                    option.label,
-                    format!("mondrian.effect.circle_ellipse.blend_mode.{key}"),
-                ))
-            })
-            .collect(),
-    );
-    properties
-}
-
-/// Frozen legacy Chromatic Aberration schema: the preserved amount-only
-/// dialect keeps exactly its original descriptor (group `色差`, label
-/// `色差强度`, Float `0..=1`, default `0`, step `.01`, unitless). Old stored
-/// bags validate against this contract and are never backfilled with the six
-/// v2-exclusive IDs; a fresh bag exposes the additive v2 schema instead.
-pub(crate) fn legacy_chromatic_aberration_properties() -> PropertyBag {
-    let effect_type = EffectType::ChromaticAberration;
-    let mut properties = PropertyBag::default();
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "amount",
-        "色差",
-        "色差强度",
-        PropertyValue::Float(0.0),
-        Some(0.0),
-        Some(1.0),
-        Some(0.01),
-    );
-    properties
-}
-
-/// Frozen legacy Qualifier schema (19 keys), copied verbatim from the pre-KEY-14
-/// definition. Old stored nodes keep these descriptors, the legacy
-/// `PreparedQualifier` op, hash tag 14, shape tag 15 and the legacy GPU lane.
-/// Fresh nodes carry the 41-key HSL Keyer v2 bag in `default_properties_for`.
-pub fn legacy_qualifier_properties() -> PropertyBag {
-    let effect_type = EffectType::Qualifier;
-    let mut properties = PropertyBag::default();
-    define_builtin_enum_property(
-        &mut properties,
-        &effect_type,
-        "mode",
-        "Qualifier",
-        "选择模式",
-        "hsl",
-        vec![
-            ParameterEnumOption::new("hsl", "HSL", "mondrian.effect.qualifier.mode.hsl"),
-            ParameterEnumOption::new(
-                "three_dimensional",
-                "3D",
-                "mondrian.effect.qualifier.mode.three_dimensional",
-            ),
-        ],
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "samples",
-        "Qualifier · 3D",
-        "采样颜色",
-        PropertyValue::QualifierSamples(
-            mondrian_core::automation::QualifierSampleSet::green_screen(),
-        ),
-        None,
-        None,
-        None,
-    );
-    for (parameter, label, default, minimum, maximum, step) in [
-        ("hue_center", "色相中心", 120.0, 0.0, 360.0, 1.0),
-        ("hue_width", "色相宽度", 80.0, 0.0, 360.0, 1.0),
-        ("hue_softness", "色相柔化", 20.0, 0.0, 180.0, 1.0),
-        ("saturation_low", "饱和度低", 0.2, 0.0, 1.0, 0.01),
-        ("saturation_high", "饱和度高", 1.0, 0.0, 1.0, 0.01),
-        ("saturation_softness", "饱和度柔化", 0.1, 0.0, 1.0, 0.01),
-        ("luminance_low", "亮度低", 0.0, 0.0, 1.0, 0.01),
-        ("luminance_high", "亮度高", 1.0, 0.0, 1.0, 0.01),
-        ("luminance_softness", "亮度柔化", 0.1, 0.0, 1.0, 0.01),
-        ("three_d_tolerance", "3D 容差", 0.12, 0.0, 2.0, 0.01),
-        ("three_d_softness", "3D 柔化", 0.08, 0.0, 2.0, 0.01),
-        (
-            "blur_radius",
-            "Matte 羽化",
-            0.0,
-            0.0,
-            crate::MAX_QUALIFIER_BLUR_RADIUS as f64,
-            0.1,
-        ),
-        ("clean_black", "Clean Black", 0.0, 0.0, 0.49, 0.01),
-        ("clean_white", "Clean White", 0.0, 0.0, 0.49, 0.01),
-    ] {
-        define_builtin_property(
-            &mut properties,
-            &effect_type,
-            parameter,
-            "Qualifier",
-            label,
-            PropertyValue::Float(default as f32),
-            Some(minimum),
-            Some(maximum),
-            Some(step),
-        );
-    }
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "denoise_radius",
-        "Qualifier · Matte",
-        "Denoise 半径",
-        PropertyValue::Int(0),
-        Some(0.0),
-        Some(crate::MAX_QUALIFIER_DENOISE_RADIUS as f64),
-        Some(1.0),
-    );
-    for (parameter, label) in [("invert", "反转 Matte"), ("matte_preview", "Matte 预览")] {
-        define_builtin_property(
-            &mut properties,
-            &effect_type,
-            parameter,
-            "Qualifier · Matte",
-            label,
-            PropertyValue::Bool(false),
-            None,
-            None,
-            None,
-        );
-    }
-    properties
-}
-
-/// Fresh KEY-14 Stage-A/B 41-property schema, used for dialect classification.
-/// The frozen 39-key Stage-A fresh bag is recognized separately by omitting the
-/// two Stage-B filter descriptors (`pre_filter`, `post_filter`).
-pub(crate) fn fresh_qualifier_properties() -> PropertyBag {
-    default_properties_for(EffectType::Qualifier)
-}
-
-/// Legacy Grain schema: tests and callers in sibling crates can explicitly
-/// construct a legacy node instead of mutating the fresh v2 bag.
-pub fn legacy_grain_properties() -> PropertyBag {
-    let effect_type = EffectType::Grain;
-    let mut properties = PropertyBag::default();
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "amount",
-        "颗粒",
-        "颗粒强度",
-        PropertyValue::Float(0.0),
-        Some(0.0),
-        Some(1.0),
-        Some(0.01),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "size",
-        "颗粒",
-        "颗粒尺寸",
-        PropertyValue::Float(1.0),
-        Some(0.1),
-        Some(4.0),
-        Some(0.01),
-    );
-    properties
-}
-
-/// Frozen legacy Highlight Recovery schema: the three preserved descriptors
-/// (`threshold`: Float `0..=16` default `1` label `起始阈值`; `rolloff`: Float
-/// `0.01..=16` default `1` label `过渡宽度`; `strength`: Float `0..=1` default
-/// `1` label `恢复强度`) under the original `高光恢复` group. A legacy bag may
-/// store any saved subset of these three rows and is never backfilled with the
-/// twelve v2-exclusive IDs. This helper is public so tests and callers in
-/// sibling crates can explicitly construct a legacy node instead of mutating
-/// the fresh fifteen-property v2 bag. The three rows are stored but inert in
-/// v2 (never read, hashed or applied there).
-pub fn legacy_highlight_recovery_properties() -> PropertyBag {
-    let effect_type = EffectType::HighlightRecovery;
-    let mut properties = PropertyBag::default();
-    for (parameter, label, default, minimum, maximum, step) in [
-        ("threshold", "起始阈值", 1.0, 0.0, 16.0, 0.01),
-        ("rolloff", "过渡宽度", 1.0, 0.01, 16.0, 0.01),
-        ("strength", "恢复强度", 1.0, 0.0, 1.0, 0.01),
-    ] {
-        define_builtin_property(
-            &mut properties,
-            &effect_type,
-            parameter,
-            "高光恢复",
-            label,
-            PropertyValue::Float(default),
-            Some(minimum),
-            Some(maximum),
-            Some(step),
-        );
-    }
-    properties
-}
-
-/// Frozen legacy `builtin.color_wheel` Primaries schema: `offset`
-/// (`Vec3`, default `0`, `-2..=2`), `lift` (default `1`, `0..=2`), `gamma`
-/// (default `1`, `0.01..=4`) and `gain` (default `1`, `0..=4`) under the
-/// original `Primaries` group, with the original labels and steps. A legacy bag
-/// may store any saved subset (0–4 keys) of these four and is never backfilled
-/// with any of the 35 three-way keys; a three-way bag never stores them.
-///
-/// This helper is public so tests, projection fixtures and sibling crates can
-/// explicitly build a frozen legacy node instead of mutating the fresh
-/// three-way v2 bag. The legacy path keeps `PrimariesGrade` /
-/// `EffectRenderOp::Primaries`, hash tag 11, shape tag 12, its old CPU/GPU
-/// pixels and its GPU admission unchanged.
-pub fn legacy_color_wheel_properties() -> PropertyBag {
-    let effect_type = EffectType::ColorWheel;
-    let mut properties = PropertyBag::default();
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "offset",
-        "Primaries",
-        "Offset",
-        PropertyValue::Vec3(glam::Vec3::ZERO),
-        Some(-2.0),
-        Some(2.0),
-        Some(0.001),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "lift",
-        "Primaries",
-        "Lift",
-        PropertyValue::Vec3(glam::Vec3::ONE),
-        Some(0.0),
-        Some(2.0),
-        Some(0.01),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "gamma",
-        "Primaries",
-        "Gamma",
-        PropertyValue::Vec3(glam::Vec3::ONE),
-        Some(0.01),
-        Some(4.0),
-        Some(0.01),
-    );
-    define_builtin_property(
-        &mut properties,
-        &effect_type,
-        "gain",
-        "Primaries",
-        "Gain",
-        PropertyValue::Vec3(glam::Vec3::ONE),
-        Some(0.0),
-        Some(4.0),
-        Some(0.01),
-    );
-    properties
-}
-
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
         (EffectType::LensFlare, "centre_x" | "centre_y") => ParameterUnit::Pixels,
@@ -6229,16 +5701,14 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         ) => ParameterUnit::Percent,
         (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
         (EffectType::Vignette, "pin_highlights") => ParameterUnit::Percent,
-        (EffectType::Vignette, "amount" | "center_x" | "center_y" | "intensity" | "feather") => {
-            ParameterUnit::Unitless
-        }
+        (EffectType::Vignette, "amount" | "center_x" | "center_y") => ParameterUnit::Unitless,
         (EffectType::AutoCorrect, "temporal_smoothing") => ParameterUnit::TimelineTime,
         (EffectType::AutoCorrect, "scene_detection") => ParameterUnit::Unitless,
         (EffectType::AutoCorrect, "trim_black" | "trim_white" | "blend_with_original") => {
             ParameterUnit::Percent
         }
         (EffectType::AutoCorrect, "neutral_midtones") => ParameterUnit::Normalized,
-        // COL-14 Stage-A Shadow/Highlight: radii are rendered-frame pixels;
+        // Shadow/Highlight radii are measured in rendered-frame pixels.
         // the two trims and the final mix are workbook percentages. The
         // remaining amounts/widths/corrections are plain numbers.
         (EffectType::HighlightRecovery, "shadow_radius" | "highlight_radius") => {
@@ -6345,7 +5815,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         ) => ParameterUnit::Percent,
         (
             EffectType::BasicCorrection,
-            "exposure" | "master_exposure" | "red_exposure" | "green_exposure" | "blue_exposure",
+            "master_exposure" | "red_exposure" | "green_exposure" | "blue_exposure",
         ) => ParameterUnit::Stops,
         (EffectType::HdrGrading, parameter)
             if parameter == "global_exposure"
@@ -6460,7 +5930,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Grid, "opacity") => ParameterUnit::Percent,
         (
             EffectType::CircleEllipse,
-            "center" | "radius" | "radius_y" | "edge" | "feather_outer" | "feather_inner",
+            "center" | "radius" | "radius_y" | "feather_outer" | "feather_inner",
         ) => ParameterUnit::Pixels,
         (EffectType::CircleEllipse, "opacity") => ParameterUnit::Percent,
         (EffectType::ColorOffset, "red_phase" | "green_phase" | "blue_phase") => {
@@ -6943,66 +6413,9 @@ fn builtin_effect_definition(effect_type: EffectType) -> EffectDefinition {
     authoring::definition(effect_type)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LumaKeyDialect {
-    Legacy,
-    Workbook,
-}
-
-/// Classify a Luma Key node by its stored stable parameter identities. Any
-/// workbook property requires the complete five-property contract and cannot
-/// be mixed with the retired legacy threshold/softness/invert bag.
-pub(crate) fn luma_key_dialect(effect: &EffectNode) -> Result<LumaKeyDialect, String> {
-    if effect.effect_type != EffectType::LumaKey {
-        return Err("Luma Key dialect requested for another effect type".to_owned());
-    }
-    let workbook = [
-        "key_type",
-        "threshold_levels",
-        "tolerance_levels",
-        "edge_thin",
-        "edge_feather",
-    ]
-    .map(|name| builtin_parameter_id(&EffectType::LumaKey, name));
-    let legacy = ["threshold", "softness", "invert"]
-        .map(|name| builtin_parameter_id(&EffectType::LumaKey, name));
-    let mut workbook_present = 0usize;
-    let mut legacy_present = 0usize;
-    let mut unexpected = 0usize;
-    for (_, property) in effect.properties.iter() {
-        let id = property.descriptor.parameter_id();
-        if workbook.contains(id) {
-            workbook_present += 1;
-        } else if legacy.contains(id) {
-            legacy_present += 1;
-        } else {
-            unexpected += 1;
-        }
-    }
-    if workbook_present == 0 {
-        return Ok(LumaKeyDialect::Legacy);
-    }
-    if legacy_present != 0 {
-        return Err(
-            "Luma Key workbook properties must not be mixed with legacy threshold, softness or invert"
-                .to_owned(),
-        );
-    }
-    if workbook_present != workbook.len()
-        || unexpected != 0
-        || effect.properties.iter().count() != workbook.len()
-    {
-        return Err(
-            "Luma Key workbook properties must be exactly key_type, threshold_levels, tolerance_levels, edge_thin and edge_feather"
-                .to_owned(),
-        );
-    }
-    Ok(LumaKeyDialect::Workbook)
-}
-
-/// Evaluate and validate the five workbook properties at the exact authored
-/// graph time. Returns the prepared matte and the existing matte-feather radius.
-pub(crate) fn luma_key_workbook_parameters(
+/// Evaluate the five controls at the exact author time and return the
+/// prepared matte with its independent feather radius.
+pub(crate) fn luma_key_parameters(
     effect: &EffectNode,
     time: mondrian_core::TimelineTime,
 ) -> Result<(crate::LumaKeyMattePrepared, f32), String> {
@@ -7010,7 +6423,7 @@ pub(crate) fn luma_key_workbook_parameters(
         let id = builtin_parameter_id(&EffectType::LumaKey, name);
         effect
             .evaluate_parameter(&id, time)
-            .ok_or_else(|| format!("Luma Key workbook {name} could not be evaluated"))
+            .ok_or_else(|| format!("Luma Key {name} could not be evaluated"))
     };
     let key_type = match value("key_type")? {
         PropertyValue::Enum(key) => {
@@ -7036,73 +6449,8 @@ pub(crate) fn luma_key_workbook_parameters(
     Ok((prepared, feather as f32))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChromaKeyDialect {
-    Legacy,
-    Workbook,
-}
-
-/// Classify Chroma Key by the workbook-exclusive stable identities. The shared
-/// color/similarity/blend descriptors intentionally keep their legacy names.
-pub(crate) fn chroma_key_dialect(effect: &EffectNode) -> Result<ChromaKeyDialect, String> {
-    if effect.effect_type != EffectType::ChromaKey {
-        return Err("Chroma Key dialect requested for another effect type".to_owned());
-    }
-    let exclusive = ["threshold", "cutoff", "smoothing"]
-        .map(|name| builtin_parameter_id(&EffectType::ChromaKey, name));
-    let has_exclusive = effect
-        .properties
-        .iter()
-        .any(|(_, property)| exclusive.contains(property.descriptor.parameter_id()));
-    if !has_exclusive {
-        return Ok(ChromaKeyDialect::Legacy);
-    }
-    let workbook = [
-        "key_color",
-        "similarity",
-        "blend",
-        "threshold",
-        "cutoff",
-        "smoothing",
-    ]
-    .map(|name| builtin_parameter_id(&EffectType::ChromaKey, name));
-    let has_invert = effect
-        .properties
-        .iter()
-        .any(|(_, property)| property.descriptor.parameter_id().as_str().ends_with(".invert"));
-    if has_invert {
-        return Err(
-            "Chroma Key workbook properties must not be mixed with legacy invert".to_owned(),
-        );
-    }
-    if effect.properties.iter().count() != workbook.len()
-        || effect
-            .properties
-            .iter()
-            .any(|(_, property)| !workbook.contains(property.descriptor.parameter_id()))
-    {
-        return Err(
-            "Chroma Key workbook properties must be exactly key_color, similarity, blend, threshold, cutoff and smoothing"
-                .to_owned(),
-        );
-    }
-    for id in workbook {
-        if !effect
-            .properties
-            .iter()
-            .any(|(_, property)| property.descriptor.parameter_id() == &id)
-        {
-            return Err(
-                "Chroma Key workbook properties must be exactly key_color, similarity, blend, threshold, cutoff and smoothing"
-                    .to_owned(),
-            );
-        }
-    }
-    Ok(ChromaKeyDialect::Workbook)
-}
-
-/// Evaluate and validate the six workbook controls at the exact graph time.
-pub(crate) fn chroma_key_workbook_parameters(
+/// Evaluate all six key controls at the exact graph time.
+pub(crate) fn chroma_key_parameters(
     effect: &EffectNode,
     time: mondrian_core::TimelineTime,
 ) -> Result<crate::PreparedChromaKeyWorkbook, String> {
@@ -7110,7 +6458,7 @@ pub(crate) fn chroma_key_workbook_parameters(
         let id = builtin_parameter_id(&EffectType::ChromaKey, name);
         effect
             .evaluate_parameter(&id, time)
-            .ok_or_else(|| format!("Chroma Key workbook {name} could not be evaluated"))
+            .ok_or_else(|| format!("Chroma Key {name} could not be evaluated"))
     };
     let color = match value("key_color")? {
         PropertyValue::Color(color) => color,
@@ -7132,56 +6480,16 @@ pub(crate) fn chroma_key_workbook_parameters(
         .map_err(|error| error.to_string())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WhiteBalanceDialect {
-    Legacy,
-    Workbook,
-}
-
-pub(crate) fn white_balance_dialect(effect: &EffectNode) -> Result<WhiteBalanceDialect, String> {
-    if effect.effect_type != EffectType::WhiteBalance {
-        return Err("White Balance dialect requested for another effect type".to_owned());
-    }
-    let exclusive = ["strength", "sample_color"]
-        .map(|name| builtin_parameter_id(&EffectType::WhiteBalance, name));
-    if !effect
-        .properties
-        .iter()
-        .any(|(_, property)| exclusive.contains(property.descriptor.parameter_id()))
-    {
-        return Ok(WhiteBalanceDialect::Legacy);
-    }
-    let workbook = ["temperature", "tint", "strength", "sample_color"]
-        .map(|name| builtin_parameter_id(&EffectType::WhiteBalance, name));
-    if effect.properties.iter().count() != workbook.len()
-        || effect
-            .properties
-            .iter()
-            .any(|(_, property)| !workbook.contains(property.descriptor.parameter_id()))
-        || workbook.iter().any(|id| {
-            !effect
-                .properties
-                .iter()
-                .any(|(_, property)| property.descriptor.parameter_id() == id)
-        })
-    {
-        return Err(
-            "White Balance workbook properties must be exactly temperature, tint, strength and sample_color"
-                .to_owned(),
-        );
-    }
-    Ok(WhiteBalanceDialect::Workbook)
-}
-
-pub(crate) fn white_balance_workbook_parameters(
+pub(crate) fn white_balance_parameters(
     effect: &EffectNode,
-    context: &EffectEvalContext,
+    working_color_space: WorkingColorSpace,
+    time: TimelineTime,
 ) -> Result<crate::WhiteBalanceWorkbookGrade, String> {
     let value = |name: &str| {
         let id = builtin_parameter_id(&EffectType::WhiteBalance, name);
         effect
-            .evaluate_parameter(&id, context.time)
-            .ok_or_else(|| format!("White Balance workbook {name} could not be evaluated"))
+            .evaluate_parameter(&id, time)
+            .ok_or_else(|| format!("White Balance {name} could not be evaluated"))
     };
     let number = |name: &str| match value(name)? {
         PropertyValue::Float(number) => Ok(number),
@@ -7196,72 +6504,12 @@ pub(crate) fn white_balance_workbook_parameters(
         PropertyValue::Color(color) => [color.r, color.g, color.b],
         _ => return Err("White Balance sample_color must be a Color property value".to_owned()),
     };
-    crate::WhiteBalanceWorkbookGrade::new(
-        temperature,
-        tint,
-        strength,
-        sample,
-        context.working_color_space,
-    )
-    .map_err(|error| error.to_string())
+    crate::WhiteBalanceWorkbookGrade::new(temperature, tint, strength, sample, working_color_space)
+        .map_err(|error| error.to_string())
 }
 
-/// The structural Circle & Ellipse dialect selected from a stored bag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CircleEllipseDialect {
-    /// The old ten-key bag: numeric edge width and lazy Contextual Slider.
-    Legacy,
-    /// The fresh eleven-key bag: radius_y, five-mode edge_mode and active
-    /// Contextual Slider.
-    V2,
-}
-
-/// Classifies a Circle & Ellipse bag by its keys, never by its magnitudes.
-///
-/// A bag with `radius_y` and `edge_mode` but no legacy `edge` is v2; a bag
-/// with legacy `edge` but neither v2-only key is legacy. Any mixed or partial
-/// bag is rejected so there is no silent migration or guess.
-pub(crate) fn circle_ellipse_dialect(effect: &EffectNode) -> Result<CircleEllipseDialect, String> {
-    if effect.effect_type != EffectType::CircleEllipse {
-        return Err("Circle & Ellipse dialect requested for another effect type".to_owned());
-    }
-    let has = |name: &str| {
-        let id = builtin_parameter_id(&EffectType::CircleEllipse, name);
-        effect
-            .properties
-            .iter()
-            .any(|(_, property)| property.descriptor.parameter_id() == &id)
-    };
-    let has_edge = has("edge");
-    let has_radius_y = has("radius_y");
-    let has_edge_mode = has("edge_mode");
-    if has_edge && (has_radius_y || has_edge_mode) {
-        return Err(
-            "Circle & Ellipse bag mixes the legacy edge parameter with v2 radius_y/edge_mode"
-                .to_owned(),
-        );
-    }
-    if has_radius_y || has_edge_mode {
-        if !(has_radius_y && has_edge_mode) {
-            return Err("Circle & Ellipse v2 requires both radius_y and edge_mode".to_owned());
-        }
-        return Ok(CircleEllipseDialect::V2);
-    }
-    if has_edge {
-        return Ok(CircleEllipseDialect::Legacy);
-    }
-    Err(
-        "Circle & Ellipse properties must carry either the legacy edge bag or the full v2 bag"
-            .to_owned(),
-    )
-}
-
-/// Evaluates and strictly validates a v2 Circle & Ellipse node at `context.time`.
-///
-/// Every one of the eleven v2 controls must be present and have its declared
-/// value type; the grade constructor then enforces finiteness, inclusive
-/// ranges, the five enum keys, non-dissolve blending and radix canonicalisation.
-pub(crate) fn circle_ellipse_v2_parameters(
+/// Evaluate both semi-axes, edge controls and compositing in the owner space.
+pub(crate) fn circle_ellipse_parameters(
     effect: &EffectNode,
     context: &EffectEvalContext,
 ) -> Result<crate::CircleEllipseV2Grade, String> {
@@ -7269,44 +6517,38 @@ pub(crate) fn circle_ellipse_v2_parameters(
         let id = builtin_parameter_id(&EffectType::CircleEllipse, name);
         effect
             .evaluate_parameter(&id, context.time)
-            .ok_or_else(|| format!("Circle & Ellipse v2 {name} could not be evaluated"))
+            .ok_or_else(|| format!("Circle & Ellipse {name} could not be evaluated"))
     };
     let number = |name: &str| match value(name)? {
         PropertyValue::Float(number) => Ok(number),
         _ => Err(format!(
-            "Circle & Ellipse v2 {name} must be a Float property value"
+            "Circle & Ellipse {name} must be a Float property value"
         )),
     };
     let center = match value("center")? {
         PropertyValue::Vec2(point) => [point.x, point.y],
-        _ => return Err("Circle & Ellipse v2 center must be a Vec2 property value".to_owned()),
+        _ => return Err("Circle & Ellipse center must be a Vec2 property value".to_owned()),
     };
     let edge_mode = match value("edge_mode")? {
-        PropertyValue::Enum(key) => {
-            crate::CircleEllipseEdgeMode::from_key(&key).ok_or_else(|| {
-                format!("Circle & Ellipse v2 edge_mode {key} is not a declared option")
-            })?
-        }
+        PropertyValue::Enum(key) => crate::CircleEllipseEdgeMode::from_key(&key)
+            .ok_or_else(|| format!("Circle & Ellipse edge_mode {key} is not a declared option"))?,
         _ => {
-            return Err("Circle & Ellipse v2 edge_mode must be an Enum property value".to_owned());
+            return Err("Circle & Ellipse edge_mode must be an Enum property value".to_owned());
         }
     };
     let invert = match value("invert")? {
         PropertyValue::Bool(value) => value,
-        _ => return Err("Circle & Ellipse v2 invert must be a Bool property value".to_owned()),
+        _ => return Err("Circle & Ellipse invert must be a Bool property value".to_owned()),
     };
     let color = match value("color")? {
         PropertyValue::Color(color) => [color.r, color.g, color.b],
-        _ => return Err("Circle & Ellipse v2 color must be a Color property value".to_owned()),
+        _ => return Err("Circle & Ellipse color must be a Color property value".to_owned()),
     };
     let blend_mode = match value("blend_mode")? {
-        PropertyValue::Enum(key) => {
-            crate::fractal_noise::blend_mode_from_key(&key).ok_or_else(|| {
-                format!("Circle & Ellipse v2 blend_mode {key} is not a declared option")
-            })?
-        }
+        PropertyValue::Enum(key) => crate::fractal_noise::blend_mode_from_key(&key)
+            .ok_or_else(|| format!("Circle & Ellipse blend_mode {key} is not a declared option"))?,
         _ => {
-            return Err("Circle & Ellipse v2 blend_mode must be an Enum property value".to_owned());
+            return Err("Circle & Ellipse blend_mode must be an Enum property value".to_owned());
         }
     };
     crate::CircleEllipseV2Grade::new(
@@ -7414,11 +6656,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         },
         EffectType::ChromaKey => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-            // The six-control workbook dialect may append the existing matte
-            // feather box blur, whose halo is wider than legacy PixelLocal.
-            // Per-instance dialect narrowing preserves the old contract for
-            // four-key nodes and returns the emitted requirements for workbook
-            // nodes.
+            // The evaluated stage narrows this to the emitted smoothing halo.
             roi_propagation: EffectRoiPropagation::FullFrame,
             topology: EffectGraphTopology::GeneralDag,
             ..cpu_linear

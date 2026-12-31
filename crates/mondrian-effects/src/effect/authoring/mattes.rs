@@ -4,11 +4,7 @@ use super::*;
 
 pub(super) static QUALIFIER: Builtin = Builtin {
     define: |properties, effect_type| {
-        // KEY-14 Stage A/B: fresh nodes are the additive HSL Keyer v2 bag.
-        // All 19 legacy keys are retained verbatim by identity for KEY-02
-        // Color Range authoring and matte-preview; the 22 new keys follow
-        // in workbook order. Old 19-key bags are frozen by
-        // `legacy_qualifier_properties` and never reach this schema.
+        // HSL and sampled colour range share one selection and matte pipeline.
         define_builtin_enum_property(
             properties,
             effect_type,
@@ -334,176 +330,40 @@ pub(super) static QUALIFIER: Builtin = Builtin {
             Some(1.0),
         );
     },
-    factory: Factory::Frame(|effect_type| {
-        let mode_id = builtin_parameter_id(effect_type, "mode");
-        let samples_id = builtin_parameter_id(effect_type, "samples");
-        let hue_center_id = builtin_parameter_id(effect_type, "hue_center");
-        let hue_width_id = builtin_parameter_id(effect_type, "hue_width");
-        let hue_softness_id = builtin_parameter_id(effect_type, "hue_softness");
-        let saturation_low_id = builtin_parameter_id(effect_type, "saturation_low");
-        let saturation_high_id = builtin_parameter_id(effect_type, "saturation_high");
-        let saturation_softness_id = builtin_parameter_id(effect_type, "saturation_softness");
-        let luminance_low_id = builtin_parameter_id(effect_type, "luminance_low");
-        let luminance_high_id = builtin_parameter_id(effect_type, "luminance_high");
-        let luminance_softness_id = builtin_parameter_id(effect_type, "luminance_softness");
-        let tolerance_id = builtin_parameter_id(effect_type, "three_d_tolerance");
-        let three_d_softness_id = builtin_parameter_id(effect_type, "three_d_softness");
-        let denoise_radius_id = builtin_parameter_id(effect_type, "denoise_radius");
-        let blur_radius_id = builtin_parameter_id(effect_type, "blur_radius");
-        let clean_black_id = builtin_parameter_id(effect_type, "clean_black");
-        let clean_white_id = builtin_parameter_id(effect_type, "clean_white");
-        let invert_id = builtin_parameter_id(effect_type, "invert");
-        let matte_preview_id = builtin_parameter_id(effect_type, "matte_preview");
-        Arc::new(move |effect, context, graph| {
+    factory: Factory::Frame(|_| {
+        Arc::new(|effect, context, graph| {
             let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
                 effect_id: effect.id,
                 reason,
             };
-            if crate::qualifier_keyer::qualifier_keyer_dialect(effect).map_err(&invalid)?
-                == crate::qualifier_keyer::QualifierKeyerDialect::HslKeyer
-            {
-                let prepared = crate::qualifier_keyer::qualifier_keyer_parameters(
-                    effect,
-                    context.time,
-                    context.working_color_space,
-                )
-                .map_err(&invalid)?;
-                let matte_preview = prepared.matte_preview();
-                let source = graph.current_output();
-                let matte = graph.append_unary_in_domain(
-                    EffectRenderOp::QualifierKeyer { keyer: Arc::new(prepared) },
-                    EffectColorDomainContract {
-                        input: EffectColorDomain::SceneLinearRgb,
-                        output: EffectColorDomain::AlphaMask,
-                    },
-                );
-                // The fresh invert is folded into the matte before finesse,
-                // so neither the preview nor the Mask may apply it again.
-                let output = if matte_preview {
-                    graph.append_unary_in_domain(
-                        EffectRenderOp::MattePreview { invert: false },
-                        EffectColorDomainContract {
-                            input: EffectColorDomain::AlphaMask,
-                            output: EffectColorDomain::SceneLinearRgb,
-                        },
-                    )
-                } else {
-                    graph.add_mask(source, matte, false, crate::MaskOp::Add)
-                };
-                graph.set_current_output(output);
-                return Ok(());
-            }
-            let samples = effect
-                .evaluate_qualifier_samples_parameter(&samples_id, context.time)
-                .unwrap_or_else(mondrian_core::automation::QualifierSampleSet::green_screen);
-            let mode = match effect.evaluate_enum_parameter(&mode_id, context.time).as_deref() {
-                Some("three_dimensional") => crate::QualifierMode::ThreeDimensional,
-                _ => crate::QualifierMode::Hsl,
-            };
-            let denoise_radius = match effect.evaluate_parameter(&denoise_radius_id, context.time) {
-                Some(PropertyValue::Int(value)) => {
-                    value.clamp(0, i64::from(crate::MAX_QUALIFIER_DENOISE_RADIUS)) as u32
-                }
-                _ => 0,
-            };
-            let prepared = crate::PreparedQualifier::new(
-                crate::QualifierAuthoring {
-                    mode,
-                    hue_center_degrees: effect.evaluate_f32_parameter(
-                        &hue_center_id,
-                        context.time,
-                        120.0,
-                    ),
-                    hue_width_degrees: effect.evaluate_f32_parameter(
-                        &hue_width_id,
-                        context.time,
-                        80.0,
-                    ),
-                    hue_softness_degrees: effect.evaluate_f32_parameter(
-                        &hue_softness_id,
-                        context.time,
-                        20.0,
-                    ),
-                    saturation_low: effect.evaluate_f32_parameter(
-                        &saturation_low_id,
-                        context.time,
-                        0.2,
-                    ),
-                    saturation_high: effect.evaluate_f32_parameter(
-                        &saturation_high_id,
-                        context.time,
-                        1.0,
-                    ),
-                    saturation_softness: effect.evaluate_f32_parameter(
-                        &saturation_softness_id,
-                        context.time,
-                        0.1,
-                    ),
-                    luminance_low: effect.evaluate_f32_parameter(
-                        &luminance_low_id,
-                        context.time,
-                        0.0,
-                    ),
-                    luminance_high: effect.evaluate_f32_parameter(
-                        &luminance_high_id,
-                        context.time,
-                        1.0,
-                    ),
-                    luminance_softness: effect.evaluate_f32_parameter(
-                        &luminance_softness_id,
-                        context.time,
-                        0.1,
-                    ),
-                    samples: (mode == crate::QualifierMode::ThreeDimensional).then_some(&samples),
-                    three_d_tolerance: effect.evaluate_f32_parameter(
-                        &tolerance_id,
-                        context.time,
-                        0.12,
-                    ),
-                    three_d_softness: effect.evaluate_f32_parameter(
-                        &three_d_softness_id,
-                        context.time,
-                        0.08,
-                    ),
-                    denoise_radius,
-                    blur_radius: effect.evaluate_f32_parameter(&blur_radius_id, context.time, 0.0),
-                    clean_black: effect.evaluate_f32_parameter(&clean_black_id, context.time, 0.0),
-                    clean_white: effect.evaluate_f32_parameter(&clean_white_id, context.time, 0.0),
-                },
+            let prepared = crate::qualifier_keyer::compile_keyer(
+                effect,
+                context.time,
                 context.working_color_space,
             )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
-            let invert = matches!(
-                effect.evaluate_parameter(&invert_id, context.time),
-                Some(PropertyValue::Bool(true))
-            );
-            let matte_preview = matches!(
-                effect.evaluate_parameter(&matte_preview_id, context.time),
-                Some(PropertyValue::Bool(true))
-            );
+            .map_err(invalid)?;
+            let matte_preview = prepared.matte_preview();
             let source = graph.current_output();
             let matte = graph.append_unary_in_domain(
-                EffectRenderOp::Qualifier { qualifier: Arc::new(prepared) },
+                EffectRenderOp::QualifierKeyer { keyer: Arc::new(prepared) },
                 EffectColorDomainContract {
                     input: EffectColorDomain::SceneLinearRgb,
                     output: EffectColorDomain::AlphaMask,
                 },
             );
+            // Inversion is folded into the matte before finesse,
+            // so neither the preview nor the Mask may apply it again.
             let output = if matte_preview {
                 graph.append_unary_in_domain(
-                    EffectRenderOp::MattePreview { invert },
+                    EffectRenderOp::MattePreview { invert: false },
                     EffectColorDomainContract {
                         input: EffectColorDomain::AlphaMask,
                         output: EffectColorDomain::SceneLinearRgb,
                     },
                 )
             } else {
-                graph.add_mask(source, matte, invert, crate::MaskOp::Add)
+                graph.add_mask(source, matte, false, crate::MaskOp::Add)
             };
             graph.set_current_output(output);
             Ok(())

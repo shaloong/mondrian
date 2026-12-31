@@ -1,6 +1,4 @@
-//! Schema, compatibility, graph and CPU execution contracts for the KEY-12
-//! workbook Luma Key dialect. The exhaustive low-level kernel oracle lives in
-//! `luma_key.rs`; these tests pin the public graph and authoring boundary.
+//! Five-control Luma Key authoring and matte execution.
 
 use std::collections::HashMap;
 
@@ -43,9 +41,18 @@ fn workbook(parameters: &[(&str, PropertyValue)]) -> EffectNode {
     effect
 }
 
-fn legacy_node() -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::LumaKey);
-    effect.properties = crate::effect::legacy_luma_key_properties();
+fn three_control_node() -> EffectNode {
+    let mut effect = EffectNode::new(EffectType::LumaKey);
+    for (name, value) in [
+        ("threshold", PropertyValue::Float(0.5)),
+        ("softness", PropertyValue::Float(0.1)),
+        ("invert", PropertyValue::Bool(false)),
+    ] {
+        effect.properties.define(
+            mondrian_core::automation::PropertyDescriptor::new(property_path(name), name, value)
+                .with_parameter_id(property_id(name)),
+        );
+    }
     effect
 }
 
@@ -496,28 +503,31 @@ fn edge_thin_and_feather_run_on_the_alpha_mask_before_masking_the_source() {
 }
 
 #[test]
-fn workbook_dialect_rejects_incomplete_mixed_unknown_and_out_of_range_bags() {
+fn luma_key_rejects_incomplete_mixed_unknown_and_out_of_range_bags() {
     let base = workbook(&[]);
-    for parameter in ["key_type", "threshold_levels", "edge_feather"] {
+    for parameter in [
+        "key_type",
+        "threshold_levels",
+        "tolerance_levels",
+        "edge_thin",
+        "edge_feather",
+    ] {
         let error = build_effect_render_graph(
             &[remove_parameter(&base, parameter)],
             tt(0),
             TEST_WORKING_SPACE,
         )
         .expect_err("incomplete workbook bag must fail");
-        assert_invalid_author(
-            &error,
-            "key_type, threshold_levels, tolerance_levels, edge_thin and edge_feather",
-        );
+        assert_invalid_author(&error, parameter);
     }
 
     let mut mixed = workbook(&[]);
-    for (_, property) in crate::effect::legacy_luma_key_properties().iter() {
+    for (_, property) in three_control_node().properties.iter() {
         mixed.properties.upsert(property.clone());
     }
     let error = build_effect_render_graph(&[mixed], tt(0), TEST_WORKING_SPACE)
         .expect_err("mixed workbook and legacy bag must fail");
-    assert_invalid_author(&error, "must not be mixed with legacy");
+    assert_invalid_author(&error, ".invert");
 
     let cases: Vec<(&str, serde_json::Value, &str)> = vec![
         (
@@ -658,69 +668,49 @@ fn luma_key_branch_requires_the_same_source_and_add_operation() {
 }
 
 #[test]
-fn legacy_luma_key_bags_remain_legacy_and_never_gain_the_workbook_dialect() {
-    let legacy = legacy_node();
-    assert_eq!(legacy.properties.iter().count(), 3);
-    let graph = built_graph(&legacy);
-    assert!(built_mattes(&graph).is_empty());
-    assert!(graph_ops(&graph)
-        .iter()
-        .any(|op| matches!(op, EffectRenderOp::Qualifier { .. })));
-
-    let compiled = compile_clip_effect_graph(
-        std::slice::from_ref(&legacy),
-        &[],
-        tt(0),
-        TEST_WORKING_SPACE,
-    )
-    .expect("legacy Luma Key compiles");
-    assert!(
-        compiled
-            .execution_envelope()
-            .admit_single_frame_backend(
-                EffectProcessingBackend::Gpu,
-                EffectWorkingPrecision::Float32
-            )
-            .is_ok(),
-        "legacy Luma Key keeps its GPU-admitted qualifier lane"
-    );
-    let document = serde_json::to_vec(&legacy).expect("serialize legacy node");
-    let reopened: EffectNode = serde_json::from_slice(&document).expect("reopen legacy node");
-    assert_eq!(reopened.properties.iter().count(), 3);
-    assert!(built_mattes(&built_graph(&reopened)).is_empty());
-
-    // A tab with key_type but none of the other new fields is a malformed
-    // workbook, not a reason to fall back to the old threshold kernel.
-    let partial = remove_parameter(&workbook(&[]), "edge_thin");
-    assert_invalid_author(
-        &build_effect_render_graph(&[partial], tt(0), TEST_WORKING_SPACE)
-            .expect_err("partial workbook must not fall back"),
-        "exactly key_type, threshold_levels, tolerance_levels, edge_thin and edge_feather",
-    );
+fn luma_key_rejects_three_control_nodes_before_admitting_any_graph() {
+    let node = three_control_node();
+    assert_eq!(node.properties.iter().count(), 3);
+    let document = serde_json::to_vec(&node).unwrap();
+    let reopened: EffectNode = serde_json::from_slice(&document).unwrap();
+    let error = compile_clip_effect_graph(&[reopened], &[], tt(0), TEST_WORKING_SPACE).unwrap_err();
+    for key in [
+        "key_type",
+        "threshold_levels",
+        "tolerance_levels",
+        "edge_thin",
+        "edge_feather",
+        "softness",
+        "invert",
+    ] {
+        assert_invalid_author(&error, key);
+    }
 }
 
 #[test]
-fn prepared_schema_validation_accepts_the_workbook_and_frozen_legacy_contracts() {
+fn prepared_luma_key_requires_only_the_five_declared_controls() {
     let definition = crate::effect_definition(&EffectType::LumaKey).expect("Luma Key definition");
     crate::prepared::validate_effect_schema_in_project(&workbook(&[]), &definition, None)
         .expect("fresh workbook schema must validate");
-    crate::prepared::validate_effect_schema_in_project(&legacy_node(), &definition, None)
-        .expect("frozen legacy schema must stay loadable");
+    let error = crate::prepared::validate_effect_schema_in_project(
+        &three_control_node(),
+        &definition,
+        None,
+    )
+    .unwrap_err();
+    assert_invalid_author(&error, "key_type");
 
     let missing = remove_parameter(&workbook(&[]), "edge_feather");
     let error = crate::prepared::validate_effect_schema_in_project(&missing, &definition, None)
         .expect_err("partial workbook schema must fail prepared validation");
-    assert_invalid_author(
-        &error,
-        "exactly key_type, threshold_levels, tolerance_levels, edge_thin and edge_feather",
-    );
+    assert_invalid_author(&error, "edge_feather");
     let mut mixed = workbook(&[]);
-    for (_, property) in crate::effect::legacy_luma_key_properties().iter() {
+    for (_, property) in three_control_node().properties.iter() {
         mixed.properties.upsert(property.clone());
     }
     let error = crate::prepared::validate_effect_schema_in_project(&mixed, &definition, None)
         .expect_err("mixed schema must fail prepared validation");
-    assert_invalid_author(&error, "must not be mixed with legacy");
+    assert_invalid_author(&error, ".invert");
 }
 
 #[test]

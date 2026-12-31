@@ -1,12 +1,7 @@
 //! COL-01 Lumetri Color Stage A+B+C (`builtin.lumetri_color`): clean-room CPU
 //! Float32 Basic Correction + HDR + Creative + HSL Secondary + Vignette kernel.
 //!
-//! This is a new built-in effect, not a third dialect of
-//! `builtin.basic_correction`, `builtin.color_wheel`, `builtin.white_balance`,
-//! `builtin.vignette` or any other existing builtin. Those definitions keep
-//! their own schemas, ops, pixels and hash tags unchanged. This module owns the
-//! new `builtin.lumetri_color` key and the new `EffectRenderOp::LumetriColor`
-//! operation (hash/shape tag `204`, next free `205`).
+//! The integrated grade has one 36-control schema and a dedicated render operation.
 //!
 //! # Workbook scope (Stage A+B+C)
 //!
@@ -239,7 +234,6 @@
 mod device;
 pub use device::{ColorGradeControls, ColorGradePlan};
 
-use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
@@ -971,9 +965,7 @@ pub enum LumetriColorError {
     /// Lumetri Color controls were requested for a different effect type.
     #[error("Lumetri Color controls may only be evaluated on builtin.lumetri_color")]
     WrongEffectType,
-    /// The stored bag is not exactly the 13-key Stage A prefix, the complete
-    /// 20-key Stage A+B bag or the complete 36-key Stage A+B+C bag (missing,
-    /// extra, stale or duplicate keys).
+    /// A descriptor differs from the registered 36-control layout.
     #[error("invalid Lumetri Color bag: {reason}")]
     InvalidBag {
         /// Human-readable structural diagnostic naming the affected keys.
@@ -1011,19 +1003,6 @@ pub enum LumetriColorError {
         /// The rejected stored enum key.
         value: String,
     },
-}
-
-/// The three accepted stored bag prefixes for the Stage A+B+C schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LumetriColorDialect {
-    /// Exactly the thirteen Stage A keys; the Stage B tail is neutral and must
-    /// not be written back to the stored bag.
-    StageA,
-    /// The complete twenty-key Stage A+B bag; the Stage C tail is neutral and
-    /// must not be written back to the stored bag.
-    StageB,
-    /// The complete thirty-six-key Stage A+B+C bag.
-    StageC,
 }
 
 /// Failure to execute the Lumetri Color CPU kernel. `E` is the caller's
@@ -2164,140 +2143,10 @@ fn lumetri_color_parameter_id(parameter: &str) -> mondrian_core::ParameterId {
         .expect("builtin Lumetri Color parameter identity")
 }
 
-/// Classifies the stored bag of a Lumetri Color node as the exact 13-key Stage
-/// A prefix, the complete 20-key Stage A+B bag, the complete 36-key Stage
-/// A+B+C bag, or a fail-closed diagnostic.
-///
-/// The classification is definition-stable and placement-independent. A 13-key
-/// Stage A bag is accepted as-is with its Stage B and C tails neutral; a 20-key
-/// Stage A+B bag is accepted with its Stage C tail neutral; neither is ever
-/// rewritten or back-filled. Any 14..=19-key partial bag, any 21..=35-key
-/// partial bag, mixed/stale/extra key, duplicate identity or missing Stage A
-/// key is rejected; the diagnostic lists all missing keys (so partial bags name
-/// the missing Stage B/C keys), any unexpected keys and any Stage B/C controls
-/// present.
-///
-/// # Errors
-///
-/// Returns a human-readable diagnostic for non-`builtin.lumetri_color` effects
-/// and for every non-canonical bag; prepared/graph validation maps it to
-/// `InvalidAuthorState`.
-pub fn lumetri_color_dialect(effect: &EffectNode) -> Result<LumetriColorDialect, String> {
-    if effect.effect_type != EffectType::LumetriColor {
-        return Err(format!(
-            "effect `{}` is not a builtin.lumetri_color instance",
-            effect.effect_type.key()
-        ));
-    }
-    let stored = effect
-        .properties
-        .iter()
-        .map(|(_, property)| property.descriptor.parameter_id())
-        .collect::<Vec<&mondrian_core::ParameterId>>();
-    let mut unique = HashSet::with_capacity(stored.len());
-    for parameter_id in &stored {
-        if !unique.insert(*parameter_id) {
-            return Err(format!(
-                "duplicate builtin.lumetri_color parameter identity `{}`",
-                parameter_id.as_str()
-            ));
-        }
-    }
-    let stage_a_ids = LUMETRI_COLOR_STAGE_A_PARAMETER_IDS.map(lumetri_color_parameter_id);
-    let stage_b_ids = LUMETRI_COLOR_STAGE_B_PARAMETER_IDS.map(lumetri_color_parameter_id);
-    let stage_c_ids = LUMETRI_COLOR_STAGE_C_PARAMETER_IDS.map(lumetri_color_parameter_id);
-    let missing_a = stage_a_ids
-        .iter()
-        .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
-        .map(|id| id.as_str().to_owned())
-        .collect::<Vec<_>>();
-    let missing_b = stage_b_ids
-        .iter()
-        .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
-        .map(|id| id.as_str().to_owned())
-        .collect::<Vec<_>>();
-    let missing_c = stage_c_ids
-        .iter()
-        .filter(|id| !stored.iter().any(|stored_id| stored_id.as_str() == id.as_str()))
-        .map(|id| id.as_str().to_owned())
-        .collect::<Vec<_>>();
-    let mut present_b = stored
-        .iter()
-        .filter(|stored_id| stage_b_ids.iter().any(|id| id.as_str() == stored_id.as_str()))
-        .map(|id| id.as_str().to_owned())
-        .collect::<Vec<_>>();
-    let mut present_c = stored
-        .iter()
-        .filter(|stored_id| stage_c_ids.iter().any(|id| id.as_str() == stored_id.as_str()))
-        .map(|id| id.as_str().to_owned())
-        .collect::<Vec<_>>();
-    let mut unexpected = stored
-        .iter()
-        .filter(|stored_id| {
-            !stage_a_ids.iter().any(|stage_a| stage_a.as_str() == stored_id.as_str())
-                && !stage_b_ids.iter().any(|stage_b| stage_b.as_str() == stored_id.as_str())
-                && !stage_c_ids.iter().any(|stage_c| stage_c.as_str() == stored_id.as_str())
-        })
-        .map(|id| id.as_str().to_owned())
-        .collect::<Vec<_>>();
-    let mut missing = missing_a
-        .iter()
-        .chain(missing_b.iter())
-        .chain(missing_c.iter())
-        .cloned()
-        .collect::<Vec<_>>();
-    missing.sort_unstable();
-    unexpected.sort_unstable();
-    present_b.sort_unstable();
-    present_c.sort_unstable();
-    let has_all_a = missing_a.is_empty();
-    let has_all_b = missing_b.is_empty();
-    let has_all_c = missing_c.is_empty();
-    let only_a = stored
-        .iter()
-        .all(|id| stage_a_ids.iter().any(|stage_a| stage_a.as_str() == id.as_str()));
-    let only_ab = stored.iter().all(|id| {
-        stage_a_ids.iter().any(|stage_a| stage_a.as_str() == id.as_str())
-            || stage_b_ids.iter().any(|stage_b| stage_b.as_str() == id.as_str())
-    });
-    if has_all_a && has_all_b && has_all_c && unexpected.is_empty() {
-        return Ok(LumetriColorDialect::StageC);
-    }
-    if has_all_a && has_all_b && only_ab {
-        return Ok(LumetriColorDialect::StageB);
-    }
-    if has_all_a && only_a {
-        return Ok(LumetriColorDialect::StageA);
-    }
-    Err(format!(
-        "Lumetri Color bag must carry exactly the 13 Stage-A controls, the complete 20-key Stage-A+B bag or the complete 36-key Stage-A+B+C bag; missing: {missing:?}; unexpected: {unexpected:?}{}{}",
-        if present_b.is_empty() {
-            String::new()
-        } else {
-            format!("; Stage-B controls present: {present_b:?}")
-        },
-        if present_c.is_empty() {
-            String::new()
-        } else {
-            format!("; Stage-C controls present: {present_c:?}")
-        }
-    ))
-}
-
 /// Evaluates a Lumetri Color node at `time` and validates all accepted controls
 /// for `working_color_space`.
 ///
-/// A 13-key Stage A bag reads its thirteen controls and leaves the Stage B and
-/// Stage C fields at their documented neutral defaults. A complete 20-key Stage
-/// A+B bag also reads the Look menu, intensity, faded film, creative sharpen,
-/// vibrance, creative saturation and tint balance, leaving Stage C at neutral
-/// defaults. A complete 36-key Stage A+B+C bag reads all of the above plus the
-/// three HSL anchor Colors, Show/Invert Mask, denoise, blur, the five correction
-/// controls and amount/midpoint/roundness/feather. Every stored control is read
-/// at the exact authored time and validated in schema order: missing, extra,
-/// duplicate, wrong-type, non-finite, out-of-range and unknown Look keys fail
-/// closed with the parameter named. No value is defaulted into the bag,
-/// clamped or migrated from another effect.
+/// All 36 controls are required, including currently inactive controls.
 ///
 /// # Errors
 ///
@@ -2313,8 +2162,10 @@ pub fn lumetri_color_grade_from_node(
     if effect.effect_type != EffectType::LumetriColor {
         return Err(LumetriColorError::WrongEffectType);
     }
-    let dialect =
-        lumetri_color_dialect(effect).map_err(|reason| LumetriColorError::InvalidBag { reason })?;
+    let definition = crate::effect::effect_definition(&effect.effect_type)
+        .expect("registered Lumetri Color definition");
+    crate::prepared::validate_parameter_layout(&effect.properties, definition.default_properties())
+        .map_err(|reason| LumetriColorError::InvalidBag { reason })?;
     let value = |parameter: &'static str| -> Result<PropertyValue, LumetriColorError> {
         effect
             .evaluate_parameter(&lumetri_color_parameter_id(parameter), time)
@@ -2353,7 +2204,7 @@ pub fn lumetri_color_grade_from_node(
     let whites = number("whites")?;
     let blacks = number("blacks")?;
     let hdr_specular = number("hdr_specular")?;
-    let mut parameters = LumetriColorParameters {
+    let parameters = LumetriColorParameters {
         high_dynamic_range,
         basic_hdr_white,
         white_balance,
@@ -2367,46 +2218,40 @@ pub fn lumetri_color_grade_from_node(
         whites,
         blacks,
         hdr_specular,
-        ..LumetriColorParameters::documented_defaults()
-    };
-    if dialect != LumetriColorDialect::StageA {
-        parameters.look = match value("look")? {
+        look: match value("look")? {
             PropertyValue::Enum(key) => LumetriColorLook::from_key(&key)
                 .ok_or(LumetriColorError::InvalidOption { parameter: "look", value: key })?,
             _ => return Err(LumetriColorError::WrongType { parameter: "look" }),
-        };
-        parameters.look_intensity = number("look_intensity")?;
-        parameters.faded_film = number("faded_film")?;
-        parameters.creative_sharpen = number("creative_sharpen")?;
-        parameters.vibrance = number("vibrance")?;
-        parameters.creative_saturation = number("creative_saturation")?;
-        parameters.tint_balance = number("tint_balance")?;
-    }
-    if dialect == LumetriColorDialect::StageC {
-        parameters.hsl_set_color = color_value("hsl_set_color")?;
-        parameters.hsl_add_color = color_value("hsl_add_color")?;
-        parameters.hsl_remove_color = color_value("hsl_remove_color")?;
-        parameters.hsl_show_mask = boolean("hsl_show_mask")?;
-        parameters.hsl_invert_mask = boolean("hsl_invert_mask")?;
-        parameters.hsl_denoise = number("hsl_denoise")?;
-        parameters.hsl_blur = number("hsl_blur")?;
-        parameters.hsl_correction_temperature = number("hsl_correction_temperature")?;
-        parameters.hsl_correction_tint = number("hsl_correction_tint")?;
-        parameters.hsl_correction_contrast = number("hsl_correction_contrast")?;
-        parameters.hsl_correction_sharpen = number("hsl_correction_sharpen")?;
-        parameters.hsl_correction_saturation = number("hsl_correction_saturation")?;
-        parameters.vignette_amount = number("vignette_amount")?;
-        parameters.vignette_midpoint = number("vignette_midpoint")?;
-        parameters.vignette_roundness = number("vignette_roundness")?;
-        parameters.vignette_feather = number("vignette_feather")?;
-    }
+        },
+        look_intensity: number("look_intensity")?,
+        faded_film: number("faded_film")?,
+        creative_sharpen: number("creative_sharpen")?,
+        vibrance: number("vibrance")?,
+        creative_saturation: number("creative_saturation")?,
+        tint_balance: number("tint_balance")?,
+        hsl_set_color: color_value("hsl_set_color")?,
+        hsl_add_color: color_value("hsl_add_color")?,
+        hsl_remove_color: color_value("hsl_remove_color")?,
+        hsl_show_mask: boolean("hsl_show_mask")?,
+        hsl_invert_mask: boolean("hsl_invert_mask")?,
+        hsl_denoise: number("hsl_denoise")?,
+        hsl_blur: number("hsl_blur")?,
+        hsl_correction_temperature: number("hsl_correction_temperature")?,
+        hsl_correction_tint: number("hsl_correction_tint")?,
+        hsl_correction_contrast: number("hsl_correction_contrast")?,
+        hsl_correction_sharpen: number("hsl_correction_sharpen")?,
+        hsl_correction_saturation: number("hsl_correction_saturation")?,
+        vignette_amount: number("vignette_amount")?,
+        vignette_midpoint: number("vignette_midpoint")?,
+        vignette_roundness: number("vignette_roundness")?,
+        vignette_feather: number("vignette_feather")?,
+    };
     LumetriColorGrade::new(parameters, working_color_space)
 }
 
 /// Keeps Lumetri Color authoring errors parameter-named when the generic
 /// property-schema gate rejects an out-of-range, non-finite, wrong-type or
-/// invalid-option value first. Valid Stage A, Stage A+B or Stage A+B+C bags
-/// return `None` and keep the generic schema message.
+/// invalid-option value first.
 pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> {
     if effect.effect_type != EffectType::LumetriColor {
         return None;

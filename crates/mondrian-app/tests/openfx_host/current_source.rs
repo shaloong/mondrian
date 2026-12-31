@@ -748,7 +748,7 @@ fn run_cpu_prefix(consumer_kind: &EffectType, samplings: [ImageSampling; 2]) {
     let mut grain = instantiate_effect_node(EffectType::Grain).unwrap();
     grain
         .set_static_value_by_parameter(
-            &EffectType::Grain.parameter_id("amount").expect("builtin Grain amount identity"),
+            &EffectType::Grain.parameter_id("intensity").expect("grain intensity"),
             PropertyValue::Float(0.25),
         )
         .unwrap();

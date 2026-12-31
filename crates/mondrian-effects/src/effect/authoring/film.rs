@@ -7,32 +7,6 @@ pub(super) static VIGNETTE: Builtin = Builtin {
         define_builtin_property(
             properties,
             effect_type,
-            "intensity",
-            "暗角",
-            "暗角强度",
-            PropertyValue::Float(0.35),
-            Some(0.0),
-            Some(1.0),
-            Some(0.01),
-        );
-        define_builtin_property(
-            properties,
-            effect_type,
-            "feather",
-            "暗角",
-            "暗角羽化",
-            PropertyValue::Float(0.6),
-            Some(0.0),
-            Some(1.0),
-            Some(0.01),
-        );
-        // FLM-04 controlled dialect. All five are part of the fresh
-        // builtin schema, so a freshly created node always selects the
-        // controlled path even though its legacy values still have
-        // descriptor defaults for old-project compatibility.
-        define_builtin_property(
-            properties,
-            effect_type,
             "amount",
             "暗角",
             "数量",
@@ -86,40 +60,32 @@ pub(super) static VIGNETTE: Builtin = Builtin {
             Some(1.0),
         );
     },
-    factory: Factory::Frame(|effect_type| {
-        let intensity_id = builtin_parameter_id(effect_type, "intensity");
-        let feather_id = builtin_parameter_id(effect_type, "feather");
+    factory: Factory::Frame(|_| {
         Arc::new(move |effect, context, graph| {
-            if let Some(grade) = crate::vignette::controlled_grade_if_present(effect, context.time)
-                .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason,
-                })?
-            {
-                if grade.is_identity() {
-                    return Ok(());
-                }
-                let prepared = match context.frame_context {
-                    Some(frame_context) => {
-                        let geometry = frame_context.project_geometry();
-                        crate::VignettePrepared::new(grade, geometry.width(), geometry.height())
-                            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                                effect_key: effect.effect_type.key(),
-                                effect_id: effect.id,
-                                reason: error.to_string(),
-                            })?
+            let grade =
+                crate::vignette::grade_from_node(effect, context.time).map_err(|reason| {
+                    EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason,
                     }
-                    None => crate::VignettePrepared::deferred(grade),
-                };
-                graph.append_unary(EffectRenderOp::VignetteControlled { grade: prepared });
+                })?;
+            if grade.is_identity() {
                 return Ok(());
             }
-            let intensity = effect.evaluate_f32_parameter(&intensity_id, context.time, 0.0);
-            let feather = effect.evaluate_f32_parameter(&feather_id, context.time, 0.65);
-            if intensity.abs() > 1.0e-4 {
-                graph.append_unary(EffectRenderOp::Vignette { intensity, feather });
-            }
+            let prepared = match context.frame_context {
+                Some(frame_context) => {
+                    let geometry = frame_context.project_geometry();
+                    crate::VignettePrepared::new(grade, geometry.width(), geometry.height())
+                        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: error.to_string(),
+                        })?
+                }
+                None => crate::VignettePrepared::deferred(grade),
+            };
+            graph.append_unary(EffectRenderOp::VignetteControlled { grade: prepared });
             Ok(())
         })
     }),
@@ -127,26 +93,7 @@ pub(super) static VIGNETTE: Builtin = Builtin {
 
 pub(super) static CHROMATIC_ABERRATION: Builtin = Builtin {
     define: |properties, effect_type| {
-        // Legacy amount stays first and its descriptor is unchanged: old
-        // amount-only bags keep the frozen legacy render path and schema.
-        // In a fresh bag it is stored but inert and hidden by the v2
-        // inspector filter.
-        define_builtin_property(
-            properties,
-            effect_type,
-            "amount",
-            "色差",
-            "色差强度",
-            PropertyValue::Float(0.0),
-            Some(0.0),
-            Some(1.0),
-            Some(0.01),
-        );
-        // Fresh additive v2: seven effective controls + one alias/aggregate
-        // workbook row. `position` is the single canonical centre; its two
-        // components are the X/Y sliders and the workbook's `位置` row is
-        // the same value. There are deliberately no separate
-        // `x_position`/`y_position` properties and no third centre.
+        // One Vec2 owns both axis controls and the interactive centre handle.
         define_builtin_property(
             properties,
             effect_type,
@@ -211,49 +158,24 @@ pub(super) static CHROMATIC_ABERRATION: Builtin = Builtin {
             );
         }
     },
-    factory: Factory::Frame(|effect_type| {
-        let amount_id = builtin_parameter_id(effect_type, "amount");
-        Arc::new(move |effect, context, graph| {
-            match crate::prism_blur::prism_blur_grade_from_node(effect, context.time) {
-                Ok(Some(grade)) => {
-                    // Fresh additive v2: a validated grade emits the new op
-                    // unless it is exactly neutral. Never fall back to the
-                    // legacy amount path; the old amount is inert here.
-                    if !grade.is_identity() {
-                        graph.append_unary(EffectRenderOp::PrismBlur { grade });
-                    }
-                    Ok(())
-                }
-                Ok(None) => {
-                    // Frozen legacy amount-only dialect: unchanged path.
-                    let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
-                    if amount.abs() > 1.0e-4 {
-                        graph.append_unary(EffectRenderOp::ChromaticAberration { amount });
-                    }
-                    Ok(())
-                }
-                Err(error) => Err(EffectGraphBuildError::InvalidAuthorState {
+    factory: Factory::Frame(|_| {
+        Arc::new(|effect, context, graph| {
+            let grade = crate::prism_blur::prism_blur_grade_from_node(effect, context.time)
+                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
                     effect_key: effect.effect_type.key(),
                     effect_id: effect.id,
                     reason: error.to_string(),
-                }),
+                })?;
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::PrismBlur { grade });
             }
+            Ok(())
         })
     }),
 };
 
 pub(super) static GRAIN: Builtin = Builtin {
     define: |properties, effect_type| {
-        // FLM-01 additive v2: the frozen legacy `amount`/`size` rows stay
-        // first and inert; the 31 Stage-A/B controls follow in workbook
-        // order under the existing 颗粒 group, including the nine RGB
-        // tonal-balance weights between midpoint and the animation rows.
-        // The 11 Stage C matte/mask controls are appended after random_seed
-        // and the 7 Stage D preset/viewer-preview controls after
-        // matte_size. A fresh bag carries all 51 descriptors; legacy bags
-        // are never backfilled and preserved 33-property Stage-A/B and
-        // 44-property Stage-C bags stay valid.
-        *properties = legacy_grain_properties();
         const GROUP: &str = "颗粒";
         const PREVIEW_GROUP: &str = "颗粒预览区域";
         let defaults = crate::FilmGrainParameters::default();
@@ -860,113 +782,70 @@ pub(super) static GRAIN: Builtin = Builtin {
             Some(0.01),
         );
     },
-    factory: Factory::Frame(|effect_type| {
-        let amount_id = builtin_parameter_id(effect_type, "amount");
-        Arc::new(move |effect, context, graph| {
-            match crate::film_grain::film_grain_grade_from_node(
-                effect,
-                context.time,
-                context.frame_context,
-            ) {
-                Ok(Some(grade)) => {
-                    // Fresh additive v2: emit the Float32 lattice grain op
-                    // unless the exact validated grade is the identity.
-                    // Never fall back to the legacy amount path; the old
-                    // amount/size are inert here.
-                    let original = graph.current_output();
-                    let stage_d =
-                        crate::film_grain::film_grain_stage_d_from_node(effect, context.time)
-                            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                                effect_key: effect.effect_type.key(),
-                                effect_id: effect.id,
-                                reason: error.to_string(),
-                            })?;
-                    // Stage D's viewer-only comparison window is compiled
-                    // before the identity early return: a preview box with a
-                    // non-zero border alpha is still a real observation of
-                    // original vs original even when grain is off.
-                    let preview = match stage_d {
-                        Some(stage) if stage.view == crate::FilmGrainView::Preview => {
-                            let window = crate::EffectPreviewWindow::new(
-                                stage.center,
-                                [stage.width, stage.height],
-                                stage.border,
-                            )
-                            .ok_or_else(|| {
-                                EffectGraphBuildError::InvalidAuthorState {
-                                    effect_key: effect.effect_type.key(),
-                                    effect_id: effect.id,
-                                    reason: "invalid Film Grain preview window".to_owned(),
-                                }
-                            })?;
-                            Some((window, stage.border))
+    factory: Factory::Frame(|_| {
+        Arc::new(|effect, context, graph| {
+            let crate::film_grain::EvaluatedFilmGrain { grade, matte, preview: stage } =
+                crate::film_grain::evaluate_film_grain(effect, context.time, context.frame_context)
+                    .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    })?;
+            let original = graph.current_output();
+            // A nontransparent comparison border is visible even on identity grades.
+            let preview = match stage.view {
+                crate::FilmGrainView::Preview => {
+                    let window = crate::EffectPreviewWindow::new(
+                        stage.center,
+                        [stage.width, stage.height],
+                        stage.border,
+                    )
+                    .ok_or_else(|| {
+                        EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: "invalid Film Grain preview window".to_owned(),
                         }
-                        _ => None,
-                    };
-                    if grade.is_identity() {
-                        if let Some((window, border)) = preview
-                            && border[3] > 0.0
-                        {
-                            let node = graph.add_preview_window(original, original, window);
-                            graph.set_current_output(node);
-                        }
-                        return Ok(());
-                    }
-                    graph.append_unary(EffectRenderOp::FilmGrain { grade });
-                    let graded = graph.current_output();
-                    // Stage C appends the matte/mask branch around the
-                    // unchanged FilmGrain node. Stage-A/B nodes and default
-                    // Stage-C nodes (blend_amount = 0) leave the graph
-                    // byte-for-byte identical to the Stage-B graph.
-                    let matte =
-                        crate::film_grain::film_grain_stage_c_from_node(effect, context.time)
-                            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                                effect_key: effect.effect_type.key(),
-                                effect_id: effect.id,
-                                reason: error.to_string(),
-                            })?;
-                    if let Some(matte) = matte
-                        && matte.blend_amount > 0.0
-                        && let Some(matte_node) = crate::film_grain::append_film_grain_matte(
-                            effect, context, graph, original, &matte,
-                        )?
-                    {
-                        let mixed = graph.add_matte_mix_with_amount(
-                            graded,
-                            original,
-                            matte_node,
-                            matte.mix_amount(),
-                        );
-                        graph.set_current_output(mixed);
-                    }
-                    // Stage D viewer-only preview compares the entering
-                    // picture with the final processed output after any
-                    // MatteMix. `view = final` never compiles a window, so
-                    // its preview values stay semantically inert.
-                    if let Some((window, border)) = preview
-                        && (graph.current_output() != original || border[3] > 0.0)
-                    {
-                        let node =
-                            graph.add_preview_window(original, graph.current_output(), window);
-                        graph.set_current_output(node);
-                    }
-                    Ok(())
+                    })?;
+                    Some((window, stage.border))
                 }
-                Ok(None) => {
-                    // Frozen legacy amount/size subset: unchanged old path.
-                    // Only `amount` is ever read; `size` stays inert.
-                    let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
-                    if amount.abs() > 1.0e-4 {
-                        graph.append_unary(EffectRenderOp::Grain { amount });
-                    }
-                    Ok(())
+                _ => None,
+            };
+            if grade.is_identity() {
+                if let Some((window, border)) = preview
+                    && border[3] > 0.0
+                {
+                    let node = graph.add_preview_window(original, original, window);
+                    graph.set_current_output(node);
                 }
-                Err(error) => Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                }),
+                return Ok(());
             }
+            graph.append_unary(EffectRenderOp::FilmGrain { grade });
+            let graded = graph.current_output();
+            if matte.blend_amount > 0.0
+                && let Some(matte_node) = crate::film_grain::append_film_grain_matte(
+                    effect, context, graph, original, &matte,
+                )?
+            {
+                let mixed = graph.add_matte_mix_with_amount(
+                    graded,
+                    original,
+                    matte_node,
+                    matte.mix_amount(),
+                );
+                graph.set_current_output(mixed);
+            }
+            // Stage D viewer-only preview compares the entering
+            // picture with the final processed output after any
+            // MatteMix. `view = final` never compiles a window, so
+            // its preview values stay semantically inert.
+            if let Some((window, border)) = preview
+                && (graph.current_output() != original || border[3] > 0.0)
+            {
+                let node = graph.add_preview_window(original, graph.current_output(), window);
+                graph.set_current_output(node);
+            }
+            Ok(())
         })
     }),
 };

@@ -1,9 +1,9 @@
-//! COL-14 Shadow/Highlight Stage B bounded temporal smoothing + scene detection:
+//! COL-14 Shadow/Highlight bounded temporal smoothing + scene detection:
 //! schema/tag/requirements, kernel oracle, exact first/middle/last/subframe/
 //! NTSC windows, upstream keyframes, budget, partial ROI, refusal and animated
 //! control presence.
 //!
-//! The clean-room Stage-B contract is documented in `shadow_highlight.rs`.
+//! The clean-room temporal contract is documented in `shadow_highlight.rs`.
 //! These tests pin the independent per-frame auto-amount oracle, run averaging,
 //! scene-cut run rule, current-frame-only pixel stages, and the reuse of the
 //! COL-18 bounded `TemporalReads::Window` executor contract.
@@ -450,7 +450,7 @@ fn oracle_amounts(
 }
 
 /// Oracle temporal output: independently pooled auto amounts fed as the manual
-/// amounts to the already-oracle-tested Stage-A current-frame kernel. Black/
+/// amounts to the already-oracle-tested spatial current-frame kernel. Black/
 /// white clip anchors, box means, midtone contrast and blend stay current-frame.
 fn oracle_temporal_output(
     frames: &[&Vec<[f32; 4]>],
@@ -573,18 +573,17 @@ fn b01_schema_counts_tags_cost_scratch_requirements_and_single_frame_refusals() 
     assert_eq!(
         builtins,
         crate::EXPECTED_BUILTIN_COUNT,
-        "COL-14 Stage B adds no EffectType; CMT-07 adds the 190th; COL-01 the 191st"
+        "temporal smoothing uses the same effect type"
     );
     let fresh = EffectNode::with_defaults(EffectType::HighlightRecovery);
-    assert_eq!(fresh.properties.iter().count(), 17);
+    assert_eq!(fresh.properties.iter().count(), 14);
     let fresh_grade = crate::shadow_highlight_grade_from_node(&fresh, TimelineTime::ZERO, WS)
-        .expect("fresh grade")
-        .expect("v2 dialect");
+        .expect("fresh grade");
     assert!(!fresh_grade.parameters().auto_amounts);
     assert_eq!(fresh_grade.temporal_smoothing_seconds(), 0.0);
     assert_eq!(fresh_grade.scene_detection(), 0.0);
 
-    // Stage-A op remains tag/shape 198 and its 58-byte hash payload.
+    // spatial op remains tag/shape 198 and its 58-byte hash payload.
     let static_op = EffectRenderOp::ShadowHighlight { grade: fresh_grade };
     assert_eq!(op_hash_tag(&static_op), 198);
     assert_eq!(shape_tag(&static_op), 198);
@@ -748,20 +747,15 @@ fn b01_schema_counts_tags_cost_scratch_requirements_and_single_frame_refusals() 
 // ---------------------------------------------------------------------------
 
 #[test]
-fn b02_dialect_builder_node_presence_and_prepared_temporal_contract() {
+fn b02_builder_node_presence_and_prepared_temporal_contract() {
     let duration = tt(1, 1);
     let expected_finite = EffectTemporalInputExtent {
         past: EffectTemporalSpan::Finite(duration),
         future: EffectTemporalSpan::Finite(duration),
     };
 
-    // Fresh Stage-B default: 17 keys, but Auto Amounts is off and smoothing is
-    // zero, so it stays on the static Stage-A op/current-frame contract.
+    // Automatic amounts are off and smoothing is zero.
     let fresh = EffectNode::with_defaults(EffectType::HighlightRecovery);
-    assert_eq!(
-        crate::shadow_highlight_dialect(&fresh),
-        Ok(crate::ShadowHighlightDialect::ShadowHighlightTemporal)
-    );
     let program = prepare_program(std::slice::from_ref(&fresh), TimelineTime::ZERO, duration);
     let default_graph = program.evaluate(tt(10, 25)).expect("default graph");
     assert_eq!(static_nodes(&default_graph).len(), 1);
@@ -772,36 +766,25 @@ fn b02_dialect_builder_node_presence_and_prepared_temporal_contract() {
     );
     assert!(!default_graph.requires_primary_temporal_execution());
 
-    // A valid Stage-A 15-key bag compiles to the unchanged Stage-A op and
-    // current-frame contract: temporal-off by structural omission.
-    let mut stage_a = fresh.clone();
-    for parameter in crate::SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS {
-        let stored = stage_a
+    let mut incomplete = fresh.clone();
+    for parameter in ["temporal_smoothing", "scene_detection"] {
+        let stored = incomplete
             .properties
             .iter()
             .find(|(_, property)| property.descriptor.parameter_id() == &property_id(parameter))
             .map(|(path, _)| path.to_owned())
             .expect("fresh temporal path");
-        assert!(stage_a.properties.remove_property(&stored).is_some());
+        assert!(incomplete.properties.remove_property(&stored).is_some());
     }
-    assert_eq!(stage_a.properties.iter().count(), 15);
-    assert_eq!(
-        crate::shadow_highlight_dialect(&stage_a),
-        Ok(crate::ShadowHighlightDialect::ShadowHighlight)
-    );
-    let stage_a_program =
-        prepare_program(std::slice::from_ref(&stage_a), TimelineTime::ZERO, duration);
-    let stage_a_graph = stage_a_program.evaluate(tt(10, 25)).expect("Stage-A graph");
-    assert_eq!(static_nodes(&stage_a_graph).len(), 1);
-    assert!(temporal_nodes(&stage_a_graph).is_empty());
-    assert_eq!(
-        stage_contract(&stage_a_graph).temporal_input,
-        EffectTemporalInputExtent::CURRENT_FRAME
-    );
-    assert!(!stage_a_graph.requires_primary_temporal_execution());
+    assert_eq!(incomplete.properties.iter().count(), 12);
+    assert!(matches!(
+        crate::PreparedEffectProgram::prepare(&[incomplete], &[], WS),
+        Err(crate::EffectGraphBuildError::InvalidAuthorState{reason,..}) if
+            reason.contains("temporal_smoothing") && reason.contains("scene_detection")
+    ));
 
     // Static nonzero smoothing + Auto Amounts off: the temporal keys are valid
-    // but inert, so the builder still emits the Stage-A op, current contract.
+    // but inert, so the builder still emits the spatial op, current contract.
     let inert = shadow_effect(&[
         ("auto_amounts", boolean(false)),
         ("temporal_smoothing", float(2.0)),
@@ -817,7 +800,7 @@ fn b02_dialect_builder_node_presence_and_prepared_temporal_contract() {
     );
 
     // Auto Amounts on but smoothing zero (scene-only / threshold-only): scene
-    // detection is inert without smoothing, so static Stage-A op and contract.
+    // detection is inert without smoothing, so static spatial op and contract.
     let scene_only = shadow_effect(&[
         ("auto_amounts", boolean(true)),
         ("temporal_smoothing", float(0.0)),
@@ -1070,7 +1053,7 @@ fn b02_dialect_builder_node_presence_and_prepared_temporal_contract() {
         );
     }
 
-    // Namespaced placement keeps the temporal dialect, grade and plan intact;
+    // Namespaced placement keeps the grade and temporal plan intact.
     // editing by definition-stable parameter id reaches the temporal op.
     let mut placed = temporal_effect(0.5, &[("shadow_amount", float(60.0))]);
     placed.instantiate_for_clip("高光恢复".to_owned());
@@ -1078,10 +1061,6 @@ fn b02_dialect_builder_node_presence_and_prepared_temporal_contract() {
         .properties
         .iter()
         .all(|(stored, _)| stored.contains("highlight_recovery")));
-    assert_eq!(
-        crate::shadow_highlight_dialect(&placed),
-        Ok(crate::ShadowHighlightDialect::ShadowHighlightTemporal)
-    );
     placed
         .set_static_value_by_parameter(&property_id("scene_detection"), float(0.4))
         .expect("set placed scene_detection");
@@ -1095,7 +1074,6 @@ fn b02_dialect_builder_node_presence_and_prepared_temporal_contract() {
     assert_eq!(
         crate::shadow_highlight_grade_from_node(&placed, tt(10, 25), WS)
             .expect("placed grade")
-            .expect("placed v2")
             .scene_detection(),
         0.4
     );
@@ -1130,7 +1108,7 @@ fn b03_temporal_hash_covers_all_controls_scene_and_exact_plan_ignores_trailing()
     let grade = ShadowHighlightGrade::new(base_parameters, WS).expect("grade");
     let base = EffectRenderOp::ShadowHighlightTemporal { grade, plan };
     let base_bytes = recording_hash_bytes(&base);
-    assert_eq!(base_bytes[0], 200, "Stage-B hash tag is 200");
+    assert_eq!(base_bytes[0], 200, "temporal hash tag is 200");
     assert_eq!(
         base_bytes.len(),
         1 + 1 + 13 * 4 + 3 * 4 + 1 + 3 * 16,
@@ -1139,13 +1117,13 @@ fn b03_temporal_hash_covers_all_controls_scene_and_exact_plan_ignores_trailing()
     assert_eq!(
         shape_tag(&base),
         200,
-        "Stage-B shape tag is 200 is next free 201"
+        "temporal shape tag is 200 is next free 201"
     );
     assert_eq!(base.estimated_cost(), 10);
     let base_hash = full_hash(&base);
 
     // Every one of the 14 controls changes the temporal identity: 1 Bool and
-    // 13 Floats (eleven Stage-A + temporal_smoothing + scene_detection).
+    // 13 Floats (eleven spatial + temporal_smoothing + scene_detection).
     let mut changed: Vec<(&str, ShadowHighlightParameters)> = vec![(
         "auto_amounts",
         ShadowHighlightParameters { auto_amounts: false, ..base_parameters },
@@ -1219,7 +1197,7 @@ fn b03_temporal_hash_covers_all_controls_scene_and_exact_plan_ignores_trailing()
         assert_eq!(changed_bytes[0], 200, "{name} keeps tag 200");
         assert_eq!(shape_tag(&changed_op), 200);
         assert_ne!(full_hash(&changed_op), base_hash, "{name} full hash");
-        // The temporal-off Stage-A hash deliberately excludes the two temporal
+        // The temporal-off spatial hash deliberately excludes the two temporal
         // controls, so it is shared by every temporal setting.
         let static_a = EffectRenderOp::ShadowHighlight {
             grade: ShadowHighlightGrade::new(base_parameters, WS).expect("static grade"),
@@ -1231,7 +1209,7 @@ fn b03_temporal_hash_covers_all_controls_scene_and_exact_plan_ignores_trailing()
             assert_eq!(
                 recording_hash_bytes(&static_a),
                 recording_hash_bytes(&static_b),
-                "{name} is inert in the temporal-off Stage-A hash"
+                "{name} is inert in the temporal-off spatial hash"
             );
         }
     }
@@ -1408,7 +1386,7 @@ fn b04_kernel_pools_frame_auto_amounts_averages_the_contributing_run_and_keeps_c
 
     // Equal neighbour evidence (identical frames): every frame yields the same
     // per-frame auto amounts, so the run average equals the static auto result
-    // and the output is bit-identical to Stage A.
+    // and the output is bit-identical to spatial.
     let identical = vec![mixed_frame(), mixed_frame(), mixed_frame()];
     let identical_grade = ShadowHighlightGrade::new(
         ShadowHighlightParameters {
@@ -1425,7 +1403,7 @@ fn b04_kernel_pools_frame_auto_amounts_averages_the_contributing_run_and_keeps_c
     assert_bits_equal(
         &identical_actual,
         &identical_static,
-        "equal per-frame amounts reproduce Stage-A auto bit-for-bit",
+        "equal per-frame amounts reproduce spatial auto bit-for-bit",
     );
 
     // Scene cut BEFORE current (dark past vs high-key current/future at
@@ -1484,7 +1462,7 @@ fn b04_kernel_pools_frame_auto_amounts_averages_the_contributing_run_and_keeps_c
     );
 
     // Cut on both sides: the run is only the current frame, so the output is
-    // exactly the Stage-A current-frame auto result despite a 3-sample plan.
+    // exactly the spatial current-frame auto result despite a 3-sample plan.
     let isolated_window = vec![dark_frame(), high_scene_a(), dark_frame()];
     let isolated = kernel_temporal(&high_scene_a(), &isolated_window, 1, &cut_before);
     let isolated_static = static_current_only(&high_scene_a(), &cut_before);
@@ -2412,7 +2390,7 @@ fn b08_executor_is_anchored_at_owner_start_handles_ntsc_and_one_frame_owners() {
     assert_bits_equal(
         one_output.tile().pixels(),
         &static_current_only(&one_frozen, &one_nodes[0].1),
-        "one-frame owner equals Stage A auto",
+        "one-frame owner equals spatial auto",
     );
 }
 
@@ -2968,7 +2946,7 @@ fn b13_animated_controls_keep_temporal_presence_and_resolve_reads_per_output_tim
     let frozen = ShadowProvider::frames_for_grid(FPS_25, TimelineTime::ZERO, 25);
 
     // Animated smoothing: at W == 0 the temporal node owns a one-sample current
-    // read and is bit-equal to Stage A auto; at t=2/25 the window expands.
+    // read and is bit-equal to spatial auto; at t=2/25 the window expands.
     let mut animated = temporal_effect(0.0, &[("shadow_amount", float(60.0))]);
     animate_float(
         &mut animated,
@@ -3004,7 +2982,7 @@ fn b13_animated_controls_keep_temporal_presence_and_resolve_reads_per_output_tim
     assert_bits_equal(
         zero_output.tile().pixels(),
         &static_current_only(&frozen.frames[&TimelineTime::ZERO], &zero_nodes[0].1),
-        "W == 0 temporal op equals Stage A auto",
+        "W == 0 temporal op equals spatial auto",
     );
     let zero_demands = collect_temporal_frame_demands(zero_execution.graph(), &zero_request)
         .expect("zero demands");
@@ -3060,7 +3038,7 @@ fn b13_animated_controls_keep_temporal_presence_and_resolve_reads_per_output_tim
     assert_full_frame_requests(two_demands.requests());
 
     // Animated auto_amounts: at auto=false the node remains (stable presence)
-    // with a one-sample plan, no neighbour read, and the manual Stage-A result;
+    // with a one-sample plan, no neighbour read, and the manual spatial result;
     // at auto=true the full five-sample window is resolved.
     let mut animated_auto = temporal_effect(0.5, &[("shadow_amount", float(60.0))]);
     animate_bool(
@@ -3110,7 +3088,7 @@ fn b13_animated_controls_keep_temporal_presence_and_resolve_reads_per_output_tim
             60.0,
             0.0,
         ),
-        "auto=false temporal node is inert and equals manual Stage A",
+        "auto=false temporal node is inert and equals manual spatial",
     );
     let on_execution = prepare_temporal(
         &auto_program,

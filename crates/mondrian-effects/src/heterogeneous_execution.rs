@@ -6570,6 +6570,12 @@ pub(crate) fn cpu_node_scratch_frames(
 }
 
 #[cfg(test)]
+use crate as tracer_effects;
+#[cfg(test)]
+#[path = "../tests/support/heterogeneous_tracer.rs"]
+pub(crate) mod tracer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -6578,11 +6584,10 @@ mod tests {
         mask::{MaskOp, MaskShape},
         register_effect_definition, EffectColorDomainContract, EffectDefinition,
         EffectExecutionContract, EffectExecutionSessionConfig, EffectExecutionTransfer,
-        EffectGraphBuilder, EffectGraphBuilderState, EffectGraphPreparer, EffectNodeExt,
-        EffectRenderOp, PreparedEffectEvaluator, PreparedEffectProgram,
+        EffectGraphBuilder, EffectGraphBuilderState, EffectGraphPreparer, EffectRenderOp,
+        PreparedEffectEvaluator, PreparedEffectProgram,
     };
     use mondrian_core::{
-        automation::PropertyValue,
         effect_data::{EffectNode, EffectType},
         types::BlendMode,
         TimelineTime, WorkingColorSpace,
@@ -6652,37 +6657,7 @@ mod tests {
     }
 
     fn tracer_graph() -> Arc<CompiledEffectGraph> {
-        let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
-        correction
-            .set_static_value_by_parameter(
-                &EffectType::BasicCorrection
-                    .parameter_id("master_exposure")
-                    .expect("built-in exposure parameter"),
-                PropertyValue::Float(0.25),
-            )
-            .expect("enable Basic Correction tracer operation");
-        let mut grain = EffectNode::with_defaults(EffectType::Grain);
-        // These heterogeneous tracer tests intentionally exercise the frozen
-        // legacy amount-only Grain dialect (GPU point tail); a fresh default
-        // Grain node is now the additive v2 CPU-only op.
-        grain.properties = crate::effect::legacy_grain_properties();
-        grain
-            .set_static_value_by_parameter(
-                &EffectType::Grain
-                    .parameter_id("amount")
-                    .expect("built-in grain amount parameter"),
-                PropertyValue::Float(0.2),
-            )
-            .expect("enable Grain tracer operation");
-        let effects = [
-            EffectNode::with_defaults(EffectType::GaussianBlur),
-            correction,
-            grain,
-        ];
-        PreparedEffectProgram::prepare(&effects, &[], WorkingColorSpace::LinearRec2020)
-            .expect("prepared tracer effects")
-            .evaluate(TimelineTime::ZERO)
-            .expect("compiled tracer graph")
+        tracer::blur_exposure_grain(0.2)
     }
 
     fn cpu_dag_to_gpu_tail_graph() -> Arc<CompiledEffectGraph> {
@@ -7074,7 +7049,7 @@ mod tests {
                 _ => 0,
             },
             2,
-            "BasicCorrection and Grain form the exact GPU tail"
+            "Exposure and seeded grain form the exact GPU tail"
         );
         let semantic_steps = work
             .plan()
@@ -7224,32 +7199,10 @@ mod tests {
 
     #[test]
     fn working_budget_keeps_sharpen_original_and_horizontal_plane_alive() {
-        let mut sharpen = EffectNode::with_defaults(EffectType::Sharpen);
-        sharpen
-            .set_static_value_by_parameter(
-                &EffectType::Sharpen
-                    .parameter_id("amount")
-                    .expect("built-in sharpen amount parameter"),
-                PropertyValue::Float(0.75),
-            )
-            .expect("enable Sharpen tracer operation");
-        let mut grain = EffectNode::with_defaults(EffectType::Grain);
-        // Frozen legacy amount-only Grain for the GPU/scratch tracer budget.
-        grain.properties = crate::effect::legacy_grain_properties();
-        grain
-            .set_static_value_by_parameter(
-                &EffectType::Grain
-                    .parameter_id("amount")
-                    .expect("built-in grain amount parameter"),
-                PropertyValue::Float(0.2),
-            )
-            .expect("enable Grain tracer operation");
-        let effects = [sharpen, grain];
-        let compiled =
-            PreparedEffectProgram::prepare(&effects, &[], WorkingColorSpace::LinearRec2020)
-                .expect("prepared sharpen tracer effects")
-                .evaluate(TimelineTime::ZERO)
-                .expect("compiled sharpen tracer graph");
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::Sharpen { amount: 0.75 / 100. });
+        builder.append_unary(EffectRenderOp::Grain { amount: 0.2 });
+        let compiled = compile_reference_render_graph(builder.finish()).unwrap();
         let extent = EffectFrameExtent::new(3, 2);
         let work = PreparedHeterogeneousEffectWork::prepare(
             compiled,

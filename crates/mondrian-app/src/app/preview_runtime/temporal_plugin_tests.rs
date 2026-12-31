@@ -2672,8 +2672,9 @@ fn qualify_hd_time_blur_seek_revisits(
     };
     let correction_id = correction.id;
     let blur_id = blur.id;
-    let exposure_id =
-        mondrian_effects::EffectType::BasicCorrection.parameter_id("exposure").unwrap();
+    let exposure_id = mondrian_effects::EffectType::BasicCorrection
+        .parameter_id("master_exposure")
+        .unwrap();
     let exposure = correction
         .properties
         .iter()

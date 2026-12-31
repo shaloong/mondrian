@@ -22,22 +22,22 @@ use crate::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_rgba_f32,
     apply_lumetri_color_rgba_f32_controlled, build_effect_render_graph, compile_clip_effect_graph,
     compiled_effect_graph_supports_rgba_f32, effect_definition, effect_library_types,
-    instantiate_effect_node, lower_effect_graph_to_gpu_plan, lumetri_color_dialect,
-    lumetri_color_frame_f32, lumetri_color_grade_from_node, EffectColorDomain, EffectDeterminism,
-    EffectExecutionModes, EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError,
-    EffectGraphNodeId, EffectGraphNodeKind, EffectGraphTopology, EffectNode, EffectNodeExt,
-    EffectProcessingBackend, EffectRenderGraph, EffectRenderOp, EffectResourceLifetime,
-    EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
-    EffectWorkingPrecision, LumetriColorDialect, LumetriColorError, LumetriColorExecutionError,
-    LumetriColorGrade, LumetriColorLook, LumetriColorParameters, ThreeWayColorGrade,
-    LUMETRI_COLOR_DEFAULT_GRAY, LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER,
-    LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT, LUMETRI_COLOR_ESTIMATED_COST,
-    LUMETRI_COLOR_GROUP_BASIC, LUMETRI_COLOR_GROUP_CREATIVE, LUMETRI_COLOR_GROUP_HSL,
-    LUMETRI_COLOR_GROUP_VIGNETTE, LUMETRI_COLOR_LOOK_KEYS, LUMETRI_COLOR_LOOK_PROFILES,
-    LUMETRI_COLOR_MAX_HSL_BLUR, LUMETRI_COLOR_MAX_HSL_DENOISE, LUMETRI_COLOR_MAX_SCRATCH_FRAMES,
-    LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT, LUMETRI_COLOR_MAX_VIGNETTE_FEATHER,
-    LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT, LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS,
-    LUMETRI_COLOR_MIN_HSL_BLUR, LUMETRI_COLOR_MIN_HSL_DENOISE, LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT,
+    instantiate_effect_node, lower_effect_graph_to_gpu_plan, lumetri_color_frame_f32,
+    lumetri_color_grade_from_node, EffectColorDomain, EffectDeterminism, EffectExecutionModes,
+    EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeId,
+    EffectGraphNodeKind, EffectGraphTopology, EffectNode, EffectNodeExt, EffectProcessingBackend,
+    EffectRenderGraph, EffectRenderOp, EffectResourceLifetime, EffectRoiPropagation,
+    EffectTemporalInputExtent, EffectType, EffectValueFormat, EffectWorkingPrecision,
+    LumetriColorError, LumetriColorExecutionError, LumetriColorGrade, LumetriColorLook,
+    LumetriColorParameters, ThreeWayColorGrade, LUMETRI_COLOR_DEFAULT_GRAY,
+    LUMETRI_COLOR_DEFAULT_VIGNETTE_FEATHER, LUMETRI_COLOR_DEFAULT_VIGNETTE_MIDPOINT,
+    LUMETRI_COLOR_ESTIMATED_COST, LUMETRI_COLOR_GROUP_BASIC, LUMETRI_COLOR_GROUP_CREATIVE,
+    LUMETRI_COLOR_GROUP_HSL, LUMETRI_COLOR_GROUP_VIGNETTE, LUMETRI_COLOR_LOOK_KEYS,
+    LUMETRI_COLOR_LOOK_PROFILES, LUMETRI_COLOR_MAX_HSL_BLUR, LUMETRI_COLOR_MAX_HSL_DENOISE,
+    LUMETRI_COLOR_MAX_SCRATCH_FRAMES, LUMETRI_COLOR_MAX_VIGNETTE_AMOUNT,
+    LUMETRI_COLOR_MAX_VIGNETTE_FEATHER, LUMETRI_COLOR_MAX_VIGNETTE_MIDPOINT,
+    LUMETRI_COLOR_MAX_VIGNETTE_ROUNDNESS, LUMETRI_COLOR_MIN_HSL_BLUR,
+    LUMETRI_COLOR_MIN_HSL_DENOISE, LUMETRI_COLOR_MIN_VIGNETTE_AMOUNT,
     LUMETRI_COLOR_MIN_VIGNETTE_FEATHER, LUMETRI_COLOR_MIN_VIGNETTE_MIDPOINT,
     LUMETRI_COLOR_MIN_VIGNETTE_ROUNDNESS, LUMETRI_COLOR_PARAMETER_IDS,
     LUMETRI_COLOR_STAGE_A_PARAMETER_IDS, LUMETRI_COLOR_STAGE_B_PARAMETER_IDS,
@@ -115,10 +115,6 @@ fn retain_parameters(effect: &EffectNode, keep: &[&str]) -> EffectNode {
         }
     }
     node
-}
-
-fn stage_a_bag_from(effect: &EffectNode) -> EffectNode {
-    retain_parameters(effect, &LUMETRI_COLOR_STAGE_A_PARAMETER_IDS)
 }
 
 fn replace(effect: &EffectNode, parameter: &str, value: serde_json::Value) -> EffectNode {
@@ -2158,10 +2154,10 @@ fn excluded_fourteen_never_enter_schema_and_stage_c_controls_are_present() {
     let error = validate_prepared(&mixed).expect_err("mixed Stage A+C bag must fail prepared");
     invalid(&error, "hsl_show_mask");
     invalid(&error, "look");
-    invalid(&error, "Stage-C");
+    invalid(&error, "hsl_add_color");
     let error = build(&mixed).expect_err("mixed Stage A+C bag must fail graph build");
     invalid(&error, "hsl_show_mask");
-    invalid(&error, "Stage-C");
+    invalid(&error, "hsl_add_color");
 
     // A complete Stage A+B bag plus one Stage C control is a 21-key partial
     // bag: it must name the missing Stage C keys and the Stage C control that
@@ -2179,7 +2175,7 @@ fn excluded_fourteen_never_enter_schema_and_stage_c_controls_are_present() {
     invalid(&error, "hsl_show_mask");
     invalid(&error, "hsl_add_color");
     invalid(&error, "vignette_feather");
-    invalid(&error, "Stage-C");
+    invalid(&error, "vignette_midpoint");
     let error = build(&partial).expect_err("21-key partial bag must fail graph build");
     invalid(&error, "hsl_show_mask");
     invalid(&error, "vignette_feather");
@@ -4264,18 +4260,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                     reason.contains(parameter),
                     "partial bag reason {reason:?} must name missing {parameter}"
                 );
-                if LUMETRI_COLOR_STAGE_B_PARAMETER_IDS.contains(&parameter) {
-                    assert!(
-                        reason.contains("Stage-B"),
-                        "partial bag reason {reason:?} must point at the Stage B tail"
-                    );
-                }
-                if LUMETRI_COLOR_STAGE_C_PARAMETER_IDS.contains(&parameter) {
-                    assert!(
-                        reason.contains("Stage-C"),
-                        "partial bag reason {reason:?} must point at the Stage C tail"
-                    );
-                }
+                assert!(reason.contains("missing:"), "{reason}");
             }
             other => panic!("expected InvalidBag for 35-key partial, got {other:?}"),
         }
@@ -4285,15 +4270,8 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         invalid(&built, parameter);
     }
 
-    // Every non-canonical prefix length 1..=35 except the frozen 13-key Stage A
-    // bag and the complete 20-key Stage A+B bag fails closed. 14..=19 partial
-    // bags always name the missing Stage B keys; 21..=35 partial bags always
-    // name the missing Stage C keys and any Stage C controls present.
-    let fresh = fresh_node(&[]);
-    for count in 1..=35 {
-        if count == 13 || count == 20 {
-            continue;
-        }
+    // Every prefix, including the two formerly complete drafts, is invalid.
+    for count in 0..LUMETRI_COLOR_PARAMETER_IDS.len() {
         let keep = &LUMETRI_COLOR_PARAMETER_IDS[..count];
         let prefix = retain_parameters(&base, keep);
         assert_eq!(prefix.properties.iter().count(), count);
@@ -4308,62 +4286,17 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 "prefix {count} reason must name missing `{missing}`: {reason}"
             );
         }
-        if (14..=19).contains(&count) {
-            for missing_stage_b in &LUMETRI_COLOR_STAGE_B_PARAMETER_IDS {
-                if !keep.contains(missing_stage_b) {
-                    assert!(
-                        reason.contains(missing_stage_b),
-                        "prefix {count} must name missing Stage B key {missing_stage_b}"
-                    );
-                }
+        for failure in [
+            validate_prepared(&prefix).unwrap_err(),
+            build(&prefix).unwrap_err(),
+        ] {
+            for parameter in &LUMETRI_COLOR_PARAMETER_IDS[count..] {
+                invalid(&failure, parameter);
             }
-        }
-        if count > 20 {
-            for missing_stage_c in &LUMETRI_COLOR_STAGE_C_PARAMETER_IDS {
-                if !keep.contains(missing_stage_c) {
-                    assert!(
-                        reason.contains(missing_stage_c),
-                        "prefix {count} must name missing Stage C key {missing_stage_c}"
-                    );
-                }
-            }
-        }
-        let prepared = validate_prepared(&prefix).expect_err("prefix must fail prepared");
-        invalid(&prepared, LUMETRI_COLOR_PARAMETER_IDS[count]);
-        let built = build(&prefix).expect_err("prefix must fail graph build");
-        invalid(&built, LUMETRI_COLOR_PARAMETER_IDS[count]);
-        if count > 13 {
-            invalid(&prepared, "Stage-B");
-            invalid(&built, "Stage-B");
-        }
-        if count > 20 {
-            invalid(&prepared, "Stage-C");
-            invalid(&built, "Stage-C");
         }
     }
-    // The complete 20-key Stage A+B prefix is the frozen compatibility bag: it
-    // is accepted with the Stage C tail neutral (never written back).
     let stage_b_bag = retain_parameters(&base, &LUMETRI_COLOR_PARAMETER_IDS[..20]);
     assert_eq!(stage_b_bag.properties.iter().count(), 20);
-    validate_prepared(&stage_b_bag).expect("Stage B prefix validates");
-    assert_eq!(
-        lumetri_color_dialect(&stage_b_bag),
-        Ok(LumetriColorDialect::StageB)
-    );
-    let stage_b_grade = node_grade(&stage_b_bag);
-    assert_eq!(stage_b_grade.parameters().look, base_params.look);
-    assert_eq!(
-        stage_b_grade.parameters().tint_balance,
-        base_params.tint_balance
-    );
-    assert!(!stage_b_grade.parameters().hsl_show_mask);
-    assert_eq!(
-        stage_b_grade.parameters().hsl_set_color,
-        [0.0, 0.0, 0.0, 1.0]
-    );
-    assert_eq!(stage_b_grade.parameters().hsl_denoise, 0.0);
-    assert_eq!(stage_b_grade.parameters().vignette_amount, 0.0);
-    assert_eq!(stage_b_grade.parameters().vignette_midpoint, 50.0);
     // A 20-key bag plus one Stage C control is 21 keys and fails closed.
     let stage_b_plus_one =
         with_canonical_key(&stage_b_bag, "hsl_show_mask", PropertyValue::Bool(true));
@@ -4374,13 +4307,13 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             assert!(reason.contains("hsl_show_mask"), "{reason}");
             assert!(reason.contains("hsl_add_color"), "{reason}");
             assert!(reason.contains("vignette_feather"), "{reason}");
-            assert!(reason.contains("Stage-C"), "{reason}");
+            assert!(reason.contains("hsl_invert_mask"), "{reason}");
         }
         other => panic!("expected InvalidBag for 21-key partial, got {other:?}"),
     }
     let prepared = validate_prepared(&stage_b_plus_one).expect_err("21-key partial fails prepared");
     invalid(&prepared, "hsl_add_color");
-    invalid(&prepared, "Stage-C");
+    invalid(&prepared, "hsl_invert_mask");
     invalid(&prepared, "hsl_show_mask");
     let built = build(&stage_b_plus_one).expect_err("21-key partial fails graph build");
     invalid(&built, "vignette_feather");
@@ -4422,20 +4355,8 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
         &build(&mixed_swap).expect_err("mixed bag fails build"),
         "look",
     );
-    // The 13-key Stage A prefix built from the same active values still reads
-    // and validates (the compatibility test below checks equality/hash).
-    let stage_a = stage_a_bag_from(&base);
-    assert_eq!(stage_a.properties.iter().count(), 13);
-    validate_prepared(&stage_a).expect("Stage A prefix validates");
-    assert_eq!(
-        lumetri_color_dialect(&stage_a),
-        Ok(LumetriColorDialect::StageA)
-    );
-    // A fresh 13-key Stage A bag is a valid neutral Stage B/C-tail bag.
-    let neutral_stage_a = stage_a_bag_from(&fresh);
-    validate_prepared(&neutral_stage_a).expect("neutral Stage A prefix validates");
-    assert!(node_grade(&neutral_stage_a).is_identity());
-
+    let stage_a = retain_parameters(&base, &LUMETRI_COLOR_STAGE_A_PARAMETER_IDS);
+    invalid(&validate_prepared(&stage_a).unwrap_err(), "look");
     // Extra keys are rejected by the exact-prefix gate and named as unexpected.
     let extra = with_named_key(&base, "bogus", float(0.0));
     let error = lumetri_color_grade_from_node(&extra, tt(0), WS)
@@ -5419,88 +5340,11 @@ fn existing_color_effects_keep_their_own_bags_ops_and_tags() {
 }
 
 #[test]
-fn stage_a_and_stage_b_bags_stay_accepted_and_match_explicit_thirty_six_neutral_tail() {
-    let fresh = fresh_node(&[]);
-    let stage_a = stage_a_bag_from(&fresh);
-    let stage_b = retain_parameters(&fresh, &LUMETRI_COLOR_PARAMETER_IDS[..20]);
-    assert_eq!(stage_a.properties.iter().count(), 13);
-    assert_eq!(stage_b.properties.iter().count(), 20);
-    assert_eq!(
-        lumetri_color_dialect(&stage_a),
-        Ok(LumetriColorDialect::StageA)
-    );
-    assert_eq!(
-        lumetri_color_dialect(&stage_b),
-        Ok(LumetriColorDialect::StageB)
-    );
-    assert_eq!(
-        lumetri_color_dialect(&fresh),
-        Ok(LumetriColorDialect::StageC)
-    );
-    validate_prepared(&stage_a).expect("neutral Stage A 13-key bag validates");
-    validate_prepared(&stage_b).expect("neutral Stage A+B 20-key bag validates");
-
-    // A Stage A bag equals an explicit 36-key bag whose Stage B and C tails are
-    // neutral, and a Stage A+B bag equals the explicit 36-key bag whose Stage C
-    // tail is neutral: same grade, hash, signature, pixels and zero emitted ops.
-    let stage_a_grade = node_grade(&stage_a);
-    let stage_b_grade = node_grade(&stage_b);
-    let fresh_grade = node_grade(&fresh);
-    assert!(stage_a_grade.is_identity());
-    assert!(stage_b_grade.is_identity());
-    assert_eq!(stage_a_grade, fresh_grade);
-    assert_eq!(stage_b_grade, fresh_grade);
-    assert_eq!(stage_a_grade, LumetriColorGrade::default());
-    assert_eq!(
-        grade_hash_bytes(&stage_a_grade),
-        grade_hash_bytes(&fresh_grade)
-    );
-    assert_eq!(
-        grade_hash_bytes(&stage_b_grade),
-        grade_hash_bytes(&fresh_grade)
-    );
-    assert_eq!(signature(&stage_a), signature(&fresh));
-    assert_eq!(signature(&stage_b), signature(&fresh));
-    assert_eq!(
-        lumetri_op_count(&build(&stage_a).expect("Stage A builds")),
-        0
-    );
-    assert_eq!(
-        lumetri_op_count(&build(&stage_b).expect("Stage B builds")),
-        0
-    );
+fn full_color_layout_preserves_placement_pixels_and_rejects_truncated_snapshots() {
     let pixels = mixed_frame(7, 5);
-    assert_eq!(
-        run_frame(&stage_a, &pixels, 7, 5, tt(0)),
-        run_frame(&fresh, &pixels, 7, 5, tt(0)),
-        "neutral Stage A prefix is pixel-identical to explicit 36 defaults"
-    );
-    assert_eq!(
-        run_frame(&stage_b, &pixels, 7, 5, tt(0)),
-        run_frame(&fresh, &pixels, 7, 5, tt(0)),
-        "neutral Stage A+B prefix is pixel-identical to explicit 36 defaults"
-    );
-    // Reading a Stage A bag never writes the neutral Stage B/C tails back, and
-    // a Stage B bag never writes the Stage C tail back.
-    assert_eq!(stage_a.properties.iter().count(), 13);
-    assert!(stage_a.properties.property(&path("look")).is_none());
-    assert!(stage_a.properties.property(&path("hsl_set_color")).is_none());
-    assert_eq!(stage_b.properties.iter().count(), 20);
-    assert!(stage_b.properties.property(&path("look")).is_some());
-    assert!(stage_b.properties.property(&path("hsl_set_color")).is_none());
-    assert!(stage_b.properties.property(&path("vignette_feather")).is_none());
-    for (bag, count) in [(&stage_a, 13), (&stage_b, 20)] {
-        let wire = serde_json::to_vec(bag).expect("serialize old bag");
-        let reopened: EffectNode = serde_json::from_slice(&wire).expect("reopen old bag");
-        assert_eq!(&reopened, bag);
-        assert_eq!(reopened.properties.iter().count(), count);
-        validate_prepared(&reopened).expect("reopened old bag validates");
-    }
-
-    // Non-neutral Stage A controls in a 13-key bag equal the explicit 36-key
-    // bag with the neutral Stage B/C tails. Non-neutral Stage A+B controls in a
-    // 20-key bag equal the explicit 36-key bag with the neutral Stage C tail:
-    // bit-equal pixels and equal hash/signature.
+    let fresh = fresh_node(&[]);
+    assert!(node_grade(&fresh).is_identity());
+    assert_eq!(lumetri_op_count(&build(&fresh).unwrap()), 0);
     let active = fresh_node(&[
         ("contrast", float(40.0)),
         ("temperature", float(15.0)),
@@ -5517,126 +5361,42 @@ fn stage_a_and_stage_b_bags_stay_accepted_and_match_explicit_thirty_six_neutral_
         ("look", PropertyValue::Enum("warm_film".to_owned())),
         ("look_intensity", float(70.0)),
     ]);
-    let active_a = stage_a_bag_from(&active);
-    let active_b = retain_parameters(&active_b_source, &LUMETRI_COLOR_PARAMETER_IDS[..20]);
-    assert_eq!(active_a.properties.iter().count(), 13);
-    assert_eq!(active_b.properties.iter().count(), 20);
-    validate_prepared(&active_a).expect("active Stage A bag validates");
-    validate_prepared(&active_b).expect("active Stage A+B bag validates");
-    assert_eq!(
-        lumetri_color_dialect(&active_a),
-        Ok(LumetriColorDialect::StageA)
-    );
-    assert_eq!(
-        lumetri_color_dialect(&active_b),
-        Ok(LumetriColorDialect::StageB)
-    );
-    let active_a_grade = node_grade(&active_a);
-    let active_b_grade = node_grade(&active_b);
-    let active_grade = node_grade(&active);
-    let active_b_source_grade = node_grade(&active_b_source);
-    assert!(!active_a_grade.is_identity());
-    assert!(!active_b_grade.is_identity());
-    assert_eq!(active_a_grade, active_grade);
-    assert_eq!(active_b_grade, active_b_source_grade);
-    assert_eq!(
-        active_a_grade.parameters().look,
-        LumetriColorLook::None,
-        "the omitted Stage B tail reads as the neutral defaults"
-    );
-    assert_eq!(active_a_grade.parameters().look_intensity, 100.0);
-    assert_eq!(active_a_grade.parameters().creative_saturation, 100.0);
-    assert!(
-        !active_b_grade.parameters().hsl_show_mask,
-        "the omitted Stage C tail reads as the neutral defaults"
-    );
-    assert_eq!(
-        active_b_grade.parameters().hsl_set_color,
-        [0.0, 0.0, 0.0, 1.0]
-    );
-    assert_eq!(active_b_grade.parameters().hsl_denoise, 0.0);
-    assert_eq!(active_b_grade.parameters().hsl_correction_saturation, 100.0);
-    assert_eq!(active_b_grade.parameters().vignette_amount, 0.0);
-    assert_eq!(active_b_grade.parameters().vignette_midpoint, 50.0);
-    assert_eq!(
-        grade_hash_bytes(&active_a_grade),
-        grade_hash_bytes(&active_grade)
-    );
-    assert_eq!(
-        active_a_grade.semantic_fingerprint(),
-        active_grade.semantic_fingerprint(),
-        "Stage A bag fingerprint equals the 36-key neutral-tail fingerprint"
-    );
-    assert_eq!(
-        grade_hash_bytes(&active_b_grade),
-        grade_hash_bytes(&active_b_source_grade)
-    );
-    assert_eq!(
-        active_b_grade.semantic_fingerprint(),
-        active_b_source_grade.semantic_fingerprint(),
-        "Stage A+B bag fingerprint equals the 36-key neutral-tail fingerprint"
-    );
-    assert_eq!(signature(&active_a), signature(&active));
-    assert_eq!(signature(&active_b), signature(&active_b_source));
-    assert_eq!(
-        lumetri_op(&build(&active_a).expect("active Stage A builds")),
-        Some(active_a_grade)
-    );
-    assert_eq!(
-        lumetri_op(&build(&active_b).expect("active Stage A+B builds")),
-        Some(active_b_grade)
-    );
-    let active_output = run_frame(&active_a, &pixels, 7, 5, tt(0));
-    let active_b_output = run_frame(&active_b, &pixels, 7, 5, tt(0));
-    let explicit_output = run_frame(&active, &pixels, 7, 5, tt(0));
-    let explicit_b_output = run_frame(&active_b_source, &pixels, 7, 5, tt(0));
-    assert_eq!(
-        active_output.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
-        explicit_output.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
-        "active Stage A prefix pixels are bit-equal to explicit 36-key tail-neutral pixels"
-    );
-    assert_eq!(
-        active_b_output.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
-        explicit_b_output
-            .iter()
-            .map(|pixel| pixel.map(f32::to_bits))
-            .collect::<Vec<_>>(),
-        "active Stage A+B prefix pixels are bit-equal to explicit 36-key tail-neutral pixels"
-    );
-
-    // Placement namespacing keeps the Stage A/B dialects and equality intact, and
-    // editing by the definition-stable id still reaches the grade.
-    let mut placed = active_a.clone();
-    placed.instantiate_for_clip("旧 Stage A".to_owned());
-    validate_prepared(&placed).expect("placed Stage A bag validates");
-    assert_eq!(
-        lumetri_color_dialect(&placed),
-        Ok(LumetriColorDialect::StageA)
-    );
-    assert_eq!(placed.properties.iter().count(), 13);
-    assert_eq!(node_grade(&placed), active_a_grade);
-    assert_eq!(signature(&placed), signature(&active_a));
-    assert_eq!(
-        run_frame(&placed, &pixels, 7, 5, tt(0)),
-        active_output,
-        "placed Stage A prefix changes no pixels"
-    );
-    let mut placed_b = active_b.clone();
-    placed_b.instantiate_for_clip("旧 Stage A+B".to_owned());
-    validate_prepared(&placed_b).expect("placed Stage B bag validates");
-    assert_eq!(
-        lumetri_color_dialect(&placed_b),
-        Ok(LumetriColorDialect::StageB)
-    );
-    assert_eq!(placed_b.properties.iter().count(), 20);
-    assert_eq!(node_grade(&placed_b), active_b_grade);
-    assert_eq!(signature(&placed_b), signature(&active_b));
-    assert_eq!(
-        run_frame(&placed_b, &pixels, 7, 5, tt(0)),
-        active_b_output,
-        "placed Stage A+B prefix changes no pixels"
-    );
-
+    for original in [&fresh, &active, &active_b_source] {
+        let mut placed = original.clone();
+        placed.instantiate_for_clip("Color".to_owned());
+        let encoded = serde_json::to_vec(&placed).unwrap();
+        let reopened: EffectNode = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(reopened, placed);
+        validate_prepared(&reopened).unwrap();
+        let grade = node_grade(original);
+        assert_eq!(node_grade(&reopened), grade);
+        assert_eq!(signature(&reopened), signature(original));
+        let output = run_frame(&reopened, &pixels, 7, 5, tt(0));
+        assert_eq!(output, run_frame(original, &pixels, 7, 5, tt(0)));
+        assert_frame_matches_oracle(
+            grade.parameters(),
+            WS,
+            &pixels,
+            7,
+            5,
+            &output,
+            "complete layout",
+        );
+        for count in [13, 20] {
+            let mut truncated = retain_parameters(original, &LUMETRI_COLOR_PARAMETER_IDS[..count]);
+            truncated.instantiate_for_clip("Incomplete".to_owned());
+            let encoded = serde_json::to_vec(&truncated).unwrap();
+            let rejected: EffectNode = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(rejected, truncated);
+            let expected = LUMETRI_COLOR_PARAMETER_IDS[count];
+            invalid(&validate_prepared(&rejected).unwrap_err(), expected);
+            invalid(&build(&rejected).unwrap_err(), expected);
+            assert!(matches!(
+                lumetri_color_grade_from_node(&rejected, tt(0), WS),
+                Err(LumetriColorError::InvalidBag { .. })
+            ));
+        }
+    }
     // A full 36-key active bag is StageC and edits by definition-stable id reach
     // each new control; its placement keeps the same grade and pixels.
     let mut full = active_b_source.clone();
@@ -5649,10 +5409,6 @@ fn stage_a_and_stage_b_bags_stay_accepted_and_match_explicit_thirty_six_neutral_
             .unwrap_or_else(|error| panic!("set {parameter}: {error:?}"));
     }
     validate_prepared(&full).expect("full Stage C bag validates");
-    assert_eq!(
-        lumetri_color_dialect(&full),
-        Ok(LumetriColorDialect::StageC)
-    );
     let full_grade = node_grade(&full);
     assert_eq!(full_grade.parameters().hsl_set_color, [0.9, 0.2, 0.1, 1.0]);
     assert_eq!(full_grade.parameters().vignette_amount, -0.75);

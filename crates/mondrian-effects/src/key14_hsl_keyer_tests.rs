@@ -1,9 +1,4 @@
-//! KEY-14 Stage-A/B HSL Keyer schema, dialect, graph, hash and admission tests.
-//!
-//! The clean-room kernel oracles live in `qualifier_keyer.rs`; these tests pin
-//! the public authoring boundary, the additive 41-key fresh schema (with the
-//! frozen 39-key Stage-A bag accepted), the frozen 19-key legacy dialect and
-//! the typed Float32 contract on both backends.
+//! HSL Keyer authoring, graph identity, filtering and backend contracts.
 
 use std::hash::Hasher;
 use std::sync::Arc;
@@ -16,12 +11,12 @@ use mondrian_core::{
 use crate::{
     apply_compiled_effect_graph_rgba_f32, build_effect_render_graph, compile_clip_effect_graph,
     compiled_effect_graph_supports_rgba_f32, effect_definition, instantiate_effect_node,
-    legacy_qualifier_properties, qualifier_keyer_dialect, EffectColorDomain, EffectDeterminism,
-    EffectExecutionModes, EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError,
-    EffectGraphNodeKind, EffectGraphTopology, EffectNode, EffectNodeExt, EffectProcessingBackend,
-    EffectRenderGraph, EffectRenderOp, EffectRoiPropagation, EffectTemporalInputExtent, EffectType,
-    EffectValueFormat, EffectWorkingPrecision, PreparedQualifierKeyer, QualifierGarbageMatteShape,
-    QualifierKeyerDialect, QualifierMorphOperation, QualifierMorphShape,
+    EffectColorDomain, EffectDeterminism, EffectExecutionModes, EffectFloatFrameView,
+    EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeKind, EffectGraphTopology, EffectNode,
+    EffectNodeExt, EffectProcessingBackend, EffectRenderGraph, EffectRenderOp,
+    EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
+    EffectWorkingPrecision, PreparedQualifierKeyer, QualifierGarbageMatteShape,
+    QualifierMorphOperation, QualifierMorphShape,
 };
 
 const TEST_WORKING_SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec709;
@@ -98,8 +93,6 @@ fn fresh(parameters: &[(&str, PropertyValue)]) -> EffectNode {
     effect
 }
 
-/// The frozen 39-key Stage-A fresh bag: today's fresh 41-key node without the
-/// two Stage-B filter controls. Its absent filters must read as `0.0`.
 fn stage_a(parameters: &[(&str, PropertyValue)]) -> EffectNode {
     let mut effect = fresh(parameters);
     for parameter in ["pre_filter", "post_filter"] {
@@ -115,7 +108,16 @@ fn stage_a(parameters: &[(&str, PropertyValue)]) -> EffectNode {
 
 fn legacy_node() -> EffectNode {
     let mut effect = EffectNode::with_defaults(EffectType::Qualifier);
-    effect.properties = legacy_qualifier_properties();
+    let original = std::mem::take(&mut effect.properties);
+    for (_, property) in original.iter() {
+        if LEGACY_NAMES
+            .into_iter()
+            .any(|name| property.descriptor.parameter_id() == &parameter_id(name))
+        {
+            effect.properties.upsert(property.clone());
+        }
+    }
+    assert_eq!(effect.properties.iter().count(), 19);
     effect
 }
 
@@ -178,7 +180,7 @@ fn with_duplicate_property(effect: &EffectNode, parameter: &str) -> EffectNode {
         .map(|(_, property)| property.clone())
         .unwrap_or_else(|| panic!("the bag should carry {parameter}"));
     // Keep the owner-wide animation-track identity valid so the bag reaches
-    // the dialect classifier's duplicate-parameter check.
+    // the schema validator's duplicate-parameter check.
     duplicate.fork_author_identities();
     duplicate.descriptor.path.push_str("#duplicate");
     copy.properties.upsert(duplicate);
@@ -345,47 +347,12 @@ fn fresh_schema_has_exactly_the_41_ordered_rows_defaults_ranges_steps_units_and_
     assert_eq!(actual_names, expected_names);
     assert_eq!(properties.len(), 41);
 
-    // All 19 legacy identities remain, with the fresh shared descriptors
-    // differing exactly where the design says: invert default and blur range.
-    let legacy = legacy_qualifier_properties();
-    let legacy_map: HashMap<String, _> = legacy
-        .iter()
-        .map(|(_, property)| {
-            (
-                property
-                    .descriptor
-                    .schema
-                    .parameter_id
-                    .as_str()
-                    .rsplit('.')
-                    .next()
-                    .expect("legacy parameter suffix")
-                    .to_owned(),
-                property.descriptor.clone(),
-            )
-        })
-        .collect();
-    assert_eq!(legacy_map.len(), 19);
     for name in LEGACY_NAMES {
-        assert_eq!(
-            properties[name].schema.parameter_id.as_str(),
-            legacy_map[name].schema.parameter_id.as_str(),
-            "{name} keeps its stable parameter identity"
-        );
-        if name != "invert" && name != "blur_radius" {
-            assert_eq!(
-                properties[name].schema, legacy_map[name].schema,
-                "fresh {name} keeps the legacy descriptors"
-            );
-        }
+        assert_eq!(properties[name].schema.parameter_id, parameter_id(name));
     }
     assert_eq!(
         properties["invert"].schema.default_value,
         PropertyValue::Bool(true)
-    );
-    assert_eq!(
-        legacy_map["invert"].schema.default_value,
-        PropertyValue::Bool(false)
     );
     assert_eq!(
         properties["invert"].schema.value_type,
@@ -396,10 +363,7 @@ fn fresh_schema_has_exactly_the_41_ordered_rows_defaults_ranges_steps_units_and_
     assert_eq!(fresh_blur[0].hard_range.max, 2000.0);
     assert_eq!(fresh_blur[0].step, Some(0.1));
     assert_eq!(properties["blur_radius"].schema.unit, ParameterUnit::Pixels);
-    let legacy_blur = legacy_map["blur_radius"].schema.numeric.as_ref().expect("legacy numeric");
-    assert_eq!(legacy_blur[0].hard_range.max, 12.0);
     assert_eq!(properties["blur_radius"].display_name, "模糊半径");
-    assert_eq!(legacy_map["blur_radius"].display_name, "Matte 羽化");
     assert_eq!(properties["clean_black"].display_name, "净化黑场");
     assert_eq!(properties["clean_white"].display_name, "净化白场");
     assert_eq!(properties["denoise_radius"].display_name, "降噪");
@@ -857,7 +821,7 @@ fn fresh_default_builds_typed_qualifier_keyer_graph_with_tag_202_cost8_and_previ
     assert_eq!(
         definition.execution_contract().execution_modes,
         EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-        "definition envelope keeps both backends for the legacy dialect"
+        "definition envelope keeps both backends for the complete keyer"
     );
     assert_eq!(
         definition.execution_contract().roi_propagation,
@@ -901,111 +865,16 @@ fn fresh_default_builds_typed_qualifier_keyer_graph_with_tag_202_cost8_and_previ
 }
 
 #[test]
-fn frozen_legacy_19_key_bag_keeps_hash_14_shape_15_gpu_lane_and_old_pixels() {
-    let legacy = legacy_node();
-    assert_eq!(legacy.properties.iter().count(), 19);
-    assert_eq!(
-        qualifier_keyer_dialect(&legacy).expect("legacy dialect"),
-        QualifierKeyerDialect::Legacy
-    );
-    let graph = built_graph(&legacy);
-    assert!(built_keyers(&graph).is_empty());
-    let op = graph_ops(&graph)
-        .into_iter()
-        .find(|op| matches!(op, EffectRenderOp::Qualifier { .. }))
-        .expect("legacy Qualifier op");
-    assert_eq!(shape_tag(op), 15, "legacy shape tag 15");
-    assert_eq!(op_hash_bytes(op)[0], 14, "legacy hash tag 14");
-    assert!(matches!(
-        &op,
-        EffectRenderOp::Qualifier { qualifier }
-            if qualifier.semantic_fingerprint() != &[0; 32]
-    ));
-    // Legacy cost formula stays `4 + denoise_radius + input_halo`.
-    assert_eq!(op.estimated_cost(), 4);
-    let compiled = compile_clip_effect_graph(
-        std::slice::from_ref(&legacy),
-        &[],
-        tt(0),
-        TEST_WORKING_SPACE,
-    )
-    .expect("compile legacy Qualifier");
-    assert!(compiled
-        .execution_envelope()
-        .admit_single_frame_backend(
-            EffectProcessingBackend::Gpu,
-            EffectWorkingPrecision::Float32
-        )
-        .is_ok());
-    let contract = compiled.stage_bindings()[0].contract();
-    assert_eq!(
-        contract.execution_modes,
-        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-        "legacy keeps the GPU-admitted qualifier lane"
-    );
-    assert_eq!(
-        contract.roi_propagation,
-        EffectRoiPropagation::Expand { horizontal_pixels: 0, vertical_pixels: 0 }
-    );
-    assert_eq!(contract.topology, EffectGraphTopology::GeneralDag);
-
-    // Old pixels: default legacy invert=false and the old smoothstep clean
-    // mapping keep the selected green range and key red.
-    let input = [
-        [0.0, 1.0, 0.0, 1.0],
-        [1.0, 0.0, 0.0, 1.0],
-        [0.0, 1.0, 0.0, 0.5],
-        [1.0, 0.0, 0.0, 0.25],
-    ];
-    let output = run_frame(&legacy, &input, 4, 1);
-    assert!(output[0][3] > 0.99, "legacy default keeps green");
-    assert!(output[1][3] < 0.01, "legacy default keys red");
-    assert!(output[2][3] > 0.49 && output[2][3] < 0.51);
-    assert!(output[3][3] < 0.01);
-    // Legacy invert is applied at the Mask, exactly as before.
-    let legacy_invert = with_legacy_static(&legacy, "invert", PropertyValue::Bool(true));
-    let inverted = run_frame(&legacy_invert, &input, 4, 1);
-    assert!(inverted[0][3] < 0.01);
-    assert!(inverted[1][3] > 0.99);
-    let invert_graph = built_graph(&legacy_invert);
-    assert!(invert_graph
-        .nodes
-        .iter()
-        .any(|node| matches!(&node.kind, EffectGraphNodeKind::Mask { invert: true, .. })));
-    // Legacy matte preview keeps its own invert at MattePreview.
-    let legacy_preview = with_legacy_static(&legacy, "matte_preview", PropertyValue::Bool(true));
-    let preview_graph = built_graph(&legacy_preview);
-    assert!(preview_graph.nodes.iter().any(|node| matches!(
-        &node.kind,
-        EffectGraphNodeKind::DomainEffect {
-            op: EffectRenderOp::MattePreview { invert: false },
-            ..
-        }
-    )));
-    let inverted_preview = with_legacy_static(&legacy_preview, "invert", PropertyValue::Bool(true));
-    assert!(
-        built_graph(&inverted_preview).nodes.iter().any(|node| matches!(
-            &node.kind,
-            EffectGraphNodeKind::DomainEffect {
-                op: EffectRenderOp::MattePreview { invert: true },
-                ..
-            }
-        ))
-    );
-
-    // Legacy round trips as 19 keys and rebuilds to the same old signature.
-    let wire = serde_json::to_vec(&legacy).expect("serialize legacy");
-    let reopened: EffectNode = serde_json::from_slice(&wire).expect("reopen legacy");
-    assert_eq!(reopened.properties.iter().count(), 19);
-    assert_eq!(signature(&reopened), signature(&legacy));
-    assert_eq!(run_frame(&reopened, &input, 4, 1), output);
-}
-
-fn with_legacy_static(effect: &EffectNode, parameter: &str, value: PropertyValue) -> EffectNode {
-    let mut copy = effect.clone();
-    copy.set_static_value_by_parameter(&parameter_id(parameter), value)
-        .unwrap_or_else(|error| panic!("set legacy {parameter}: {error:?}"));
-    copy
+fn incomplete_keyers_fail_even_with_default_values_after_reopen_and_placement() {
+    for mut node in [legacy_node(), stage_a(&[])] {
+        assert_build_invalid(&node, "definition declares 41 parameters");
+        node.instantiate_for_clip("Key".to_string());
+        let reopened: EffectNode =
+            serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+        assert_build_invalid(&reopened, "pre_filter");
+        assert_build_invalid(&reopened, "post_filter");
+        assert!(crate::qualifier_keyer_parameters(&reopened, tt(0), TEST_WORKING_SPACE).is_err());
+    }
 }
 
 #[test]
@@ -1013,16 +882,7 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
     let base = fresh(&[]);
     let stage_a_base = stage_a(&[]);
     // Missing any fresh property is a partial bag, never silently repaired.
-    for parameter in [
-        "use_hue",
-        "black_clip",
-        "morph_operation",
-        "garbage_matte_rotation",
-        "pre_filter",
-        "post_filter",
-        "invert",
-        "blur_radius",
-    ] {
+    for parameter in LEGACY_NAMES.into_iter().chain(NEW_NAMES) {
         let partial = remove_parameter(&base, parameter);
         let error =
             build_effect_render_graph(std::slice::from_ref(&partial), tt(0), TEST_WORKING_SPACE)
@@ -1041,20 +901,13 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
         "missing: [\"mondrian.effect.builtin.qualifier.post_filter\"]",
     );
 
-    // The frozen 39-key Stage-A fresh bag is exact: no filter key at all is a
-    // recognized Stage-A dialect (absent filters read 0.0), but removing any
-    // Stage-A row is still a partial bag and fails closed.
-    assert_eq!(
-        qualifier_keyer_dialect(&stage_a_base).expect("Stage-A dialect"),
-        QualifierKeyerDialect::HslKeyer
-    );
-    built_graph(&stage_a_base);
+    assert_build_invalid(&stage_a_base, "pre_filter");
     for parameter in ["use_hue", "blur_radius", "morph_operation", "invert"] {
         let partial = remove_parameter(&stage_a_base, parameter);
         let error =
             build_effect_render_graph(std::slice::from_ref(&partial), tt(0), TEST_WORKING_SPACE)
                 .expect_err("partial Stage-A bag must fail");
-        assert_invalid_author(&error, "HSL Keyer must carry exactly");
+        assert_invalid_author(&error, "definition declares 41 parameters");
         assert_invalid_author(&error, parameter);
     }
 
@@ -1065,13 +918,13 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
         let error =
             build_effect_render_graph(std::slice::from_ref(&partial), tt(0), TEST_WORKING_SPACE)
                 .expect_err("partial legacy bag must fail");
-        assert_invalid_author(&error, "legacy Qualifier must carry exactly");
+        assert_invalid_author(&error, "definition declares 41 parameters");
         assert_invalid_author(&error, parameter);
     }
     let bare = EffectNode::new(EffectType::Qualifier);
     let error = build_effect_render_graph(std::slice::from_ref(&bare), tt(0), TEST_WORKING_SPACE)
         .expect_err("empty bag must fail");
-    assert_invalid_author(&error, "legacy Qualifier must carry exactly");
+    assert_invalid_author(&error, "definition declares 41 parameters");
 
     // A legacy bag plus one fresh key looks like a partial fresh bag and is
     // rejected; it never falls back to the legacy path.
@@ -1087,7 +940,7 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
         TEST_WORKING_SPACE,
     )
     .expect_err("mixed legacy/fresh bag must fail");
-    assert_invalid_author(&error, "HSL Keyer must carry exactly");
+    assert_invalid_author(&error, "definition declares 41 parameters");
     assert_invalid_author(&error, "use_saturation");
 
     // Legacy keys plus only a Stage-B filter are still a partial fresh bag,
@@ -1104,10 +957,10 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
         TEST_WORKING_SPACE,
     )
     .expect_err("legacy bag plus one filter must fail");
-    assert_invalid_author(&error, "HSL Keyer must carry exactly");
+    assert_invalid_author(&error, "definition declares 41 parameters");
     assert_invalid_author(&error, "use_saturation");
 
-    // Unknown keys fail in both dialects.
+    // Unknown keys fail for every set of properties.
     assert_build_invalid(&with_unknown_property(&base), "unexpected");
     assert_build_invalid(&with_unknown_property(&legacy), "unexpected");
     assert_build_invalid(&with_unknown_property(&stage_a_base), "unexpected");
@@ -1129,25 +982,27 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
         assert!(reason.contains(parameter), "{reason}");
     }
 
-    // Stale shared descriptors fail: the fresh invert must not carry the old
-    // default, and the legacy blur_radius must not carry the widened range.
-    let mut stale_fresh = base.clone();
-    for (_, property) in legacy_qualifier_properties().iter() {
-        if property.descriptor.parameter_id() == &parameter_id("invert") {
-            stale_fresh.properties.upsert(property.clone());
+    for parameter in ["invert", "blur_radius"] {
+        let mut stale = base.clone();
+        let mut row = stale
+            .properties
+            .iter()
+            .find(|(_, p)| p.descriptor.parameter_id() == &parameter_id(parameter))
+            .unwrap()
+            .1
+            .clone();
+        if parameter == "invert" {
+            row.descriptor.schema.default_value = PropertyValue::Bool(false);
+        } else {
+            let numeric = &mut row.descriptor.schema.numeric.as_mut().unwrap()[0];
+            numeric.hard_range.max = 12.;
+            numeric.soft_range.max = 12.;
         }
+        stale.properties.upsert(row);
+        assert_build_invalid(&stale, "differs from the bound definition");
+        assert_build_invalid(&stale, parameter);
+        assert!(crate::qualifier_keyer_parameters(&stale, tt(0), TEST_WORKING_SPACE).is_err());
     }
-    assert_build_invalid(&stale_fresh, "schema differs");
-    assert_build_invalid(&stale_fresh, "invert");
-
-    let mut stale_legacy = legacy.clone();
-    for (_, property) in fresh(&[]).properties.iter() {
-        if property.descriptor.parameter_id() == &parameter_id("blur_radius") {
-            stale_legacy.properties.upsert(property.clone());
-        }
-    }
-    assert_build_invalid(&stale_legacy, "schema differs");
-    assert_build_invalid(&stale_legacy, "blur_radius");
 
     // Stage-B filter descriptors are bound to the fresh schema as well.
     let mut stale_filter = base.clone();
@@ -1159,17 +1014,17 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
         .expect("fresh pre_filter");
     stale_pre.descriptor.schema.default_value = PropertyValue::Float(0.5);
     stale_filter.properties.upsert(stale_pre);
-    assert_build_invalid(&stale_filter, "schema differs");
+    assert_build_invalid(&stale_filter, "differs from the bound definition");
     assert_build_invalid(&stale_filter, "pre_filter");
 
-    // Prepared schema validation agrees and accepts the exact fresh/legacy bags.
     let definition = effect_definition(&EffectType::Qualifier).expect("Qualifier definition");
     crate::prepared::validate_effect_schema_in_project(&base, &definition, None)
         .expect("fresh 41-key bag validates");
-    crate::prepared::validate_effect_schema_in_project(&stage_a_base, &definition, None)
-        .expect("frozen 39-key Stage-A bag validates");
-    crate::prepared::validate_effect_schema_in_project(&legacy, &definition, None)
-        .expect("frozen legacy 19-key bag validates");
+    for node in [&stage_a_base, &legacy] {
+        let error = crate::prepared::validate_effect_schema_in_project(node, &definition, None)
+            .unwrap_err();
+        assert_invalid_author(&error, "definition declares 41 parameters");
+    }
     let error = crate::prepared::validate_effect_schema_in_project(
         &remove_parameter(&base, "use_hue"),
         &definition,
@@ -1194,7 +1049,7 @@ fn mixed_partial_missing_unknown_and_stale_bags_fail_closed() {
     let error =
         crate::prepared::validate_effect_schema_in_project(&legacy_plus_new, &definition, None)
             .expect_err("mixed bag must fail prepared validation");
-    assert_invalid_author(&error, "HSL Keyer must carry exactly");
+    assert_invalid_author(&error, "definition declares 41 parameters");
 }
 
 #[test]
@@ -1465,10 +1320,7 @@ fn serialization_round_trip_and_animation_retarget_op_fingerprint_and_pixels_at_
     let wire = serde_json::to_vec(&effect).expect("serialize fresh Qualifier");
     let decoded: EffectNode = serde_json::from_slice(&wire).expect("deserialize fresh Qualifier");
     assert_eq!(decoded, effect);
-    assert_eq!(
-        qualifier_keyer_dialect(&decoded).expect("dialect"),
-        QualifierKeyerDialect::HslKeyer
-    );
+    crate::qualifier_keyer_parameters(&decoded, tt(0), TEST_WORKING_SPACE).unwrap();
     let rebuilt =
         build_effect_render_graph(std::slice::from_ref(&decoded), tt(0), TEST_WORKING_SPACE)
             .expect("rebuild fresh graph");
@@ -1639,10 +1491,7 @@ fn placement_namespacing_keeps_parameter_ids_evaluation_signature_and_pixels() {
             "placed {parameter} keeps its definition-stable identity"
         );
     }
-    assert_eq!(
-        qualifier_keyer_dialect(&placed).expect("placed dialect"),
-        QualifierKeyerDialect::HslKeyer
-    );
+    crate::qualifier_keyer_parameters(&placed, tt(0), TEST_WORKING_SPACE).unwrap();
     let definition = effect_definition(&EffectType::Qualifier).expect("definition");
     crate::prepared::validate_effect_schema_in_project(&placed, &definition, None)
         .expect("placed fresh keyer validates");
@@ -1672,16 +1521,6 @@ fn placement_namespacing_keeps_parameter_ids_evaluation_signature_and_pixels() {
             .tone_controls(),
         [0.5, 1.0, 1.0]
     );
-
-    // Placed legacy nodes keep the frozen dialect and legacy graph.
-    let mut placed_legacy = legacy_node();
-    placed_legacy.instantiate_for_clip("颜色选择器".to_owned());
-    assert_eq!(
-        qualifier_keyer_dialect(&placed_legacy).expect("placed legacy dialect"),
-        QualifierKeyerDialect::Legacy
-    );
-    assert!(built_keyers(&built_graph(&placed_legacy)).is_empty());
-    assert_eq!(signature(&placed_legacy), signature(&legacy_node()));
 }
 
 #[test]
@@ -1979,15 +1818,9 @@ fn fresh_heterogeneous_work_keeps_the_typed_selection_and_mask_on_device() {
 }
 
 #[test]
-fn stage_a_39_bag_is_inert_filters_with_same_tag_202_while_stage_b_41_bags_are_exact_and_hashed() {
+fn zero_filters_are_neutral_and_each_filter_is_independently_hashed() {
     let full = fresh(&[]);
-    let stage_a_node = stage_a(&[]);
     assert_eq!(full.properties.iter().count(), 41);
-    assert_eq!(stage_a_node.properties.iter().count(), 39);
-    assert_eq!(
-        qualifier_keyer_dialect(&stage_a_node).expect("Stage-A dialect"),
-        QualifierKeyerDialect::HslKeyer
-    );
     let explicit_zero = fresh(&[
         ("pre_filter", PropertyValue::Float(0.0)),
         ("post_filter", PropertyValue::Float(0.0)),
@@ -2000,9 +1833,9 @@ fn stage_a_39_bag_is_inert_filters_with_same_tag_202_while_stage_b_41_bags_are_e
         [0.3, 0.4, 0.5, 0.0],
         [-0.25, 0.2, 0.3, 0.8],
     ];
-    let stage_a_output = run_frame(&stage_a_node, &input, 5, 1);
+    let defaults_output = run_frame(&full, &input, 5, 1);
 
-    for node in [&stage_a_node, &full, &explicit_zero] {
+    for node in [&full, &explicit_zero] {
         let graph = built_graph(node);
         let keyers = built_keyers(&graph);
         assert_eq!(keyers.len(), 1);
@@ -2033,53 +1866,40 @@ fn stage_a_39_bag_is_inert_filters_with_same_tag_202_while_stage_b_41_bags_are_e
         );
     }
 
-    let stage_a_keyer = built_keyers(&built_graph(&stage_a_node))
-        .into_iter()
-        .next()
-        .expect("Stage-A keyer");
     let full_keyer = built_keyers(&built_graph(&full)).into_iter().next().expect("full keyer");
     let zero_keyer = built_keyers(&built_graph(&explicit_zero))
         .into_iter()
         .next()
         .expect("zero keyer");
     assert_eq!(
-        stage_a_keyer.semantic_fingerprint(),
         full_keyer.semantic_fingerprint(),
-        "absent filters and explicit zero filters share the same semantic identity"
-    );
-    assert_eq!(
-        stage_a_keyer.semantic_fingerprint(),
         zero_keyer.semantic_fingerprint()
     );
-    assert_eq!(signature(&stage_a_node), signature(&full));
-    assert_eq!(signature(&stage_a_node), signature(&explicit_zero));
-    assert_eq!(run_frame(&full, &input, 5, 1), stage_a_output);
-    assert_eq!(run_frame(&explicit_zero, &input, 5, 1), stage_a_output);
+    assert_eq!(signature(&full), signature(&explicit_zero));
+    assert_eq!(run_frame(&explicit_zero, &input, 5, 1), defaults_output);
 
-    // Namespacing placed Stage-A identity keeps the same fingerprint, pixels
+    // Namespacing placed keyer identity keeps the same fingerprint, pixels
     // and tag; no path-derived field participates in the semantic identity.
-    let mut placed_stage_a = stage_a_node.clone();
-    placed_stage_a.instantiate_for_clip("HSL 键控".to_owned());
+    let mut placed_defaults = full.clone();
+    placed_defaults.instantiate_for_clip("HSL 键控".to_owned());
     assert!(
-        placed_stage_a.properties.iter().all(|(stored_path, _)| !stored_path
+        placed_defaults.properties.iter().all(|(stored_path, _)| !stored_path
             .starts_with("mondrian.effect.builtin.qualifier.")
-            || stored_path.contains(&placed_stage_a.id.to_string())),
-        "placed Stage-A paths are namespaced"
+            || stored_path.contains(&placed_defaults.id.to_string())),
+        "placed keyer paths are namespaced"
     );
     let placed_keyer =
-        crate::qualifier_keyer_parameters(&placed_stage_a, tt(0), TEST_WORKING_SPACE)
-            .expect("placed Stage-A parameters");
+        crate::qualifier_keyer_parameters(&placed_defaults, tt(0), TEST_WORKING_SPACE)
+            .expect("placed keyer parameters");
     assert_eq!(
         placed_keyer.semantic_fingerprint(),
-        stage_a_keyer.semantic_fingerprint()
+        full_keyer.semantic_fingerprint()
     );
-    assert_eq!(signature(&placed_stage_a), signature(&stage_a_node));
-    assert_eq!(run_frame(&placed_stage_a, &input, 5, 1), stage_a_output);
+    assert_eq!(signature(&placed_defaults), signature(&full));
+    assert_eq!(run_frame(&placed_defaults, &input, 5, 1), defaults_output);
     let definition = effect_definition(&EffectType::Qualifier).expect("Qualifier definition");
-    crate::prepared::validate_effect_schema_in_project(&stage_a_node, &definition, None)
-        .expect("frozen 39-key Stage-A bag validates");
-    crate::prepared::validate_effect_schema_in_project(&placed_stage_a, &definition, None)
-        .expect("placed frozen 39-key Stage-A bag validates");
+    crate::prepared::validate_effect_schema_in_project(&placed_defaults, &definition, None)
+        .expect("placed keyer validates");
 
     // A Stage-B filter participates in the fingerprint even while the other
     // filter is inert and even when the value would not change a given frame.
@@ -2089,10 +1909,10 @@ fn stage_a_39_bag_is_inert_filters_with_same_tag_202_while_stage_b_41_bags_are_e
         let active_keyer = built_keyers(&active_graph)[0].clone();
         assert_ne!(
             active_keyer.semantic_fingerprint(),
-            stage_a_keyer.semantic_fingerprint(),
+            full_keyer.semantic_fingerprint(),
             "{parameter} is part of the fresh fingerprint"
         );
-        assert_ne!(signature(&active), signature(&stage_a_node));
+        assert_ne!(signature(&active), signature(&full));
         let active_op = graph_ops(&active_graph)
             .into_iter()
             .find(|op| matches!(op, EffectRenderOp::QualifierKeyer { .. }))

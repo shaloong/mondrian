@@ -470,35 +470,12 @@ fn general_upstream_real_title_uses_original_preview_and_export_sources() {
     let correction = state
         .add_effect_to_clip(clip, mondrian_effects::EffectType::BasicCorrection)
         .unwrap();
-    // This scene tests exposure, not the product's calibration defaults.
-    for name in ["contrast", "saturation"] {
-        let node = effect(&state, clip, correction);
-        let parameter = node
-            .properties
-            .unique_address_for_parameter_id(
-                &mondrian_effects::EffectType::BasicCorrection.parameter_id(name).unwrap(),
-            )
-            .unwrap();
-        let value = PropertyValue::Float(1.);
-        if node.properties.property_by_address(&parameter).unwrap().1.static_value() != &value {
-            state
-                .dispatch_action(
-                    ProductAction::VisualEffect(VisualEffectProductAction::SetParameterValue(
-                        Box::new(VisualEffectSetParameterValuePayload {
-                            clip_id: clip,
-                            effect_id: correction,
-                            write: ParameterValueWrite::Value { parameter, value },
-                        }),
-                    ))
-                    .into_external_action(),
-                )
-                .unwrap();
-        }
-    }
     let exposure = effect(&state, clip, correction)
         .properties
         .unique_address_for_parameter_id(
-            &mondrian_effects::EffectType::BasicCorrection.parameter_id("exposure").unwrap(),
+            &mondrian_effects::EffectType::BasicCorrection
+                .parameter_id("master_exposure")
+                .unwrap(),
         )
         .unwrap();
     animate_title_input(

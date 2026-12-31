@@ -82,14 +82,6 @@ pub(super) static GAMUT_COMPRESSION: Builtin = Builtin {
 
 pub(super) static HIGHLIGHT_RECOVERY: Builtin = Builtin {
     define: |properties, effect_type| {
-        // COL-14 additive v2 Stage A + Stage B: the frozen legacy rows stay
-        // first and inert; the twelve workbook Shadow/Highlight controls
-        // follow in workbook order under 阴影/高光, then the two Stage-B
-        // temporal controls (`时域平滑（秒）` TimelineTime seconds 0..10 and
-        // `场景切换阈值` Unitless 0..1). A fresh bag carries all seventeen
-        // descriptors; Stage-A bags carrying exactly fifteen (no temporal
-        // key) remain valid as temporal-off and are never backfilled.
-        *properties = legacy_highlight_recovery_properties();
         const GROUP: &str = "阴影/高光";
         let defaults = crate::ShadowHighlightParameters::default();
         define_builtin_property(
@@ -222,91 +214,48 @@ pub(super) static HIGHLIGHT_RECOVERY: Builtin = Builtin {
             );
         }
     },
-    factory: Factory::Frame(|effect_type| {
-        let threshold_id = builtin_parameter_id(effect_type, "threshold");
-        let rolloff_id = builtin_parameter_id(effect_type, "rolloff");
-        let strength_id = builtin_parameter_id(effect_type, "strength");
+    factory: Factory::Frame(|_| {
         Arc::new(move |effect, context, graph| {
             let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
                 effect_id: effect.id,
                 reason,
             };
-            match crate::shadow_highlight::shadow_highlight_grade_from_node(
+            let grade = crate::shadow_highlight::shadow_highlight_grade_from_node(
                 effect,
                 context.time,
                 context.working_color_space,
-            ) {
-                Ok(Some(grade)) => {
-                    // COL-14 additive v2 Stage A/B. A temporal-capable
-                    // instance always owns the temporal op so node presence
-                    // is stable across animated auto/smoothing/blend
-                    // controls; at an instant where auto is off or
-                    // smoothing resolves to zero the plan is the
-                    // one-sample current window and the kernel is
-                    // bit-equal to the Stage-A path. Otherwise emit the
-                    // unchanged Stage-A op unless the exact validated grade
-                    // is the identity (blend 100). Never fall back to the
-                    // legacy threshold/rolloff/strength path; those three
-                    // rows are inert in v2.
-                    if crate::shadow_highlight::shadow_highlight_is_temporal_capable(effect) {
-                        let frame = context.frame_context.ok_or_else(|| {
-                                invalid(
-                                    "shadow/highlight temporal smoothing requires the sequence frame grid"
-                                        .to_owned(),
-                                )
-                            })?;
-                        // Temporal smoothing only acts with Auto Amounts:
-                        // auto=false resolves an inert one-sample window
-                        // and requests no neighbour. Scene detection is a
-                        // modifier of that active smoothing window.
-                        let smoothing = if grade.parameters().auto_amounts {
-                            grade.temporal_smoothing_seconds()
-                        } else {
-                            0.0
-                        };
-                        let plan =
-                            crate::plan_auto_correct_temporal(frame, context.time, smoothing)
-                                .map_err(|error| {
-                                    invalid(format!(
-                                        "shadow/highlight temporal window is invalid: {error}"
-                                    ))
-                                })?;
-                        graph.append_unary(EffectRenderOp::ShadowHighlightTemporal { grade, plan });
-                    } else if !grade.is_identity() {
-                        graph.append_unary(EffectRenderOp::ShadowHighlight { grade });
-                    }
-                    Ok(())
-                }
-                Ok(None) => {
-                    // Frozen legacy subset: unchanged old chroma path.
-                    let threshold = effect.evaluate_f32_parameter(&threshold_id, context.time, 1.0);
-                    let rolloff = effect.evaluate_f32_parameter(&rolloff_id, context.time, 1.0);
-                    let strength = effect.evaluate_f32_parameter(&strength_id, context.time, 1.0);
-                    let grade = crate::HighlightRecoveryGrade::new(
-                        threshold,
-                        rolloff,
-                        strength,
-                        context.working_color_space,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+            // Preserve the same node across animation. If smoothing is inactive
+            // at this time, its one-sample window uses only the current frame.
+            if crate::shadow_highlight::shadow_highlight_is_temporal_capable(effect) {
+                let frame = context.frame_context.ok_or_else(|| {
+                    invalid(
+                        "shadow/highlight temporal smoothing requires the sequence frame grid"
+                            .to_owned(),
                     )
+                })?;
+                // Temporal smoothing only acts with Auto Amounts:
+                // auto=false resolves an inert one-sample window
+                // and requests no neighbour. Scene detection is a
+                // modifier of that active smoothing window.
+                let smoothing = if grade.parameters().auto_amounts {
+                    grade.temporal_smoothing_seconds()
+                } else {
+                    0.0
+                };
+                let plan = crate::plan_auto_correct_temporal(frame, context.time, smoothing)
                     .map_err(|error| {
-                        EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: error.to_string(),
-                        }
+                        invalid(format!(
+                            "shadow/highlight temporal window is invalid: {error}"
+                        ))
                     })?;
-                    if !grade.is_identity() {
-                        graph.append_unary(EffectRenderOp::HighlightRecovery { grade });
-                    }
-                    Ok(())
-                }
-                Err(error) => Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                }),
+                graph.append_unary(EffectRenderOp::ShadowHighlightTemporal { grade, plan });
+            } else if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::ShadowHighlight { grade });
             }
+            Ok(())
         })
     }),
 };

@@ -1,30 +1,7 @@
-//! Prism Blur v2 additive dialect on `builtin.chromatic_aberration` (STY-17).
+//! Prism Blur for `builtin.chromatic_aberration` (STY-17).
 //!
-//! Fresh `builtin.chromatic_aberration` nodes carry the legacy, inert `amount`
-//! row plus six new v2 properties: one canonical `position` Vec2 and five
-//! optical scalars (`blur_strength`, `aberration_distance`, `aberration_strength`,
-//! `vignette_size`, `vignette_sharpness`). This is **seven effective controls
-//! plus one alias/aggregate workbook row**: `position.x` and `position.y` are
-//! the two component sliders of the one stored `position` value, and the
-//! workbook's `位置` point row is an alias/aggregate presentation of those same
-//! two components. No third stored centre exists, and no separate scalar X/Y
-//! keys are authored, keyed or stored. A fresh default bag therefore exposes
-//! six property rows (one Vec2 row with two component sliders and five scalar
-//! rows), charged against seven effective controls.
-//!
-//! Additive-v2 landing rule (STY-17 brief): any of the six v2-exclusive keys
-//! selects the fresh dialect, and that bag must be the **complete fresh bag**
-//! (`amount` plus the six v2 keys). The preserved legacy dialect is exactly the
-//! frozen amount-only bag. Partial, mixed, missing, wrong-type, non-finite and
-//! out-of-range bags fail closed as `InvalidAuthorState`; nothing is defaulted,
-//! clamped or auto-upgraded. The legacy `amount` is evaluated/hashed only in the
-//! legacy dialect; changing its stored value on a v2 bag is inert.
-//!
-//! Legacy amount-only bags keep [`crate::adjustment`]'s old
-//! `ChromaticAberration { amount }` op (hash 4, shape 5) and pixels untouched;
-//! the new [`crate::EffectRenderOp::PrismBlur`] op takes hash/shape tag 195.
-//! Both support Float32 CPU and GPU execution. Fresh nodes never map
-//! `amount` onto the v2 controls.
+//! One normalized centre point and five optical scalars drive the CPU and
+//! GPU paths. Both axis sliders edit the same two-component position.
 //!
 //! The radial falloff `r` normalised by the
 //! half-diagonal, the reversed red/blue sample signs, the fixed 12 px Gaussian
@@ -49,11 +26,8 @@ use mondrian_core::TimelineTime;
 use crate::coverage::straight_rgba_from_premultiplied;
 use crate::{EffectNode, EffectType};
 
-/// Stored key of the preserved legacy amount-only Chromatic Aberration dialect.
-pub const CHROMATIC_ABERRATION_LEGACY_AMOUNT_PARAMETER: &str = "amount";
-
-/// The six v2-exclusive stored property IDs, in schema and hash order.
-pub const PRISM_BLUR_V2_PARAMETER_IDS: [&str; 6] = [
+/// The six property IDs, in control order.
+pub const PRISM_BLUR_PARAMETER_IDS: [&str; 6] = [
     "position",
     "blur_strength",
     "aberration_distance",
@@ -93,16 +67,7 @@ pub const PRISM_BLUR_GAUSSIAN_SIGMA_PIXELS: f64 = 12.0;
 /// Largest Gaussian tap radius: `ceil(3 * 12) == 36` (73 taps per axis).
 pub const PRISM_BLUR_MAX_GAUSSIAN_RADIUS: usize = 36;
 
-/// Legacy/v2 structural classification of a `builtin.chromatic_aberration` bag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrismBlurDialect {
-    /// The frozen amount-only bag: old `ChromaticAberration { amount }` op.
-    Legacy,
-    /// The complete fresh seven-property bag: the additive Prism Blur v2 op.
-    PrismBlur,
-}
-
-/// Why Prism Blur v2 controls or a frame could not be accepted.
+/// Why Prism Blur controls or a frame could not be accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PrismBlurError {
     /// The parameter is NaN or infinite.
@@ -123,15 +88,15 @@ pub enum PrismBlurError {
         /// Parameter identifier, including the `.x`/`.y` component for position.
         parameter: &'static str,
     },
-    /// A complete fresh v2 bag (or the frozen legacy bag) is missing a key.
+    /// The stored property set is missing a key.
     #[error("Prism Blur bag is missing parameter `{parameter}`")]
     MissingParameter {
         /// Parameter identifier.
         parameter: &'static str,
     },
-    /// The stored bag is not exactly the legacy bag or the complete fresh bag.
-    #[error("Prism Blur bag must be the legacy amount-only bag or the complete fresh v2 bag")]
-    MixedDialect,
+    /// The source contains a property outside the six-control definition.
+    #[error("Prism Blur requires exactly six properties")]
+    UnexpectedParameter,
     /// Prism Blur controls were requested for a different effect type.
     #[error("Prism Blur controls may only be evaluated on builtin.chromatic_aberration")]
     WrongEffectType,
@@ -142,13 +107,7 @@ pub enum PrismBlurError {
     FrameDimensions,
 }
 
-/// A validated, canonical Prism Blur v2 grade.
-///
-/// The seven numeric values are exactly the effective controls: `position.x`,
-/// `position.y`, blur strength, aberration distance, aberration strength,
-/// vignette size and vignette sharpness. `position` is the single stored centre
-/// shared by the X/Y sliders and the aggregate `位置` workbook row; the legacy
-/// `amount` is inert in v2 and never enters this grade.
+/// A validated optical centre and five bounded controls.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrismBlurGrade {
     position: [f32; 2],
@@ -187,7 +146,7 @@ fn validate_parameter(
 }
 
 impl PrismBlurGrade {
-    /// Validates and constructs the clean-room v2 grade.
+    /// Validates and constructs the grade.
     ///
     /// Validation order is fixed: `position.x`, `position.y`, `blur_strength`,
     /// `aberration_distance`, `aberration_strength`, `vignette_size` and
@@ -327,13 +286,9 @@ impl PrismBlurGrade {
             && self.vignette_size == 0.0
     }
 
-    /// Hashes all seven canonical v2 values as f32 bits in schema order.
-    ///
-    /// The legacy `amount` is deliberately absent: editing it on a v2 bag never
-    /// changes the op hash. Every numeric control is hashed even when its
-    /// mechanism is inactive, so changing `position` or `vignette_sharpness`
-    /// with their mechanism off is still a distinct cache key. No frame
-    /// dimension enters this hash: the Gaussian sigma is fixed in pixels.
+    /// Hash all seven numeric components, including controls whose
+    /// mechanism is currently inactive. The fixed-pixel Gaussian needs
+    /// no raster dimensions in its identity.
     pub fn hash_controls(self, state: &mut impl Hasher) {
         for value in self.effective_controls() {
             value.to_bits().hash(state);
@@ -370,118 +325,31 @@ impl Default for PrismBlurGrade {
     }
 }
 
-/// Whether a Chromatic Aberration bag stores any v2-exclusive property key.
-///
-/// Structural presentation predicate only: it never inspects magnitudes, so a
-/// malformed v2 bag with any new key stays v2 instead of falling back to the
-/// editable legacy `amount` row. A legacy bag stores none of the six keys.
-/// Selection uses the definition-stable parameter identity, not the instance
-/// authoring path: once an effect is placed on a clip its paths are namespaced,
-/// while the schema identity (and therefore the dialect) stays stable.
-#[must_use]
-pub fn chromatic_aberration_uses_prism_dialect(effect: &EffectNode) -> bool {
-    if effect.effect_type != EffectType::ChromaticAberration {
-        return false;
-    }
-    PRISM_BLUR_V2_PARAMETER_IDS
-        .iter()
-        .any(|parameter| has_chromatic_aberration_parameter(effect, parameter))
-}
-
-/// Definition-stable identity of one builtin Chromatic Aberration parameter.
-fn chromatic_aberration_parameter_id(parameter: &str) -> mondrian_core::ParameterId {
-    EffectType::ChromaticAberration
-        .parameter_id(parameter)
-        .expect("builtin Chromatic Aberration parameter identity")
-}
-
-/// Whether the bag stores the stable parameter identity, regardless of the
-/// instance-scoped authoring path (`effect.chromatic_aberration.*` before a
-/// clip placement, `effect.<instance>.*` afterwards).
-fn has_chromatic_aberration_parameter(effect: &EffectNode, parameter: &str) -> bool {
-    let expected = chromatic_aberration_parameter_id(parameter);
-    effect
-        .properties
-        .iter()
-        .any(|(_, property)| property.descriptor.parameter_id() == &expected)
-}
-
-/// Classifies a Chromatic Aberration bag and enforces the complete-bag rule.
-///
-/// The legacy dialect is exactly the frozen `amount`-only bag. Any of the six
-/// v2-exclusive keys selects the fresh dialect, which must carry exactly the
-/// complete seven descriptors (`amount` plus the six v2 keys). Partial or mixed
-/// bags fail closed; nothing is defaulted, inferred or silently migrated here.
+/// Read a complete control set by stable identity, including after a clip
+/// has replaced each author's property path with an instance-local path.
 ///
 /// # Errors
 ///
-/// Returns [`PrismBlurError::WrongEffectType`] for another effect,
-/// [`PrismBlurError::MissingParameter`] for an incomplete bag and
-/// [`PrismBlurError::MixedDialect`] for extra or non-canonical keys.
-pub fn prism_blur_dialect(effect: &EffectNode) -> Result<PrismBlurDialect, PrismBlurError> {
-    if effect.effect_type != EffectType::ChromaticAberration {
-        return Err(PrismBlurError::WrongEffectType);
-    }
-    let stored = effect
-        .properties
-        .iter()
-        .map(|(_, property)| property.descriptor.parameter_id())
-        .collect::<Vec<&mondrian_core::ParameterId>>();
-    let has = |parameter: &str| {
-        let expected = chromatic_aberration_parameter_id(parameter);
-        stored.contains(&&expected)
-    };
-    let has_v2 = PRISM_BLUR_V2_PARAMETER_IDS.iter().any(|parameter| has(parameter));
-    if !has_v2 {
-        if !has(CHROMATIC_ABERRATION_LEGACY_AMOUNT_PARAMETER) {
-            return Err(PrismBlurError::MissingParameter {
-                parameter: CHROMATIC_ABERRATION_LEGACY_AMOUNT_PARAMETER,
-            });
-        }
-        if stored.len() != 1 {
-            return Err(PrismBlurError::MixedDialect);
-        }
-        return Ok(PrismBlurDialect::Legacy);
-    }
-    for parameter in PRISM_BLUR_V2_PARAMETER_IDS {
-        if !has(parameter) {
-            return Err(PrismBlurError::MissingParameter { parameter });
-        }
-    }
-    if !has(CHROMATIC_ABERRATION_LEGACY_AMOUNT_PARAMETER) {
-        return Err(PrismBlurError::MissingParameter {
-            parameter: CHROMATIC_ABERRATION_LEGACY_AMOUNT_PARAMETER,
-        });
-    }
-    if stored.len() != PRISM_BLUR_V2_PARAMETER_IDS.len() + 1 {
-        return Err(PrismBlurError::MixedDialect);
-    }
-    Ok(PrismBlurDialect::PrismBlur)
-}
-
-/// Evaluates a Chromatic Aberration node at `time`.
-///
-/// Returns `Ok(None)` for the frozen legacy amount-only dialect (the caller
-/// keeps the old amount path). A v2 node returns the validated canonical grade;
-/// the legacy `amount` is never read in that dialect. Every v2 property is
-/// evaluated at the exact authored time and validated, so animated values are
-/// checked per frame. Any failure is a typed error naming the parameter; the
-/// caller must fail closed as `InvalidAuthorState` and never fall back to legacy.
-///
-/// # Errors
-///
-/// Propagates the structural/dialect and per-parameter validation errors from
-/// [`prism_blur_dialect`] and [`PrismBlurGrade::new`].
+/// Rejects other effects, missing or extra controls, invalid types and
+/// out-of-range or non-finite components.
 pub fn prism_blur_grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
-) -> Result<Option<PrismBlurGrade>, PrismBlurError> {
-    if prism_blur_dialect(effect)? == PrismBlurDialect::Legacy {
-        return Ok(None);
+) -> Result<PrismBlurGrade, PrismBlurError> {
+    if effect.effect_type != EffectType::ChromaticAberration {
+        return Err(PrismBlurError::WrongEffectType);
+    }
+    if effect.properties.iter().count() > PRISM_BLUR_PARAMETER_IDS.len() {
+        return Err(PrismBlurError::UnexpectedParameter);
     }
     let value = |parameter: &'static str| {
         effect
-            .evaluate_parameter(&chromatic_aberration_parameter_id(parameter), time)
+            .evaluate_parameter(
+                &EffectType::ChromaticAberration
+                    .parameter_id(parameter)
+                    .expect("declared Prism Blur control"),
+                time,
+            )
             .ok_or(PrismBlurError::MissingParameter { parameter })
     };
     let position = match value("position")? {
@@ -492,19 +360,17 @@ pub fn prism_blur_grade_from_node(
         mondrian_core::PropertyValue::Float(number) => Ok(number),
         _ => Err(PrismBlurError::WrongType { parameter }),
     };
-    Ok(Some(PrismBlurGrade::new(
+    PrismBlurGrade::new(
         position,
         number("blur_strength")?,
         number("aberration_distance")?,
         number("aberration_strength")?,
         number("vignette_size")?,
         number("vignette_sharpness")?,
-    )?))
+    )
 }
 
-/// Keeps Prism Blur v2 authoring errors parameter-named when the generic
-/// property-schema gate rejects a tampered or reopened node first. Legacy bags
-/// return `None` here and keep the generic legacy validation message.
+/// Preserve parameter-specific diagnostics when generic value validation fails first.
 pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> {
     if effect.effect_type != EffectType::ChromaticAberration {
         return None;
@@ -726,7 +592,7 @@ fn accumulate_row(input: &[[f32; 4]], output: &mut [[f32; 4]], weight: f32, offs
     }
 }
 
-/// Applies the Prism Blur v2 CPU Float32 pipeline to one whole straight-alpha
+/// Applies the Prism Blur CPU Float32 pipeline to one whole straight-alpha
 /// frame. The grade is validated at construction and canonicalized.
 ///
 /// Returns [`PrismBlurError::FrameDimensions`] for zero/overflowed dimensions or
@@ -753,7 +619,7 @@ pub fn prism_blur_frame_f32(
     Ok(())
 }
 
-/// Applies the v2 pipeline in place to one full-frame CPU Float32 buffer with
+/// Applies the pipeline in place to one full-frame CPU Float32 buffer with
 /// cooperative cancellation.
 ///
 /// Scratch discipline: at most two full-frame RGBA f32 working planes. `a` holds

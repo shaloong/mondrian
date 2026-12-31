@@ -2,19 +2,10 @@
 //!
 //! # Scope
 //!
-//! The existing `builtin.color_wheel` four-row Primaries dialect is frozen:
-//! `offset`/`lift`/`gamma`/`gain` keep their descriptors (via
-//! [`crate::legacy_color_wheel_properties`]), their legacy
-//! `EffectRenderOp::Primaries` op (hash tag 11, shape tag 12), its CPU/GPU
-//! pixels and its GPU admission. Any saved subset of those four keys is a
-//! legacy bag; the fresh `with_defaults` node never contains them.
-//!
-//! The 50 grading controls retain their existing order. Fresh nodes append
-//! three viewer controls, preserving every historical placement and descriptor.
-//! Complete 35-key and 50-key projects continue to evaluate without a split.
-//! In the viewer the left or top portion shows the grade with the full
-//! secondary mask. The remainder shows the node's input. This comparison
-//! is absent from strict render ops. Partial and mixed dialects fail closed.
+//! The RGB input gain and offset form a scene-linear pregrade. Both
+//! secondary selection and correction use that result. In the viewer the
+//! left or top portion shows the correction with its full secondary mask.
+//! The remainder shows the pregrade. Strict rendering omits the comparison.
 //!
 //! # CPU f32 contract
 //!
@@ -94,7 +85,6 @@ mod primary;
 mod split;
 use split::SplitView;
 
-use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
@@ -106,8 +96,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{EffectNode, EffectType};
 
-/// Frozen legacy `builtin.color_wheel` Primaries keys (in legacy schema order).
-pub const LEGACY_COLOR_WHEEL_PARAMETER_IDS: [&str; 4] = ["offset", "lift", "gamma", "gain"];
+/// RGB trim shared by shot matching and manual adjustments.
+pub const THREE_WAY_COLOR_INPUT_PARAMETER_IDS: [&str; 2] = ["gain", "offset"];
+/// Input trim inspector group.
+pub const THREE_WAY_COLOR_GROUP_INPUT: &str = "三向色轮 · 输入预调";
 
 /// Stage A three-way workbook controls in schema order (workbook rows 4–38).
 pub const THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS: [&str; 35] = [
@@ -300,17 +292,6 @@ fn pixel_is_eligible(pixel: &[f32; 4]) -> bool {
     pixel.iter().all(|channel| channel.is_finite()) && pixel[3] > 0.0
 }
 
-/// Dialect selected by the keys stored in one `builtin.color_wheel` bag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ColorWheelDialect {
-    /// Only a saved subset of the frozen `offset`/`lift`/`gamma`/`gain` keys.
-    Legacy,
-    /// Exactly the complete 35-key Stage A three-way bag.
-    ThreeWay,
-    /// The complete 50-key grading bag, optionally with all three viewer controls.
-    ThreeWayStageB,
-}
-
 /// The three-way invert menu (`none` / `invert_limit_color` / `invert_mask`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThreeWayColorInvert {
@@ -334,13 +315,11 @@ impl ThreeWayColorInvert {
     }
 }
 
-/// Author/compile-time failure of the three-way dialect.
+/// Invalid three-way authoring or evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreeWayColorError {
     /// The node is not a `builtin.color_wheel`.
     WrongEffectType,
-    /// The bag is a legacy Primaries bag and must not enter the v2 compiler.
-    WrongDialect,
     /// A canonical three-way parameter has no evaluated value.
     MissingParameter {
         /// Schema key / full builtin parameter id.
@@ -369,9 +348,8 @@ pub enum ThreeWayColorError {
         /// Stored option string.
         value: String,
     },
-    /// The bag's stored parameter identities are partial, mixed, duplicated or
-    /// otherwise not a canonical dialect (message carries the details).
-    InvalidDialect {
+    /// Incomplete or invalid authoring contract.
+    InvalidSchema {
         /// Human-readable diagnostic naming missing/unexpected identities.
         reason: String,
     },
@@ -381,9 +359,6 @@ impl fmt::Display for ThreeWayColorError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WrongEffectType => formatter.write_str("not a builtin.color_wheel effect"),
-            Self::WrongDialect => {
-                formatter.write_str("legacy Primaries color wheel is not a three-way bag")
-            }
             Self::MissingParameter { parameter } => {
                 write!(formatter, "missing three-way color parameter `{parameter}`")
             }
@@ -409,7 +384,7 @@ impl fmt::Display for ThreeWayColorError {
                 formatter,
                 "three-way color parameter `{parameter}` has unsupported option `{value}`"
             ),
-            Self::InvalidDialect { reason } => formatter.write_str(reason),
+            Self::InvalidSchema { reason } => formatter.write_str(reason),
         }
     }
 }
@@ -459,9 +434,8 @@ impl<E: std::error::Error + 'static> std::error::Error for ThreeWayColorExecutio
 
 /// Canonical 50-control parameter set in schema order.
 ///
-/// A 35-key Stage A bag fills the first 35 fields and leaves the final 15 at
-/// their neutral defaults; a 50-key Stage A+B bag fills all of them. The field
-/// stream (including the neutral tail for Stage A bags) is the canonical hash.
+/// Both primary and secondary settings participate in the correction hash.
+/// The input trim is hashed by its own point operation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThreeWayColorParameters {
     /// Reference black sample (RGB, `0..=1`).
@@ -1647,133 +1621,11 @@ fn color_wheel_parameter_id(parameter: &str) -> ParameterId {
         .unwrap_or_else(|_| panic!("builtin color wheel parameter `{parameter}`"))
 }
 
-static LEGACY_IDS: LazyLock<[ParameterId; LEGACY_COLOR_WHEEL_PARAMETER_IDS.len()]> =
-    LazyLock::new(|| LEGACY_COLOR_WHEEL_PARAMETER_IDS.map(color_wheel_parameter_id));
-static STAGE_A_IDS: LazyLock<[ParameterId; THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS.len()]> =
-    LazyLock::new(|| THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS.map(color_wheel_parameter_id));
-static STAGE_B_IDS: LazyLock<[ParameterId; THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.len()]> =
-    LazyLock::new(|| THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS.map(color_wheel_parameter_id));
 static PREVIEW_IDS: LazyLock<[ParameterId; THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS.len()]> =
     LazyLock::new(|| THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS.map(color_wheel_parameter_id));
-/// Structurally classifies a `builtin.color_wheel` bag and enforces the
-/// complete-bag rule.
-///
-/// * Legacy: any saved subset (0–4 keys) of `offset`/`lift`/`gamma`/`gain` and
-///   no other key. Missing legacy keys keep the frozen old defaults.
-/// * Three-way Stage A: exactly the 35 v2-exclusive Stage A identities.
-/// * Three-way Stage B: 50 grading identities, with zero or all three viewer controls.
-///
-/// Any duplicate, partial, mixed, stale or unknown key fails with an error
-/// naming the missing/unexpected parameter identities (including the Stage B
-/// keys present in an incomplete bag). Classification uses definition-stable
-/// parameter ids, so clip placement namespacing does not change the answer.
-///
-/// # Errors
-///
-/// Returns a human-readable diagnostic for non-`builtin.color_wheel` effects
-/// and for every non-canonical bag; graph/prepared validation maps it to
-/// `InvalidAuthorState`.
-pub fn color_wheel_dialect(effect: &EffectNode) -> Result<ColorWheelDialect, String> {
-    if effect.effect_type != EffectType::ColorWheel {
-        return Err(format!(
-            "effect `{}` is not a builtin.color_wheel instance",
-            effect.effect_type.key()
-        ));
-    }
-    let mut stored = HashSet::with_capacity(effect.properties.iter().size_hint().0);
-    for (_, property) in effect.properties.iter() {
-        let id = property.descriptor.parameter_id();
-        if !stored.insert(id) {
-            return Err(format!(
-                "duplicate builtin.color_wheel parameter identity `{id}`"
-            ));
-        }
-    }
-    if stored.iter().all(|id| LEGACY_IDS.contains(id)) {
-        return Ok(ColorWheelDialect::Legacy);
-    }
-    // Unique identities plus exact cardinality prove that no extra keys
-    // were supplied. Build sorted diagnostics only for malformed bags.
-    if STAGE_A_IDS.iter().all(|id| stored.contains(id)) {
-        if stored.len() == STAGE_A_IDS.len() {
-            return Ok(ColorWheelDialect::ThreeWay);
-        }
-        let grading = STAGE_A_IDS.len() + STAGE_B_IDS.len();
-        if (stored.len() == grading
-            || (stored.len() == grading + PREVIEW_IDS.len()
-                && PREVIEW_IDS.iter().all(|id| stored.contains(id))))
-            && STAGE_B_IDS.iter().all(|id| stored.contains(id))
-        {
-            return Ok(ColorWheelDialect::ThreeWayStageB);
-        }
-    }
-    let has_preview = PREVIEW_IDS.iter().any(|id| stored.contains(id));
-    let mut missing = STAGE_A_IDS
-        .iter()
-        .chain(STAGE_B_IDS.iter())
-        .chain(PREVIEW_IDS.iter().filter(|_| has_preview))
-        .filter(|id| !stored.contains(*id))
-        .map(ParameterId::as_str)
-        .collect::<Vec<_>>();
-    let mut present_b = STAGE_B_IDS
-        .iter()
-        .filter(|id| stored.contains(*id))
-        .map(ParameterId::as_str)
-        .collect::<Vec<_>>();
-    let mut unexpected = stored
-        .into_iter()
-        .filter(|id| {
-            !STAGE_A_IDS.contains(id) && !STAGE_B_IDS.contains(id) && !PREVIEW_IDS.contains(id)
-        })
-        .map(ParameterId::as_str)
-        .collect::<Vec<_>>();
-    missing.sort_unstable();
-    unexpected.sort_unstable();
-    present_b.sort_unstable();
-    Err(format!(
-        "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag with zero or all three viewer controls; missing: {missing:?}; unexpected: {unexpected:?}{}",
-        if present_b.is_empty() {
-            String::new()
-        } else {
-            format!("; Stage-B controls present: {present_b:?}")
-        }
-    ))
-}
 
-/// Presentation predicate: true when a `builtin.color_wheel` bag stores at
-/// least one key that is not one of the four frozen legacy Primaries ids.
-///
-/// It is deliberately structural rather than validity-based: a malformed bag
-/// carrying any v2 (or unknown) key is presented as a three-way attempt and
-/// never falls back to the legacy four-row editor. An empty bag and any saved
-/// legacy subset return false. Definition-stable parameter ids keep the answer
-/// unchanged after clip placement namespaces the authoring paths.
-#[must_use]
-pub fn color_wheel_uses_three_way_dialect(effect: &EffectNode) -> bool {
-    effect.effect_type == EffectType::ColorWheel
-        && effect
-            .properties
-            .iter()
-            .any(|(_, property)| !LEGACY_IDS.contains(property.descriptor.parameter_id()))
-}
-
-/// Evaluates the canonical three-way bag at `time` and compiles the validated
-/// grade for `working_color_space`.
-///
-/// A 35-key Stage A bag reads the 35 primary controls and leaves the 15
-/// secondary fields at their neutral defaults. A 50-key Stage A+B bag also
-/// reads the twelve ranges, soften, edge thinning and the invert menu. Every
-/// stored canonical value is evaluated at the exact authored time and
-/// validated: missing, wrong-typed, non-finite, out-of-range and unknown
-/// menu values fail closed with a parameter-naming error. Legacy bags are not
-/// accepted here. This is the single compiler shared by the graph builder and
-/// `prepared` author-state validation, so animated frames and zero-time checks
-/// agree.
-///
-/// # Errors
-///
-/// Returns [`ThreeWayColorError`]; [`ThreeWayColorError::InvalidDialect`]
-/// carries the structural classification diagnostic for partial/mixed bags.
+/// Validate the entire authoring schema and return the three-way correction
+/// stage. Graph construction also emits any non-neutral RGB input trim.
 pub fn three_way_color_parameters(
     effect: &EffectNode,
     time: TimelineTime,
@@ -1782,21 +1634,38 @@ pub fn three_way_color_parameters(
     if effect.effect_type != EffectType::ColorWheel {
         return Err(ThreeWayColorError::WrongEffectType);
     }
-    let dialect = color_wheel_dialect(effect)
-        .map_err(|reason| ThreeWayColorError::InvalidDialect { reason })?;
-    compile_grade(effect, time, working_color_space, dialect, false)
+    static SCHEMA: LazyLock<mondrian_core::automation::PropertyBag> =
+        LazyLock::new(|| crate::effect::default_properties_for(EffectType::ColorWheel));
+    let (_, grade) = compile_grade(effect, time, working_color_space, false)?;
+    crate::prepared::validate_parameter_schemas(&effect.properties, &SCHEMA)
+        .map_err(|reason| ThreeWayColorError::InvalidSchema { reason })?;
+    Ok(grade)
 }
 
 pub(crate) fn compile_grade(
     effect: &EffectNode,
     time: TimelineTime,
     working_color_space: WorkingColorSpace,
-    dialect: ColorWheelDialect,
     viewer: bool,
-) -> Result<ThreeWayColorGrade, ThreeWayColorError> {
-    if dialect == ColorWheelDialect::Legacy {
-        return Err(ThreeWayColorError::WrongDialect);
-    }
+) -> Result<(crate::PrimariesGrade, ThreeWayColorGrade), ThreeWayColorError> {
+    let rgb = |parameter: &'static str, min, max| {
+        let value = match effect.evaluate_parameter(&color_wheel_parameter_id(parameter), time) {
+            Some(PropertyValue::Vec3(value)) => value.to_array(),
+            Some(_) => return Err(ThreeWayColorError::WrongType { parameter }),
+            None => return Err(ThreeWayColorError::MissingParameter { parameter }),
+        };
+        for channel in value {
+            check_float(parameter, channel, min, max)?;
+        }
+        Ok(value)
+    };
+    let input = crate::PrimariesGrade::new(
+        rgb("offset", -2., 2.)?,
+        [1.; 3],
+        [1.; 3],
+        rgb("gain", 0., 4.)?,
+    )
+    .map_err(|error| ThreeWayColorError::InvalidSchema { reason: error.to_string() })?;
     let number = |parameter: &'static str| -> Result<f32, ThreeWayColorError> {
         match effect.evaluate_parameter(&color_wheel_parameter_id(parameter), time) {
             Some(PropertyValue::Float(value)) => Ok(value),
@@ -1811,7 +1680,7 @@ pub(crate) fn compile_grade(
             None => Err(ThreeWayColorError::MissingParameter { parameter }),
         }
     };
-    let mut parameters = ThreeWayColorParameters {
+    let parameters = ThreeWayColorParameters {
         black_balance: color("black_balance")?,
         gray_balance: color("gray_balance")?,
         white_balance: color("white_balance")?,
@@ -1847,51 +1716,45 @@ pub(crate) fn compile_grade(
         highlight_balance_gain: number("highlight_balance_gain")?,
         highlight_balance_angle: number("highlight_balance_angle")?,
         highlight_saturation: number("highlight_saturation")?,
-        ..ThreeWayColorParameters::documented_defaults()
+        hue_start_threshold: number("hue_start_threshold")?,
+        hue_start_softness: number("hue_start_softness")?,
+        hue_end_threshold: number("hue_end_threshold")?,
+        hue_end_softness: number("hue_end_softness")?,
+        saturation_start_threshold: number("saturation_start_threshold")?,
+        saturation_start_softness: number("saturation_start_softness")?,
+        saturation_end_threshold: number("saturation_end_threshold")?,
+        saturation_end_softness: number("saturation_end_softness")?,
+        luminance_start_threshold: number("luminance_start_threshold")?,
+        luminance_start_softness: number("luminance_start_softness")?,
+        luminance_end_threshold: number("luminance_end_threshold")?,
+        luminance_end_softness: number("luminance_end_softness")?,
+        soften: number("soften")?,
+        edge_thinning: number("edge_thinning")?,
+        invert: match effect.evaluate_parameter(&color_wheel_parameter_id("invert"), time) {
+            Some(PropertyValue::Enum(value)) => match value.as_str() {
+                "none" => ThreeWayColorInvert::None,
+                "invert_limit_color" => ThreeWayColorInvert::InvertLimitColor,
+                "invert_mask" => ThreeWayColorInvert::InvertMask,
+                other => {
+                    return Err(ThreeWayColorError::InvalidOption {
+                        parameter: "invert",
+                        value: other.to_owned(),
+                    });
+                }
+            },
+            Some(_) => return Err(ThreeWayColorError::WrongType { parameter: "invert" }),
+            None => return Err(ThreeWayColorError::MissingParameter { parameter: "invert" }),
+        },
     };
-    if dialect == ColorWheelDialect::ThreeWayStageB {
-        parameters.hue_start_threshold = number("hue_start_threshold")?;
-        parameters.hue_start_softness = number("hue_start_softness")?;
-        parameters.hue_end_threshold = number("hue_end_threshold")?;
-        parameters.hue_end_softness = number("hue_end_softness")?;
-        parameters.saturation_start_threshold = number("saturation_start_threshold")?;
-        parameters.saturation_start_softness = number("saturation_start_softness")?;
-        parameters.saturation_end_threshold = number("saturation_end_threshold")?;
-        parameters.saturation_end_softness = number("saturation_end_softness")?;
-        parameters.luminance_start_threshold = number("luminance_start_threshold")?;
-        parameters.luminance_start_softness = number("luminance_start_softness")?;
-        parameters.luminance_end_threshold = number("luminance_end_threshold")?;
-        parameters.luminance_end_softness = number("luminance_end_softness")?;
-        parameters.soften = number("soften")?;
-        parameters.edge_thinning = number("edge_thinning")?;
-        parameters.invert =
-            match effect.evaluate_parameter(&color_wheel_parameter_id("invert"), time) {
-                Some(PropertyValue::Enum(value)) => match value.as_str() {
-                    "none" => ThreeWayColorInvert::None,
-                    "invert_limit_color" => ThreeWayColorInvert::InvertLimitColor,
-                    "invert_mask" => ThreeWayColorInvert::InvertMask,
-                    other => {
-                        return Err(ThreeWayColorError::InvalidOption {
-                            parameter: "invert",
-                            value: other.to_owned(),
-                        });
-                    }
-                },
-                Some(_) => return Err(ThreeWayColorError::WrongType { parameter: "invert" }),
-                None => return Err(ThreeWayColorError::MissingParameter { parameter: "invert" }),
-            };
-    }
     let mut grade = ThreeWayColorGrade::new(parameters, working_color_space)?;
-    if dialect == ColorWheelDialect::ThreeWayStageB {
-        grade.split = SplitView::evaluate(effect, time, viewer)?;
-    }
-    Ok(grade)
+    grade.split = SplitView::evaluate(effect, time, viewer)?;
+    Ok((input, grade))
 }
 
 /// Applies a validated grade in place to a dense straight RGBA-f32 frame with
 /// cooperative checkpointing.
 ///
-/// A neutral secondary tail (including every Stage A bag) or a non-spatial
+/// A neutral secondary tail or a non-spatial
 /// secondary selection is a single per-pixel pass with zero scratch: the
 /// checkpoint is polled at entry, once per 4096-pixel output chunk and once at
 /// the end. A spatial secondary refine (`round(soften) > 0` or non-zero
@@ -2002,27 +1865,31 @@ mod tests {
 
     #[test]
     fn wheel_identity_sets_are_disjoint_and_reject_same_size_substitutions() {
-        let all: HashSet<_> = LEGACY_IDS
-            .iter()
-            .chain(STAGE_A_IDS.iter())
-            .chain(STAGE_B_IDS.iter())
-            .chain(PREVIEW_IDS.iter())
+        let all: std::collections::HashSet<_> = THREE_WAY_COLOR_PARAMETER_IDS
+            .into_iter()
+            .chain(THREE_WAY_COLOR_INPUT_PARAMETER_IDS)
+            .chain(THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS)
+            .map(color_wheel_parameter_id)
             .collect();
-        assert_eq!(all.len(), 4 + 35 + 15 + 3);
+        assert_eq!(all.len(), 35 + 15 + 3 + 2);
         let mut node = crate::instantiate_effect_node(EffectType::ColorWheel).unwrap();
-        let mut mixed = mondrian_core::automation::PropertyBag::default();
-        for (_, property) in node.properties.iter() {
-            let id = property.descriptor.parameter_id();
-            if id != &STAGE_A_IDS[0] && (STAGE_A_IDS.contains(id) || id == &STAGE_B_IDS[0]) {
-                mixed.upsert(property.clone());
-            }
-        }
-        assert_eq!(mixed.iter().count(), 35);
-        node.properties = mixed;
-        let error = color_wheel_dialect(&node).unwrap_err();
-        assert!(error.contains(STAGE_A_IDS[0].as_str()));
-        assert!(error.contains("Stage-B controls present"));
-        assert!(error.contains(STAGE_B_IDS[0].as_str()));
+        assert!(node.properties.iter().all(|(_, p)| all.contains(p.descriptor.parameter_id())));
+        let missing = color_wheel_parameter_id("black_balance");
+        let mut misplaced = node
+            .properties
+            .iter()
+            .find(|(_, p)| p.descriptor.parameter_id() == &missing)
+            .unwrap()
+            .1
+            .clone();
+        misplaced.descriptor.schema.parameter_id = color_wheel_parameter_id("gamma");
+        node.properties.upsert(misplaced);
+        assert_eq!(node.properties.iter().count(), 55);
+        let error = three_way_color_parameters(&node, TimelineTime::ZERO, WS).unwrap_err();
+        assert_eq!(
+            error,
+            ThreeWayColorError::MissingParameter { parameter: "black_balance" }
+        );
     }
 
     const WS: WorkingColorSpace = WorkingColorSpace::LinearRec709;
@@ -3237,15 +3104,11 @@ mod tests {
             assert!(!grade.is_identity());
             assert_ne!(hash_bytes(&grade), base_hash);
         }
-        // The 35-key Stage A bag compiles to exactly the documented 50-field
-        // defaults, so it shares the hash, fingerprint and pixels with an
-        // explicit 50-key default bag. (The bag-level round trip lives in the
-        // integration tests.)
-        let stage_a_defaults = ThreeWayColorParameters::documented_defaults();
-        assert!(stage_a_defaults.stage_b_is_neutral());
-        let stage_a_grade = ThreeWayColorGrade::new(stage_a_defaults, WS).expect("defaults");
-        assert_eq!(hash_bytes(&stage_a_grade), base_hash);
-        assert_eq!(stage_a_grade.semantic_fingerprint(), base_fingerprint);
+        let node = crate::instantiate_effect_node(EffectType::ColorWheel).unwrap();
+        let (input, grade) = compile_grade(&node, TimelineTime::ZERO, WS, false).unwrap();
+        assert!(input.is_identity());
+        assert_eq!(hash_bytes(&grade), base_hash);
+        assert_eq!(grade.semantic_fingerprint(), base_fingerprint);
     }
 
     fn mask_for(

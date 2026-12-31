@@ -7562,7 +7562,7 @@ fn primary_grade_catalog_and_inspector_are_typed_animatable_and_undoable() {
 
     let primaries = &models.inspector.effects[1];
     assert_eq!(primaries.label, "主色轮");
-    assert_eq!(primaries.properties.len(), 53);
+    assert_eq!(primaries.properties.len(), 55);
     assert_eq!(
         primaries
             .properties
@@ -7586,7 +7586,12 @@ fn primary_grade_catalog_and_inspector_are_typed_animatable_and_undoable() {
         "all primary and secondary continuous controls are animatable"
     );
     assert!(primaries.properties[49..52].iter().all(|row| !row.is_animatable));
-    assert!(primaries.properties[52].is_animatable);
+    assert!(primaries.properties[52..].iter().all(|row| row.is_animatable));
+    let trims = &primaries.properties[53..];
+    assert_eq!(trims[0].label, "RGB 增益");
+    assert_eq!(trims[1].label, "RGB 偏移");
+    assert_eq!(trims[0].value, PropertyValue::Vec3(glam::Vec3::ONE));
+    assert_eq!(trims[1].value, PropertyValue::Vec3(glam::Vec3::ZERO));
     assert_eq!(
         primaries
             .properties
@@ -7768,7 +7773,7 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
     assert_eq!(
         highlight.properties.len(),
         14,
-        "fresh Stage A/B Highlight Recovery carries twelve controls plus two temporal controls"
+        "Highlight Recovery exposes twelve spatial and two temporal controls"
     );
     assert!(highlight
         .properties
@@ -7790,9 +7795,7 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
         "fresh v2 must hide the inert legacy threshold/rolloff/strength rows"
     );
 
-    // A v2.0 node persisted the old 8/7/8 menu schemas. The Inspector reads its
-    // stored schema options, so it keeps showing old menus until the node itself
-    // is explicitly upgraded; no new option appears and the old keys stay.
+    // Inspect truncated catalogs verbatim. They cannot be compiled.
     let effect_id = gamut.effect_id;
     let clip = state
         .active_sequence_mut_uncommitted()
@@ -7867,9 +7870,7 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
             && !v20_gamut.properties[2].enum_labels.contains_key("arri_wide_gamut4")
     );
 
-    // A Stage A node persisted the 9/12/9 menu schemas (with DWG and five
-    // transfer functions appended). It still shows those menus only, without
-    // the Stage B1 ARRI entries.
+    // The same rule applies when only the final menu entries are absent.
     let mut old_stage_a = fresh_json;
     for (property_path, old_v20_option_count) in &stored_paths {
         let stage_a_option_count = match old_v20_option_count {
@@ -7921,8 +7922,7 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
             && !stage_a_gamut.properties[2].enum_labels.contains_key("arri_wide_gamut4")
     );
 
-    // Reopen the stored node as the frozen legacy amount-only dialect: the
-    // Inspector shows only the old animated amount row under 色域压缩.
+    // Removing all menus must leave no fallback control on the clip.
     let clip = state
         .active_sequence_mut_uncommitted()
         .expect("active Sequence")
@@ -7947,33 +7947,16 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
             "remove stored {parameter}"
         );
     }
-    effect
+    assert!(effect
         .set_static_value_by_parameter(
-            &EffectType::GamutCompression
-                .parameter_id("amount")
-                .expect("amount parameter id"),
+            &EffectType::GamutCompression.parameter_id("amount").unwrap(),
             PropertyValue::Float(0.5),
         )
-        .expect("legacy amount");
-    let legacy_models = AppUiPanelModels::from_app_state(&state);
-    let legacy = &legacy_models.inspector.effects[0];
-    assert_eq!(
-        legacy
-            .properties
-            .iter()
-            .map(|property| property.label.as_str())
-            .collect::<Vec<_>>(),
-        ["强度"]
-    );
-    assert_eq!(
-        legacy.properties[0].group_label.as_deref(),
-        Some("色域压缩")
-    );
-    assert_eq!(legacy.properties[0].value, PropertyValue::Float(0.5));
-    assert!(legacy.properties[0].is_animatable);
+        .is_err());
+    let empty = AppUiPanelModels::from_app_state(&state);
+    assert!(empty.inspector.effects[0].properties.is_empty());
 
-    // A malformed v2 bag (anything with a v2-exclusive key) stays v2 in the
-    // Inspector: removing one menu must not reveal the editable legacy row.
+    // A missing menu must never reveal an unrelated slider.
     state
         .dispatch_action(visual_effect_add_to_clip_action(
             VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::GamutCompression },
@@ -8017,7 +8000,7 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
 }
 
 #[test]
-fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_keeps_legacy_rows() {
+fn inspector_shows_only_stored_shadow_highlight_controls() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("shadow-highlight-inspector");
     let tb = sequence.time_base();
@@ -8037,7 +8020,7 @@ fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_kee
         ))
         .expect("add Highlight Recovery");
 
-    let stage_a_labels = [
+    let expected_labels = [
         "自动数量",
         "阴影数量",
         "高光数量",
@@ -8054,9 +8037,6 @@ fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_kee
         "场景切换阈值",
     ];
 
-    // Fresh additive v2: 12 Stage-A and 2 Stage-B rows under the 阴影/高光
-    // group; the legacy threshold/rolloff/strength rows are stored but hidden
-    // as inert.
     let models = AppUiPanelModels::from_app_state(&state);
     let fresh = &models.inspector.effects[0];
     assert_eq!(fresh.label, "高光恢复");
@@ -8066,7 +8046,7 @@ fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_kee
             .iter()
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
-        stage_a_labels
+        expected_labels
     );
     assert!(fresh
         .properties
@@ -8077,7 +8057,7 @@ fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_kee
             property.label.as_str(),
             "起始阈值" | "过渡宽度" | "恢复强度"
         )),
-        "fresh v2 must hide the inert legacy threshold/rolloff/strength rows"
+        "no retired controls"
     );
     assert_eq!(fresh.properties[0].value, PropertyValue::Bool(false));
     assert_eq!(fresh.properties[1].value, PropertyValue::Float(50.0));
@@ -8095,66 +8075,15 @@ fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_kee
     assert_eq!(fresh.properties[13].value, PropertyValue::Float(0.0));
     assert!(fresh.properties.iter().all(|property| property.is_animatable));
 
-    // Reopen the stored node and strip the 12 v2 keys: the bag is the frozen
-    // legacy dialect (placed clip paths are namespaced, so resolve through the
-    // stable parameter identity) and the inspector shows only the old three
-    // rows under 高光恢复.
-    let effect_id = fresh.effect_id;
-    let clip = state
-        .active_sequence_mut_uncommitted()
-        .expect("active Sequence")
-        .find_clip_mut(clip_id)
-        .expect("Clip");
-    let effect = clip
-        .effects
-        .iter_mut()
-        .find(|effect| effect.id == effect_id)
-        .expect("Highlight Recovery effect");
-    for parameter in mondrian_effects::SHADOW_HIGHLIGHT_V2_PARAMETER_IDS {
-        let expected = EffectType::HighlightRecovery
-            .parameter_id(parameter)
-            .expect("Stage-A parameter id");
-        let stored_path = effect
-            .properties
-            .iter()
-            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
-            .map(|(path, _)| path.to_owned())
-            .unwrap_or_else(|| panic!("stored v2 path for {parameter}"));
-        assert!(
-            stored_path.ends_with(&format!(".{parameter}")),
-            "placed clip path {stored_path} is namespaced and ends in the parameter"
-        );
-        assert!(
-            effect.properties.remove_property(&stored_path).is_some(),
-            "remove stored {parameter}"
-        );
+    // Inspector rows match the declared controls even on a placed clip.
+    let clip = state.active_sequence().unwrap().find_clip(clip_id).unwrap();
+    let node = clip.effects.iter().find(|e| e.id == fresh.effect_id).unwrap();
+    assert_eq!(node.properties.iter().count(), 14);
+    for name in mondrian_effects::SHADOW_HIGHLIGHT_PARAMETER_IDS {
+        let expected = EffectType::HighlightRecovery.parameter_id(name).unwrap();
+        assert!(node.properties.iter().any(|(_, p)| p.descriptor.parameter_id() == &expected));
     }
-    effect
-        .set_static_value_by_parameter(
-            &EffectType::HighlightRecovery
-                .parameter_id("strength")
-                .expect("strength parameter id"),
-            PropertyValue::Float(0.75),
-        )
-        .expect("legacy strength");
-    let legacy_models = AppUiPanelModels::from_app_state(&state);
-    let legacy = &legacy_models.inspector.effects[0];
-    assert_eq!(
-        legacy
-            .properties
-            .iter()
-            .map(|property| property.label.as_str())
-            .collect::<Vec<_>>(),
-        ["起始阈值", "过渡宽度", "恢复强度"]
-    );
-    assert!(legacy
-        .properties
-        .iter()
-        .all(|property| property.group_label.as_deref() == Some("高光恢复")));
-    assert_eq!(legacy.properties[2].value, PropertyValue::Float(0.75));
-
-    // A malformed v2 bag (anything with a v2-exclusive key) stays v2 in the
-    // inspector: removing one Stage-A key must not reveal the legacy rows.
+    // A missing row must not synthesize substitute controls.
     state
         .dispatch_action(visual_effect_add_to_clip_action(
             VisualEffectAddToClipPayload {
@@ -8193,20 +8122,17 @@ fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_kee
         .iter()
         .map(|property| property.label.as_str())
         .collect::<Vec<_>>();
-    let mut expected_malformed = stage_a_labels.to_vec();
+    let mut expected_malformed = expected_labels.to_vec();
     expected_malformed.retain(|label| *label != "阴影数量");
     assert_eq!(labels, expected_malformed);
     assert!(
         !labels.contains(&"起始阈值")
             && !labels.contains(&"过渡宽度")
             && !labels.contains(&"恢复强度"),
-        "malformed v2 must not reveal the legacy threshold/rolloff/strength rows"
+        "no substitute controls"
     );
 
-    // A saved Stage-A 15-property bag (both temporal keys stripped) is still a
-    // valid temporal-off v2 bag. The Inspector honestly shows only the 12 rows
-    // that are actually stored; it never invents the two missing temporal rows
-    // and never falls back to the legacy three.
+    // Removing both temporal rows must not make the inspector invent defaults.
     state
         .dispatch_action(visual_effect_add_to_clip_action(
             VisualEffectAddToClipPayload {
@@ -8228,10 +8154,10 @@ fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_kee
         .iter_mut()
         .find(|effect| effect.id == third_id)
         .expect("third Highlight Recovery");
-    for parameter in mondrian_effects::SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS {
+    for parameter in ["temporal_smoothing", "scene_detection"] {
         let expected = EffectType::HighlightRecovery
             .parameter_id(parameter)
-            .expect("Stage-B parameter id");
+            .expect("temporal parameter id");
         let stored_path = third
             .properties
             .iter()
@@ -8243,18 +8169,18 @@ fn inspector_shows_shadow_highlight_all_workbook_rows_hides_inert_legacy_and_kee
             "remove stored {parameter}"
         );
     }
-    let stage_a_models = AppUiPanelModels::from_app_state(&state);
-    let stage_a_rows = &stage_a_models.inspector.effects[2];
+    let incomplete_models = AppUiPanelModels::from_app_state(&state);
+    let incomplete_rows = &incomplete_models.inspector.effects[2];
     assert_eq!(
-        stage_a_rows
+        incomplete_rows
             .properties
             .iter()
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
-        stage_a_labels[..12].to_vec(),
-        "Stage-A 15 bags show only their stored 12 Stage-A workbook rows"
+        expected_labels[..12].to_vec(),
+        "only the twelve remaining rows are displayed"
     );
-    assert!(stage_a_rows
+    assert!(incomplete_rows
         .properties
         .iter()
         .all(|property| property.group_label.as_deref() == Some("阴影/高光")));
@@ -8292,9 +8218,9 @@ fn inspector_exposes_color_compressor_six_rows_and_add_node_action() {
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
         [
-            "目标色彩 Red",
-            "目标色彩 Green",
-            "目标色彩 Blue",
+            "目标色红色分量",
+            "目标色绿色分量",
+            "目标色蓝色分量",
             "压缩色相",
             "压缩饱和度",
             "压缩亮度",
@@ -8441,7 +8367,7 @@ fn inspector_exposes_grouped_typed_hdr_grading_and_supports_undo() {
 }
 
 #[test]
-fn inspector_shows_the_exposure_dialect_and_keeps_malformed_v2_out_of_legacy_rows() {
+fn inspector_shows_the_authored_exposure_controls_without_synthesizing_rows() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("exposure-inspector");
     let tb = sequence.time_base();
@@ -8498,7 +8424,7 @@ fn inspector_shows_the_exposure_dialect_and_keeps_malformed_v2_out_of_legacy_row
     let channels = &exposure.properties[0];
     assert_eq!(
         channels.enum_labels.get("master").map(String::as_str),
-        Some("主音轨")
+        Some("主通道")
     );
     assert_eq!(
         channels.enum_labels.get("individual_channels").map(String::as_str),
@@ -8520,9 +8446,7 @@ fn inspector_shows_the_exposure_dialect_and_keeps_malformed_v2_out_of_legacy_row
     );
     assert_eq!(exposure.properties[13].value, PropertyValue::Bool(false));
 
-    // A v2 bag whose sentinel went missing is invalid, but it is still not a
-    // legacy node. The inspector must not reveal the inert old controls and
-    // pretend that they now drive the grade again.
+    // Simulate a damaged descriptor set while the inspector is open.
     let effect_id = exposure.effect_id;
     let clip = state
         .active_sequence_mut_uncommitted()
@@ -8534,18 +8458,18 @@ fn inspector_shows_the_exposure_dialect_and_keeps_malformed_v2_out_of_legacy_row
         .iter_mut()
         .find(|effect| effect.id == effect_id)
         .expect("Basic Correction");
-    let sentinel = EffectType::BasicCorrection
+    let channels = EffectType::BasicCorrection
         .parameter_id("exposure_channels")
-        .expect("sentinel parameter ID");
-    let sentinel_path = {
+        .expect("channels parameter ID");
+    let channels_path = {
         let properties = &effect.properties;
         properties
             .iter()
-            .find(|(_, property)| property.descriptor.parameter_id() == &sentinel)
+            .find(|(_, property)| property.descriptor.parameter_id() == &channels)
             .map(|(path, _)| path.to_owned())
-            .expect("stored sentinel path")
+            .expect("stored channels path")
     };
-    let removed = effect.properties.remove_property(&sentinel_path);
+    let removed = effect.properties.remove_property(&channels_path);
     assert!(removed.is_some());
     let malformed = AppUiPanelModels::from_app_state(&state);
     let labels: Vec<&str> = malformed.inspector.effects[0]
@@ -8554,17 +8478,14 @@ fn inspector_shows_the_exposure_dialect_and_keeps_malformed_v2_out_of_legacy_row
         .map(|row| row.label.as_str())
         .collect();
     assert_eq!(labels.len(), 13);
-    for legacy in ["曝光", "对比度", "饱和度"] {
-        assert!(
-            !labels.contains(&legacy),
-            "malformed v2 revealed legacy row {legacy}"
-        );
+    for missing in ["曝光", "对比度", "饱和度", "通道"] {
+        assert!(!labels.contains(&missing));
     }
     assert!(labels.contains(&"曝光度"));
 }
 
 #[test]
-fn inspector_shows_prism_blur_rows_hides_inert_amount_and_keeps_legacy_amount_only() {
+fn inspector_shows_all_six_authored_prism_blur_controls() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("prism-blur-inspector");
     let tb = sequence.time_base();
@@ -8584,9 +8505,6 @@ fn inspector_shows_prism_blur_rows_hides_inert_amount_and_keeps_legacy_amount_on
         ))
         .expect("add Chromatic Aberration");
 
-    // Fresh additive v2: six rows under the new group; the legacy amount is
-    // stored but hidden as inert. The Vec2 position row is the one canonical
-    // centre (no separate X/Y rows).
     let models = AppUiPanelModels::from_app_state(&state);
     let fresh = &models.inspector.effects[0];
     assert_eq!(fresh.label, "色差与棱镜模糊");
@@ -8609,19 +8527,13 @@ fn inspector_shows_prism_blur_rows_hides_inert_amount_and_keeps_legacy_amount_on
         .properties
         .iter()
         .all(|property| property.group_label.as_deref() == Some("棱镜模糊")));
-    assert!(
-        fresh.properties.iter().all(|property| property.label != "色差强度"),
-        "fresh v2 must hide the inert legacy amount row"
-    );
+
     assert_eq!(
         fresh.properties[0].value,
         PropertyValue::Vec2(glam::Vec2::splat(0.5))
     );
     assert!(fresh.properties[0].is_animatable);
 
-    // Reopen the stored node and strip the six v2 keys plus set the amount:
-    // the bag is now the frozen legacy dialect and the inspector shows only
-    // the old amount row under 色差, never the Prism Blur rows.
     let effect_id = fresh.effect_id;
     let clip = state
         .active_sequence_mut_uncommitted()
@@ -8633,53 +8545,13 @@ fn inspector_shows_prism_blur_rows_hides_inert_amount_and_keeps_legacy_amount_on
         .iter_mut()
         .find(|effect| effect.id == effect_id)
         .expect("Chromatic Aberration");
-    for parameter in [
-        "position",
-        "blur_strength",
-        "aberration_distance",
-        "aberration_strength",
-        "vignette_size",
-        "vignette_sharpness",
-    ] {
-        // Clip placement namespaces the authoring path, so resolve the stored
-        // path through the stable parameter identity (not the unplaced path).
-        let expected = EffectType::ChromaticAberration
-            .parameter_id(parameter)
-            .expect("v2 parameter id");
-        let stored_path = effect
-            .properties
-            .iter()
-            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
-            .map(|(path, _)| path.to_owned())
-            .expect("stored v2 path");
-        assert!(
-            effect.properties.remove_property(&stored_path).is_some(),
-            "remove stored {parameter}"
-        );
-    }
-    effect
-        .set_static_value_by_parameter(
-            &EffectType::ChromaticAberration
-                .parameter_id("amount")
-                .expect("amount parameter id"),
-            PropertyValue::Float(0.5),
-        )
-        .expect("legacy amount");
-    let legacy_models = AppUiPanelModels::from_app_state(&state);
-    let legacy = &legacy_models.inspector.effects[0];
-    assert_eq!(
-        legacy
-            .properties
-            .iter()
-            .map(|property| property.label.as_str())
-            .collect::<Vec<_>>(),
-        ["色差强度"]
-    );
-    assert_eq!(legacy.properties[0].group_label.as_deref(), Some("色差"));
-    assert_eq!(legacy.properties[0].value, PropertyValue::Float(0.5));
+    assert_eq!(effect.properties.iter().count(), fresh.properties.len());
+    assert!(effect.properties.iter().all(|(_, property)| {
+        let id = property.descriptor.parameter_id().as_str();
+        !id.ends_with(".amount")
+    }));
 
-    // A malformed v2 bag (anything with a v2-exclusive key) stays v2 in the
-    // inspector: removing one key must not reveal the editable legacy row.
+    // Removing a control in memory must not synthesize another row.
     state
         .dispatch_action(visual_effect_add_to_clip_action(
             VisualEffectAddToClipPayload {
@@ -8711,6 +8583,13 @@ fn inspector_shows_prism_blur_rows_hides_inert_amount_and_keeps_legacy_amount_on
         .map(|(path, _)| path.to_owned())
         .expect("stored blur_strength path");
     assert!(second.properties.remove_property(&blur_path).is_some());
+    assert!(mondrian_effects::compile_clip_effect_graph(
+        std::slice::from_ref(second),
+        &[],
+        mondrian_core::TimelineTime::ZERO,
+        mondrian_core::WorkingColorSpace::LinearRec709,
+    )
+    .is_err());
     let malformed = AppUiPanelModels::from_app_state(&state);
     let rows = &malformed.inspector.effects[1];
     let labels = rows
@@ -8722,14 +8601,10 @@ fn inspector_shows_prism_blur_rows_hides_inert_amount_and_keeps_legacy_amount_on
         labels,
         ["位置", "像差距离", "像差强度", "暗角大小", "暗角锐度"]
     );
-    assert!(
-        !labels.contains(&"色差强度"),
-        "malformed v2 must not reveal the legacy amount row"
-    );
 }
 
 #[test]
-fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legacy_rows() {
+fn inspector_shows_stored_film_grain_controls_without_inventing_missing_rows() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("film-grain-inspector");
     let tb = sequence.time_base();
@@ -8810,9 +8685,7 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
         .chain(stage_d_labels)
         .collect::<Vec<_>>();
 
-    // Fresh additive v2: 49 Stage-A/B/C/D rows; `preset` stays under the
-    // existing 颗粒 group and the six viewer-only rows use 颗粒预览区域. The
-    // legacy amount/size rows are stored but hidden as inert.
+    // The preset stays with the lattice, the preview window has its own group.
     let models = AppUiPanelModels::from_app_state(&state);
     let fresh = &models.inspector.effects[0];
     assert_eq!(fresh.label, "颗粒");
@@ -8840,7 +8713,7 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
             .properties
             .iter()
             .any(|property| matches!(property.label.as_str(), "颗粒强度" | "颗粒尺寸")),
-        "fresh v2 must hide the inert legacy amount and size rows"
+        "obsolete amount and size must not appear",
     );
     assert_eq!(fresh.properties[0].value, PropertyValue::Float(1.0));
     assert_eq!(
@@ -8986,10 +8859,7 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
         );
     }
 
-    // Reopen the stored node and strip only the 7 Stage D keys: the bag is the
-    // preserved 44-property Stage-C shape. The Inspector shows exactly its 42
-    // stored Stage-A/B/C rows and never synthesizes Stage D rows or resurrects
-    // the inert legacy amount/size rows.
+    // A damaged snapshot must never gain synthetic rows in the inspector.
     let effect_id = fresh.effect_id;
     {
         let clip = state
@@ -9042,10 +8912,7 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
         "a preserved Stage-C bag must not synthesize Stage D rows"
     );
 
-    // Strip the 11 Stage C keys too: the bag is now the preserved 33-property
-    // Stage-A/B shape. The Inspector shows exactly its 31 stored Stage-A/B rows
-    // and never synthesizes Stage C/D rows or resurrects the inert legacy
-    // amount/size rows.
+    // Remove all matte controls as well.
     {
         let clip = state
             .active_sequence_mut_uncommitted()
@@ -9094,13 +8961,10 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
             .properties
             .iter()
             .any(|property| stage_c_labels.contains(&property.label.as_str())),
-        "a preserved Stage-A/B bag must not synthesize Stage C rows"
+        "missing matte controls stay absent"
     );
 
-    // Strip the remaining 31 Stage-A/B keys: the bag is now the frozen legacy
-    // dialect (placed clip paths are namespaced, so resolve through the stable
-    // parameter identity) and the inspector shows only the old amount/size rows
-    // under 颗粒, never any Stage-A/B/C row.
+    // Verify even a completely empty snapshot cannot revive unrelated parameters.
     {
         let clip = state
             .active_sequence_mut_uncommitted()
@@ -9129,38 +8993,11 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
                 "remove stored {parameter}"
             );
         }
-        effect
-            .set_static_value_by_parameter(
-                &EffectType::Grain.parameter_id("amount").expect("amount parameter id"),
-                PropertyValue::Float(0.5),
-            )
-            .expect("legacy amount");
-        effect
-            .set_static_value_by_parameter(
-                &EffectType::Grain.parameter_id("size").expect("size parameter id"),
-                PropertyValue::Float(2.0),
-            )
-            .expect("legacy size");
+        assert_eq!(effect.properties.iter().count(), 0);
     }
-    let legacy_models = AppUiPanelModels::from_app_state(&state);
-    let legacy = &legacy_models.inspector.effects[0];
-    assert_eq!(
-        legacy
-            .properties
-            .iter()
-            .map(|property| property.label.as_str())
-            .collect::<Vec<_>>(),
-        ["颗粒强度", "颗粒尺寸"]
-    );
-    assert!(legacy
-        .properties
-        .iter()
-        .all(|property| property.group_label.as_deref() == Some("颗粒")));
-    assert_eq!(legacy.properties[0].value, PropertyValue::Float(0.5));
-    assert_eq!(legacy.properties[1].value, PropertyValue::Float(2.0));
-
-    // A malformed v2 bag (anything with a v2-exclusive key) stays v2 in the
-    // inspector: removing one Stage-A key must not reveal the legacy rows.
+    let empty_models = AppUiPanelModels::from_app_state(&state);
+    assert!(empty_models.inspector.effects[0].properties.is_empty());
+    // Remove a lattice control from a separate instance.
     state
         .dispatch_action(visual_effect_add_to_clip_action(
             VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Grain },
@@ -9202,9 +9039,7 @@ fn inspector_shows_film_grain_stage_abcd_rows_hides_inert_legacy_and_keeps_legac
         "malformed v2 must not reveal the legacy amount/size rows"
     );
 
-    // A malformed Stage-C bag (the 44-row shape missing one Stage C key and
-    // carrying no Stage D row) is still v2: the Inspector shows its stored rows
-    // only and neither resurrects legacy rows nor synthesizes Stage D rows.
+    // A missing matte control is also visible as a missing inspector row.
     state
         .dispatch_action(visual_effect_add_to_clip_action(
             VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Grain },
@@ -10763,7 +10598,6 @@ fn inspector_disabled_effect_property_row_remains_editable_for_unlocked_clip() {
         effect_id,
         label: "Gaussian Blur".to_string(),
         enabled: false,
-        legacy_vignette: false,
         analysis: None,
         properties: vec![property.clone()],
         channel_matrix: None,
@@ -15299,7 +15133,6 @@ fn inspector_effect_section_header_selects_effect_for_graph_sync() {
             effect_id,
             label: "Gaussian Blur".to_owned(),
             enabled: true,
-            legacy_vignette: false,
             analysis: None,
             properties: Vec::new(),
             channel_matrix: None,
@@ -19748,7 +19581,7 @@ fn inspector_exposes_gamut_mapping_fourteen_rows_and_add_node_action() {
 }
 
 #[test]
-fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
+fn inspector_exposes_all_hsl_keyer_controls() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("key14-hsl-keyer-inspector");
     let tb = sequence.time_base();
@@ -19820,7 +19653,7 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
                 "边框高度",
                 "旋转",
             ],
-            "fresh 41-key HSL Keyer shows every legacy, Stage-A and Stage-B row in schema order"
+            "the HSL Keyer shows every control in schema order"
         );
         assert_eq!(
             effect
@@ -19955,86 +19788,10 @@ fn inspector_exposes_key14_fresh_hsl_keyer_rows_and_legacy_old_rows() {
         assert_eq!(garbage_shape.enum_labels["rectangle"], "矩形");
         assert_eq!(garbage_shape.enum_labels["ellipse"], "椭圆");
     }
-
-    // Replacing the bag with the frozen legacy 19-key schema shows the old rows
-    // and old groups (shared rows keep the updated workbook wording).
-    {
-        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        sequence.video_tracks[0].clips[0].effects[0].properties =
-            mondrian_effects::legacy_qualifier_properties();
-    }
-    let models = AppUiPanelModels::from_app_state(&state);
-    let effect = &models.inspector.effects[0];
-    assert_eq!(effect.properties.len(), 19);
-    assert_eq!(
-        effect
-            .properties
-            .iter()
-            .map(|property| property.label.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "选择模式",
-            "采样颜色",
-            "色相中心",
-            "色相宽度",
-            "色相柔化",
-            "饱和度低",
-            "饱和度高",
-            "饱和度柔化",
-            "亮度低",
-            "亮度高",
-            "亮度柔化",
-            "3D 容差",
-            "3D 柔化",
-            "模糊半径",
-            "净化黑场",
-            "净化白场",
-            "降噪",
-            "反向",
-            "Matte 预览",
-        ]
-    );
-    assert_eq!(
-        effect
-            .properties
-            .iter()
-            .map(|property| property.group_label.as_deref())
-            .collect::<Vec<_>>(),
-        [
-            Some("颜色选择器"),
-            Some("颜色选择器 · 3D"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器"),
-            Some("颜色选择器 · 遮罩"),
-            Some("颜色选择器 · 遮罩"),
-            Some("颜色选择器 · 遮罩"),
-        ]
-    );
-    assert_eq!(effect.properties[17].value, PropertyValue::Bool(false));
-    assert_eq!(effect.properties[13].hard_max, Some(12.0));
-    assert!(
-        effect
-            .properties
-            .iter()
-            .all(|property| property.label != "形态学操作" && property.label != "边框宽度"),
-        "legacy rows must not leak the fresh Stage-A controls"
-    );
 }
 
 #[test]
-fn inspector_key14_stage_a_39_bag_and_partial_filter_bag_never_synthesize_stage_b_rows() {
+fn inspector_does_not_synthesize_absent_filters_and_the_graph_rejects_incomplete_keyers() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("key14-stage-a-inspector");
     let tb = sequence.time_base();
@@ -20074,8 +19831,6 @@ fn inspector_key14_stage_a_39_bag_and_partial_filter_bag_never_synthesize_stage_
         )
     };
 
-    // A stored 39-key Stage-A bag stays displayable with only its stored rows:
-    // the inspector must not synthesize either Stage-B filter control.
     {
         let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
         let effect = &mut sequence.video_tracks[0].clips[0].effects[0];
@@ -20139,12 +19894,17 @@ fn inspector_key14_stage_a_39_bag_and_partial_filter_bag_never_synthesize_stage_
 
     let stage_a_node =
         state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0].clone();
-    mondrian_effects::build_effect_render_graph(
+    let error = mondrian_effects::build_effect_render_graph(
         std::slice::from_ref(&stage_a_node),
         mondrian_core::TimelineTime::ZERO,
         mondrian_core::WorkingColorSpace::LinearRec709,
     )
-    .expect("the frozen 39-key Stage-A bag remains valid as a filters-off fresh keyer");
+    .expect_err("both filters are required");
+    let message = format!("{error:?}");
+    assert!(
+        message.contains("pre_filter") && message.contains("post_filter"),
+        "{message}"
+    );
 
     // A 40-key bag carrying only pre_filter is malformed: the inspector shows
     // exactly the stored rows and the graph boundary fails closed, naming the
@@ -20183,20 +19943,20 @@ fn inspector_key14_stage_a_39_bag_and_partial_filter_bag_never_synthesize_stage_
         reason.contains("mondrian.effect.builtin.qualifier.post_filter"),
         "{reason}"
     );
-    assert!(reason.contains("HSL Keyer must carry exactly"), "{reason}");
+    assert!(
+        reason.contains("definition declares 41 parameters"),
+        "{reason}"
+    );
 }
 
 #[test]
-fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
-    use mondrian_effects::three_way_color::{
-        THREE_WAY_COLOR_GROUP_PREVIEW, THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS,
-    };
+fn inspector_exposes_all_three_way_and_rgb_trim_controls() {
+    use mondrian_effects::three_way_color::THREE_WAY_COLOR_GROUP_PREVIEW;
     use mondrian_effects::{
-        color_wheel_uses_three_way_dialect, legacy_color_wheel_properties,
         THREE_WAY_COLOR_GROUP_BALANCE, THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
-        THREE_WAY_COLOR_GROUP_LEVELS, THREE_WAY_COLOR_GROUP_MASTER, THREE_WAY_COLOR_GROUP_MIDTONES,
-        THREE_WAY_COLOR_GROUP_SECONDARY, THREE_WAY_COLOR_GROUP_SHADOWS,
-        THREE_WAY_COLOR_GROUP_TONE_RANGE,
+        THREE_WAY_COLOR_GROUP_INPUT, THREE_WAY_COLOR_GROUP_LEVELS, THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_MIDTONES, THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SHADOWS, THREE_WAY_COLOR_GROUP_TONE_RANGE,
     };
 
     let mut state = AppState::new();
@@ -20270,6 +20030,8 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
         "显示拆分视图",
         "拆分布局",
         "调色区域占比",
+        "RGB 增益",
+        "RGB 偏移",
     ];
     let fresh_groups = [
         THREE_WAY_COLOR_GROUP_BALANCE,
@@ -20325,14 +20087,14 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
         THREE_WAY_COLOR_GROUP_PREVIEW,
         THREE_WAY_COLOR_GROUP_PREVIEW,
         THREE_WAY_COLOR_GROUP_PREVIEW,
+        THREE_WAY_COLOR_GROUP_INPUT,
+        THREE_WAY_COLOR_GROUP_INPUT,
     ];
-
-    // Fresh bag: all 53 rows, their display order, groups, types and defaults.
     {
         let models = AppUiPanelModels::from_app_state(&state);
         let effect = &models.inspector.effects[0];
         assert_eq!(effect.label, "主色轮");
-        assert_eq!(effect.properties.len(), 53);
+        assert_eq!(effect.properties.len(), 55);
         assert_eq!(
             effect
                 .properties
@@ -20491,223 +20253,31 @@ fn inspector_exposes_three_way_color_wheel_fresh_legacy_and_malformed_bags() {
         PropertyValue::Bool(false)
     );
 
-    // The 50-row dialect displays exactly the original grading controls.
-    {
-        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        let bag = &mut sequence.video_tracks[0].clips[0].effects[0].properties;
-        // Recreate unplaced descriptors so the fixture uses canonical paths.
-        *bag = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
-            .unwrap()
-            .properties;
-        for parameter in THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS {
-            bag.remove_property(&EffectType::ColorWheel.property_path(parameter)).unwrap();
-        }
+    for (index, default, edited) in [
+        (53, glam::Vec3::ONE, glam::Vec3::new(0., 1.1, 4.)),
+        (54, glam::Vec3::ZERO, glam::Vec3::new(-2., 0.1, 2.)),
+    ] {
+        let row = &effect.properties[index];
+        assert_eq!(row.value, PropertyValue::Vec3(default));
+        assert_eq!(row.schema.value_type, PropertyValueType::Vec3);
+        assert!(row.is_animatable);
+        let action = inspector_effect_property_action(
+            Some(selection),
+            effect.effect_id,
+            row.address.clone(),
+            PropertyValue::Vec3(edited),
+        )
+        .expect("RGB input edit");
+        state.dispatch_action(action).unwrap();
+        let read = |state: &AppState| {
+            AppUiPanelModels::from_app_state(state).inspector.effects[0].properties[index]
+                .value
+                .clone()
+        };
+        assert_eq!(read(&state), PropertyValue::Vec3(edited));
+        state.dispatch_action(mondrian_editor_state::Action::Undo).unwrap();
+        assert_eq!(read(&state), PropertyValue::Vec3(default));
     }
-    let saved = AppUiPanelModels::from_app_state(&state);
-    assert_eq!(
-        saved.inspector.effects[0]
-            .properties
-            .iter()
-            .map(|row| row.label.as_str())
-            .collect::<Vec<_>>(),
-        &fresh_labels[..50]
-    );
-
-    // Legacy four-key bag shows only the old Primaries rows and group.
-    {
-        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        sequence.video_tracks[0].clips[0].effects[0].properties = legacy_color_wheel_properties();
-    }
-    {
-        let models = AppUiPanelModels::from_app_state(&state);
-        let effect = &models.inspector.effects[0];
-        assert!(!color_wheel_uses_three_way_dialect(
-            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0]
-        ));
-        assert_eq!(effect.properties.len(), 4);
-        assert_eq!(
-            effect
-                .properties
-                .iter()
-                .map(|property| property.label.as_str())
-                .collect::<Vec<_>>(),
-            ["偏移", "暗部（Lift）", "中间调（Gamma）", "亮部（Gain）"]
-        );
-        assert_eq!(
-            effect
-                .properties
-                .iter()
-                .map(|property| property.group_label.as_deref())
-                .collect::<Vec<_>>(),
-            [Some("一级调色"); 4]
-        );
-        assert!(effect
-            .properties
-            .iter()
-            .all(|property| property.is_animatable
-                && matches!(property.value, PropertyValue::Vec3(_))));
-    }
-
-    // A saved legacy subset keeps only the rows it stores.
-    {
-        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        let effect = &mut sequence.video_tracks[0].clips[0].effects[0];
-        assert!(
-            effect
-                .properties
-                .remove_property(&EffectType::ColorWheel.property_path("offset"))
-                .is_some(),
-            "remove offset"
-        );
-        assert!(
-            effect
-                .properties
-                .remove_property(&EffectType::ColorWheel.property_path("gamma"))
-                .is_some(),
-            "remove gamma"
-        );
-    }
-    {
-        let models = AppUiPanelModels::from_app_state(&state);
-        let effect = &models.inspector.effects[0];
-        assert_eq!(effect.properties.len(), 2);
-        assert_eq!(
-            effect
-                .properties
-                .iter()
-                .map(|property| property.label.as_str())
-                .collect::<Vec<_>>(),
-            ["暗部（Lift）", "亮部（Gain）"]
-        );
-    }
-
-    // Saved Stage A 35-key bag: displays exactly its 35 stored rows, in stored
-    // order, and never synthesizes the 15 Stage B rows or falls back to legacy.
-    {
-        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
-            .expect("fresh ColorWheel")
-            .properties;
-        for parameter in mondrian_effects::THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS
-            .into_iter()
-            .chain(THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS)
-        {
-            assert!(
-                properties
-                    .remove_property(&EffectType::ColorWheel.property_path(parameter))
-                    .is_some(),
-                "remove stored Stage B row {parameter}"
-            );
-        }
-        assert_eq!(properties.iter().count(), 35);
-        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
-    }
-    {
-        let stored =
-            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
-        assert!(color_wheel_uses_three_way_dialect(stored));
-        let models = AppUiPanelModels::from_app_state(&state);
-        let effect = &models.inspector.effects[0];
-        assert_eq!(
-            effect.properties.len(),
-            35,
-            "Stage A bag shows stored rows only"
-        );
-        assert_eq!(
-            effect
-                .properties
-                .iter()
-                .map(|property| property.label.as_str())
-                .collect::<Vec<_>>(),
-            fresh_labels[..35].to_vec()
-        );
-        assert!(
-            effect
-                .properties
-                .iter()
-                .all(|property| property.group_label.as_deref()
-                    != Some(THREE_WAY_COLOR_GROUP_SECONDARY)),
-            "Stage A bag synthesizes no secondary group rows"
-        );
-        assert!(effect
-            .properties
-            .iter()
-            .all(|property| !matches!(property.label.as_str(), "柔化" | "薄化边缘" | "反转")));
-        assert!(effect.properties.iter().all(|property| property.is_animatable));
-    }
-
-    // Malformed fresh + legacy key: v2 dialect wins and the old row is hidden;
-    // all 53 stored v2 rows remain visible.
-    {
-        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
-            .expect("fresh ColorWheel")
-            .properties;
-        let old_offset = legacy_color_wheel_properties()
-            .property(&EffectType::ColorWheel.property_path("offset"))
-            .expect("legacy offset descriptor")
-            .clone();
-        properties.upsert(old_offset);
-        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
-    }
-    {
-        let stored =
-            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
-        assert!(color_wheel_uses_three_way_dialect(stored));
-        let models = AppUiPanelModels::from_app_state(&state);
-        let effect = &models.inspector.effects[0];
-        assert_eq!(
-            effect.properties.len(),
-            53,
-            "malformed v2 bag never shows legacy rows"
-        );
-        assert_eq!(
-            effect
-                .properties
-                .iter()
-                .map(|property| property.label.as_str())
-                .collect::<Vec<_>>(),
-            fresh_labels
-        );
-        assert!(effect.properties.iter().all(|property| property.label != "偏移"));
-    }
-
-    // Malformed legacy + one v2 key: stays v2 and shows only the stored v2 row,
-    // never the legacy four-row editor.
-    {
-        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
-        let mut properties = legacy_color_wheel_properties();
-        let fresh_saturation = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
-            .expect("fresh ColorWheel")
-            .properties
-            .property(&EffectType::ColorWheel.property_path("master_saturation"))
-            .expect("fresh master saturation")
-            .clone();
-        properties.upsert(fresh_saturation);
-        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
-    }
-    {
-        let stored =
-            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
-        assert!(color_wheel_uses_three_way_dialect(stored));
-        let models = AppUiPanelModels::from_app_state(&state);
-        let effect = &models.inspector.effects[0];
-        assert_eq!(effect.properties.len(), 1);
-        assert_eq!(effect.properties[0].label, "饱和度");
-        assert_eq!(
-            effect.properties[0].group_label.as_deref(),
-            Some("三向色轮 · 主色轮")
-        );
-        assert_eq!(effect.properties[0].value, PropertyValue::Float(100.0));
-    }
-
-    // The full legacy bag is still accepted by the public helper classification
-    // and fresh bag by the structural predicate (no stale cache).
-    let fresh = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel).expect("fresh");
-    assert!(color_wheel_uses_three_way_dialect(&fresh));
-    let mut legacy = EffectNode::with_defaults(EffectType::ColorWheel);
-    legacy.properties = legacy_color_wheel_properties();
-    assert!(!color_wheel_uses_three_way_dialect(&legacy));
 }
 
 #[test]
@@ -21135,8 +20705,20 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
         "one add-node action for the new effect"
     );
 
-    // Saved 13-key Stage A bag (older project): Inspector shows exactly the
-    // stored Basic Correction rows and synthesizes no Creative/HSL/Vignette rows.
+    // Display only persisted rows when inspecting an invalid snapshot.
+    // Evaluation must reject every incomplete or extra field set.
+    let layout_error = |node: &mondrian_effects::EffectNode| {
+        let error = mondrian_effects::lumetri_color_grade_from_node(
+            node,
+            TimelineTime::ZERO,
+            mondrian_core::WorkingColorSpace::LinearRec709,
+        )
+        .expect_err("malformed integrated color snapshot");
+        let mondrian_effects::LumetriColorError::InvalidBag { reason } = error else {
+            panic!("expected a layout diagnostic, got {error:?}");
+        };
+        reason
+    };
     {
         let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
         let mut properties = mondrian_effects::instantiate_effect_node(EffectType::LumetriColor)
@@ -21156,10 +20738,7 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
     {
         let stored =
             &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
-        assert_eq!(
-            mondrian_effects::lumetri_color_dialect(stored),
-            Ok(mondrian_effects::LumetriColorDialect::StageA)
-        );
+        assert!(layout_error(stored).contains("look"));
         let models = AppUiPanelModels::from_app_state(&state);
         let effect = &models.inspector.effects[0];
         assert_eq!(
@@ -21212,10 +20791,7 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
     {
         let stored =
             &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
-        assert_eq!(
-            mondrian_effects::lumetri_color_dialect(stored),
-            Ok(mondrian_effects::LumetriColorDialect::StageB)
-        );
+        assert!(layout_error(stored).contains("hsl_set_color"));
         let models = AppUiPanelModels::from_app_state(&state);
         let effect = &models.inspector.effects[0];
         assert_eq!(
@@ -21300,12 +20876,7 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
     {
         let stored =
             &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
-        let dialect = mondrian_effects::lumetri_color_dialect(stored);
-        assert!(
-            dialect.is_err(),
-            "stale excluded key must fail the dialect gate"
-        );
-        let reason = dialect.expect_err("stale bag diagnostic");
+        let reason = layout_error(stored);
         assert!(reason.contains("input_lut"), "{reason}");
         let models = AppUiPanelModels::from_app_state(&state);
         let effect = &models.inspector.effects[0];
@@ -21357,11 +20928,10 @@ fn inspector_exposes_lumetri_color_thirty_six_rows_enum_bools_four_pickers_and_a
     {
         let stored =
             &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
-        let reason = mondrian_effects::lumetri_color_dialect(stored)
-            .expect_err("21-key partial bag must fail the dialect gate");
+        let reason = layout_error(stored);
         assert!(reason.contains("hsl_add_color"), "{reason}");
         assert!(reason.contains("vignette_feather"), "{reason}");
-        assert!(reason.contains("Stage-C"), "{reason}");
+        assert!(reason.contains("hsl_invert_mask"), "{reason}");
         let models = AppUiPanelModels::from_app_state(&state);
         let effect = &models.inspector.effects[0];
         assert_eq!(

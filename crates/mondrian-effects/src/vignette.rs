@@ -1,11 +1,5 @@
 //! Builtin Vignette (FLM-04) controlled Float32 grade.
 //!
-//! The legacy `intensity` / `feather` Vignette keeps using
-//! [`crate::EffectRenderOp::Vignette`] and its old CPU/GPU kernels. This
-//! module owns the **controlled** dialect, selected structurally by the
-//! presence of at least one of the five FLM-04 properties (`amount`,
-//! `angle_of_view`, `center_x`, `center_y`, `pin_highlights`).
-//!
 //! The controlled grade is one deterministic full-frame point operator in
 //! scene-linear straight RGBA Float32. It owns an opt-in focal falloff
 //! field (normalized at a 45 degree shape reference), a signed
@@ -57,9 +51,7 @@ pub enum VignetteError {
 /// Evaluated, validated controls of one controlled builtin Vignette.
 ///
 /// Center components are in the 0..256 author box (not frame pixels); the
-/// prepared geometry converts them for one frame. The legacy
-/// `intensity`/`feather` values are intentionally not represented here: they
-/// are inert for a controlled node.
+/// prepared geometry converts them for one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VignetteGrade {
     amount: f32,
@@ -357,74 +349,32 @@ pub fn vignette_gain_for(grade: VignetteGrade, falloff: f32, straight_rgb: [f32;
     (-(amount / 100.0) * falloff * (1.0 - pin_weight)).exp2()
 }
 
-/// Reads the controlled grade only when at least one of the five controlled
-/// properties is present in the node's authored property bag.
-///
-/// Presence is structural: legacy projects carry only `intensity`/`feather`,
-/// while a fresh builtin schema carries all seven properties. Controlled
-/// defaults apply only to missing individual controlled keys after the dialect
-/// has been selected; the legacy `intensity`/`feather` values are ignored in
-/// that dialect. Returns `Ok(None)` when the node is legacy.
-/// Whether a Vignette node stores any controlled (FLM-04) property key.
-///
-/// This is a structural presentation predicate: it never inspects values, so
-/// a controlled node whose Amount is zero stays controlled and a legacy node
-/// whose Intensity is non-default stays legacy.
-pub fn vignette_is_controlled(effect: &EffectNode) -> bool {
-    const CONTROLLED_KEYS: [&str; 5] = [
-        "amount",
-        "angle_of_view",
-        "center_x",
-        "center_y",
-        "pin_highlights",
-    ];
-    CONTROLLED_KEYS
-        .iter()
-        .any(|key| effect.properties.property(&EffectType::Vignette.property_path(key)).is_some())
-}
-
-pub(crate) fn controlled_grade_if_present(
+/// Resolve by stable parameter identity, independently of inspector paths.
+pub(crate) fn grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
-) -> Result<Option<VignetteGrade>, String> {
-    let path = |parameter: &str| EffectType::Vignette.property_path(parameter);
-    if !vignette_is_controlled(effect) {
-        return Ok(None);
-    }
-    let amount = match effect.evaluate_property(&path("amount"), time) {
-        Some(PropertyValue::Float(value)) => value,
-        Some(_) => return Err("vignette amount must be a number".to_owned()),
-        None => 100.0,
+) -> Result<VignetteGrade, String> {
+    let number = |name: &str| {
+        let id = EffectType::Vignette.parameter_id(name).expect("known Vignette parameter");
+        match effect.evaluate_parameter(&id, time) {
+            Some(PropertyValue::Float(value)) => Ok(value),
+            _ => Err(format!("vignette {name} must be a number")),
+        }
     };
-    let angle_of_view = match effect.evaluate_property(&path("angle_of_view"), time) {
-        Some(PropertyValue::Float(value)) => value,
-        Some(_) => return Err("vignette angle of view must be a number".to_owned()),
-        None => 45.0,
-    };
-    let center_x = match effect.evaluate_property(&path("center_x"), time) {
-        Some(PropertyValue::Float(value)) => value,
-        Some(_) => return Err("vignette center x must be a number".to_owned()),
-        None => 128.0,
-    };
-    let center_y = match effect.evaluate_property(&path("center_y"), time) {
-        Some(PropertyValue::Float(value)) => value,
-        Some(_) => return Err("vignette center y must be a number".to_owned()),
-        None => 128.0,
-    };
-    let pin_highlights = match effect.evaluate_property(&path("pin_highlights"), time) {
-        Some(PropertyValue::Float(value)) => value,
-        Some(_) => return Err("vignette pin highlights must be a number".to_owned()),
-        None => 0.0,
-    };
-    VignetteGrade::new(amount, angle_of_view, center_x, center_y, pin_highlights)
-        .map(Some)
-        .map_err(|error| error.to_string())
+    VignetteGrade::new(
+        number("amount")?,
+        number("angle_of_view")?,
+        number("center_x")?,
+        number("center_y")?,
+        number("pin_highlights")?,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Keeps the Vignette authoring errors identifiable when the generic
 /// property-schema gate rejects a tampered or reopened node first.
 pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> {
-    controlled_grade_if_present(effect, TimelineTime::ZERO).err()
+    grade_from_node(effect, TimelineTime::ZERO).err()
 }
 
 /// Applies the controlled Vignette in place to one CPU Float32 region.
@@ -528,22 +478,6 @@ mod tests {
         instantiate_effect_node(EffectType::Vignette).expect("Vignette builtin")
     }
 
-    fn legacy() -> EffectNode {
-        let mut effect = fresh();
-        for key in [
-            "amount",
-            "angle_of_view",
-            "center_x",
-            "center_y",
-            "pin_highlights",
-        ] {
-            assert!(effect.properties.remove_property(&path(key)).is_some());
-        }
-        assert!(effect.properties.property(&path("intensity")).is_some());
-        assert!(effect.properties.property(&path("feather")).is_some());
-        effect
-    }
-
     fn set_f32(effect: &mut EffectNode, key: &str, value: f32) {
         effect
             .properties
@@ -570,24 +504,13 @@ mod tests {
         })
     }
 
-    fn legacy_op(effect: &EffectNode) -> Option<EffectRenderOp> {
-        graph(effect).nodes.iter().find_map(|node| match &node.kind {
-            EffectGraphNodeKind::UnaryEffect { op, .. }
-                if matches!(op, EffectRenderOp::Vignette { .. }) =>
-            {
-                Some(op.clone())
-            }
-            _ => None,
-        })
-    }
-
     #[test]
-    fn schema_keeps_two_legacy_and_adds_five_controlled_controls() {
+    fn schema_declares_only_the_five_vignette_controls() {
         let effect = fresh();
         let namespace = EffectType::Vignette.property_path("");
         assert_eq!(
             effect.properties.iter().filter(|(key, _)| key.starts_with(&namespace)).count(),
-            7
+            5
         );
         let expected = [
             (
@@ -627,24 +550,6 @@ mod tests {
             assert_eq!(contract.hard_range.max, maximum, "{key}");
             assert_eq!(contract.step, Some(step), "{key}");
         }
-        let legacy_intensity = effect.properties.property(&path("intensity")).expect("intensity");
-        assert_eq!(
-            legacy_intensity.descriptor.schema.default_value,
-            PropertyValue::Float(0.35)
-        );
-        let legacy_feather = effect.properties.property(&path("feather")).expect("feather");
-        assert_eq!(
-            legacy_feather.descriptor.schema.default_value,
-            PropertyValue::Float(0.6)
-        );
-        assert_eq!(
-            legacy_intensity.descriptor.schema.parameter_id.as_str(),
-            "mondrian.effect.builtin.vignette.intensity"
-        );
-        assert_eq!(
-            legacy_feather.descriptor.schema.parameter_id.as_str(),
-            "mondrian.effect.builtin.vignette.feather"
-        );
     }
 
     #[test]
@@ -1001,9 +906,8 @@ mod tests {
     }
 
     #[test]
-    fn graph_dialect_presence_partial_defaults_and_builder_identity() {
+    fn graph_uses_complete_geometry_and_skips_zero_amount() {
         let fresh_node = fresh();
-        assert!(vignette_is_controlled(&fresh_node));
         let prepared = controlled_op(&fresh_node).expect("fresh nodes are controlled");
         assert_eq!(
             prepared.frame_width(),
@@ -1011,54 +915,15 @@ mod tests {
             "plain builder records deferred geometry"
         );
         assert_eq!(prepared.grade(), default_grade());
-        assert!(legacy_op(&fresh_node).is_none());
-
-        let mut old = legacy();
-        assert!(!vignette_is_controlled(&old));
-        let op = legacy_op(&old).expect("legacy node still builds the old Vignette op");
-        assert!(matches!(op, EffectRenderOp::Vignette { .. }));
-        assert!(controlled_op(&old).is_none());
-        set_f32(&mut old, "intensity", 0.35);
-        assert!(controlled_op(&old).is_none());
-        assert!(legacy_op(&old).is_some());
-
-        let mut partial = fresh();
-        for key in ["angle_of_view", "center_x", "center_y", "pin_highlights"] {
-            assert!(partial.properties.remove_property(&path(key)).is_some());
-        }
-        let prepared = controlled_op(&partial).expect("partial controlled node remains controlled");
-        assert_eq!(prepared.grade(), default_grade());
-
+        assert_eq!(graph(&fresh_node).nodes.len(), 2);
         let mut zero_amount = fresh();
         set_f32(&mut zero_amount, "amount", 0.0);
-        set_f32(&mut zero_amount, "intensity", 0.9);
         let graph = graph(&zero_amount);
-        assert!(
-            graph.nodes.iter().all(|node| !matches!(
-                &node.kind,
-                EffectGraphNodeKind::UnaryEffect {
-                    op: EffectRenderOp::VignetteControlled { .. },
-                    ..
-                }
-            )),
-            "A=0 controlled node must be skipped even with old intensity present"
-        );
-        assert!(legacy_op_from_graph(&graph).is_none());
-    }
-
-    fn legacy_op_from_graph(graph: &EffectRenderGraph) -> Option<EffectRenderOp> {
-        graph.nodes.iter().find_map(|node| match &node.kind {
-            EffectGraphNodeKind::UnaryEffect { op, .. }
-                if matches!(op, EffectRenderOp::Vignette { .. }) =>
-            {
-                Some(op.clone())
-            }
-            _ => None,
-        })
+        assert_eq!(graph.nodes.len(), 1);
     }
 
     #[test]
-    fn controlled_hash_requirements_cost_and_shape_are_distinct_from_legacy() {
+    fn vignette_hash_requirements_cost_and_shape_are_distinct_from_the_radial_op() {
         fn signature(op: &EffectRenderOp) -> u64 {
             let mut hasher = DefaultHasher::new();
             op.hash_signature(&mut hasher);
@@ -1080,6 +945,12 @@ mod tests {
         assert_eq!(op.estimated_cost(), 1);
         assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
         let base = signature(&op);
+        let radial = EffectRenderOp::Vignette { intensity: 0.75, feather: 0.4 };
+        assert_ne!(base, signature(&radial));
+        assert_ne!(
+            crate::heterogeneous_execution::effect_operation_shape_tag(&radial),
+            186
+        );
         for changed in [
             grade(76.0, 40.0, 100.0, 140.0, 20.0),
             grade(75.0, 41.0, 100.0, 140.0, 20.0),
@@ -1120,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_stage_contract_admits_controlled_and_preserves_legacy() {
+    fn prepared_stage_contract_requires_all_controls_and_supports_both_backends() {
         use crate::{EffectExecutionModes, PreparedEffectProgram};
 
         let controlled = fresh();
@@ -1160,28 +1031,20 @@ mod tests {
             EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::VignetteControlled { .. }, .. }
         )));
 
-        let old = legacy();
-        let legacy_prepared = PreparedEffectProgram::prepare(
-            std::slice::from_ref(&old),
-            &[],
-            WorkingColorSpace::LinearRec709,
-        )
-        .expect("legacy program")
-        .evaluate(TimelineTime::ZERO)
-        .expect("legacy stage");
-        let legacy_stage = &legacy_prepared.stage_bindings()[0];
-        assert_eq!(
-            legacy_stage.contract().execution_modes,
-            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-            "legacy Vignette keeps both GPU and CPU execution admission"
-        );
-        assert_eq!(
-            legacy_stage.contract().roi_propagation,
-            EffectRoiPropagation::PixelLocal
-        );
-        assert!(legacy_prepared.graph().nodes.iter().any(|node| matches!(
-            &node.kind,
-            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Vignette { .. }, .. }
-        )));
+        for key in [
+            "amount",
+            "angle_of_view",
+            "center_x",
+            "center_y",
+            "pin_highlights",
+        ] {
+            let mut node = fresh();
+            assert!(node.properties.remove_property(&path(key)).is_some());
+            assert!(grade_from_node(&node, TimelineTime::ZERO).unwrap_err().contains(key));
+            assert!(matches!(
+                PreparedEffectProgram::prepare(&[node],&[],WorkingColorSpace::LinearRec709),
+                Err(crate::EffectGraphBuildError::InvalidAuthorState{reason,..}) if reason.contains(key)
+            ));
+        }
     }
 }

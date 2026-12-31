@@ -1,11 +1,5 @@
-//! GEN-09 Circle & Ellipse v2 additive dialect: schema, frozen legacy, hashes,
-//! CPU graph execution and GPU lowering.
-//!
-//! The v2 contract is a disclosed clean-room Mondrian product contract:
-//! homothetic ellipse levels measured along the centre ray, fixed 0.5 px AA
-//! half-width, a five-mode Edge menu and a Contextual Slider that is pixels in
-//! `edge_radius`/`thickness` and percent of the X semi-axis in the scaled
-//! modes. It is not an Adobe pixel-parity claim.
+//! The authored ellipse has a single eleven-control contract. The standalone
+//! soft disk remains independently constructible in a render graph.
 
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher};
@@ -57,15 +51,37 @@ fn v2_node(params: &[(&str, PropertyValue)]) -> EffectNode {
     effect
 }
 
-fn legacy_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::CircleEllipse);
-    effect.properties = crate::effect::legacy_circle_ellipse_properties();
-    for (p, v) in params {
-        effect
-            .set_static_value_by_parameter(&id(p), v.clone())
-            .expect("set legacy param");
+fn numeric_edge_node() -> EffectNode {
+    let mut node = v2_node(&[]);
+    for name in ["radius_y", "edge_mode"] {
+        node.properties.remove_property(&path(name)).unwrap();
     }
-    effect
+    node.properties.define(
+        mondrian_core::automation::PropertyDescriptor::new(path("edge"), "Edge", float(1.0))
+            .with_parameter_id(id("edge")),
+    );
+    node
+}
+
+fn disk(edge: f32) -> crate::CircleEllipseGrade {
+    crate::CircleEllipseGrade::new(
+        [128., 128.],
+        75.,
+        edge,
+        0.,
+        0.,
+        false,
+        [1.; 3],
+        100.,
+        mondrian_core::BlendMode::Normal,
+    )
+    .unwrap()
+}
+
+fn disk_graph(grade: crate::CircleEllipseGrade) -> EffectRenderGraph {
+    let mut graph = crate::EffectGraphBuilderState::new();
+    graph.append_unary(EffectRenderOp::CircleEllipse { grade });
+    graph.finish()
 }
 
 fn remove(effect: &EffectNode, p: &str) -> EffectNode {
@@ -130,7 +146,7 @@ fn v2_grade(graph: &EffectRenderGraph) -> crate::CircleEllipseV2Grade {
         .expect("v2 circle ellipse grade")
 }
 
-fn legacy_grade(graph: &EffectRenderGraph) -> crate::CircleEllipseGrade {
+fn disk_grade(graph: &EffectRenderGraph) -> crate::CircleEllipseGrade {
     graph
         .nodes
         .iter()
@@ -145,7 +161,7 @@ fn legacy_grade(graph: &EffectRenderGraph) -> crate::CircleEllipseGrade {
             } => Some(*grade),
             _ => None,
         })
-        .expect("legacy circle ellipse grade")
+        .expect("disk circle ellipse grade")
 }
 
 fn node_grade(effect: &EffectNode) -> crate::CircleEllipseV2Grade {
@@ -202,7 +218,16 @@ fn run_frame(
 ) -> Vec<[f32; 4]> {
     let compiled = compile_clip_effect_graph(std::slice::from_ref(effect), &[], time, WS)
         .expect("compile run");
-    assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
+    run_compiled(&compiled, pixels, width, height)
+}
+
+fn run_compiled(
+    compiled: &crate::CompiledEffectGraph,
+    pixels: &[[f32; 4]],
+    width: u32,
+    height: u32,
+) -> Vec<[f32; 4]> {
+    assert!(compiled_effect_graph_supports_rgba_f32(compiled));
     let view = EffectFloatFrameView::new(
         EffectFrameExtent::new(width, height),
         EffectValueFormat::new(
@@ -213,7 +238,7 @@ fn run_frame(
         ImageSampling::UNIT_SQUARE,
         pixels,
     );
-    apply_compiled_effect_graph_rgba_f32(view, &compiled, 0)
+    apply_compiled_effect_graph_rgba_f32(view, compiled, 0)
         .expect("execute")
         .pixels()
         .to_vec()
@@ -442,102 +467,28 @@ fn fresh_v2_schema_has_eleven_controls_options_units_and_ranges() {
         ]
     );
 
-    // Blend mode keeps the v1 26-option menu (Dissolve excluded); message ids
-    // and keys match the frozen legacy descriptor exactly.
-    let legacy = crate::effect::legacy_circle_ellipse_properties();
-    let legacy_blend = legacy.property(&path("blend_mode")).expect("legacy blend mode");
     let blend = &props["blend_mode"].schema;
     assert_eq!(blend.enum_options.len(), 26);
-    assert_eq!(
-        blend.enum_options,
-        legacy_blend.descriptor.schema.enum_options
-    );
-    assert!(blend.enum_options.iter().all(|option| option.key != "dissolve"));
-    assert_eq!(
-        blend.enum_options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>(),
-        legacy_blend
-            .descriptor
-            .schema
-            .enum_options
-            .iter()
-            .map(|option| option.key.as_str())
-            .collect::<Vec<_>>()
-    );
-
-    // The frozen legacy schema keeps exactly ten descriptors.
-    let mut legacy_ordered = legacy.iter().collect::<Vec<_>>();
-    legacy_ordered.sort_by_key(|(_, p)| p.descriptor.ui_metadata.display_order.unwrap_or(u32::MAX));
-    let legacy_names = legacy_ordered
+    let expected = mondrian_core::display_labels::blend_mode_options()
         .iter()
-        .map(|(_, p)| {
-            p.descriptor.schema.parameter_id.as_str().rsplit('.').next().unwrap().to_owned()
-        })
+        .filter_map(|o| o.mode)
+        .filter(|mode| *mode != mondrian_core::BlendMode::Dissolve)
+        .map(crate::fractal_noise::blend_mode_key)
         .collect::<Vec<_>>();
     assert_eq!(
-        legacy_names,
-        [
-            "center",
-            "radius",
-            "edge",
-            "context_slider",
-            "feather_outer",
-            "feather_inner",
-            "invert",
-            "color",
-            "opacity",
-            "blend_mode",
-        ]
+        blend.enum_options.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(),
+        expected
     );
-    let legacy_edge = legacy.property(&path("edge")).expect("legacy numeric edge");
-    assert_eq!(
-        legacy_edge.descriptor.schema.value_type,
-        PropertyValueType::Float
-    );
-    assert_eq!(legacy_edge.descriptor.display_name, "边缘");
-    assert_eq!(
-        legacy_edge.descriptor.schema.message_id,
-        "mondrian.effect.builtin.circle_ellipse.edge.label"
-    );
-    assert_eq!(legacy_edge.descriptor.schema.default_value, float(1.0));
-    let contract = legacy_edge.descriptor.schema.numeric.as_ref().unwrap().first().unwrap();
-    assert_eq!(
-        (
-            contract.hard_range.min,
-            contract.hard_range.max,
-            contract.step
-        ),
-        (1.0, 5.0, Some(1.0))
-    );
-    assert_eq!(legacy_edge.descriptor.schema.unit, ParameterUnit::Pixels);
-    assert_eq!(legacy.iter().count(), 10);
+    for option in &blend.enum_options {
+        assert_eq!(
+            option.message_id,
+            format!("mondrian.effect.circle_ellipse.blend_mode.{}", option.key)
+        );
+    }
 }
 
 #[test]
-fn legacy_v1_bag_is_frozen_in_serialization_build_hash_gpu_and_pixels() {
-    let legacy = legacy_node(&[
-        ("center", point(16.0, 16.0)),
-        ("radius", float(20.0)),
-        ("edge", float(3.0)),
-        ("context_slider", float(123.0)),
-        ("feather_outer", float(2.0)),
-        ("feather_inner", float(1.0)),
-        ("color", color(0.9, 0.6, 0.3)),
-        ("opacity", float(73.0)),
-        ("blend_mode", enum_value("multiply")),
-    ]);
-    assert_eq!(legacy.properties.iter().count(), 10);
-    assert!(legacy.properties.iter().all(|(_, p)| {
-        let name = p.descriptor.schema.parameter_id.as_str();
-        !name.ends_with(".radius_y") && !name.ends_with(".edge_mode")
-    }));
-
-    let graph = build(&legacy).expect("frozen legacy bag compiles");
-    assert!(graph.nodes.iter().all(|node| !matches!(
-        &node.kind,
-        EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::CircleEllipseV2 { .. }, .. }
-            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::CircleEllipseV2 { .. }, .. }
-    )));
-    let grade = legacy_grade(&graph);
+fn direct_soft_disk_has_its_own_graph_hash_and_gpu_contract() {
     let expected = crate::CircleEllipseGrade::new(
         [16.0, 16.0],
         20.0,
@@ -549,11 +500,13 @@ fn legacy_v1_bag_is_frozen_in_serialization_build_hash_gpu_and_pixels() {
         73.0,
         mondrian_core::BlendMode::Multiply,
     )
-    .expect("reference legacy grade");
+    .expect("reference disk grade");
+    let graph = disk_graph(expected);
+    let grade = disk_grade(&graph);
     assert_eq!(grade, expected);
     let op = EffectRenderOp::CircleEllipse { grade };
-    assert_eq!(hash_tag(&op), 94, "legacy hash tag stays 94");
-    assert_eq!(shape_tag(&op), 95, "legacy shape tag stays 95");
+    assert_eq!(hash_tag(&op), 94, "disk hash tag stays 94");
+    assert_eq!(shape_tag(&op), 95, "disk shape tag stays 95");
     assert_eq!(op.estimated_cost(), 1);
     assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
     let requirements = crate::graph::render_op_requirements(&op);
@@ -571,9 +524,7 @@ fn legacy_v1_bag_is_frozen_in_serialization_build_hash_gpu_and_pixels() {
     );
     assert!(crate::gpu_pipeline::spatial_pass_for(&op).is_none());
 
-    // GPU admission and lowering stay on the old point kind 38 op.
-    let compiled =
-        compile_clip_effect_graph(std::slice::from_ref(&legacy), &[], tt(0), WS).expect("compile");
+    let compiled = crate::compile_reference_render_graph(graph).unwrap();
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
     assert!(compiled
         .execution_envelope()
@@ -582,65 +533,60 @@ fn legacy_v1_bag_is_frozen_in_serialization_build_hash_gpu_and_pixels() {
             EffectWorkingPrecision::Float32
         )
         .is_ok());
-    let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("legacy GPU plan");
+    let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("disk GPU plan");
     assert_eq!(plan.operations().len(), 1);
     assert!(matches!(
         &plan.operations()[0],
         EffectGpuPointOp::CircleEllipse { grade: lowered } if *lowered == grade
     ));
 
-    // Serialize -> deserialize keeps the ten stored descriptors untouched and
-    // never backfills v2-exclusive keys.
-    let json = serde_json::to_value(&legacy).expect("serialize legacy");
-    let bag = json["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 10);
-    assert!(bag.contains_key(&path("edge")));
-    assert!(!bag.contains_key(&path("radius_y")));
-    assert!(!bag.contains_key(&path("edge_mode")));
-    let reopened: EffectNode = serde_json::from_value(json).expect("deserialize legacy");
-    assert_eq!(reopened.properties.iter().count(), 10);
-    assert!(reopened.properties.property(&path("radius_y")).is_none());
-    assert!(reopened.properties.property(&path("edge_mode")).is_none());
-    assert!(reopened.properties.property(&path("edge")).is_some());
-    let reopened_graph = build(&reopened).expect("reopened legacy compiles");
-    assert_eq!(legacy_grade(&reopened_graph), grade);
-    assert_eq!(signature(&legacy), signature(&reopened));
-
-    // Frozen schema validation accepts the legacy bag.
-    let definition = effect_definition(&EffectType::CircleEllipse).expect("definition");
-    crate::prepared::validate_effect_schema_in_project(&legacy, &definition, None)
-        .expect("frozen legacy validates");
-    crate::prepared::validate_effect_schema_in_project(&v2_node(&[]), &definition, None)
-        .expect("fresh v2 validates");
-
-    // CPU graph execution still goes through the v1 kernel.
     let pixels = base_frame(32, 32);
-    let expected_v1: Vec<_> = pixels
+    let expected_disk: Vec<_> = pixels
         .iter()
         .enumerate()
         .map(|(index, pixel)| grade.apply(*pixel, (index % 32) as u32, (index / 32) as u32))
         .collect();
-    let actual = run_frame(&legacy, &pixels, 32, 32, tt(0));
-    assert_pixels_close(&actual, &expected_v1, 1.0e-6, "legacy graph pixels");
+    let actual = run_compiled(&compiled, &pixels, 32, 32);
+    assert_pixels_close(&actual, &expected_disk, 1.0e-6, "disk graph pixels");
 
-    // All five legacy numeric edge widths stay on the old op.
     for edge in [1.0_f32, 2.0, 3.0, 4.0, 5.0] {
-        let graph = build(&legacy_node(&[("edge", float(edge))])).expect("legacy edge compiles");
-        assert_eq!(legacy_grade(&graph).edge(), edge);
+        assert_eq!(disk_grade(&disk_graph(disk(edge))).edge(), edge);
     }
 }
 
 #[test]
-fn v2_default_and_legacy_default_frames_are_bit_identical() {
-    let legacy_default = legacy_node(&[]);
+fn numeric_edge_descriptor_cannot_select_the_direct_disk_algorithm() {
+    let node = numeric_edge_node();
+    let json = serde_json::to_value(&node).unwrap();
+    let bag = json["properties"]["properties"].as_object().unwrap();
+    assert_eq!(bag.len(), 10);
+    assert!(bag.contains_key(&path("edge")));
+    assert!(!bag.contains_key(&path("radius_y")));
+    assert!(!bag.contains_key(&path("edge_mode")));
+    let reopened: EffectNode = serde_json::from_value(json).unwrap();
+    for invalid_node in [node, reopened] {
+        let error = build(&invalid_node).unwrap_err();
+        invalid(&error, "edge_mode");
+        invalid(&error, "radius_y");
+        invalid(
+            &crate::PreparedEffectProgram::prepare(&[invalid_node], &[], WS).unwrap_err(),
+            "edge",
+        );
+    }
+}
+
+#[test]
+fn default_ellipse_matches_independent_soft_disk() {
+    let disk_graph = disk_graph(disk(1.));
+    let compiled = crate::compile_reference_render_graph(disk_graph.clone()).unwrap();
     let v2_default = v2_node(&[]);
     let width = 256u32;
     let height = 256u32;
     let pixels = vec![[0.0_f32; 4]; (width * height) as usize];
-    let legacy_out = run_frame(&legacy_default, &pixels, width, height, tt(0));
+    let disk_out = run_compiled(&compiled, &pixels, width, height);
     let v2_out = run_frame(&v2_default, &pixels, width, height, tt(0));
-    assert_eq!(legacy_out.len(), v2_out.len());
-    for (index, (left, right)) in legacy_out.iter().zip(&v2_out).enumerate() {
+    assert_eq!(disk_out.len(), v2_out.len());
+    for (index, (left, right)) in disk_out.iter().zip(&v2_out).enumerate() {
         for channel in 0..4 {
             assert_eq!(
                 left[channel].to_bits(),
@@ -649,27 +595,26 @@ fn v2_default_and_legacy_default_frames_are_bit_identical() {
             );
         }
     }
-    // Both default graphs emit their own op, and the tags are distinct.
-    let legacy_graph = build(&legacy_default).expect("legacy default");
+
     let v2_graph = build(&v2_default).expect("v2 default");
-    let legacy_op = EffectRenderOp::CircleEllipse { grade: legacy_grade(&legacy_graph) };
+    let disk_op = EffectRenderOp::CircleEllipse { grade: disk_grade(&disk_graph) };
     let v2_op = EffectRenderOp::CircleEllipseV2 { grade: v2_grade(&v2_graph) };
-    assert_eq!(hash_tag(&legacy_op), 94);
+    assert_eq!(hash_tag(&disk_op), 94);
     assert_eq!(hash_tag(&v2_op), 194);
     assert_eq!(shape_tag(&v2_op), 194);
-    assert_ne!(hash_tag(&v2_op), hash_tag(&legacy_op));
+    assert_ne!(hash_tag(&v2_op), hash_tag(&disk_op));
 
     // The kernel-level reference numbers from the design.
     let v2 = v2_grade(&v2_graph);
     assert!((v2.coverage(202, 128) - 0.998_322).abs() <= 1.0e-5);
     assert_eq!(v2.coverage(203, 128), 0.0);
-    let legacy = legacy_grade(&legacy_graph);
+    let disk = disk_grade(&disk_graph);
     assert_eq!(
-        legacy.coverage(202, 128).to_bits(),
+        disk.coverage(202, 128).to_bits(),
         v2.coverage(202, 128).to_bits()
     );
     assert_eq!(
-        legacy.coverage(203, 128).to_bits(),
+        disk.coverage(203, 128).to_bits(),
         v2.coverage(203, 128).to_bits()
     );
 }
@@ -693,38 +638,19 @@ fn mixed_partial_and_wrong_type_bags_fail_closed() {
     ] {
         let error = build(&remove(&base, p)).expect_err("missing v2 key must fail");
         invalid(&error, p);
-        invalid(&error, "circle & ellipse");
+        invalid(&error, "circle_ellipse");
     }
 
-    // Mixed bags: v2 + legacy edge, legacy + any v2-exclusive key.
-    let legacy = legacy_node(&[]);
-    let mixed = copy_property(&base, &legacy, "edge");
-    invalid(&build(&mixed).unwrap_err(), "mixes");
-    let with_radius_y = copy_property(&legacy, &base, "radius_y");
-    invalid(&build(&with_radius_y).unwrap_err(), "mixes");
-    let with_edge_mode = copy_property(&legacy, &base, "edge_mode");
-    invalid(&build(&with_edge_mode).unwrap_err(), "mixes");
-
-    // Partial bags: only one v2-exclusive key, and a legacy bag without edge.
-    let only_radius_y = remove(&copy_property(&legacy, &base, "radius_y"), "edge");
-    invalid(&build(&only_radius_y).unwrap_err(), "radius_y");
-    let only_edge_mode = remove(&copy_property(&legacy, &base, "edge_mode"), "edge");
-    invalid(&build(&only_edge_mode).unwrap_err(), "edge_mode");
-    let no_edge_no_v2 = remove(&legacy, "edge");
-    invalid(
-        &build(&no_edge_no_v2).unwrap_err(),
-        "either the legacy edge bag",
-    );
-    // Legacy bag missing a non-dialect key is rejected by the frozen contract.
-    invalid(&build(&remove(&legacy, "radius")).unwrap_err(), "radius");
-    // A v2 bag without radius_y/edge_mode but with only some other schema
-    // subset cannot be mistaken for a legacy v1 bag.
-    let partial = v2_node(&[("opacity", float(50.0))]);
-    let stripped = ["radius", "radius_y", "edge_mode"]
-        .into_iter()
-        .fold(partial, |acc, p| remove(&acc, p));
-    let error = build(&stripped).unwrap_err();
-    invalid(&error, "circle & ellipse");
+    let old = numeric_edge_node();
+    let mixed = copy_property(&base, &old, "edge");
+    invalid(&build(&mixed).unwrap_err(), "edge");
+    for (added, missing) in [("radius_y", "edge_mode"), ("edge_mode", "radius_y")] {
+        let changed = copy_property(&old, &base, added);
+        invalid(&build(&changed).unwrap_err(), missing);
+        invalid(&build(&remove(&changed, "edge")).unwrap_err(), missing);
+    }
+    invalid(&build(&remove(&old, "edge")).unwrap_err(), "radius_y");
+    invalid(&build(&remove(&old, "radius")).unwrap_err(), "radius");
 
     // Wrong value types fail closed with the parameter named.
     let cases: [(&str, serde_json::Value, &str); 13] = [
@@ -875,9 +801,12 @@ fn out_of_range_non_finite_unknown_and_endpoint_values() {
         .unwrap_err(),
         "bogus",
     );
-    // The frozen legacy numeric edge range still fails closed as its old op.
-    let legacy_out_of_range = replace(&legacy_node(&[]), "edge", serde_json::json!({"Float": 6.0}));
-    invalid(&build(&legacy_out_of_range).unwrap_err(), "edge");
+    let invalid_edge = replace(
+        &numeric_edge_node(),
+        "edge",
+        serde_json::json!({"Float": 6.0}),
+    );
+    invalid(&build(&invalid_edge).unwrap_err(), "edge");
 
     // Inclusive endpoints and every mode build acceptably.
     for value in [-10_000.0_f32, 10_000.0] {
@@ -1029,14 +958,11 @@ fn hash_tags_shape_point_kind_contract_cost_scratch_and_gpu_lowering() {
         other => panic!("unexpected u8 error: {other:?}"),
     }
 
-    // The old tags are left alone by the v2 registration.
-    let legacy = legacy_node(&[]);
-    let legacy_graph = build(&legacy).unwrap();
-    let legacy_op = EffectRenderOp::CircleEllipse { grade: legacy_grade(&legacy_graph) };
-    assert_eq!(hash_tag(&legacy_op), 94);
-    assert_eq!(shape_tag(&legacy_op), 95);
-    assert_ne!(hash_tag(&op), hash_tag(&legacy_op));
-    assert_ne!(shape_tag(&op), shape_tag(&legacy_op));
+    let disk_op = EffectRenderOp::CircleEllipse { grade: disk(1.0) };
+    assert_eq!(hash_tag(&disk_op), 94);
+    assert_eq!(shape_tag(&disk_op), 95);
+    assert_ne!(hash_tag(&op), hash_tag(&disk_op));
+    assert_ne!(shape_tag(&op), shape_tag(&disk_op));
 }
 
 #[test]
@@ -1334,7 +1260,7 @@ fn animated_radius_y_and_context_evaluate_at_exact_graph_time() {
 }
 
 #[test]
-fn v2_roundtrip_keeps_eleven_descriptors_and_frozen_validation_rejects_tampering() {
+fn v2_roundtrip_keeps_eleven_descriptors_and_schema_validation_rejects_tampering() {
     let effect = circle_ellipse_v2_pinned_effect();
     let json = serde_json::to_value(&effect).expect("serialize v2");
     assert_eq!(
@@ -1384,34 +1310,10 @@ fn v2_roundtrip_keeps_eleven_descriptors_and_frozen_validation_rejects_tampering
         other => panic!("unexpected error {other:?}"),
     }
 
-    // Tamper a legacy stored descriptor: the frozen-contract check fails closed.
-    let legacy = legacy_node(&[]);
-    let mut tampered_legacy = serde_json::to_value(&legacy).unwrap();
-    tampered_legacy["properties"]["properties"][path("edge")]["descriptor"]["schema"]
-        ["default_value"] = serde_json::json!({"Float": 2.0});
-    let tampered_legacy: EffectNode = serde_json::from_value(tampered_legacy).unwrap();
+    let mixed = copy_property(&effect, &numeric_edge_node(), "edge");
     let error =
-        crate::prepared::validate_effect_schema_in_project(&tampered_legacy, &definition, None)
-            .expect_err("tampered legacy schema must fail");
-    match error {
-        EffectGraphBuildError::InvalidAuthorState { reason, .. } => {
-            assert!(reason.contains("frozen contract"), "{reason}");
-            assert!(reason.contains("edge"), "{reason}");
-        }
-        other => panic!("unexpected error {other:?}"),
-    }
-
-    // A v2 descriptor whose key was replaced by the legacy `edge` descriptor
-    // is detected as a mixed bag before schema comparison.
-    let mut mixed_json = serde_json::to_value(v2_node(&[])).unwrap();
-    let edge_prop = serde_json::to_value(legacy_node(&[])).unwrap()["properties"]["properties"]
-        [path("edge")]
-    .clone();
-    mixed_json["properties"]["properties"][path("edge")] = edge_prop;
-    let mixed: EffectNode = serde_json::from_value(mixed_json).unwrap();
-    let error = crate::prepared::validate_effect_schema_in_project(&mixed, &definition, None)
-        .expect_err("mixed bag must fail");
-    invalid(&error, "mixes");
+        crate::prepared::validate_effect_schema_in_project(&mixed, &definition, None).unwrap_err();
+    invalid(&error, "edge");
 
     // prepare() itself uses the same validation: a bad bag never reaches the
     // builder or a compiled plan.

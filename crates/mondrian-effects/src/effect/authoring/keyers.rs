@@ -80,72 +80,27 @@ pub(super) static CHROMA_KEY: Builtin = Builtin {
             smoothing,
         );
     },
-    factory: Factory::Frame(|effect_type| {
-        let color_id = builtin_parameter_id(effect_type, "key_color");
-        let similarity_id = builtin_parameter_id(effect_type, "similarity");
-        let blend_id = builtin_parameter_id(effect_type, "blend");
-        let invert_id = builtin_parameter_id(effect_type, "invert");
-        Arc::new(move |effect, context, graph| {
-            let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+    factory: Factory::Frame(|_| {
+        Arc::new(|effect, context, graph| {
+            let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
                 effect_id: effect.id,
                 reason,
             };
-            if chroma_key_dialect(effect).map_err(&invalid)? == ChromaKeyDialect::Workbook {
-                let keyer =
-                    chroma_key_workbook_parameters(effect, context.time).map_err(&invalid)?;
-                let source = graph.current_output();
-                let selection = graph.append_unary_in_domain(
-                    EffectRenderOp::ChromaKeyWorkbook { keyer },
-                    EffectColorDomainContract {
-                        input: EffectColorDomain::SceneLinearRgb,
-                        output: EffectColorDomain::AlphaMask,
-                    },
-                );
-                let smoothed =
-                    graph.append_matte_feather(keyer.smoothing_feather_radius()).map_err(|_| {
-                        invalid(format!(
-                            "invalid Chroma Key smoothing radius {}",
-                            keyer.smoothing_feather_radius()
-                        ))
-                    })?;
-                let output = graph.add_mask(source, smoothed, true, crate::MaskOp::Add);
-                let _ = selection;
-                graph.set_current_output(output);
-                return Ok(());
-            }
-            let Some(PropertyValue::Color(color)) =
-                effect.evaluate_parameter(&color_id, context.time)
-            else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: "Chroma Key requires a color parameter".to_owned(),
-                });
-            };
-            let keyer = crate::PreparedChromaKey::new(
-                color,
-                effect.evaluate_f32_parameter(&similarity_id, context.time, 0.2),
-                effect.evaluate_f32_parameter(&blend_id, context.time, 0.1),
-            )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
-            let keep_key_color = matches!(
-                effect.evaluate_parameter(&invert_id, context.time),
-                Some(PropertyValue::Bool(true))
-            );
+            let keyer = chroma_key_parameters(effect, context.time).map_err(&invalid)?;
             let source = graph.current_output();
-            let matte = graph.append_unary_in_domain(
-                EffectRenderOp::ChromaKey { keyer },
+            graph.append_unary_in_domain(
+                EffectRenderOp::ChromaKeyWorkbook { keyer },
                 EffectColorDomainContract {
                     input: EffectColorDomain::SceneLinearRgb,
                     output: EffectColorDomain::AlphaMask,
                 },
             );
-            let output = graph.add_mask(source, matte, !keep_key_color, crate::MaskOp::Add);
+            let radius = keyer.smoothing_feather_radius();
+            let smoothed = graph
+                .append_matte_feather(radius)
+                .map_err(|_| invalid(format!("invalid Chroma Key smoothing radius {radius}")))?;
+            let output = graph.add_mask(source, smoothed, true, crate::MaskOp::Add);
             graph.set_current_output(output);
             Ok(())
         })
@@ -222,78 +177,27 @@ pub(super) static LUMA_KEY: Builtin = Builtin {
             Some(1.0),
         );
     },
-    factory: Factory::Frame(|effect_type| {
-        let threshold_id = builtin_parameter_id(effect_type, "threshold");
-        let softness_id = builtin_parameter_id(effect_type, "softness");
-        let invert_id = builtin_parameter_id(effect_type, "invert");
-        Arc::new(move |effect, context, graph| {
-            let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+    factory: Factory::Frame(|_| {
+        Arc::new(|effect, context, graph| {
+            let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
                 effect_key: effect.effect_type.key(),
                 effect_id: effect.id,
                 reason,
             };
-            if luma_key_dialect(effect).map_err(&invalid)? == LumaKeyDialect::Workbook {
-                let (prepared, feather) =
-                    luma_key_workbook_parameters(effect, context.time).map_err(&invalid)?;
-                let source = graph.current_output();
-                let _matte = graph.append_unary_in_domain(
-                    EffectRenderOp::LumaKeyMatte { prepared },
-                    EffectColorDomainContract {
-                        input: EffectColorDomain::SceneLinearRgb,
-                        output: EffectColorDomain::AlphaMask,
-                    },
-                );
-                let feathered = graph.append_matte_feather(feather).map_err(|_| {
-                        invalid(format!(
-                            "invalid Luma Key edge_feather {feather}: expected a finite value in [0, 100]"
-                        ))
-                    })?;
-                let output = graph.add_mask(source, feathered, false, crate::MaskOp::Add);
-                graph.set_current_output(output);
-                return Ok(());
-            }
-            let threshold = effect.evaluate_f32_parameter(&threshold_id, context.time, 0.5);
-            let softness = effect.evaluate_f32_parameter(&softness_id, context.time, 0.1);
-            let qualifier = crate::PreparedQualifier::new(
-                crate::QualifierAuthoring {
-                    mode: crate::QualifierMode::Hsl,
-                    hue_center_degrees: 0.0,
-                    hue_width_degrees: 360.0,
-                    hue_softness_degrees: 0.0,
-                    saturation_low: 0.0,
-                    saturation_high: 1.0,
-                    saturation_softness: 0.0,
-                    luminance_low: threshold,
-                    luminance_high: 1.0,
-                    luminance_softness: softness,
-                    samples: None,
-                    three_d_tolerance: 0.0,
-                    three_d_softness: 0.0,
-                    denoise_radius: 0,
-                    blur_radius: 0.0,
-                    clean_black: 0.0,
-                    clean_white: 0.0,
-                },
-                context.working_color_space,
-            )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
-            let invert = matches!(
-                effect.evaluate_parameter(&invert_id, context.time),
-                Some(PropertyValue::Bool(true))
-            );
+            let (prepared, feather) =
+                luma_key_parameters(effect, context.time).map_err(&invalid)?;
             let source = graph.current_output();
-            let matte = graph.append_unary_in_domain(
-                EffectRenderOp::Qualifier { qualifier: Arc::new(qualifier) },
+            graph.append_unary_in_domain(
+                EffectRenderOp::LumaKeyMatte { prepared },
                 EffectColorDomainContract {
                     input: EffectColorDomain::SceneLinearRgb,
                     output: EffectColorDomain::AlphaMask,
                 },
             );
-            let output = graph.add_mask(source, matte, invert, crate::MaskOp::Add);
+            let feathered = graph
+                .append_matte_feather(feather)
+                .map_err(|_| invalid(format!("invalid Luma Key edge_feather {feather}")))?;
+            let output = graph.add_mask(source, feathered, false, crate::MaskOp::Add);
             graph.set_current_output(output);
             Ok(())
         })

@@ -1534,9 +1534,16 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
 }
 
 #[test]
-fn legacy_luma_key_keeps_bright_or_dark_pixels_with_original_alpha() {
+fn luma_key_keeps_bright_or_dark_pixels_with_original_alpha() {
     let mut effect = EffectNode::with_defaults(EffectType::LumaKey);
-    effect.properties = legacy_luma_key_properties();
+    for (key, value) in [
+        ("key_type", PropertyValue::Enum("darker".into())),
+        ("threshold_levels", PropertyValue::Float(127.5)),
+    ] {
+        effect
+            .set_static_value_by_parameter(&EffectType::LumaKey.parameter_id(key).unwrap(), value)
+            .unwrap();
+    }
     let input = [[0.02, 0.02, 0.02, 0.5], [2.0, 2.0, 2.0, 0.5]];
     let compiled = compile_clip_effect_graph(&[effect.clone()], &[], tt(0), TEST_WORKING_SPACE)
         .expect("compile Luma Key");
@@ -1561,8 +1568,8 @@ fn legacy_luma_key_keeps_bright_or_dark_pixels_with_original_alpha() {
 
     effect
         .apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: EffectType::LumaKey.property_path("invert"),
-            value: PropertyValue::Bool(true),
+            path: EffectType::LumaKey.property_path("key_type"),
+            value: PropertyValue::Enum("brighter".into()),
         })
         .expect("retain dark pixels");
     let inverted = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE)
@@ -1587,9 +1594,8 @@ fn legacy_luma_key_keeps_bright_or_dark_pixels_with_original_alpha() {
 }
 
 #[test]
-fn legacy_chroma_key_removes_bright_and_shadowed_green_without_keying_black() {
+fn chroma_key_removes_bright_and_shadowed_green_without_keying_black() {
     let mut effect = EffectNode::with_defaults(EffectType::ChromaKey);
-    effect.properties = legacy_chroma_key_properties();
     let input = [
         [0.0, 0.1, 0.0, 0.5],
         [0.0, 2.0, 0.0, 0.5],
@@ -1603,7 +1609,7 @@ fn legacy_chroma_key_removes_bright_and_shadowed_green_without_keying_black() {
     let gpu = crate::EffectProcessingBackend::Gpu;
     envelope
         .admit_single_frame_backend(gpu, crate::EffectWorkingPrecision::Float32)
-        .expect("legacy chroma key has a Float32 device implementation");
+        .expect("chroma key has a Float32 device implementation");
     for precision in [
         crate::EffectWorkingPrecision::Float16,
         crate::EffectWorkingPrecision::NormalizedU8,
@@ -1657,14 +1663,28 @@ fn legacy_chroma_key_removes_bright_and_shadowed_green_without_keying_black() {
         output,
     );
 
-    effect
+    assert!(effect
         .apply_property_mutation(PropertyMutation::SetStaticValue {
             path: EffectType::ChromaKey.property_path("invert"),
             value: PropertyValue::Bool(true),
         })
-        .expect("keep key color");
-    let inverted = compile_clip_effect_graph(&[effect.clone()], &[], tt(0), TEST_WORKING_SPACE)
-        .expect("compile inverted Chroma Key");
+        .is_err());
+    // The six authored controls produce a matte. Select its positive
+    // coverage directly on the graph to exercise the complementary key.
+    let mut graph = crate::EffectGraphBuilderState::new();
+    let source = graph.current_output();
+    let keyer = super::chroma_key_parameters(&effect, tt(0)).unwrap();
+    graph.append_unary_in_domain(
+        EffectRenderOp::ChromaKeyWorkbook { keyer },
+        crate::EffectColorDomainContract {
+            input: crate::EffectColorDomain::SceneLinearRgb,
+            output: crate::EffectColorDomain::AlphaMask,
+        },
+    );
+    let matte = graph.append_matte_feather(keyer.smoothing_feather_radius()).unwrap();
+    let keyed = graph.add_mask(source, matte, false, crate::MaskOp::Add);
+    graph.set_current_output(keyed);
+    let inverted = crate::compile_reference_render_graph(graph.finish()).unwrap();
     let output = crate::apply_compiled_effect_graph_rgba_f32(
         crate::EffectFloatFrameView::new(
             crate::EffectFrameExtent::new(4, 1),
@@ -2059,28 +2079,22 @@ fn qualifier_is_authorable_domain_typed_topology_sensitive_and_cpu_executable() 
 #[test]
 fn primary_grade_effects_animate_serialize_and_rebuild_identically() {
     let mut white_balance = EffectNode::with_defaults(EffectType::WhiteBalance);
-    white_balance.properties = legacy_white_balance_properties();
     let temperature_path = EffectType::WhiteBalance.property_path("temperature");
     white_balance
         .apply_property_mutation(PropertyMutation::SetKeyframe {
             path: temperature_path.clone(),
-            keyframe: Keyframe::linear(tt(0), PropertyValue::Float(0.0)),
+            keyframe: Keyframe::linear(tt(0), PropertyValue::Float(6500.0)),
         })
         .expect("White Balance start");
     white_balance
         .apply_property_mutation(PropertyMutation::SetKeyframe {
             path: temperature_path,
-            keyframe: Keyframe::linear(tt(10), PropertyValue::Float(1.0)),
+            keyframe: Keyframe::linear(tt(10), PropertyValue::Float(8500.0)),
         })
         .expect("White Balance end");
 
     let mut primaries =
         instantiate_effect_node(EffectType::ColorWheel).expect("Primaries definition");
-    // COL-09: fresh ColorWheel is the 35-key three-way bag. This test pins
-    // the frozen legacy Primaries animation path, so bind the old four-key
-    // schema explicitly; its offset keyframes, op hash and pixels are all
-    // the unchanged legacy ones.
-    primaries.properties = legacy_color_wheel_properties();
     let offset_path = EffectType::ColorWheel.property_path("offset");
     primaries
         .apply_property_mutation(PropertyMutation::SetKeyframe {
@@ -2123,7 +2137,10 @@ fn primary_grade_effects_animate_serialize_and_rebuild_identically() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert!(matches!(operations[0], EffectRenderOp::WhiteBalance { .. }));
+    assert!(matches!(
+        operations[0],
+        EffectRenderOp::WhiteBalanceWorkbook { .. }
+    ));
     let EffectRenderOp::Primaries { grade } = operations[1] else {
         panic!("expected animated Primaries operation");
     };
@@ -2160,43 +2177,57 @@ fn gamut_and_highlight_effects_serialize_and_execute_float32() {
     let gamut = instantiate_effect_node(EffectType::GamutCompression).expect("gamut definition");
     let mut highlight =
         instantiate_effect_node(EffectType::HighlightRecovery).expect("highlight definition");
-    // COL-14 makes the fresh Highlight Recovery node the additive v2
-    // Shadow/Highlight dialect, where `strength` is inert. This test pins
-    // the frozen legacy HDR chroma path by binding its original
-    // three-property bag.
-    highlight.properties = crate::effect::legacy_highlight_recovery_properties();
-    let strength_path = EffectType::HighlightRecovery.property_path("strength");
+    let amount_path = EffectType::HighlightRecovery.property_path("highlight_amount");
     highlight
         .apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: strength_path,
-            value: PropertyValue::Float(0.75),
+            path: amount_path,
+            value: PropertyValue::Float(75.),
         })
-        .expect("highlight strength");
+        .expect("highlight amount");
+    let space = WorkingColorSpace::LinearRec2020;
+    let point_plan = crate::EffectRenderPlan {
+        ops: vec![
+            EffectRenderOp::GamutLimiter {
+                grade: crate::gamut_limiter_grade_from_node(&gamut, tt(5), space).unwrap(),
+            },
+            EffectRenderOp::HighlightRecovery {
+                grade: crate::HighlightRecoveryGrade::new(1., 1., 0.75, space).unwrap(),
+            },
+        ],
+    };
+    let point = crate::compile_reference_effect_graph(&point_plan).unwrap();
 
     let effects = vec![gamut, highlight];
     let graph = build_effect_render_graph(&effects, tt(5), WorkingColorSpace::LinearRec2020)
         .expect("gamut/highlight graph");
     let compiled = crate::compile_reference_render_graph(graph).expect("compiled graph");
     let input = [[3.0, -0.4, 0.2, 0.35], [0.5, 0.25, 0.1, 0.8]];
-    let output = crate::apply_compiled_effect_graph_rgba_f32(
-        crate::EffectFloatFrameView::new(
-            crate::EffectFrameExtent::new(2, 1),
-            crate::EffectValueFormat::new(
-                crate::EffectWorkingPrecision::Float32,
-                crate::EffectColorDomain::SceneLinearRgb,
-                mondrian_core::ColorFrameAlpha::StraightCoverage,
+    let render = |compiled: &crate::CompiledEffectGraph| {
+        crate::apply_compiled_effect_graph_rgba_f32(
+            crate::EffectFloatFrameView::new(
+                crate::EffectFrameExtent::new(2, 1),
+                crate::EffectValueFormat::new(
+                    crate::EffectWorkingPrecision::Float32,
+                    crate::EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+                &input,
             ),
-            mondrian_core::ImageSampling::UNIT_SQUARE,
-            &input,
-        ),
-        &compiled,
-        0,
-    )
-    .expect("float32 execution");
+            compiled,
+            0,
+        )
+        .expect("float32 execution")
+    };
+    let output = render(&compiled);
     assert_eq!(output[0][3], input[0][3]);
     assert_eq!(output[1][3], input[1][3]);
     assert_ne!(output[0][..3], input[0][..3]);
-    assert_eq!(output[1], input[1], "below-threshold pixel stays exact");
+    let recovered = render(&point);
+    assert_eq!(recovered[0][3], input[0][3]);
+    assert_ne!(recovered[0][..3], input[0][..3]);
+    assert_eq!(recovered[1], input[1], "below-threshold pixel stays exact");
+    assert!(recovered.iter().flatten().all(|value| value.is_finite()));
     assert!(output.iter().flatten().all(|value| value.is_finite()));
 
     let encoded = serde_json::to_vec(&effects).expect("serialize effects");
@@ -2210,6 +2241,7 @@ fn gamut_and_highlight_effects_serialize_and_execute_float32() {
         compiled.semantic_fingerprint(),
         rebuilt.semantic_fingerprint()
     );
+    assert_eq!(render(&rebuilt).pixels(), output.pixels());
 }
 
 #[test]
@@ -3454,25 +3486,86 @@ fn bound_missing_lut_is_retryable_external_dependency_failure() {
 }
 
 #[test]
-fn primary_color_graph_identity_includes_sequence_working_space() {
-    let fresh = EffectNode::with_defaults(EffectType::BasicCorrection);
-    let mut document = serde_json::to_value(&fresh).expect("serialize legacy fixture");
-    let bag = document
-        .get_mut("properties")
-        .and_then(|value| value.get_mut("properties"))
-        .and_then(serde_json::Value::as_object_mut)
-        .expect("serialized property bag");
-    for parameter in crate::EXPOSURE_V2_PARAMETER_IDS {
-        bag.remove(&EffectType::BasicCorrection.property_path(parameter));
+fn tonal_effects_reject_retired_and_mixed_descriptors_before_rendering() {
+    for (kind, group, fields) in [
+        (
+            EffectType::BasicCorrection,
+            "基础校正",
+            &[
+                ("exposure", "曝光", 0.0, -4., 4.),
+                ("contrast", "对比度", 1.0, 0., 3.),
+                ("saturation", "饱和度", 1.0, 0., 3.),
+            ][..],
+        ),
+        (
+            EffectType::WhiteBalance,
+            "白平衡",
+            &[
+                ("temperature", "色温", 0.0, -1., 1.),
+                ("tint", "色调", 0.0, -1., 1.),
+            ][..],
+        ),
+        (
+            EffectType::Vignette,
+            "暗角",
+            &[
+                ("intensity", "暗角强度", 0.35, 0., 1.),
+                ("feather", "暗角羽化", 0.6, 0., 1.),
+            ][..],
+        ),
+    ] {
+        let mut retired = PropertyBag::default();
+        for &(key, label, value, min, max) in fields {
+            define_builtin_property(
+                &mut retired,
+                &kind,
+                key,
+                group,
+                label,
+                PropertyValue::Float(value),
+                Some(min),
+                Some(max),
+                Some(0.01),
+            );
+        }
+        if kind == EffectType::BasicCorrection {
+            let mut exposure = retired.property(&kind.property_path("exposure")).unwrap().clone();
+            exposure.descriptor.schema.unit = ParameterUnit::Stops;
+            retired.upsert(exposure);
+        }
+        for mixed in [false, true] {
+            let mut node = instantiate_effect_node(kind.clone()).unwrap();
+            if !mixed {
+                node.properties = PropertyBag::default();
+            }
+            for (_, property) in retired.iter() {
+                node.properties.upsert(property.clone());
+            }
+            let restored: EffectNode =
+                serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+            assert!(matches!(
+                build_effect_render_graph(
+                    std::slice::from_ref(&restored),
+                    tt(0),
+                    TEST_WORKING_SPACE
+                ),
+                Err(EffectGraphBuildError::InvalidAuthorState { .. })
+            ));
+            assert!(matches!(
+                compile_clip_effect_graph(&[restored], &[], tt(0), TEST_WORKING_SPACE),
+                Err(EffectGraphBuildError::InvalidAuthorState { .. })
+            ));
+        }
     }
-    let mut effect: EffectNode =
-        serde_json::from_value(document).expect("reopen three-property legacy node");
-    let saturation_id = EffectType::BasicCorrection
-        .parameter_id("saturation")
-        .expect("saturation parameter ID");
+}
+
+#[test]
+fn primary_color_graph_identity_includes_sequence_working_space() {
+    let mut effect = EffectNode::with_defaults(EffectType::WhiteBalance);
+    let temperature = EffectType::WhiteBalance.parameter_id("temperature").unwrap();
     effect
-        .set_static_value_by_parameter(&saturation_id, PropertyValue::Float(0.5))
-        .expect("set saturation");
+        .set_static_value_by_parameter(&temperature, PropertyValue::Float(3800.))
+        .unwrap();
 
     let rec709 = compile_clip_effect_graph(
         &[effect.clone()],
@@ -3745,7 +3838,7 @@ fn lut_apply_controls_expose_exact_schema_defaults_and_choices() {
 }
 
 #[test]
-fn lut_apply_controls_author_defaults_and_missing_legacy_properties() {
+fn lut_apply_controls_author_defaults_and_reject_missing_properties() {
     let path = write_cmt01_cube("defaults");
     let effect = author_cmt01_lut(&path, 1.0);
     let defaults = crate::Lut3DOptions::default();
@@ -3769,30 +3862,12 @@ fn lut_apply_controls_author_defaults_and_missing_legacy_properties() {
         .expect("default LUT graph");
     assert_eq!(authored_lut_options(&graph), Some(defaults));
 
-    let mut document = serde_json::to_value(&effect).expect("serialize LUT");
-    let bag = document
-        .get_mut("properties")
-        .and_then(|properties| properties.get_mut("properties"))
-        .and_then(serde_json::Value::as_object_mut)
-        .expect("serialized property bag");
-    for parameter in ["interpolation", "invert", "input_range"] {
-        let path = EffectType::Lut3D.property_path(parameter);
-        assert!(
-            bag.remove(&path).is_some(),
-            "the legacy fixture should omit {parameter}"
-        );
-    }
-    let legacy: EffectNode =
-        serde_json::from_value(document.clone()).expect("legacy LUT without apply controls");
-    for parameter in ["interpolation", "invert", "input_range"] {
-        let id = EffectType::Lut3D.parameter_id(parameter).expect("parameter id");
-        assert_eq!(legacy.evaluate_parameter(&id, tt(0)), None);
-    }
-    let legacy_graph =
-        build_effect_render_graph(&[legacy], tt(0), TEST_WORKING_SPACE).expect("legacy LUT graph");
-    assert_eq!(authored_lut_options(&legacy_graph), Some(defaults));
+    let restored: EffectNode =
+        serde_json::from_slice(&serde_json::to_vec(&effect).unwrap()).unwrap();
+    let restored_graph = build_effect_render_graph(&[restored], tt(0), TEST_WORKING_SPACE).unwrap();
+    assert_eq!(authored_lut_options(&restored_graph), Some(defaults));
     let (Some(EffectRenderOp::Lut3D { lut, .. }), Some(EffectRenderOp::Lut3D { lut: fresh, .. })) =
-        (authored_lut_op(&legacy_graph), authored_lut_op(&graph))
+        (authored_lut_op(&restored_graph), authored_lut_op(&graph))
     else {
         panic!("both graphs must contain the LUT op");
     };
@@ -3802,25 +3877,35 @@ fn lut_apply_controls_author_defaults_and_missing_legacy_properties() {
         lut.sample_with_options(quarter, defaults).map(f32::to_bits),
         quarter.map(f32::to_bits)
     );
-    let required_bag = document
-        .get_mut("properties")
-        .and_then(|properties| properties.get_mut("properties"))
-        .and_then(serde_json::Value::as_object_mut)
-        .expect("serialized property bag");
-    assert!(required_bag.remove(&EffectType::Lut3D.property_path("intensity")).is_some());
-    let missing_required: EffectNode =
-        serde_json::from_value(document).expect("LUT missing a legacy field");
-    let error = build_effect_render_graph(&[missing_required], tt(0), TEST_WORKING_SPACE)
-        .expect_err("a legacy LUT must still provide its original fields");
-    assert!(
-        matches!(
-            &error,
-            EffectGraphBuildError::InvalidAuthorState { reason, .. }
-                if reason.contains("missing parameter schema")
-                    && reason.contains("lut_3d.intensity")
-        ),
-        "unexpected legacy-LUT error: {error:?}"
-    );
+    let reject = |keys: &[&str]| {
+        let mut incomplete = effect.clone();
+        for key in keys {
+            assert!(incomplete
+                .properties
+                .remove_property(&EffectType::Lut3D.property_path(key))
+                .is_some());
+        }
+        let restored: EffectNode =
+            serde_json::from_slice(&serde_json::to_vec(&incomplete).unwrap()).unwrap();
+        let err = build_effect_render_graph(&[restored], tt(0), TEST_WORKING_SPACE).unwrap_err();
+        let EffectGraphBuildError::InvalidAuthorState { reason, .. } = err else {
+            panic!("incomplete LUT must fail schema validation before loading the file");
+        };
+        for key in keys {
+            assert!(reason.contains(&format!("lut_3d.{key}")), "{reason}");
+        }
+    };
+    for key in [
+        "processing_space",
+        "path",
+        "intensity",
+        "interpolation",
+        "invert",
+        "input_range",
+    ] {
+        reject(&[key]);
+    }
+    reject(&["interpolation", "invert", "input_range"]);
     let _ = std::fs::remove_file(path);
 }
 
@@ -13048,20 +13133,6 @@ fn circle_ellipse_v2_op(graph: &EffectRenderGraph) -> Option<crate::CircleEllips
     })
 }
 
-fn author_legacy_circle_ellipse(parameters: &[(&str, PropertyValue)]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::CircleEllipse);
-    effect.properties = legacy_circle_ellipse_properties();
-    for (parameter, value) in parameters {
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::CircleEllipse.property_path(parameter),
-                value: value.clone(),
-            })
-            .expect("the legacy circle parameter should be assignable");
-    }
-    effect
-}
-
 fn author_circle_ellipse(parameters: &[(&str, PropertyValue)]) -> EffectNode {
     let mut effect = instantiate_effect_node(EffectType::CircleEllipse)
         .expect("the circle effect should instantiate");
@@ -13111,8 +13182,7 @@ fn circle_ellipse_defaults_match_the_dump() {
             Some(order as u32)
         );
     }
-    // Fresh schema carries `radius_y` and the five-mode menu, not the old
-    // numeric `edge`; old stored bags keep the frozen legacy schema.
+
     assert!(properties.property(&effect_type.property_path("edge")).is_none());
     let radius_y = properties
         .property(&effect_type.property_path("radius_y"))
@@ -13231,74 +13301,37 @@ fn circle_ellipse_builder_appends_the_generator() {
 }
 
 #[test]
-fn legacy_circle_ellipse_context_slider_stays_lazy() {
-    use std::hash::Hasher as _;
-
-    let default_effect = author_legacy_circle_ellipse(&[]);
-    let default_graph = build_effect_render_graph(&[default_effect], tt(0), TEST_WORKING_SPACE)
-        .expect("the legacy default circle should compile");
-    assert!(circle_ellipse_v2_op(&default_graph).is_none());
-    let default_grade =
-        circle_ellipse_op(&default_graph).expect("the legacy default emits the v1 generator");
-    assert_eq!(default_grade.edge(), 1.0);
-    assert_eq!(
-        default_grade.gpu_controls(),
-        (
-            [128.0, 128.0, 75.0, 1.0],
-            [1.0, 1.0, 1.0, 1.0],
-            [0.0; 4],
-            [0.0; 4],
+fn circle_ellipse_inactive_context_does_not_change_uniforms_or_hashes() {
+    let graph = |parameters: &[(&str, PropertyValue)]| {
+        build_effect_render_graph(
+            &[author_circle_ellipse(parameters)],
+            tt(0),
+            TEST_WORKING_SPACE,
         )
-    );
-
-    // The lazy slider is part of the legacy schema, but it may change
-    // neither the uniforms nor the effect cache key.
-    let slid_effect =
-        author_legacy_circle_ellipse(&[("context_slider", PropertyValue::Float(9_999.0))]);
-    let slid_graph = build_effect_render_graph(&[slid_effect], tt(0), TEST_WORKING_SPACE)
-        .expect("the legacy lazy slider does not change the graph");
-    let slid_grade = circle_ellipse_op(&slid_graph).expect("the generator is still emitted");
-    assert_eq!(slid_grade.gpu_controls(), default_grade.gpu_controls());
-
-    let hash_of = |grade: crate::CircleEllipseGrade| {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        EffectRenderOp::CircleEllipse { grade }.hash_signature(&mut hasher);
-        hasher.finish()
+        .unwrap()
     };
-    assert_eq!(hash_of(slid_grade), hash_of(default_grade));
-
-    // The same comparator does see a real edit, including state that only
-    // lives in the uniform header (`invert`) and the blend mode.
-    let bigger_effect = author_legacy_circle_ellipse(&[("radius", PropertyValue::Float(90.0))]);
-    let bigger_graph = build_effect_render_graph(&[bigger_effect], tt(0), TEST_WORKING_SPACE)
-        .expect("a bigger legacy circle compiles");
-    let bigger_grade = circle_ellipse_op(&bigger_graph).expect("the generator is still emitted");
-    assert_ne!(hash_of(bigger_grade), hash_of(default_grade));
-
-    let inverted_effect = author_legacy_circle_ellipse(&[("invert", PropertyValue::Bool(true))]);
-    let inverted_graph = build_effect_render_graph(&[inverted_effect], tt(0), TEST_WORKING_SPACE)
-        .expect("an inverted legacy circle compiles");
-    let inverted_grade =
-        circle_ellipse_op(&inverted_graph).expect("the generator is still emitted");
-    assert_eq!(inverted_grade.gpu_controls(), default_grade.gpu_controls());
-    assert_ne!(hash_of(inverted_grade), hash_of(default_grade));
-
-    let blended_effect =
-        author_legacy_circle_ellipse(&[("blend_mode", PropertyValue::Enum("screen".to_owned()))]);
-    let blended_graph = build_effect_render_graph(&[blended_effect], tt(0), TEST_WORKING_SPACE)
-        .expect("a blended legacy circle compiles");
-    let blended_grade = circle_ellipse_op(&blended_graph).expect("the generator is still emitted");
-    assert_eq!(blended_grade.gpu_controls(), default_grade.gpu_controls());
-    assert_ne!(hash_of(blended_grade), hash_of(default_grade));
-
-    // Every legacy numeric edge 1..=5 stays a legacy op with that width.
-    for edge in [1.0_f32, 2.0, 3.0, 4.0, 5.0] {
-        let node = author_legacy_circle_ellipse(&[("edge", PropertyValue::Float(edge))]);
-        let graph = build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE)
-            .expect("legacy edge width compiles");
-        assert!(circle_ellipse_v2_op(&graph).is_none());
-        let grade = circle_ellipse_op(&graph).expect("legacy edge emits the v1 generator");
-        assert_eq!(grade.edge(), edge);
+    let base = graph(&[]);
+    let slid = graph(&[("context_slider", PropertyValue::Float(9999.0))]);
+    let first = circle_ellipse_v2_op(&base).unwrap();
+    let second = circle_ellipse_v2_op(&slid).unwrap();
+    assert_eq!(first.gpu_controls(), second.gpu_controls());
+    let signature = |grade| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        EffectRenderOp::CircleEllipseV2 { grade }.hash_signature(&mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    };
+    assert_eq!(signature(first), signature(second));
+    for (key, value) in [
+        ("radius", PropertyValue::Float(90.0)),
+        ("invert", PropertyValue::Bool(true)),
+        ("blend_mode", PropertyValue::Enum("screen".into())),
+    ] {
+        let changed = graph(&[(key, value)]);
+        assert_ne!(
+            signature(first),
+            signature(circle_ellipse_v2_op(&changed).unwrap()),
+            "{key}"
+        );
     }
 }
 

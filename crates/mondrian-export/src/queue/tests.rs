@@ -601,8 +601,8 @@ fn heterogeneous_tracer_graph(middle: mondrian_effects::EffectType) -> Arc<Compi
         mondrian_effects::EffectNode::with_defaults(mondrian_effects::EffectType::GaussianBlur);
     let mut middle_node = mondrian_effects::EffectNode::with_defaults(middle.clone());
     let middle_property = match &middle {
-        mondrian_effects::EffectType::BasicCorrection => Some(("exposure", 0.25)),
-        mondrian_effects::EffectType::Vignette => Some(("intensity", 0.45)),
+        mondrian_effects::EffectType::BasicCorrection => Some(("master_exposure", 0.25)),
+        mondrian_effects::EffectType::Vignette => Some(("amount", 45.0)),
         _ => None,
     };
     if let Some((property, value)) = middle_property {
@@ -617,7 +617,7 @@ fn heterogeneous_tracer_graph(middle: mondrian_effects::EffectType) -> Arc<Compi
         mondrian_effects::EffectNode::with_defaults(mondrian_effects::EffectType::Grain);
     grain
         .apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: mondrian_effects::EffectType::Grain.property_path("amount"),
+            path: mondrian_effects::EffectType::Grain.property_path("intensity"),
             value: PropertyValue::Float(0.1),
         })
         .expect("configure heterogeneous Export Grain");

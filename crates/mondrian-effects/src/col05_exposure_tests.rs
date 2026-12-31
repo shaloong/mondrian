@@ -1,5 +1,4 @@
-//! Public graph, schema, compatibility and execution contracts for the
-//! additive Basic Correction exposure dialect.
+//! Basic Correction authoring, graph and execution contracts.
 
 use std::collections::HashMap;
 
@@ -9,13 +8,12 @@ use mondrian_core::{
 };
 
 use crate::{
-    apply_compiled_effect_graph_rgba_f32, basic_correction_dialect, build_effect_render_graph,
-    compile_clip_effect_graph, compiled_effect_graph_supports_rgba_f32, exposure_grade_from_node,
-    exposure_grade_from_v2_node, BasicCorrectionDialect, EffectColorDomain, EffectFloatFrameView,
-    EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeKind, EffectNode, EffectNodeExt,
-    EffectProcessingBackend, EffectRenderGraph, EffectRenderOp, EffectType, EffectValueFormat,
-    EffectWorkingPrecision, ExposureChannels, ExposureGrade, ExposureStage, ExposureStageNumber,
-    EXPOSURE_V2_PARAMETER_IDS,
+    apply_compiled_effect_graph_rgba_f32, build_effect_render_graph, compile_clip_effect_graph,
+    compiled_effect_graph_supports_rgba_f32, exposure_grade_from_node, EffectColorDomain,
+    EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeKind,
+    EffectNode, EffectNodeExt, EffectProcessingBackend, EffectRenderGraph, EffectRenderOp,
+    EffectType, EffectValueFormat, EffectWorkingPrecision, ExposureChannels, ExposureGrade,
+    ExposureStage, ExposureStageNumber, EXPOSURE_PARAMETER_IDS,
 };
 
 const TEST_WORKING_SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec709;
@@ -34,7 +32,7 @@ fn property_id(parameter: &str) -> mondrian_core::ParameterId {
         .unwrap_or_else(|_| panic!("{parameter} should be an exposure parameter"))
 }
 
-fn v2_effect(parameters: &[(&str, PropertyValue)]) -> EffectNode {
+fn authored(parameters: &[(&str, PropertyValue)]) -> EffectNode {
     let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
     for (parameter, value) in parameters {
         effect
@@ -42,22 +40,6 @@ fn v2_effect(parameters: &[(&str, PropertyValue)]) -> EffectNode {
             .unwrap_or_else(|error| panic!("set {parameter}: {error:?}"));
     }
     effect
-}
-
-fn legacy_effect(parameters: &[(&str, PropertyValue)]) -> EffectNode {
-    let fresh = v2_effect(parameters);
-    let mut document = serde_json::to_value(&fresh).expect("serialize Basic Correction");
-    {
-        let bag = document
-            .get_mut("properties")
-            .and_then(|value| value.get_mut("properties"))
-            .and_then(serde_json::Value::as_object_mut)
-            .expect("serialized property bag");
-        for parameter in EXPOSURE_V2_PARAMETER_IDS {
-            bag.remove(&property_path(parameter));
-        }
-    }
-    serde_json::from_value(document).expect("reopen the three-property legacy node")
 }
 
 fn remove_parameter(effect: &EffectNode, parameter: &str) -> EffectNode {
@@ -176,9 +158,6 @@ fn exposure_schema_has_ordered_defaults_ranges_steps_and_units() {
         })
         .collect();
     let expected_names = [
-        "exposure",
-        "contrast",
-        "saturation",
         "exposure_channels",
         "master_exposure",
         "master_offset",
@@ -243,7 +222,7 @@ fn exposure_schema_has_ordered_defaults_ranges_steps_and_units() {
         [
             (
                 "master",
-                "主音轨",
+                "主通道",
                 "builtin.basic_correction.exposure_channels.master"
             ),
             (
@@ -329,44 +308,42 @@ fn exposure_schema_has_ordered_defaults_ranges_steps_and_units() {
 
 #[test]
 fn fresh_default_is_identity_and_omits_the_exposure_op() {
-    let effect = v2_effect(&[]);
-    assert!(crate::basic_correction_uses_exposure_dialect(&effect));
-    let grade = exposure_grade_from_v2_node(&effect, tt(0)).expect("fresh v2 grade");
+    let effect = authored(&[]);
+    let grade = exposure_grade_from_node(&effect, tt(0)).expect("fresh grade");
     assert_eq!(grade.channels(), ExposureChannels::Master);
     assert!(grade.is_identity());
     assert!(grades(&built_graph(&effect)).is_empty());
     assert!(!grade.bypass_linear_light());
     // Bypass changes nothing for a fully effective identity, and the builder
     // must not introduce a needless transfer roundtrip.
-    let bypass = v2_effect(&[("bypass_linear_light", PropertyValue::Bool(true))]);
+    let bypass = authored(&[("bypass_linear_light", PropertyValue::Bool(true))]);
     assert!(grades(&built_graph(&bypass)).is_empty());
     assert_eq!(signature(&effect), signature(&bypass));
 }
 
 #[test]
 fn master_identity_ignores_hidden_individual_stages_and_individual_uses_them() {
-    let hidden = v2_effect(&[("red_exposure", PropertyValue::Float(2.0))]);
+    let hidden = authored(&[("red_exposure", PropertyValue::Float(2.0))]);
     assert!(grades(&built_graph(&hidden)).is_empty());
-    assert_eq!(signature(&v2_effect(&[])), signature(&hidden));
+    assert_eq!(signature(&authored(&[])), signature(&hidden));
 
-    let both = v2_effect(&[
+    let both = authored(&[
         (
             "exposure_channels",
             PropertyValue::Enum("individual_channels".to_owned()),
         ),
         ("red_exposure", PropertyValue::Float(2.0)),
     ]);
-    let grade = exposure_grade_from_v2_node(&both, tt(0)).expect("individual grade");
+    let grade = exposure_grade_from_node(&both, tt(0)).expect("individual grade");
     assert_eq!(grade.channels(), ExposureChannels::IndividualChannels);
     assert!(!grade.is_identity());
-    let authored = grades(&built_graph(&both));
-    assert_eq!(authored, vec![grade]);
+    assert_eq!(grades(&built_graph(&both)), vec![grade]);
     let output = grade.apply_direct_rgb([0.25, 0.5, 0.75]);
     assert_eq!(output[0], 1.0);
     assert_eq!(output[1], 0.5);
     assert_eq!(output[2], 0.75);
 
-    let bypassed = v2_effect(&[
+    let bypassed = authored(&[
         (
             "exposure_channels",
             PropertyValue::Enum("individual_channels".to_owned()),
@@ -374,151 +351,33 @@ fn master_identity_ignores_hidden_individual_stages_and_individual_uses_them() {
         ("red_exposure", PropertyValue::Float(2.0)),
         ("bypass_linear_light", PropertyValue::Bool(true)),
     ]);
-    assert!(!exposure_grade_from_v2_node(&bypassed, tt(0)).unwrap().is_identity());
+    assert!(!exposure_grade_from_node(&bypassed, tt(0)).unwrap().is_identity());
     assert_ne!(signature(&both), signature(&bypassed));
 }
 
 #[test]
-fn legacy_nodes_keep_color_adjust_and_v2_nodes_ignore_all_three_legacy_fields() {
-    let legacy = legacy_effect(&[("exposure", PropertyValue::Float(1.0))]);
-    assert_eq!(
-        basic_correction_dialect(&legacy).expect("legacy dialect"),
-        BasicCorrectionDialect::Legacy
-    );
-    assert_eq!(
-        exposure_grade_from_node(&legacy, tt(0)).expect("legacy grade"),
-        None
-    );
-    let legacy_graph = built_graph(&legacy);
-    assert!(grades(&legacy_graph).is_empty());
-    assert!(legacy_graph.nodes.iter().any(|node| matches!(
-        &node.kind,
-        EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::ColorAdjust { .. }, .. }
-    )));
-
-    let v2 = v2_effect(&[
-        ("exposure", PropertyValue::Float(2.0)),
-        ("contrast", PropertyValue::Float(1.5)),
-        ("saturation", PropertyValue::Float(0.5)),
-    ]);
-    let graph = built_graph(&v2);
-    assert!(
-        grades(&graph).is_empty(),
-        "legacy fields are inert under the v2 marker"
-    );
-    assert!(!graph.nodes.iter().any(|node| matches!(
-        &node.kind,
-        EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::ColorAdjust { .. }, .. }
-    )));
-
-    let active = v2_effect(&[
-        ("exposure", PropertyValue::Float(2.0)),
-        ("master_exposure", PropertyValue::Float(1.0)),
-    ]);
-    let graph = built_graph(&active);
-    assert_eq!(grades(&graph).len(), 1);
-    assert!(!graph.nodes.iter().any(|node| matches!(
-        &node.kind,
-        EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::ColorAdjust { .. }, .. }
-    )));
-}
-
-#[test]
-fn v2_missing_new_properties_take_defaults_while_the_sentinel_is_present() {
-    let mut effect = v2_effect(&[]);
-    for parameter in [
-        "master_exposure",
-        "master_offset",
-        "master_gamma",
-        "red_exposure",
-        "red_offset",
-        "red_gamma",
-        "green_exposure",
-        "green_offset",
-        "green_gamma",
-        "blue_exposure",
-        "blue_offset",
-        "blue_gamma",
-        "bypass_linear_light",
-    ] {
-        effect = remove_parameter(&effect, parameter);
-        assert_eq!(
-            effect.evaluate_parameter(&property_id(parameter), tt(0)),
-            None,
-            "{parameter} is genuinely absent"
+fn exposure_rejects_every_missing_property_including_inactive_channels() {
+    let base = authored(&[("master_exposure", PropertyValue::Float(1.0))]);
+    for name in EXPOSURE_PARAMETER_IDS {
+        let partial = remove_parameter(&base, name);
+        assert!(exposure_grade_from_node(&partial, tt(0))
+            .unwrap_err()
+            .to_string()
+            .contains(name));
+        assert_invalid_author(
+            &build_effect_render_graph(std::slice::from_ref(&partial), tt(0), TEST_WORKING_SPACE)
+                .unwrap_err(),
+            name,
         );
+        let error =
+            compile_clip_effect_graph(&[partial], &[], tt(0), TEST_WORKING_SPACE).unwrap_err();
+        assert_invalid_author(&error, name);
     }
-    let grade = exposure_grade_from_v2_node(&effect, tt(0)).expect("optional fields default");
-    assert!(grade.is_identity());
-    assert!(grades(&built_graph(&effect)).is_empty());
-
-    let active = v2_effect(&[
-        ("master_exposure", PropertyValue::Float(1.0)),
-        ("red_gamma", PropertyValue::Float(2.0)),
-        ("bypass_linear_light", PropertyValue::Bool(true)),
-    ]);
-    let reduced = remove_parameter(&remove_parameter(&active, "red_gamma"), "master_exposure");
-    assert_eq!(
-        exposure_grade_from_v2_node(&reduced, tt(0)).unwrap().master().exposure_stops(),
-        0.0
-    );
-    assert!(exposure_grade_from_v2_node(&reduced, tt(0)).unwrap().bypass_linear_light());
-    assert!(
-        grades(&built_graph(&reduced)).is_empty(),
-        "the remaining optional values are neutral"
-    );
 }
 
 #[test]
-fn v2_property_without_sentinel_fails_closed_in_builder_and_prepared_paths() {
-    let base = v2_effect(&[("master_exposure", PropertyValue::Float(1.0))]);
-    let partial = remove_parameter(&base, "exposure_channels");
-    assert_eq!(
-        basic_correction_dialect(&partial).unwrap_err().to_string(),
-        "invalid exposure parameter master_exposure: exposure v2 property is present without the exposure_channels sentinel"
-    );
-    assert_invalid_author(
-        &build_effect_render_graph(std::slice::from_ref(&partial), tt(0), TEST_WORKING_SPACE)
-            .unwrap_err(),
-        "exposure_channels",
-    );
-    let error = compile_clip_effect_graph(&[partial], &[], tt(0), TEST_WORKING_SPACE).unwrap_err();
-    assert_invalid_author(&error, "exposure_channels");
-}
-
-#[test]
-fn legacy_basic_correction_rejects_three_properties_without_the_canonical_triad() {
-    let mut document = serde_json::to_value(legacy_effect(&[])).expect("serialize legacy fixture");
-    let vignette = serde_json::to_value(EffectNode::with_defaults(EffectType::Vignette))
-        .expect("serialize Vignette fixture");
-    let vignette_path = EffectType::Vignette.property_path("intensity");
-    let vignette_property = vignette
-        .get("properties")
-        .and_then(|value| value.get("properties"))
-        .and_then(|value| value.get(&vignette_path))
-        .cloned()
-        .expect("Vignette intensity property");
-    let bag = document
-        .get_mut("properties")
-        .and_then(|value| value.get_mut("properties"))
-        .and_then(serde_json::Value::as_object_mut)
-        .expect("serialized property bag");
-    assert!(bag.remove(&property_path("saturation")).is_some());
-    bag.insert(vignette_path, vignette_property);
-    let mismatched: EffectNode =
-        serde_json::from_value(document).expect("reopen three-property mismatched node");
-
-    let error = compile_clip_effect_graph(&[mismatched], &[], tt(0), TEST_WORKING_SPACE)
-        .expect_err("canonical legacy triad must be required");
-    assert_invalid_author(
-        &error,
-        "legacy Basic Correction must carry exactly exposure, contrast and saturation",
-    );
-}
-
-#[test]
-fn v2_malformed_types_unknown_choices_ranges_and_gamma_fail_closed() {
-    let base = v2_effect(&[("master_exposure", PropertyValue::Float(1.0))]);
+fn exposure_malformed_types_unknown_choices_ranges_and_gamma_fail_closed() {
+    let base = authored(&[("master_exposure", PropertyValue::Float(1.0))]);
     let cases: Vec<(&str, serde_json::Value, &str)> = vec![
         (
             "exposure_channels",
@@ -574,7 +433,7 @@ fn v2_malformed_types_unknown_choices_ranges_and_gamma_fail_closed() {
     for (parameter, replacement, expected) in cases {
         let tampered = replace_static(&base, parameter, replacement);
         let error = build_effect_render_graph(&[tampered], tt(0), TEST_WORKING_SPACE)
-            .expect_err("malformed v2 value must fail");
+            .expect_err("malformed value must fail");
         assert_invalid_author(&error, expected);
     }
     let invalid_gamma = ExposureStage::new(0.0, 0.0, 0.0).unwrap_err();
@@ -588,7 +447,7 @@ fn v2_malformed_types_unknown_choices_ranges_and_gamma_fail_closed() {
 }
 
 #[test]
-fn v2_accepts_inclusive_hard_endpoints_and_their_exact_float_representations() {
+fn exposure_accepts_inclusive_hard_endpoints_and_their_exact_float_representations() {
     for (parameter, value) in [
         ("master_exposure", 100.0),
         ("master_exposure", -100.0),
@@ -597,8 +456,8 @@ fn v2_accepts_inclusive_hard_endpoints_and_their_exact_float_representations() {
         ("master_gamma", 0.1),
         ("master_gamma", 10.0),
     ] {
-        let effect = v2_effect(&[(parameter, PropertyValue::Float(value))]);
-        let grade = exposure_grade_from_v2_node(&effect, tt(0)).expect("inclusive endpoint");
+        let effect = authored(&[(parameter, PropertyValue::Float(value))]);
+        let grade = exposure_grade_from_node(&effect, tt(0)).expect("inclusive endpoint");
         assert_eq!(
             grades(&built_graph(&effect)),
             vec![grade],
@@ -608,8 +467,8 @@ fn v2_accepts_inclusive_hard_endpoints_and_their_exact_float_representations() {
 }
 
 #[test]
-fn v2_signature_tracks_every_effective_stage_choice_and_bypass() {
-    let base = v2_effect(&[("master_exposure", PropertyValue::Float(1.0))]);
+fn exposure_signature_tracks_every_effective_stage_choice_and_bypass() {
+    let base = authored(&[("master_exposure", PropertyValue::Float(1.0))]);
     let base_signature = signature(&base);
     for (parameter, value) in [
         ("master_offset", PropertyValue::Float(0.25)),
@@ -635,7 +494,7 @@ fn v2_signature_tracks_every_effective_stage_choice_and_bypass() {
         } else {
             parameters.push((parameter, value));
         }
-        let changed = v2_effect(&parameters);
+        let changed = authored(&parameters);
         assert_ne!(base_signature, signature(&changed), "{parameter}");
         assert_eq!(grades(&built_graph(&changed)).len(), 1, "{parameter}");
     }
@@ -648,7 +507,7 @@ fn v2_signature_tracks_every_effective_stage_choice_and_bypass() {
 
 #[test]
 fn exposure_op_is_admitted_for_scene_linear_cpu_and_gpu_float32_point_execution() {
-    let effect = v2_effect(&[("master_exposure", PropertyValue::Float(1.0))]);
+    let effect = authored(&[("master_exposure", PropertyValue::Float(1.0))]);
     let built = built_graph(&effect);
     let node = built
         .nodes
@@ -682,7 +541,7 @@ fn exposure_op_is_admitted_for_scene_linear_cpu_and_gpu_float32_point_execution(
 
 #[test]
 fn cpu_execution_applies_the_authored_grade_to_visible_pixels_and_preserves_alpha_and_hidden_rgb() {
-    let effect = v2_effect(&[
+    let effect = authored(&[
         ("master_exposure", PropertyValue::Float(1.0)),
         ("master_offset", PropertyValue::Float(-0.125)),
         ("master_gamma", PropertyValue::Float(1.0)),
@@ -693,7 +552,7 @@ fn cpu_execution_applies_the_authored_grade_to_visible_pixels_and_preserves_alph
         [0.25, 0.5, 1.0, 0.0],
         [0.25, 0.5, 1.0, f32::from_bits(1)],
     ];
-    let grade = exposure_grade_from_v2_node(&effect, tt(0)).unwrap();
+    let grade = exposure_grade_from_node(&effect, tt(0)).unwrap();
     let output = run_cpu(&effect, &input);
     assert_eq!(output[0], [0.375, -1.125, 3.875, 1.0]);
     assert_eq!(output[1], [-0.125, -0.125, -0.125, 0.5]);
@@ -713,8 +572,8 @@ fn cpu_execution_applies_the_authored_grade_to_visible_pixels_and_preserves_alph
 }
 
 #[test]
-fn cpu_and_gpu_control_slots_match_the_validated_grade_across_dialects() {
-    let direct = v2_effect(&[
+fn cpu_and_gpu_control_slots_match_the_validated_grade_across_light_transfer_modes() {
+    let direct = authored(&[
         (
             "exposure_channels",
             PropertyValue::Enum("individual_channels".to_owned()),
@@ -726,7 +585,7 @@ fn cpu_and_gpu_control_slots_match_the_validated_grade_across_dialects() {
         ("green_offset", PropertyValue::Float(0.25)),
         ("blue_gamma", PropertyValue::Float(0.5)),
     ]);
-    let grade = exposure_grade_from_v2_node(&direct, tt(0)).unwrap();
+    let grade = exposure_grade_from_node(&direct, tt(0)).unwrap();
     let controls = grade.gpu_controls();
     assert_eq!(controls.channel_code, 1);
     assert_eq!(controls.bypass_flag, 0);
@@ -744,13 +603,13 @@ fn cpu_and_gpu_control_slots_match_the_validated_grade_across_dialects() {
     }
     assert_ne!(output, input);
 
-    let bypass = v2_effect(&[
+    let bypass = authored(&[
         ("master_exposure", PropertyValue::Float(-1.0)),
         ("master_offset", PropertyValue::Float(0.125)),
         ("master_gamma", PropertyValue::Float(1.5)),
         ("bypass_linear_light", PropertyValue::Bool(true)),
     ]);
-    let grade = exposure_grade_from_v2_node(&bypass, tt(0)).unwrap();
+    let grade = exposure_grade_from_node(&bypass, tt(0)).unwrap();
     assert_eq!(grade.gpu_controls().bypass_flag, 1);
     let input = [[0.18, -0.2, 2.0, 1.0], [0.0, 0.003, -0.5, 0.25]];
     let output = run_cpu(&bypass, &input);
@@ -762,7 +621,7 @@ fn cpu_and_gpu_control_slots_match_the_validated_grade_across_dialects() {
             grade.apply_pixel(pixel).map(f32::to_bits)
         );
     }
-    let linear = v2_effect(&[
+    let linear = authored(&[
         ("master_exposure", PropertyValue::Float(-1.0)),
         ("master_offset", PropertyValue::Float(0.125)),
         ("master_gamma", PropertyValue::Float(1.5)),
@@ -771,8 +630,8 @@ fn cpu_and_gpu_control_slots_match_the_validated_grade_across_dialects() {
 }
 
 #[test]
-fn v2_numeric_animation_retargets_the_exposure_grade_per_exact_time() {
-    let mut effect = v2_effect(&[]);
+fn exposure_numeric_animation_retargets_the_exposure_grade_per_exact_time() {
+    let mut effect = authored(&[]);
     let path = property_path("master_exposure");
     effect
         .properties
@@ -783,10 +642,10 @@ fn v2_numeric_animation_retargets_the_exposure_grade_per_exact_time() {
         .set_keyframe(&path, Keyframe::linear(tt(10), PropertyValue::Float(2.0)))
         .expect("two-stop keyframe");
 
-    let start = exposure_grade_from_v2_node(&effect, tt(0)).expect("start grade");
+    let start = exposure_grade_from_node(&effect, tt(0)).expect("start grade");
     assert!(start.is_identity());
     assert!(grades(&built_graph(&effect)).is_empty());
-    let middle = exposure_grade_from_v2_node(&effect, tt(5)).expect("middle grade");
+    let middle = exposure_grade_from_node(&effect, tt(5)).expect("middle grade");
     assert_eq!(middle.master().exposure_stops(), 1.0);
     assert_eq!(middle.apply_direct_rgb([0.25, 0.5, 0.75]), [0.5, 1.0, 1.5]);
     assert_eq!(
@@ -796,7 +655,7 @@ fn v2_numeric_animation_retargets_the_exposure_grade_per_exact_time() {
         ),
         vec![middle]
     );
-    let end = exposure_grade_from_v2_node(&effect, tt(10)).expect("end grade");
+    let end = exposure_grade_from_node(&effect, tt(10)).expect("end grade");
     assert_eq!(end.master().exposure_stops(), 2.0);
     assert_eq!(end.apply_direct_rgb([0.25, 0.5, 0.75]), [1.0, 2.0, 3.0]);
     assert_ne!(signature(&effect), {

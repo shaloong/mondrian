@@ -523,89 +523,6 @@ impl PreparedEffectStack {
     }
 }
 
-/// Evaluate a frozen legacy 19-key Qualifier at zero time and run the original
-/// `PreparedQualifier::new` validation. Bag identity and descriptor checks
-/// happen in the caller; this mirrors the legacy graph builder's defaults.
-fn legacy_qualifier_parameters_valid(effect: &EffectNode) -> Result<(), String> {
-    let parameter = |name: &str| {
-        crate::EffectType::Qualifier
-            .parameter_id(name)
-            .unwrap_or_else(|_| panic!("builtin Qualifier parameter `{name}`"))
-    };
-    let value = |name: &str| effect.evaluate_parameter(&parameter(name), TimelineTime::ZERO);
-    let float = |name: &str, default: f32| match value(name) {
-        Some(PropertyValue::Float(number)) => number,
-        _ => default,
-    };
-    let mode = match value("mode") {
-        Some(PropertyValue::Enum(key)) if key == "three_dimensional" => {
-            crate::QualifierMode::ThreeDimensional
-        }
-        _ => crate::QualifierMode::Hsl,
-    };
-    let samples = effect
-        .evaluate_qualifier_samples_parameter(&parameter("samples"), TimelineTime::ZERO)
-        .unwrap_or_else(mondrian_core::automation::QualifierSampleSet::green_screen);
-    let denoise_radius = match value("denoise_radius") {
-        Some(PropertyValue::Int(radius)) => {
-            radius.clamp(0, i64::from(crate::MAX_QUALIFIER_DENOISE_RADIUS)) as u32
-        }
-        _ => 0,
-    };
-    crate::PreparedQualifier::new(
-        crate::QualifierAuthoring {
-            mode,
-            hue_center_degrees: float("hue_center", 120.0),
-            hue_width_degrees: float("hue_width", 80.0),
-            hue_softness_degrees: float("hue_softness", 20.0),
-            saturation_low: float("saturation_low", 0.2),
-            saturation_high: float("saturation_high", 1.0),
-            saturation_softness: float("saturation_softness", 0.1),
-            luminance_low: float("luminance_low", 0.0),
-            luminance_high: float("luminance_high", 1.0),
-            luminance_softness: float("luminance_softness", 0.1),
-            samples: (mode == crate::QualifierMode::ThreeDimensional).then_some(&samples),
-            three_d_tolerance: float("three_d_tolerance", 0.12),
-            three_d_softness: float("three_d_softness", 0.08),
-            denoise_radius,
-            blur_radius: float("blur_radius", 0.0),
-            clean_black: float("clean_black", 0.0),
-            clean_white: float("clean_white", 0.0),
-        },
-        WorkingColorSpace::LinearRec709,
-    )
-    .map(|_| ())
-    .map_err(|error| error.to_string())
-}
-
-/// Validate a frozen legacy color-wheel Primaries bag at zero time and run the
-/// original `PrimariesGrade::new` range/type checks. Bag identity and frozen
-/// descriptor checks happen in the caller; absent legacy keys keep the old
-/// default vectors and every present key must still be a `Vec3`.
-fn legacy_color_wheel_parameters_valid(effect: &EffectNode) -> Result<(), String> {
-    let parameter = |name: &str| {
-        crate::EffectType::ColorWheel
-            .parameter_id(name)
-            .unwrap_or_else(|_| panic!("builtin Color Wheel parameter `{name}`"))
-    };
-    let vector = |name: &str, default: [f32; 3]| -> Result<[f32; 3], String> {
-        match effect.evaluate_parameter(&parameter(name), TimelineTime::ZERO) {
-            Some(PropertyValue::Vec3(value)) => Ok(value.to_array()),
-            Some(_) => Err(format!(
-                "legacy Primaries color wheel parameter `{name}` must remain Vec3"
-            )),
-            None => Ok(default),
-        }
-    };
-    let offset = vector("offset", [0.0; 3])?;
-    let lift = vector("lift", [1.0; 3])?;
-    let gamma = vector("gamma", [1.0; 3])?;
-    let gain = vector("gain", [1.0; 3])?;
-    crate::PrimariesGrade::new(offset, lift, gamma, gain)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
 pub(crate) fn validate_effect_schema_in_project(
     effect: &EffectNode,
     definition: &EffectDefinition,
@@ -664,1164 +581,134 @@ pub(crate) fn validate_effect_schema_in_project(
             reason: error.to_string(),
         }
     })?;
-    let expected = bound_schemas(&resolved);
-    let actual = bound_schemas(&effect.properties);
-    if actual.len() != effect.properties.iter().count() {
-        return Err(EffectGraphBuildError::InvalidAuthorState {
-            effect_id: effect.id,
-            effect_key: effect.effect_type.key(),
-            reason: "author bag contains duplicate parameter identities".into(),
-        });
-    }
-    if effect.effect_type == crate::EffectType::Lut3D {
-        // CMT-01's three apply controls are additive: old projects omit them
-        // and therefore resolve their defaults in the evaluator without
-        // rewriting the stored node. The original fields remain mandatory,
-        // and every descriptor that is present must still match its binding.
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!("missing parameter schema `{parameter_id}`"),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "parameter schema `{parameter_id}` differs from the bound definition"
-                    ),
-                });
-            }
+    let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
+        effect_key: effect.effect_type.key(),
+        effect_id: effect.id,
+        reason,
+    };
+    validate_parameter_layout(&effect.properties, &resolved).map_err(invalid)?;
+    validate_control_values(effect).map_err(invalid)
+}
+
+/// Typed readers validate cross-control invariants after the definition has
+/// established identity, shape and animation constraints. Frame-dependent
+/// values are also checked by the graph builder at their actual sample time.
+fn validate_control_values(effect: &EffectNode) -> Result<(), String> {
+    use crate::EffectType;
+    let time = TimelineTime::ZERO;
+    let space = WorkingColorSpace::LinearRec709;
+    match effect.effect_type {
+        EffectType::BasicCorrection => {
+            crate::exposure_grade_from_node(effect, time).map_err(|error| error.to_string())?;
         }
-        for parameter in ["processing_space", "path", "intensity"] {
-            let parameter_id = effect
-                .effect_type
-                .parameter_id(parameter)
-                .expect("built-in LUT parameter identity");
-            if !actual.contains_key(&parameter_id) {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!("missing parameter schema `{parameter_id}`"),
-                });
-            }
+        EffectType::WhiteBalance => {
+            crate::effect::white_balance_parameters(effect, space, time)?;
         }
-        return Ok(());
-    }
-    if effect.effect_type == crate::EffectType::Vignette {
-        // Vignette is additive: old projects carry only the legacy pair, and a
-        // controlled payload may omit members that default from the schema.
-        // Every descriptor that is present must still match the bound schema.
-        if !crate::vignette::vignette_is_controlled(effect) && actual.len() != 2 {
-            return Err(EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: "legacy Vignette must carry exactly intensity and feather".to_string(),
-            });
+        EffectType::ColorWheel => {
+            crate::three_way_color::three_way_color_parameters(effect, time, space)
+                .map_err(|error| error.to_string())?;
         }
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!("missing parameter schema `{parameter_id}`"),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "parameter schema `{parameter_id}` differs from the bound definition"
-                    ),
-                });
-            }
+        EffectType::Qualifier => {
+            crate::qualifier_keyer::qualifier_keyer_parameters(effect, time, space)
+                .map_err(|error| error.to_string())?;
         }
-        return Ok(());
-    }
-    if effect.effect_type == crate::EffectType::BasicCorrection {
-        // Basic Correction is an additive dialect: the old three-parameter
-        // bag keeps its original ColorAdjust meaning, while a node carrying
-        // the exposure_channels sentinel selects the v2 contract. A v2 bag
-        // may omit its optional numeric/bool members; the registry defaults
-        // apply, and every member that is present must still match the
-        // current schema and validate below.
-        let dialect = crate::basic_correction_dialect(effect).map_err(|error| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            }
-        })?;
-        let dialect = dialect == crate::BasicCorrectionDialect::Exposure;
-        let legacy_parameters = ["exposure", "contrast", "saturation"]
-            .map(|name| effect.effect_type.parameter_id(name).expect("legacy bound parameter"));
-        if !dialect
-            && (actual.len() != 3 || legacy_parameters.iter().any(|id| !actual.contains_key(id)))
-        {
-            return Err(EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason:
-                    "legacy Basic Correction must carry exactly exposure, contrast and saturation"
-                        .to_owned(),
-            });
+        EffectType::LumaKey => {
+            crate::effect::luma_key_parameters(effect, time)?;
         }
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!("missing parameter schema `{parameter_id}`"),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "parameter schema `{parameter_id}` differs from the bound definition"
-                    ),
-                });
-            }
+        EffectType::ChromaKey => {
+            crate::effect::chroma_key_parameters(effect, time)?;
         }
-        if dialect {
-            crate::exposure_grade_from_node(effect, mondrian_core::TimelineTime::ZERO).map_err(
-                |error| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                },
-            )?;
-        }
-        return Ok(());
-    }
-    if effect.effect_type == crate::EffectType::ColorWheel {
-        // COL-09 additive v2 on builtin.color_wheel. The legacy dialect is any
-        // saved subset of the four frozen Primaries keys; a three-way bag must
-        // be exactly the 35 Stage-A keys or the complete 50 Stage-A+B keys.
-        // Stage A bags compile with the 15 secondary controls neutral.
-        let dialect = crate::three_way_color::color_wheel_dialect(effect).map_err(|reason| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            }
-        })?;
-        match dialect {
-            crate::three_way_color::ColorWheelDialect::Legacy => {
-                // Frozen legacy bags may store any saved subset (0–4) of the
-                // original descriptors. Every stored schema must match the
-                // frozen contract and no other key may appear.
-                let legacy = crate::effect::legacy_color_wheel_properties();
-                let expected_legacy = legacy
-                    .iter()
-                    .map(|(_, property)| {
-                        (
-                            property.descriptor.parameter_id().clone(),
-                            &property.descriptor.schema,
-                        )
-                    })
-                    .collect::<HashMap<_, _>>();
-                for (parameter_id, actual_schema) in &actual {
-                    let Some(expected_schema) = expected_legacy.get(parameter_id) else {
-                        return Err(EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: format!(
-                                "legacy Primaries color wheel may carry only offset/lift/gamma/gain; unexpected `{parameter_id}`"
-                            ),
-                        });
-                    };
-                    if *actual_schema != *expected_schema {
-                        return Err(EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: format!(
-                                "legacy Primaries color wheel parameter schema `{parameter_id}` differs from the frozen contract"
-                            ),
-                        });
-                    }
-                }
-                legacy_color_wheel_parameters_valid(effect).map_err(|reason| {
-                    EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason,
-                    }
-                })?;
-                return Ok(());
-            }
-            crate::three_way_color::ColorWheelDialect::ThreeWay
-            | crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
-                // The dialect already proves exact membership and uniqueness.
-                // The bound definition must still accept every stored schema.
-                for (parameter_id, actual_schema) in &actual {
-                    let Some(expected_schema) = expected.get(parameter_id) else {
-                        return Err(EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: format!(
-                                "bound definition has no schema for parameter `{parameter_id}`"
-                            ),
-                        });
-                    };
-                    if *actual_schema != *expected_schema {
-                        return Err(EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: format!(
-                                "parameter schema `{parameter_id}` differs from the bound definition"
-                            ),
-                        });
-                    }
-                }
-                // Validation is working-space independent; LinearRec709 is the
-                // canonical zero-time validation space.
-                crate::three_way_color::three_way_color_parameters(
-                    effect,
-                    TimelineTime::ZERO,
-                    WorkingColorSpace::LinearRec709,
-                )
-                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                })?;
-                return Ok(());
-            }
-        }
-    }
-    if effect.effect_type == crate::EffectType::Qualifier {
-        let dialect =
-            crate::qualifier_keyer::qualifier_keyer_dialect(effect).map_err(|reason| {
-                EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason,
-                }
-            })?;
-        if dialect == crate::qualifier_keyer::QualifierKeyerDialect::HslKeyer {
-            for (parameter_id, actual_schema) in &actual {
-                let Some(expected_schema) = expected.get(parameter_id) else {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!("missing parameter schema `{parameter_id}`"),
-                    });
-                };
-                if *actual_schema != *expected_schema {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!(
-                            "parameter schema `{parameter_id}` differs from the bound definition"
-                        ),
-                    });
-                }
-            }
-            // Validation is working-space independent apart from coefficients;
-            // LinearRec709 is the canonical zero-time validation space.
-            crate::qualifier_keyer::qualifier_keyer_parameters(
-                effect,
-                TimelineTime::ZERO,
-                WorkingColorSpace::LinearRec709,
-            )
-            .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            })?;
-            return Ok(());
-        }
-        // Dialect recognition already checks every frozen legacy descriptor.
-        // Value validation still uses the legacy PreparedQualifier contract.
-        legacy_qualifier_parameters_valid(effect).map_err(|reason| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            }
-        })?;
-        return Ok(());
-    }
-    if effect.effect_type == crate::EffectType::LumaKey {
-        let dialect = crate::effect::luma_key_dialect(effect).map_err(|reason| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            }
-        })?;
-        if dialect == crate::effect::LumaKeyDialect::Workbook {
-            for (parameter_id, actual_schema) in &actual {
-                let Some(expected_schema) = expected.get(parameter_id) else {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!("missing parameter schema `{parameter_id}`"),
-                    });
-                };
-                if *actual_schema != *expected_schema {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!(
-                            "parameter schema `{parameter_id}` differs from the bound definition"
-                        ),
-                    });
-                }
-            }
-            crate::effect::luma_key_workbook_parameters(effect, mondrian_core::TimelineTime::ZERO)
-                .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason,
-                })?;
-            return Ok(());
-        }
-        // Legacy Luma Key bags keep their three stored descriptors and are
-        // validated against the frozen legacy contract, never the new schema.
-        let legacy = crate::effect::legacy_luma_key_properties();
-        let expected_legacy = legacy
-            .iter()
-            .map(|(_, property)| {
-                (
-                    property.descriptor.parameter_id().clone(),
-                    &property.descriptor.schema,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        if actual.len() != expected_legacy.len() {
-            return Err(EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: format!(
-                    "legacy Luma Key carries {} parameters; expected exactly threshold, softness and invert",
-                    actual.len()
-                ),
-            });
-        }
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!("unexpected legacy Luma Key parameter schema `{parameter_id}`"),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "legacy Luma Key parameter schema `{parameter_id}` differs from the frozen contract"
-                    ),
-                });
-            }
-        }
-        return Ok(());
-    }
-    if effect.effect_type == crate::EffectType::ChromaKey {
-        let dialect = crate::effect::chroma_key_dialect(effect).map_err(|reason| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            }
-        })?;
-        if dialect == crate::effect::ChromaKeyDialect::Workbook {
-            for (parameter_id, actual_schema) in &actual {
-                let Some(expected_schema) = expected.get(parameter_id) else {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!("missing parameter schema `{parameter_id}`"),
-                    });
-                };
-                if *actual_schema != *expected_schema {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!(
-                            "parameter schema `{parameter_id}` differs from the bound definition"
-                        ),
-                    });
-                }
-            }
-            crate::effect::chroma_key_workbook_parameters(
-                effect,
-                mondrian_core::TimelineTime::ZERO,
-            )
-            .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            })?;
-            return Ok(());
-        }
-        // Legacy Chroma Key bags keep the old four keys, including invert, and
-        // are validated against the frozen legacy descriptor contract.
-        let legacy = crate::effect::legacy_chroma_key_properties();
-        let expected_legacy = legacy
-            .iter()
-            .map(|(_, property)| {
-                (
-                    property.descriptor.parameter_id().clone(),
-                    &property.descriptor.schema,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        if actual.len() != expected_legacy.len() {
-            return Err(EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: format!(
-                    "legacy Chroma Key carries {} parameters; expected exactly key_color, similarity, blend and invert",
-                    actual.len()
-                ),
-            });
-        }
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "unexpected legacy Chroma Key parameter schema `{parameter_id}`"
-                    ),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "legacy Chroma Key parameter schema `{parameter_id}` differs from the frozen contract"
-                    ),
-                });
-            }
-        }
-        return Ok(());
-    }
-    if effect.effect_type == crate::EffectType::WhiteBalance {
-        let dialect = crate::effect::white_balance_dialect(effect).map_err(|reason| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            }
-        })?;
-        if dialect == crate::effect::WhiteBalanceDialect::Workbook {
-            for (parameter_id, actual_schema) in &actual {
-                let Some(expected_schema) = expected.get(parameter_id) else {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!("missing parameter schema `{parameter_id}`"),
-                    });
-                };
-                if *actual_schema != *expected_schema {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!(
-                            "parameter schema `{parameter_id}` differs from the bound definition"
-                        ),
-                    });
-                }
-            }
+        EffectType::CircleEllipse => {
             let context = crate::EffectEvalContext {
-                time: mondrian_core::TimelineTime::ZERO,
-                working_color_space: WorkingColorSpace::LinearRec709,
+                time,
+                working_color_space: space,
                 frame_context: None,
             };
-            crate::effect::white_balance_workbook_parameters(effect, &context).map_err(
-                |reason| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason,
-                },
-            )?;
-            return Ok(());
+            crate::effect::circle_ellipse_parameters(effect, &context)?;
         }
-        let legacy = crate::effect::legacy_white_balance_properties();
-        let expected_legacy = legacy
-            .iter()
-            .map(|(_, property)| {
-                (
-                    property.descriptor.parameter_id().clone(),
-                    &property.descriptor.schema,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        if actual.len() != expected_legacy.len() {
-            return Err(EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: format!(
-                    "legacy White Balance carries {} parameters; expected exactly temperature and tint",
-                    actual.len()
-                ),
-            });
+        EffectType::ChromaticAberration => {
+            crate::prism_blur::prism_blur_grade_from_node(effect, time)
+                .map_err(|error| error.to_string())?;
         }
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "unexpected legacy White Balance parameter schema `{parameter_id}`"
-                    ),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "legacy White Balance parameter schema `{parameter_id}` differs from the frozen contract"
-                    ),
-                });
-            }
+        EffectType::Grain => {
+            crate::film_grain::evaluate_film_grain(effect, time, None)
+                .map_err(|error| error.to_string())?;
         }
-        return Ok(());
+        EffectType::HighlightRecovery => {
+            crate::shadow_highlight::shadow_highlight_grade_from_node(effect, time, space)
+                .map_err(|error| error.to_string())?;
+        }
+        EffectType::LumetriColor => {
+            crate::lumetri_color::lumetri_color_grade_from_node(effect, time, space)
+                .map_err(|error| error.to_string())?;
+        }
+        _ => {}
     }
-    if effect.effect_type == crate::EffectType::CircleEllipse {
-        let dialect = crate::effect::circle_ellipse_dialect(effect).map_err(|reason| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            }
-        })?;
-        if dialect == crate::effect::CircleEllipseDialect::V2 {
-            // A v2 node must carry exactly the fresh eleven descriptors and no
-            // legacy `edge` substitute. Every present member must match the
-            // bound definition schema.
-            let missing = expected
-                .keys()
-                .filter(|parameter_id| !actual.contains_key(*parameter_id))
-                .map(|parameter_id| parameter_id.as_str())
-                .collect::<Vec<_>>();
-            let unexpected = actual
-                .keys()
-                .filter(|parameter_id| !expected.contains_key(*parameter_id))
-                .map(|parameter_id| parameter_id.as_str())
-                .collect::<Vec<_>>();
-            if !missing.is_empty() || !unexpected.is_empty() {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "Circle & Ellipse v2 must carry exactly the eleven v2 parameters; missing: {missing:?}; unexpected: {unexpected:?}"
-                    ),
-                });
-            }
-            for (parameter_id, actual_schema) in &actual {
-                let Some(expected_schema) = expected.get(parameter_id) else {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!("missing parameter schema `{parameter_id}`"),
-                    });
-                };
-                if *actual_schema != *expected_schema {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!(
-                            "parameter schema `{parameter_id}` differs from the bound definition"
-                        ),
-                    });
-                }
-            }
-            let context = crate::EffectEvalContext {
-                time: mondrian_core::TimelineTime::ZERO,
-                working_color_space: WorkingColorSpace::LinearRec709,
-                frame_context: None,
-            };
-            crate::effect::circle_ellipse_v2_parameters(effect, &context).map_err(|reason| {
-                EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason,
-                }
-            })?;
-            return Ok(());
-        }
-        // Legacy Circle & Ellipse bags keep their ten stored descriptors and
-        // are validated against the frozen v1 contract, never the v2 schema.
-        let legacy = crate::effect::legacy_circle_ellipse_properties();
-        let expected_legacy = legacy
-            .iter()
-            .map(|(_, property)| {
-                (
-                    property.descriptor.parameter_id().clone(),
-                    &property.descriptor.schema,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let missing = expected_legacy
-            .keys()
-            .filter(|parameter_id| !actual.contains_key(*parameter_id))
-            .map(|parameter_id| parameter_id.as_str())
-            .collect::<Vec<_>>();
-        let unexpected = actual
-            .keys()
-            .filter(|parameter_id| !expected_legacy.contains_key(*parameter_id))
-            .map(|parameter_id| parameter_id.as_str())
-            .collect::<Vec<_>>();
-        if !missing.is_empty() || !unexpected.is_empty() {
-            return Err(EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: format!(
-                    "legacy Circle & Ellipse must carry exactly the ten legacy parameters; missing: {missing:?}; unexpected: {unexpected:?}"
-                ),
-            });
-        }
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "unexpected legacy Circle & Ellipse parameter schema `{parameter_id}`"
-                    ),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "legacy Circle & Ellipse parameter schema `{parameter_id}` differs from the frozen contract"
-                    ),
-                });
-            }
-        }
-        return Ok(());
-    }
-    if effect.effect_type == crate::EffectType::ChromaticAberration {
-        // STY-17 additive v2 on the legacy builtin: a bag with any of the six
-        // v2-exclusive keys must carry exactly the complete fresh bag; a bag
-        // with none of them must carry exactly the frozen legacy amount
-        // descriptor. Partial, mixed and non-canonical bags fail closed; old
-        // bags are never backfilled and old `amount` is inert in v2.
-        let dialect = crate::prism_blur::prism_blur_dialect(effect).map_err(|error| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            }
-        })?;
-        if dialect == crate::PrismBlurDialect::PrismBlur {
-            let missing = expected
-                .keys()
-                .filter(|parameter_id| !actual.contains_key(*parameter_id))
-                .map(|parameter_id| parameter_id.as_str())
-                .collect::<Vec<_>>();
-            let unexpected = actual
-                .keys()
-                .filter(|parameter_id| !expected.contains_key(*parameter_id))
-                .map(|parameter_id| parameter_id.as_str())
-                .collect::<Vec<_>>();
-            if !missing.is_empty() || !unexpected.is_empty() {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "Prism Blur v2 must carry exactly the seven fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}"
-                    ),
-                });
-            }
-            for (parameter_id, actual_schema) in &actual {
-                let Some(expected_schema) = expected.get(parameter_id) else {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!("missing parameter schema `{parameter_id}`"),
-                    });
-                };
-                if *actual_schema != *expected_schema {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!(
-                            "parameter schema `{parameter_id}` differs from the bound definition"
-                        ),
-                    });
-                }
-            }
-            crate::prism_blur::prism_blur_grade_from_node(
-                effect,
-                mondrian_core::TimelineTime::ZERO,
-            )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
-            return Ok(());
-        }
-        // Frozen legacy bags keep exactly the old amount descriptor and are
-        // validated against the frozen contract, never the fresh v2 schema.
-        let legacy = crate::effect::legacy_chromatic_aberration_properties();
-        let expected_legacy = legacy
-            .iter()
-            .map(|(_, property)| {
-                (
-                    property.descriptor.parameter_id().clone(),
-                    &property.descriptor.schema,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let missing = expected_legacy
-            .keys()
-            .filter(|parameter_id| !actual.contains_key(*parameter_id))
-            .map(|parameter_id| parameter_id.as_str())
-            .collect::<Vec<_>>();
-        let unexpected = actual
-            .keys()
-            .filter(|parameter_id| !expected_legacy.contains_key(*parameter_id))
-            .map(|parameter_id| parameter_id.as_str())
-            .collect::<Vec<_>>();
-        if !missing.is_empty() || !unexpected.is_empty() {
-            return Err(EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: format!(
-                    "legacy Chromatic Aberration must carry exactly the one legacy amount parameter; missing: {missing:?}; unexpected: {unexpected:?}"
-                ),
-            });
-        }
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "unexpected legacy Chromatic Aberration parameter schema `{parameter_id}`"
-                    ),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "legacy Chromatic Aberration parameter schema `{parameter_id}` differs from the frozen contract"
-                    ),
-                });
-            }
-        }
-        return Ok(());
-    }
-    if effect.effect_type == crate::EffectType::Grain {
-        // FLM-01 additive v2 on the legacy builtin: a bag with only Stage-A/B
-        // keys must carry exactly the preserved 33-descriptor shape (legacy
-        // amount/size plus the 31 Stage-A/B keys). Any Stage C key with no
-        // Stage D key selects the preserved Stage-C shape, which must carry
-        // exactly all 44 descriptors (legacy + 31 Stage-A/B + 11 Stage C). Any
-        // Stage D key selects the fresh Stage-D shape, which must carry exactly
-        // all 51 descriptors (legacy + 31 Stage-A/B + 11 Stage C + 7 Stage D).
-        // The legacy dialect is any saved subset of amount/size validated
-        // against the frozen two-descriptor contract. Partial, mixed,
-        // duplicate and extra bags fail closed; old bags are never backfilled
-        // and the legacy amount/size are inert in v2.
-        let dialect = crate::film_grain::film_grain_dialect(effect).map_err(|error| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            }
-        })?;
-        if dialect != crate::FilmGrainDialect::Legacy {
-            let stage_c = matches!(
-                dialect,
-                crate::FilmGrainDialect::StageC | crate::FilmGrainDialect::StageD
-            );
-            let stage_d = dialect == crate::FilmGrainDialect::StageD;
-            let mut required = crate::FILM_GRAIN_LEGACY_PARAMETER_IDS.to_vec();
-            required.extend(crate::FILM_GRAIN_V2_PARAMETER_IDS);
-            if stage_c {
-                required.extend(crate::FILM_GRAIN_STAGE_C_PARAMETER_IDS);
-            }
-            if stage_d {
-                required.extend(crate::FILM_GRAIN_STAGE_D_PARAMETER_IDS);
-            }
-            let allowed_expected = required
-                .iter()
-                .filter_map(|parameter| {
-                    let parameter_id = effect.effect_type.parameter_id(parameter).ok()?;
-                    expected.get(&parameter_id).map(|schema| (parameter_id, *schema))
-                })
-                .collect::<HashMap<_, _>>();
-            let missing = allowed_expected
-                .keys()
-                .filter(|parameter_id| !actual.contains_key(*parameter_id))
-                .map(|parameter_id| parameter_id.as_str())
-                .collect::<Vec<_>>();
-            let unexpected = actual
-                .keys()
-                .filter(|parameter_id| !allowed_expected.contains_key(*parameter_id))
-                .map(|parameter_id| parameter_id.as_str())
-                .collect::<Vec<_>>();
-            if !missing.is_empty() || !unexpected.is_empty() {
-                let dialect_name = if stage_d {
-                    "Film Grain Stage-D v2"
-                } else if stage_c {
-                    "Film Grain Stage-C v2"
-                } else {
-                    "Film Grain Stage-A/B v2"
-                };
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "{dialect_name} must carry exactly the {} fresh parameters; missing: {missing:?}; unexpected: {unexpected:?}",
-                        required.len()
-                    ),
-                });
-            }
-            for (parameter_id, actual_schema) in &actual {
-                let Some(expected_schema) = allowed_expected.get(parameter_id) else {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!("missing parameter schema `{parameter_id}`"),
-                    });
-                };
-                if *actual_schema != *expected_schema {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!(
-                            "parameter schema `{parameter_id}` differs from the bound definition"
-                        ),
-                    });
-                }
-            }
-            crate::film_grain::film_grain_grade_from_node(
-                effect,
-                mondrian_core::TimelineTime::ZERO,
-                None,
-            )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
-            crate::film_grain::film_grain_stage_c_from_node(
-                effect,
-                mondrian_core::TimelineTime::ZERO,
-            )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
-            crate::film_grain::film_grain_stage_d_from_node(
-                effect,
-                mondrian_core::TimelineTime::ZERO,
-            )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
-            return Ok(());
-        }
-        // Frozen legacy bags may store either or both of the original two
-        // descriptors ("any saved subset"). Every stored schema must match the
-        // frozen contract; no other key may appear.
-        let legacy = crate::effect::legacy_grain_properties();
-        let expected_legacy = legacy
-            .iter()
-            .map(|(_, property)| {
-                (
-                    property.descriptor.parameter_id().clone(),
-                    &property.descriptor.schema,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "legacy Grain may carry only the frozen amount/size parameters; unexpected `{parameter_id}`"
-                    ),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "legacy Grain parameter schema `{parameter_id}` differs from the frozen contract"
-                    ),
-                });
-            }
-        }
-        return Ok(());
-    }
-    if effect.effect_type == crate::EffectType::HighlightRecovery {
-        // COL-14 additive v2 Stage A + Stage B on the legacy builtin: any
-        // Stage-B temporal key selects the seventeen-descriptor temporal
-        // dialect; otherwise any Stage-A key selects the preserved
-        // fifteen-descriptor Stage-A dialect (legacy threshold/rolloff/strength
-        // plus the twelve Stage-A keys, accepted as temporal-off). The legacy
-        // dialect is any saved subset of the frozen three descriptors validated
-        // against that frozen contract. Partial, mixed, duplicate and extra
-        // bags fail closed; old bags are never backfilled and old
-        // threshold/rolloff/strength are inert in v2.
-        let dialect =
-            crate::shadow_highlight::shadow_highlight_dialect(effect).map_err(|error| {
-                EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                }
-            })?;
-        if dialect != crate::ShadowHighlightDialect::Legacy {
-            let temporal = dialect == crate::ShadowHighlightDialect::ShadowHighlightTemporal;
-            let mut required: Vec<&str> = crate::SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
-                .iter()
-                .chain(crate::SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS.iter())
-                .copied()
-                .collect();
-            if temporal {
-                required.extend(crate::SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS);
-            }
-            let allowed_expected = required
-                .iter()
-                .filter_map(|parameter| {
-                    let parameter_id = effect.effect_type.parameter_id(parameter).ok()?;
-                    expected.get(&parameter_id).map(|schema| (parameter_id, *schema))
-                })
-                .collect::<HashMap<_, _>>();
-            let missing = allowed_expected
-                .keys()
-                .filter(|parameter_id| !actual.contains_key(*parameter_id))
-                .map(|parameter_id| parameter_id.as_str())
-                .collect::<Vec<_>>();
-            let unexpected = actual
-                .keys()
-                .filter(|parameter_id| !allowed_expected.contains_key(*parameter_id))
-                .map(|parameter_id| parameter_id.as_str())
-                .collect::<Vec<_>>();
-            if !missing.is_empty() || !unexpected.is_empty() {
-                let dialect_name = if temporal {
-                    "Shadow/Highlight Stage-B temporal v2"
-                } else {
-                    "Shadow/Highlight Stage-A-compatible v2"
-                };
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "{dialect_name} must carry exactly the {} parameters; missing: {missing:?}; unexpected: {unexpected:?}",
-                        required.len()
-                    ),
-                });
-            }
-            for (parameter_id, actual_schema) in &actual {
-                let Some(expected_schema) = allowed_expected.get(parameter_id) else {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!("missing parameter schema `{parameter_id}`"),
-                    });
-                };
-                if *actual_schema != *expected_schema {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: format!(
-                            "parameter schema `{parameter_id}` differs from the bound definition"
-                        ),
-                    });
-                }
-            }
-            // Sample-space validity is independent of the working coefficients;
-            // LinearRec709 is only the canonical validation space.
-            crate::shadow_highlight::shadow_highlight_grade_from_node(
-                effect,
-                mondrian_core::TimelineTime::ZERO,
-                mondrian_core::WorkingColorSpace::LinearRec709,
-            )
-            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason: error.to_string(),
-            })?;
-            return Ok(());
-        }
-        // Frozen legacy bags may store any saved subset of the original three
-        // descriptors. Every stored schema must match the frozen contract; no
-        // other key may appear.
-        let legacy = crate::effect::legacy_highlight_recovery_properties();
-        let expected_legacy = legacy
-            .iter()
-            .map(|(_, property)| {
-                (
-                    property.descriptor.parameter_id().clone(),
-                    &property.descriptor.schema,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        for (parameter_id, actual_schema) in &actual {
-            let Some(expected_schema) = expected_legacy.get(parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "legacy Highlight Recovery may carry only the frozen threshold/rolloff/strength parameters; unexpected `{parameter_id}`"
-                    ),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "legacy Highlight Recovery parameter schema `{parameter_id}` differs from the frozen contract"
-                    ),
-                });
-            }
-        }
-        return Ok(());
-    }
-    if effect.effect_type == crate::EffectType::LumetriColor {
-        // COL-01 Lumetri Color accepts exactly three stored prefixes: the
-        // 13-key Stage A bag (Stage B/C tails neutral), the complete 20-key
-        // Stage A+B bag (Stage C tail neutral) or the complete 36-key
-        // Stage A+B+C bag; tails are never back-filled. `lumetri_color_dialect`
-        // names missing Stage B/C keys for partial bags, unexpected/stale keys
-        // and duplicates.
-        let dialect = crate::lumetri_color::lumetri_color_dialect(effect).map_err(|reason| {
-            EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            }
-        })?;
-        let accepted: &[&str] = match dialect {
-            crate::lumetri_color::LumetriColorDialect::StageA => {
-                &crate::lumetri_color::LUMETRI_COLOR_STAGE_A_PARAMETER_IDS
-            }
-            crate::lumetri_color::LumetriColorDialect::StageB => {
-                &crate::lumetri_color::LUMETRI_COLOR_PARAMETER_IDS[..20]
-            }
-            crate::lumetri_color::LumetriColorDialect::StageC => {
-                &crate::lumetri_color::LUMETRI_COLOR_PARAMETER_IDS
-            }
-        };
-        for parameter in accepted {
-            let parameter_id = effect
-                .effect_type
-                .parameter_id(parameter)
-                .expect("builtin Lumetri Color parameter identity");
-            let Some(actual_schema) = actual.get(&parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!("missing parameter schema `{parameter_id}`"),
-                });
-            };
-            let Some(expected_schema) = expected.get(&parameter_id) else {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "bound definition has no schema for parameter `{parameter_id}`"
-                    ),
-                });
-            };
-            if *actual_schema != *expected_schema {
-                return Err(EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: format!(
-                        "parameter schema `{parameter_id}` differs from the bound definition"
-                    ),
-                });
-            }
-        }
-        // Typed value validation shares the exact reader the builder and the
-        // direct grade entry use; Color channels, the Look option and inert
-        // controls all fail closed. Valid Stage A, Stage A+B and Stage A+B+C
-        // bags pass unchanged.
-        crate::lumetri_color::lumetri_color_grade_from_node(
-            effect,
-            mondrian_core::TimelineTime::ZERO,
-            WorkingColorSpace::LinearRec709,
-        )
-        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-            effect_key: effect.effect_type.key(),
-            effect_id: effect.id,
-            reason: error.to_string(),
-        })?;
-        return Ok(());
-    }
-    require_matching_schemas(&expected, &actual).map_err(|reason| {
-        EffectGraphBuildError::InvalidAuthorState {
-            effect_key: effect.effect_type.key(),
-            effect_id: effect.id,
-            reason,
-        }
-    })
+    Ok(())
 }
 
 type BoundSchemas<'a> =
-    HashMap<mondrian_core::ParameterId, &'a mondrian_core::automation::ParameterSchema>;
+    HashMap<&'a mondrian_core::ParameterId, &'a mondrian_core::automation::ParameterSchema>;
 
-fn bound_schemas(properties: &mondrian_core::automation::PropertyBag) -> BoundSchemas<'_> {
-    properties
-        .iter()
-        .map(|(_, p)| (p.descriptor.parameter_id().clone(), &p.descriptor.schema))
-        .collect()
+fn bound_schemas(
+    properties: &mondrian_core::automation::PropertyBag,
+) -> Result<BoundSchemas<'_>, String> {
+    let mut schemas = HashMap::new();
+    for (_, property) in properties.iter() {
+        let id = property.descriptor.parameter_id();
+        if schemas.insert(id, &property.descriptor.schema).is_some() {
+            return Err(format!(
+                "author bag contains duplicate parameter identities for {id}"
+            ));
+        }
+    }
+    Ok(schemas)
 }
 
-/// Validate the entire bound descriptor, including menu keys, domains,
-/// defaults, value units and animation support. Report drift by stable ID.
-fn require_matching_schemas(
-    expected: &BoundSchemas<'_>,
-    actual: &BoundSchemas<'_>,
+/// Match definition IDs, independent of placement paths and property order.
+/// The success path borrows keys and schemas. Collect sorted diagnostics only
+/// when a malformed snapshot needs a complete account of its differences.
+pub(crate) fn validate_parameter_layout(
+    properties: &mondrian_core::automation::PropertyBag,
+    resolved: &mondrian_core::automation::PropertyBag,
 ) -> Result<(), String> {
-    if expected.len() != actual.len() {
-        let mut missing = expected
-            .keys()
-            .filter(|id| !actual.contains_key(*id))
-            .map(|id| id.as_str())
-            .collect::<Vec<_>>();
-        let mut unexpected = actual
-            .keys()
-            .filter(|id| !expected.contains_key(*id))
-            .map(|id| id.as_str())
-            .collect::<Vec<_>>();
-        missing.sort_unstable();
-        unexpected.sort_unstable();
-        return Err(format!("definition declares {} parameters but the instance carries {}; missing: {missing:?}; unexpected: {unexpected:?}",expected.len(),actual.len()));
+    let actual = bound_schemas(properties)?;
+    let expected = bound_schemas(resolved)?;
+    if actual == expected {
+        return Ok(());
     }
-    for (id, schema) in expected {
+    let mut missing = Vec::new();
+    let mut changed = Vec::new();
+    for (id, schema) in &expected {
         match actual.get(id) {
-            None => return Err(format!("missing parameter schema `{id}`")),
-            Some(other) if *other != *schema => {
-                return Err(format!(
-                    "parameter schema `{id}` differs from the bound definition"
-                ))
-            }
+            None => missing.push(id.as_str()),
+            Some(other) if other != schema => changed.push(id.as_str()),
             Some(_) => {}
         }
     }
-    Ok(())
+    if missing.is_empty() && expected.len() == actual.len() {
+        changed.sort_unstable();
+        return Err(format!(
+            "parameter schema `{}` differs from the bound definition",
+            changed[0]
+        ));
+    }
+    let mut unexpected = Vec::new();
+    let mut present = Vec::new();
+    for id in actual.keys() {
+        if expected.contains_key(id) {
+            present.push(id.as_str());
+        } else {
+            unexpected.push(id.as_str());
+        }
+    }
+    missing.sort_unstable();
+    unexpected.sort_unstable();
+    present.sort_unstable();
+    Err(format!(
+        "definition declares {} parameters but the instance carries {}; missing: {missing:?}; unexpected: {unexpected:?}; present: {present:?}",
+        expected.len(), actual.len()
+    ))
 }
 
 pub(crate) fn validate_parameter_schemas(
@@ -1829,11 +716,7 @@ pub(crate) fn validate_parameter_schemas(
     resolved: &mondrian_core::automation::PropertyBag,
 ) -> Result<(), String> {
     properties.validate().map_err(|error| error.to_string())?;
-    let actual = bound_schemas(properties);
-    if actual.len() != properties.iter().count() {
-        return Err("author bag contains duplicate parameter identities".into());
-    }
-    require_matching_schemas(&bound_schemas(resolved), &actual)
+    validate_parameter_layout(properties, resolved)
 }
 
 fn mask_path_stroke_may_use_all_masks(effect: &EffectNode) -> bool {
@@ -1997,36 +880,17 @@ fn specialize_builtin_definition(
             ..contract
         },
         crate::EffectType::HighlightRecovery => EffectExecutionContract {
-            // Stage-A-compatible, legacy, static-auto-off, zero-smoothing and
-            // statically 100% blend instances keep the current frame. A
-            // temporal-capable Stage-B instance declares a finite symmetric
-            // envelope of the whole owner duration; without a frame grid the
-            // builder fails closed and the contract keeps its current-frame
-            // floor (the legacy definition contract).
+            // Auto mode can require a symmetric span of the owner duration.
             temporal_input: crate::shadow_highlight::author_time_extent(effect, frame_context),
             ..contract
         },
-        crate::EffectType::Grain => {
-            // Stage C and Stage D bags build a matte/mask DAG and/or the
-            // existing PreviewWindow observation node around the unchanged
-            // lattice FilmGrain op, so they alone opt into GeneralDag. A
-            // retimed bound mask source raises the declared temporal input to
-            // its exact authored offset when the amount can activate the
-            // matte; the Stage D preview window is current-frame only and adds
-            // no temporal read. Legacy and preserved Stage-A/B bags keep the
-            // static Grain contract.
-            if !matches!(
-                crate::film_grain::film_grain_dialect(effect),
-                Ok(crate::FilmGrainDialect::StageC | crate::FilmGrainDialect::StageD)
-            ) {
-                return definition;
-            }
-            EffectExecutionContract {
-                topology: EffectGraphTopology::GeneralDag,
-                temporal_input: crate::film_grain::author_time_extent(effect),
-                ..contract
-            }
-        }
+        crate::EffectType::Grain => EffectExecutionContract {
+            // Matte and comparison branches can be animated. Only the
+            // retimed matte can require a frame outside the current time.
+            topology: EffectGraphTopology::GeneralDag,
+            temporal_input: crate::film_grain::author_time_extent(effect),
+            ..contract
+        },
         crate::EffectType::Fill if fill_may_use_masks(effect) => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             topology: EffectGraphTopology::GeneralDag,
@@ -2333,9 +1197,8 @@ fn evaluate_instance_into_builder(
                 }
             })?;
             // An identity three-way grade emits no op but retains the same
-            // FullFrame contract as a keyed grade. Legacy primaries stay local.
+            // FullFrame contract as a keyed grade.
             let binding_contract = if instance.effect.effect_type == crate::EffectType::ColorWheel
-                && crate::three_way_color::color_wheel_uses_three_way_dialect(&instance.effect)
                 && staged.node_ids_since(checkpoint).is_empty()
             {
                 EffectExecutionContract {

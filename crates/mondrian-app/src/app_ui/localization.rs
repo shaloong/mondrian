@@ -106,7 +106,7 @@ fn col05_exposure_localization_covers_labels_description_and_options() {
     );
 
     for (key, zh_value, en_value) in [
-        ("master", "主音轨", "Master"),
+        ("master", "主通道", "Master"),
         ("individual-channels", "单个通道", "Individual Channels"),
     ] {
         let id = format!("parameter-builtin-basic-correction-exposure-channels-{key}");
@@ -240,21 +240,10 @@ fn key12_luma_key_localization_covers_workbook_labels_options_and_groups() {
         "Luma key",
         "{address}"
     );
-    // Legacy stored descriptors stay localized for old project nodes.
-    for id in [
-        "parameter-mondrian-effect-builtin-luma-key-threshold-label",
-        "parameter-mondrian-effect-builtin-luma-key-softness-label",
-        "parameter-mondrian-effect-builtin-luma-key-invert-label",
-    ] {
-        assert!(
-            pseudo.requested.get_message(id).is_some(),
-            "missing legacy {id}"
-        );
-    }
 }
 
 #[test]
-fn key14_hsl_keyer_localization_covers_workbook_labels_options_groups_and_legacy_copy() {
+fn key14_hsl_keyer_localization_covers_labels_options_and_groups() {
     use std::collections::BTreeSet;
 
     let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
@@ -265,11 +254,9 @@ fn key14_hsl_keyer_localization_covers_workbook_labels_options_groups_and_legacy
     assert_eq!(
         effect.properties.iter().count(),
         41,
-        "fresh Qualifier carries the 19 legacy rows plus 20 KEY-14 Stage-A rows and two Stage-B filter rows"
+        "HSL Keyer includes all selection, filter and matte controls"
     );
 
-    // The five reused legacy ids keep their FTL ids but now carry workbook
-    // wording in both catalogs (no id or count change).
     for (key, zh_value, en_value) in [
         ("blur-radius", "模糊半径", "Blur Radius"),
         ("clean-black", "净化黑场", "Clean Black"),
@@ -404,8 +391,6 @@ fn key14_hsl_keyer_localization_covers_workbook_labels_options_groups_and_legacy
     }
     assert_eq!(expected_ids.len(), 35, "22 labels + 10 options + 3 groups");
 
-    // Every legacy-only label and group stays registered for old 19-key bags;
-    // shared rows show the updated workbook wording (see above).
     for id in [
         "parameter-mondrian-effect-builtin-qualifier-hue-center-label",
         "parameter-mondrian-effect-builtin-qualifier-hue-width-label",
@@ -425,7 +410,7 @@ fn key14_hsl_keyer_localization_covers_workbook_labels_options_groups_and_legacy
     ] {
         assert!(
             pseudo.requested.get_message(id).is_some(),
-            "legacy Qualifier copy missing {id}"
+            "Qualifier copy missing {id}"
         );
     }
 }
@@ -482,13 +467,6 @@ fn key11_chroma_key_localization_covers_workbook_labels_options_and_groups() {
         en.parameter_group_text(address, "抠像"),
         "Chroma key",
         "{address}"
-    );
-    assert!(
-        pseudo
-            .requested
-            .get_message("parameter-mondrian-effect-builtin-chroma-key-invert-label")
-            .is_some(),
-        "legacy stored invert must stay localized"
     );
 }
 
@@ -927,7 +905,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "HSL" => Some("parameter-group-hsl"),
         "JPEG 损坏" => Some("parameter-group-jpeg-damage"),
         "LUT" => Some("parameter-group-lut"),
-        "Primaries" => Some("parameter-group-primaries"),
+        "三向色轮 · 输入预调" => Some("parameter-group-color-wheel-input"),
         "三向色轮 · 色彩平衡" => Some("parameter-group-color-wheel-balance"),
         "三向色轮 · 色调范围" => Some("parameter-group-color-wheel-tone-range"),
         "三向色轮 · 主色轮" => Some("parameter-group-color-wheel-master"),
@@ -1017,7 +995,6 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "内部/外部键" => Some("parameter-group-inner-outer-key"),
         "去色带" => Some("parameter-group-deband"),
         "噪点" => Some("parameter-group-noise"),
-        "基础校正" => Some("parameter-group-basic-correction"),
         "Exposure" => Some("parameter-group-exposure"),
         "Master" => Some("parameter-group-exposure-master"),
         "Red" => Some("parameter-group-exposure-red"),
@@ -1059,7 +1036,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "自然饱和度" => Some("parameter-group-vibrance"),
         "色域限制器" => Some("parameter-group-gamut-limiter"),
         "色域映射" => Some("parameter-group-gamut-mapping"),
-        "色差" => Some("parameter-group-chromatic-aberration"),
+
         "棱镜模糊" => Some("parameter-group-prism-blur"),
         "输入相位" => Some("parameter-group-colorama-input-phase"),
         "输出循环" => Some("parameter-group-colorama-output-cycle"),
@@ -1109,7 +1086,6 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "保留颜色" => Some("parameter-group-leave-color"),
         "定向改色" => Some("parameter-group-change-to-color"),
         "马赛克" => Some("parameter-group-mosaic"),
-        "高光恢复" => Some("parameter-group-highlight-recovery"),
         "阴影/高光" => Some("parameter-group-shadow-highlight"),
         "黑白" => Some("parameter-group-black-and-white"),
         "颜色平衡" => Some("parameter-group-color-balance"),
@@ -1331,7 +1307,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6813;
+    const EXPECTED_MESSAGE_COUNT: usize = 6789;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -3910,7 +3886,7 @@ mod tests {
     }
 
     #[test]
-    fn gen09_circle_ellipse_localization_covers_v2_labels_and_all_edge_options_in_both_locales() {
+    fn gen09_circle_ellipse_localization_covers_labels_and_all_edge_options_in_both_locales() {
         use std::collections::BTreeSet;
 
         use mondrian_effects::EffectNodeExt as _;
@@ -3992,6 +3968,11 @@ mod tests {
         );
         for (address, zh_value, en_value) in [
             (
+                "mondrian.effect.builtin.circle_ellipse.invert.label",
+                "反转",
+                "Invert",
+            ),
+            (
                 "mondrian.effect.builtin.circle_ellipse.radius_y.label",
                 "半径 Y",
                 "Radius Y",
@@ -4044,31 +4025,6 @@ mod tests {
             );
         }
 
-        // The old numeric-edge label and old invert caption stay in both
-        // catalogs for legacy stored descriptors; they are not schema labels of
-        // the fresh v2 bag.
-        for (message, zh_value, en_value) in [
-            (
-                "parameter-mondrian-effect-builtin-circle-ellipse-edge-label",
-                "边缘",
-                "Edge",
-            ),
-            (
-                "parameter-mondrian-effect-builtin-circle-ellipse-invert-label",
-                "反转圆形",
-                "Invert Circle",
-            ),
-        ] {
-            assert_eq!(zh.text(message), zh_value, "zh {message}");
-            assert_eq!(en.text(message), en_value, "en {message}");
-            assert!(
-                pseudo.requested.get_message(message).is_some(),
-                "Pseudo {message}"
-            );
-        }
-        // The fresh default node exposes edge_mode and radius_y, not the legacy
-        // numeric edge parameter; the legacy descriptor remains in the frozen
-        // schema validated by the effects crate.
         let fresh = mondrian_effects::EffectNode::with_defaults(effect_type.clone());
         assert!(fresh.properties.property(&effect_type.property_path("edge")).is_none());
         assert!(fresh.properties.property(&effect_type.property_path("edge_mode")).is_some());
@@ -4112,11 +4068,10 @@ mod tests {
                         || line.starts_with("parameter-mondrian-effect-builtin-circle-ellipse-")
                 })
                 .collect();
-            // 2 identity/group + 12 labels (11 v2 + retained legacy edge) + 31 options.
             assert_eq!(
                 lines.len(),
-                45,
-                "{locale} Circle & Ellipse key count (2 identity + 12 labels + 31 options)"
+                44,
+                "{locale} Circle & Ellipse key count (2 identity + 11 labels + 31 options)"
             );
             let keys = catalog
                 .lines()
@@ -4135,7 +4090,7 @@ mod tests {
     }
 
     #[test]
-    fn sty17_prism_blur_localization_covers_labels_group_alias_and_legacy_copy() {
+    fn sty17_prism_blur_localization_covers_all_six_controls_and_group() {
         use std::collections::BTreeSet;
 
         use mondrian_effects::EffectNodeExt as _;
@@ -4144,17 +4099,11 @@ mod tests {
         let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
         let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
 
-        // Fresh additive v2 schema: the legacy amount plus six new rows. The
-        // one Vec2 `position` row is the canonical centre for both X/Y sliders
-        // and the aggregate 位置 workbook row; no separate X/Y properties exist.
+        // A single Vec2 position owns the two center coordinates.
         let effect_type = mondrian_effects::EffectType::ChromaticAberration;
         let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
             .expect("Chromatic Aberration definition");
-        assert_eq!(
-            effect.properties.iter().count(),
-            7,
-            "fresh Chromatic Aberration carries the legacy amount plus six v2 controls"
-        );
+        assert_eq!(effect.properties.iter().count(), 6);
         let mut labels = BTreeSet::new();
         for (_, property) in effect.properties.iter() {
             let descriptor = &property.descriptor;
@@ -4170,8 +4119,9 @@ mod tests {
                 "missing Chromatic Aberration label {message}"
             );
         }
-        assert_eq!(labels.len(), 7);
+        assert_eq!(labels.len(), 6);
         for name in [
+            "amount",
             "x_position",
             "y_position",
             "xy_position",
@@ -4180,7 +4130,7 @@ mod tests {
         ] {
             assert!(
                 effect.properties.property(&effect_type.property_path(name)).is_none(),
-                "no duplicate or legacy-style centre property `{name}` may exist"
+                "unexpected property {name}"
             );
         }
         assert_eq!(
@@ -4188,11 +4138,8 @@ mod tests {
                 .properties
                 .iter()
                 .count(),
-            7
+            6
         );
-
-        // Each fresh label resolves through the existing builtin allowlist and
-        // in both catalogs; the legacy amount row keeps its old copy.
         for (address, zh_value, en_value) in [
             (
                 "mondrian.effect.builtin.chromatic_aberration.position.label",
@@ -4224,11 +4171,6 @@ mod tests {
                 "暗角锐度",
                 "Vignette Sharpness",
             ),
-            (
-                "mondrian.effect.builtin.chromatic_aberration.amount.label",
-                "色差强度",
-                "Chromatic aberration amount",
-            ),
         ] {
             assert_eq!(
                 zh.parameter_text(address, "missing"),
@@ -4246,8 +4188,7 @@ mod tests {
                 "Pseudo {message}"
             );
         }
-        // Descriptor display names are the legacy Chinese fallbacks and are not
-        // accidentally replaced by English or by the aggregate alias label.
+        // Preserve the Chinese fallback for the center handle.
         assert_eq!(
             effect
                 .properties
@@ -4258,23 +4199,14 @@ mod tests {
             "位置"
         );
 
-        // The new group heading maps and localizes; the old 色差 group stays
-        // registered for the legacy amount-only inspector rows.
         assert_eq!(
             builtin_parameter_group_message_id("棱镜模糊"),
             Some("parameter-group-prism-blur")
         );
-        assert_eq!(
-            builtin_parameter_group_message_id("色差"),
-            Some("parameter-group-chromatic-aberration")
-        );
+
         assert_eq!(zh.text("parameter-group-prism-blur"), "棱镜模糊");
         assert_eq!(en.text("parameter-group-prism-blur"), "Prism Blur");
-        assert_eq!(zh.text("parameter-group-chromatic-aberration"), "色差");
-        assert_eq!(
-            en.text("parameter-group-chromatic-aberration"),
-            "Chromatic aberration"
-        );
+
         assert_eq!(
             zh.parameter_group_text(
                 "mondrian.effect.builtin.chromatic_aberration.position",
@@ -4290,10 +4222,8 @@ mod tests {
             "Prism Blur"
         );
 
-        // Both catalogs carry the seven new Prism Blur keys (+6 labels +1
-        // group) and still carry the legacy amount/group keys in the final
-        // Auto Correct block layout.
         let new_keys = [
+            "effect-chromatic-aberration",
             "parameter-group-prism-blur",
             "parameter-mondrian-effect-builtin-chromatic-aberration-position-label",
             "parameter-mondrian-effect-builtin-chromatic-aberration-blur-strength-label",
@@ -4314,13 +4244,7 @@ mod tests {
             for key in new_keys {
                 assert!(keys.contains(key), "{locale} is missing {key}");
             }
-            for legacy in [
-                "parameter-group-chromatic-aberration",
-                "parameter-mondrian-effect-builtin-chromatic-aberration-amount-label",
-                "effect-chromatic-aberration",
-            ] {
-                assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
-            }
+
             let trailing: Vec<&str> = catalog.lines().rev().take(8).collect();
             assert!(
                 trailing.iter().any(|line| line.starts_with("effect-auto-correct = ")),
@@ -4674,7 +4598,7 @@ mod tests {
     }
 
     #[test]
-    fn flm01_film_grain_localization_covers_stage_abcd_labels_options_and_legacy_copy() {
+    fn flm01_film_grain_localization_covers_every_active_control_and_option() {
         use std::collections::BTreeSet;
 
         use mondrian_core::automation::PropertyValue;
@@ -4688,35 +4612,10 @@ mod tests {
             .expect("Grain definition");
         assert_eq!(
             effect.properties.iter().count(),
-            51,
-            "fresh Grain carries the legacy amount/size rows plus the 31 Stage-A/B, 11 Stage C and 7 Stage D controls"
+            49,
+            "31 lattice, 11 matte and 7 preset and preview controls"
         );
 
-        // The legacy amount/size copy and the existing 颗粒/Grain group heading
-        // stay registered for frozen legacy bags (no new group was added).
-        for (address, zh_label, en_label) in [
-            (
-                "mondrian.effect.builtin.grain.amount.label",
-                "颗粒强度",
-                "Grain amount",
-            ),
-            (
-                "mondrian.effect.builtin.grain.size.label",
-                "颗粒尺寸",
-                "Grain size",
-            ),
-        ] {
-            assert_eq!(
-                zh.parameter_text(address, "missing"),
-                zh_label,
-                "{address} zh"
-            );
-            assert_eq!(
-                en.parameter_text(address, "missing"),
-                en_label,
-                "{address} en"
-            );
-        }
         assert_eq!(
             builtin_parameter_group_message_id("颗粒"),
             Some("parameter-group-grain")
@@ -4885,8 +4784,7 @@ mod tests {
         assert_eq!(zh.text("parameter-group-grain-preview"), "颗粒预览区域");
         assert_eq!(en.text("parameter-group-grain-preview"), "Preview Region");
 
-        // Five blend-mode options resolve through the new `builtin.grain.`
-        // allowlist; the existing legacy label addresses keep their copy.
+        // Resolve all five blend modes by the authored option identity.
         let blend_options = [
             ("film", "胶片", "Film"),
             ("multiply", "正片叠底", "Multiply"),
@@ -5115,7 +5013,7 @@ mod tests {
         );
 
         // Both catalogs carry the 87 Stage A/B/C/D FLM-01 keys (49 labels +
-        // 37 options + the new 颗粒预览区域 group) and keep all legacy Grain copy.
+        // 37 options and the preview region group).
         let mut new_keys = label_keys;
         new_keys.extend(option_keys);
         new_keys.insert("parameter-group-grain-preview".to_owned());
@@ -5135,13 +5033,14 @@ mod tests {
             for key in &new_keys {
                 assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
             }
-            for legacy in [
-                "parameter-group-grain",
+            for required in ["parameter-group-grain", "effect-grain"] {
+                assert!(keys.contains(required), "{locale} lost {required}");
+            }
+            for retired in [
                 "parameter-mondrian-effect-builtin-grain-amount-label",
                 "parameter-mondrian-effect-builtin-grain-size-label",
-                "effect-grain",
             ] {
-                assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
+                assert!(!keys.contains(retired), "{locale} contains {retired}");
             }
         }
     }
@@ -5387,7 +5286,7 @@ mod tests {
 }
 
 #[test]
-fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_copy() {
+fn col14_shadow_highlight_localization_covers_all_labels_and_group() {
     use std::collections::BTreeSet;
 
     let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
@@ -5397,54 +5296,7 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
     let effect_type = mondrian_effects::EffectType::HighlightRecovery;
     let effect = mondrian_effects::instantiate_effect_node(effect_type.clone())
         .expect("Highlight Recovery definition");
-    assert_eq!(
-        effect.properties.iter().count(),
-        17,
-        "fresh Highlight Recovery carries the legacy three rows plus the 12 Stage-A and two Stage-B temporal controls"
-    );
-
-    // The frozen legacy threshold/rolloff/strength copy and the existing
-    // 高光恢复 group heading stay registered for legacy bags.
-    for (address, zh_label, en_label) in [
-        (
-            "mondrian.effect.builtin.highlight_recovery.threshold.label",
-            "起始阈值",
-            "Threshold",
-        ),
-        (
-            "mondrian.effect.builtin.highlight_recovery.rolloff.label",
-            "过渡宽度",
-            "Rolloff width",
-        ),
-        (
-            "mondrian.effect.builtin.highlight_recovery.strength.label",
-            "恢复强度",
-            "Recovery strength",
-        ),
-    ] {
-        assert_eq!(
-            zh.parameter_text(address, "missing"),
-            zh_label,
-            "{address} zh"
-        );
-        assert_eq!(
-            en.parameter_text(address, "missing"),
-            en_label,
-            "{address} en"
-        );
-    }
-    assert_eq!(
-        builtin_parameter_group_message_id("高光恢复"),
-        Some("parameter-group-highlight-recovery")
-    );
-    assert_eq!(zh.text("parameter-group-highlight-recovery"), "高光恢复");
-    assert_eq!(
-        en.text("parameter-group-highlight-recovery"),
-        "Highlight recovery"
-    );
-
-    // Fourteen workbook-order labels (twelve Stage-A plus two Stage-B temporal)
-    // under the 阴影/高光 group.
+    assert_eq!(effect.properties.iter().count(), 14);
     let labels = [
         ("auto_amounts", "自动数量", "Auto Amounts"),
         ("shadow_amount", "阴影数量", "Shadow Amount"),
@@ -5476,7 +5328,7 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
     assert_eq!(labels.len(), 14);
     assert_eq!(
         labels.map(|(parameter, _, _)| parameter),
-        mondrian_effects::SHADOW_HIGHLIGHT_V2_PARAMETER_IDS
+        mondrian_effects::SHADOW_HIGHLIGHT_PARAMETER_IDS
     );
     let mut label_keys = BTreeSet::new();
     for (parameter, zh_label, en_label) in labels {
@@ -5517,8 +5369,6 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
     }
     assert_eq!(label_keys.len(), 14, "14 new label ids");
 
-    // The new group maps and localizes; the legacy group address for a
-    // legacy parameter is unchanged and distinct.
     assert_eq!(
         builtin_parameter_group_message_id("阴影/高光"),
         Some("parameter-group-shadow-highlight")
@@ -5542,23 +5392,6 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
         ),
         "Shadow/Highlight"
     );
-    assert_eq!(
-        zh.parameter_group_text(
-            "mondrian.effect.builtin.highlight_recovery.threshold",
-            "高光恢复",
-        ),
-        "高光恢复"
-    );
-    assert_eq!(
-        en.parameter_group_text(
-            "mondrian.effect.builtin.highlight_recovery.threshold",
-            "高光恢复",
-        ),
-        "Highlight recovery"
-    );
-
-    // Both catalogs carry the 15 new COL-14 keys (14 labels + 1 group) and
-    // retain every legacy Highlight Recovery key.
     let mut new_keys = label_keys;
     new_keys.insert("parameter-group-shadow-highlight".to_owned());
     assert_eq!(new_keys.len(), 15, "14 labels + 1 group");
@@ -5578,10 +5411,13 @@ fn col14_shadow_highlight_localization_covers_stage_a_labels_group_and_legacy_co
             "parameter-mondrian-effect-builtin-highlight-recovery-threshold-label",
             "parameter-mondrian-effect-builtin-highlight-recovery-rolloff-label",
             "parameter-mondrian-effect-builtin-highlight-recovery-strength-label",
-            "effect-highlight-recovery",
         ] {
-            assert!(keys.contains(legacy), "{locale} lost legacy key {legacy}");
+            assert!(
+                !keys.contains(legacy),
+                "{locale} retained retired key {legacy}"
+            );
         }
+        assert!(keys.contains("effect-highlight-recovery"));
     }
 }
 
@@ -6409,7 +6245,7 @@ fn col01_lumetri_color_localization_covers_title_groups_thirty_six_labels_and_lo
 }
 
 #[test]
-fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options_and_legacy_copy() {
+fn col09_three_way_color_localization_covers_trim_wheels_and_preview() {
     use std::collections::BTreeSet;
 
     use mondrian_core::automation::PropertyValue;
@@ -6423,44 +6259,18 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
         .expect("Color Wheel definition");
     assert_eq!(
         effect.properties.iter().count(),
-        53,
-        "fresh Color Wheel carries exactly the 53 three-way controls"
+        55,
+        "all grading, comparison and RGB trim controls"
     );
 
-    // The old effect title and legacy Primaries copy are untouched by COL-09.
     assert_eq!(zh.text("effect-color-wheel"), "主色轮");
     assert_eq!(en.text("effect-color-wheel"), "Primaries");
     assert_eq!(
         builtin_effect_message_id(&effect_type).as_deref(),
         Some("effect-color-wheel")
     );
-    assert_eq!(zh.text("parameter-group-primaries"), "一级调色");
-    assert_eq!(en.text("parameter-group-primaries"), "Primaries");
-    assert_eq!(
-        builtin_parameter_group_message_id("Primaries"),
-        Some("parameter-group-primaries")
-    );
-    for (key, zh_label, en_label) in [
-        ("offset", "偏移", "Offset"),
-        ("lift", "暗部（Lift）", "Lift"),
-        ("gamma", "中间调（Gamma）", "Gamma"),
-        ("gain", "亮部（Gain）", "Gain"),
-    ] {
-        let address = format!("mondrian.effect.builtin.color_wheel.{key}.label");
-        assert_eq!(
-            zh.parameter_text(&address, "missing"),
-            zh_label,
-            "legacy {key} zh"
-        );
-        assert_eq!(
-            en.parameter_text(&address, "missing"),
-            en_label,
-            "legacy {key} en"
-        );
-    }
-
     // Schema order, message IDs, groups and animation flags.
-    let labels: [(&str, &str, &str, &str); 53] = [
+    let labels: [(&str, &str, &str, &str); 55] = [
         (
             "black_balance",
             "黑平衡",
@@ -6769,13 +6579,16 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             "Graded Area",
             "三向色轮 · 仅预览",
         ),
+        ("gain", "RGB 增益", "RGB Gain", "三向色轮 · 输入预调"),
+        ("offset", "RGB 偏移", "RGB Offset", "三向色轮 · 输入预调"),
     ];
-    assert_eq!(labels.len(), 53);
+    assert_eq!(labels.len(), 55);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _)| *parameter).collect::<Vec<_>>(),
         mondrian_effects::THREE_WAY_COLOR_PARAMETER_IDS
             .into_iter()
             .chain(mondrian_effects::three_way_color::THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS)
+            .chain(mondrian_effects::THREE_WAY_COLOR_INPUT_PARAMETER_IDS)
             .collect::<Vec<_>>()
     );
     let mut label_keys = BTreeSet::new();
@@ -6804,7 +6617,7 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
         assert_eq!(
             row.descriptor.ui_metadata.group_name.as_deref(),
             Some(group),
-            "{parameter} uses its Stage-A group"
+            "{parameter} has the expected inspector group"
         );
         assert_eq!(
             row.descriptor.schema.message_id, address,
@@ -6816,8 +6629,8 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             "animation support for {parameter}"
         );
     }
-    assert_eq!(label_keys.len(), 53);
-    let groups: [(&str, &str, &str, &str, &str); 9] = [
+    assert_eq!(label_keys.len(), 55);
+    let groups: [(&str, &str, &str, &str, &str); 10] = [
         (
             "三向色轮 · 色彩平衡",
             "parameter-group-color-wheel-balance",
@@ -6881,6 +6694,13 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             "Three-Way Color · Preview Only",
             "split_view",
         ),
+        (
+            "三向色轮 · 输入预调",
+            "parameter-group-color-wheel-input",
+            "三向色轮 · 输入预调",
+            "Three-Way Color · Input Trim",
+            "gain",
+        ),
     ];
     let mut group_keys = BTreeSet::new();
     for (literal, key, zh_group, en_group, representative) in groups {
@@ -6908,7 +6728,7 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
             "{literal} en heading"
         );
     }
-    assert_eq!(group_keys.len(), 9);
+    assert_eq!(group_keys.len(), 10);
 
     // The single Stage B enum has three localized menu labels, distinct
     // messages, in schema order, and resolves through parameter_text.
@@ -6994,7 +6814,7 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
     let mut new_keys = label_keys;
     new_keys.extend(group_keys);
     new_keys.extend(option_keys);
-    assert_eq!(new_keys.len(), 67, "53 labels + 5 options + 9 groups");
+    assert_eq!(new_keys.len(), 70, "55 labels + 5 options + 10 groups");
     let mut catalog_key_sets = Vec::new();
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
         assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
@@ -7006,15 +6826,7 @@ fn col09_three_way_color_localization_covers_stage_a_and_b_labels_groups_options
         for key in &new_keys {
             assert!(keys.contains(key.as_str()), "{locale} is missing {key}");
         }
-        for untouched in [
-            "effect-color-wheel",
-            "parameter-group-primaries",
-            "parameter-mondrian-effect-builtin-color-wheel-offset-label",
-            "parameter-mondrian-effect-builtin-color-wheel-lift-label",
-            "parameter-mondrian-effect-builtin-color-wheel-gamma-label",
-            "parameter-mondrian-effect-builtin-color-wheel-gain-label",
-            "effect-color-balance",
-        ] {
+        for untouched in ["effect-color-wheel", "effect-color-balance"] {
             assert!(
                 keys.contains(untouched),
                 "{locale} lost earlier key {untouched}"

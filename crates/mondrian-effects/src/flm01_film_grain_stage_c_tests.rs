@@ -1,9 +1,4 @@
-//! FLM-01 Film Grain Stage C: matte/mask graph wiring, clean-room pixel
-//! contracts, contract/routing behavior and host auxiliary seams.
-//!
-//! Stage C is additive on the existing Float32 `FilmGrain` op: these tests pin
-//! the unchanged Stage-A/B default/legacy graph, the 11 new controls and the
-//! disclosed Mondrian matte semantics (not an Adobe/Resolve pixel-parity claim).
+//! Film grain mask controls, their pixel math and auxiliary source handling.
 
 use std::hash::Hasher;
 use std::sync::Arc;
@@ -78,31 +73,6 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
             .expect("set fresh Stage C parameter");
     }
     effect
-}
-
-/// Removes the seven Stage D and eleven Stage C descriptors while preserving
-/// the exact stored authoring paths (including namespaced placed-clip paths),
-/// producing the preserved 33-property Stage-A/B bag for compatibility checks.
-fn strip_stage_c(effect: &EffectNode) -> EffectNode {
-    let mut value = serde_json::to_value(effect).expect("serialize Grain");
-    let bag = value["properties"]["properties"].as_object_mut().expect("property map");
-    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS
-        .into_iter()
-        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
-    {
-        let expected = id(parameter);
-        let stored_path = effect
-            .properties
-            .iter()
-            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
-            .map(|(path, _)| path)
-            .unwrap_or_else(|| panic!("stored Stage C path for {parameter}"));
-        assert!(
-            bag.remove(stored_path).is_some(),
-            "remove stored Stage C {parameter}"
-        );
-    }
-    serde_json::from_value(value).expect("deserialize Stage-A/B bag")
 }
 
 fn source(asset: AssetId, offset: TimelineTime) -> VisualSourceReference {
@@ -223,18 +193,14 @@ fn grained(
     height: u32,
     time: TimelineTime,
 ) -> Vec<[f32; 4]> {
-    let grade = film_grain_grade_from_node(effect, time, None)
-        .expect("validate Film Grain grade")
-        .expect("v2 Film Grain grade");
+    let grade = film_grain_grade_from_node(effect, time, None).expect("valid grain grade");
     let mut out = pixels.to_vec();
     film_grain_frame_f32(&mut out, width as usize, height as usize, &grade).expect("grain kernel");
     out
 }
 
 fn stage_snapshot(effect: &EffectNode, time: TimelineTime) -> FilmGrainStageC {
-    film_grain_stage_c_from_node(effect, time)
-        .expect("validate Stage C")
-        .expect("Stage-C bag")
+    film_grain_stage_c_from_node(effect, time).expect("valid matte controls")
 }
 
 fn is_identity_pixel(pixel: &[f32; 4], original: &[f32; 4]) -> bool {
@@ -555,39 +521,15 @@ fn stretch_layer_weights(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn stage_c_graph_contracts_are_general_dag_cpu_and_gpu_and_preserve_stage_ab_linear_chain() {
+fn stage_c_graph_contracts_are_general_dag_cpu_and_gpu_with_zero_cost_for_inactive_masks() {
     let fresh = fresh_node(&[]);
-    let stage_ab = strip_stage_c(&fresh);
-    assert_eq!(film_grain_dialect(&stage_ab), Ok(FilmGrainDialect::StageAb));
-
-    let ab_program = prepare(&stage_ab, None);
-    let ab_graph = ab_program.evaluate(tt(0)).expect("evaluate Stage-A/B");
-    let ab_stage = &ab_graph.stage_bindings()[0];
-    assert_eq!(
-        ab_stage.contract().topology,
-        EffectGraphTopology::LinearChain,
-        "preserved Stage-A/B bags keep the static linear-chain Grain contract"
-    );
-    assert_eq!(
-        ab_stage.contract().execution_modes,
-        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
-    );
-    assert_eq!(
-        ab_stage.contract().temporal_input,
-        EffectTemporalInputExtent::CURRENT_FRAME
-    );
-    assert_eq!(
-        ab_stage.contract().roi_propagation,
-        EffectRoiPropagation::PixelLocal
-    );
-
     let sc_program = prepare(&fresh, None);
     let sc_graph = sc_program.evaluate(tt(0)).expect("evaluate fresh Stage C");
     let sc_stage = &sc_graph.stage_bindings()[0];
     assert_eq!(
         sc_stage.contract().topology,
         EffectGraphTopology::GeneralDag,
-        "a Stage-C bag opts into GeneralDag per instance"
+        "the same definition supports optional matte and preview branches"
     );
     assert_eq!(
         sc_stage.contract().execution_modes,
@@ -595,6 +537,15 @@ fn stage_c_graph_contracts_are_general_dag_cpu_and_gpu_and_preserve_stage_ab_lin
         "a Stage C bag retains both Float32 execution modes"
     );
     assert_eq!(sc_graph.graph().nodes.len(), 2);
+    assert_eq!(
+        sc_stage.contract().temporal_input,
+        EffectTemporalInputExtent::CURRENT_FRAME
+    );
+    assert!(matches!(
+        sc_graph.graph().nodes[1].kind,
+        EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::FilmGrain { .. }, .. }
+            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::FilmGrain { .. }, .. }
+    ));
     assert_eq!(
         sc_stage.contract().roi_propagation,
         EffectRoiPropagation::PixelLocal
@@ -678,21 +629,25 @@ fn stage_c_default_zero_amount_and_absent_branches_are_stage_b_exact() {
         })
         .collect();
     let fresh = fresh_node(&[]);
-    let stage_ab = strip_stage_c(&fresh);
+    let inactive = fresh_node(&[
+        ("blend_amount", float(0.0)),
+        ("match_mode", menu("off")),
+        ("matte_blur", float(100.0)),
+    ]);
     let default_grained = grained(&fresh, &pixels, width, height, tt(0));
     let fresh_graph = plain_compiled(&fresh, tt(0));
     assert_eq!(fresh_graph.graph().nodes.len(), 2);
     assert_eq!(
         fresh_graph.signature_hash(),
-        plain_compiled(&stage_ab, tt(0)).signature_hash(),
-        "fresh Stage-C defaults equal the Stage-B default graph"
+        plain_compiled(&inactive, tt(0)).signature_hash(),
+        "inactive matte controls add no work or identity"
     );
     let fresh_pixels = run_plain(&fresh, &pixels, width, height, tt(0));
     assert_eq!(fresh_pixels, default_grained);
     assert_eq!(
         fresh_pixels,
-        run_plain(&stage_ab, &pixels, width, height, tt(0)),
-        "fresh Stage-C default pixels equal the preserved Stage-A/B bag"
+        run_plain(&inactive, &pixels, width, height, tt(0)),
+        "inactive matte controls leave the base grain unchanged"
     );
     // blend_amount = 0 leaves every other Stage C control inert, including a
     // bound retimed layer whose raster is unavailable. No external input or
@@ -1100,7 +1055,7 @@ fn stage_c_all_eight_match_modes_are_distinct_and_off_omits_the_branch() {
             );
             assert_eq!(
                 compiled.signature_hash(),
-                plain_compiled(&strip_stage_c(&effect), tt(0)).signature_hash(),
+                plain_compiled(&fresh_node(&[]), tt(0)).signature_hash(),
                 "off + amount 100 is the Stage-B graph"
             );
         } else {
@@ -1837,7 +1792,7 @@ fn stage_c_one_pixel_hdr_negative_alpha_and_nonfinite_inputs_are_safe() {
 fn stage_c_active_controls_change_identity_while_inert_ones_do_not() {
     let active = fresh_node(&[("blend_amount", float(100.0))]);
     let active_sig = plain_compiled(&active, tt(0)).signature_hash();
-    let stage_b_sig = plain_compiled(&strip_stage_c(&fresh_node(&[])), tt(0)).signature_hash();
+    let stage_b_sig = plain_compiled(&fresh_node(&[]), tt(0)).signature_hash();
     assert_ne!(
         active_sig, stage_b_sig,
         "Amount activates the default RGB matte branch"

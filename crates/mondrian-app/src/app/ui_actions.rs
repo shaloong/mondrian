@@ -1055,12 +1055,6 @@ pub fn visual_effect_toggle_current_key_action(
         .into_external_action()
 }
 
-/// Build an action that atomically upgrades one legacy Vignette to the controlled dialect.
-pub fn visual_effect_use_controlled_vignette_action(payload: VisualEffectTargetPayload) -> Action {
-    ProductAction::VisualEffect(VisualEffectProductAction::UseControlledVignette(payload))
-        .into_external_action()
-}
-
 /// Build an action that atomically resets the twelve Channel Mixer weights to identity.
 pub fn visual_effect_reset_channel_mixer_matrix_action(
     payload: VisualEffectTargetPayload,

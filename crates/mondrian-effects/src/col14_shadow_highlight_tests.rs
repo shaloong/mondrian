@@ -1,5 +1,4 @@
-//! COL-14 Shadow/Highlight additive v2 Stage A + Stage B: schema, frozen legacy,
-//! structural dialect selection, validation, hashing, CPU graph execution,
+//! Shadow/Highlight authoring, validation, hashing, CPU graph execution,
 //! placement, routing and fail-closed GPU admission.
 //!
 //! This is the disclosed Mondrian clean-room contract: luma-percentile trim
@@ -7,8 +6,7 @@
 //! frame-local histogram auto-amount heuristic, multiplicative shadow/
 //! highlight gain, saturation of changed pixels, a midtone luma curve and a
 //! final blend. All 14 controls are covered, including the two temporal controls.
-//! Stage-A-compatible 15-descriptor bags remain valid as temporal-off; the
-//! temporal semantics live in `col14b_shadow_highlight_temporal_tests.rs`.
+//! Temporal execution is tested by `col14b_shadow_highlight_temporal_tests.rs`.
 
 use std::hash::{Hash, Hasher};
 
@@ -16,17 +14,15 @@ use crate::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_rgba_f32, build_effect_render_graph,
     compile_clip_effect_graph, compile_reference_effect_graph,
     compiled_effect_graph_supports_rgba_f32, effect_definition, instantiate_effect_node,
-    lower_effect_graph_to_gpu_plan, shadow_highlight_dialect, shadow_highlight_frame_f32,
-    shadow_highlight_grade_from_node, shadow_highlight_uses_shadow_highlight_dialect,
+    lower_effect_graph_to_gpu_plan, shadow_highlight_frame_f32, shadow_highlight_grade_from_node,
     EffectColorDomain, EffectDeterminism, EffectExecutionModes, EffectFloatFrameView,
     EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeId, EffectGraphNodeKind, EffectNode,
     EffectNodeExt, EffectProcessingBackend, EffectRenderGraph, EffectRenderOp, EffectRenderPlan,
     EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
-    EffectWorkingPrecision, HighlightRecoveryGrade, ShadowHighlightDialect, ShadowHighlightError,
-    ShadowHighlightGrade, ShadowHighlightParameters, SHADOW_HIGHLIGHT_DEFAULT_AUTO_AMOUNTS,
+    EffectWorkingPrecision, HighlightRecoveryGrade, ShadowHighlightError, ShadowHighlightGrade,
+    ShadowHighlightParameters, SHADOW_HIGHLIGHT_DEFAULT_AUTO_AMOUNTS,
     SHADOW_HIGHLIGHT_DEFAULT_SCENE_DETECTION, SHADOW_HIGHLIGHT_DEFAULT_TEMPORAL_SMOOTHING,
-    SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS, SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS,
-    SHADOW_HIGHLIGHT_V2_PARAMETER_IDS,
+    SHADOW_HIGHLIGHT_PARAMETER_IDS,
 };
 use mondrian_core::{
     automation::{Keyframe, PropertyDescriptor},
@@ -63,51 +59,48 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
     for (parameter, value) in params {
         effect
             .set_static_value_by_parameter(&id(parameter), value.clone())
-            .expect("set fresh v2 param");
+            .expect("set fresh param");
     }
     effect
 }
 
-/// Explicit valid Stage-A 15-descriptor bag: fresh Stage-B controls stripped
-/// out entirely (not defaulted into some other malformed bag). Accepted as
-/// temporal-off and compiled to the unchanged Stage-A op.
-fn stage_a_bag(params: &[(&str, PropertyValue)]) -> EffectNode {
-    let effect = fresh_node(params);
-    let mut effect = remove(&effect, "temporal_smoothing");
-    effect = remove(&effect, "scene_detection");
-    effect
-}
-
-fn legacy_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::HighlightRecovery);
-    effect.properties = crate::effect::legacy_highlight_recovery_properties();
-    for (parameter, value) in params {
-        effect
-            .set_static_value_by_parameter(&id(parameter), value.clone())
-            .expect("set legacy param");
+fn retired_controls() -> EffectNode {
+    let mut effect = EffectNode::new(EffectType::HighlightRecovery);
+    for (name, label, min, max) in [
+        ("threshold", "起始阈值", 0., 16.),
+        ("rolloff", "过渡宽度", 0.01, 16.),
+        ("strength", "恢复强度", 0., 1.),
+    ] {
+        use mondrian_core::automation::{
+            ParameterInvalidValuePolicy, ParameterNumericContract, ParameterNumericRange,
+        };
+        let range = ParameterNumericRange::new(min, max).unwrap();
+        let contract = ParameterNumericContract::new(
+            range,
+            range,
+            Some(0.01),
+            ParameterInvalidValuePolicy::Reject,
+        )
+        .unwrap();
+        let descriptor = PropertyDescriptor::new(path(name), label, float(1.))
+            .with_parameter_id(id(name))
+            .with_numeric_contract(ParameterUnit::Unitless, contract);
+        effect.define_property(descriptor);
     }
     effect
 }
 
-/// Builds an explicit legacy threshold/rolloff/strength subset (any saved
-/// subset of the frozen three is a legal legacy bag).
-fn legacy_subset(params: &[(&str, PropertyValue)], keep: &[&str]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::HighlightRecovery);
-    effect.properties = crate::effect::legacy_highlight_recovery_properties();
-    for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS {
-        if !keep.contains(&parameter) {
-            assert!(
-                effect.properties.remove_property(&path(parameter)).is_some(),
-                "remove legacy {parameter}"
-            );
-        }
-    }
-    for (parameter, value) in params {
-        effect
-            .set_static_value_by_parameter(&id(parameter), value.clone())
-            .expect("set legacy subset param");
-    }
-    effect
+fn reject_layout(node: &EffectNode) {
+    let restored: EffectNode = serde_json::from_slice(&serde_json::to_vec(node).unwrap()).unwrap();
+    assert!(shadow_highlight_grade_from_node(&restored, tt(0), WS).is_err());
+    assert!(matches!(
+        build(&restored),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
+    assert!(matches!(
+        validate_prepared(&restored),
+        Err(EffectGraphBuildError::InvalidAuthorState { .. })
+    ));
 }
 
 fn remove(effect: &EffectNode, parameter: &str) -> EffectNode {
@@ -155,28 +148,13 @@ fn with_unknown_key(effect: &EffectNode) -> EffectNode {
 fn with_duplicate_identity(effect: &EffectNode) -> EffectNode {
     let mut node = effect.clone();
     let descriptor = PropertyDescriptor::new(
-        EffectType::HighlightRecovery.property_path("threshold_duplicate"),
-        "Duplicate threshold",
+        path("duplicate"),
+        "Duplicate shadow amount",
         PropertyValue::Float(1.0),
     )
-    .with_parameter_id(id("threshold"));
+    .with_parameter_id(id("shadow_amount"));
     node.define_property(descriptor);
     node
-}
-
-/// Copies one property descriptor out of a fresh node (used to build a mixed
-/// legacy+one-v2-key bag).
-fn add_v2_descriptor(effect: &mut EffectNode, parameter: &str) {
-    let fresh = EffectNode::with_defaults(EffectType::HighlightRecovery);
-    let descriptor = fresh
-        .properties
-        .property(&path(parameter))
-        .expect("fresh descriptor")
-        .descriptor
-        .clone();
-    let mut descriptor = descriptor;
-    descriptor.path = format!("mixed.{}", descriptor.path);
-    effect.define_property(descriptor);
 }
 
 fn build(effect: &EffectNode) -> Result<EffectRenderGraph, EffectGraphBuildError> {
@@ -239,7 +217,7 @@ fn temporal_ops(
         .collect()
 }
 
-fn legacy_op(graph: &EffectRenderGraph) -> Option<HighlightRecoveryGrade> {
+fn recovery_op(graph: &EffectRenderGraph) -> Option<HighlightRecoveryGrade> {
     graph.nodes.iter().find_map(|node| match &node.kind {
         EffectGraphNodeKind::UnaryEffect {
             op: EffectRenderOp::HighlightRecovery { grade },
@@ -254,15 +232,11 @@ fn legacy_op(graph: &EffectRenderGraph) -> Option<HighlightRecoveryGrade> {
 }
 
 fn node_grade(effect: &EffectNode) -> ShadowHighlightGrade {
-    shadow_highlight_grade_from_node(effect, tt(0), WS)
-        .expect("fresh v2 node grade")
-        .expect("ShadowHighlight dialect")
+    shadow_highlight_grade_from_node(effect, tt(0), WS).expect("grade")
 }
 
 fn node_grade_at(effect: &EffectNode, time: TimelineTime) -> ShadowHighlightGrade {
-    shadow_highlight_grade_from_node(effect, time, WS)
-        .expect("fresh v2 node grade at time")
-        .expect("ShadowHighlight dialect")
+    shadow_highlight_grade_from_node(effect, time, WS).expect("grade at time")
 }
 
 /// Recorder for the exact bytes written by `hash_signature`.
@@ -423,30 +397,14 @@ fn validate_prepared(effect: &EffectNode) -> Result<(), EffectGraphBuildError> {
 }
 
 // ---------------------------------------------------------------------------
-// Schema: frozen legacy rows first, then twelve workbook-order rows
+// Schema and stable parameter identity
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fresh_shadow_highlight_schema_has_legacy_rows_plus_14_workbook_rows_in_order() {
+fn shadow_highlight_schema_has_fourteen_controls_in_order() {
     let fresh = EffectNode::with_defaults(EffectType::HighlightRecovery);
     let ordered = default_grouped_schema();
-    let mut expected_order = vec![
-        (
-            "threshold".to_owned(),
-            "起始阈值".to_owned(),
-            "高光恢复".to_owned(),
-        ),
-        (
-            "rolloff".to_owned(),
-            "过渡宽度".to_owned(),
-            "高光恢复".to_owned(),
-        ),
-        (
-            "strength".to_owned(),
-            "恢复强度".to_owned(),
-            "高光恢复".to_owned(),
-        ),
-    ];
+    let mut expected_order = Vec::new();
     for (parameter, label) in [
         ("auto_amounts", "自动数量"),
         ("shadow_amount", "阴影数量"),
@@ -471,32 +429,37 @@ fn fresh_shadow_highlight_schema_has_legacy_rows_plus_14_workbook_rows_in_order(
     }
     assert_eq!(
         ordered, expected_order,
-        "legacy rows first, then the twelve Stage-A and two Stage-B workbook-order rows"
+        "the twelve spatial and two temporal controls"
     );
-    assert_eq!(ordered.len(), 17);
-    assert_eq!(fresh.properties.iter().count(), 17);
+    assert_eq!(ordered.len(), 14);
+    assert_eq!(fresh.properties.iter().count(), 14);
     assert_eq!(
         instantiate_effect_node(EffectType::HighlightRecovery)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        17
+        14
     );
 
-    // No alternate or alias temporal keys; the two Stage-B keys above are the
+    // No alternate or alias temporal keys; the two temporal keys above are the
     // only temporal rows.
-    for absent in ["smoothing", "scene_detect", "auto", "temporal", "scene"] {
+    for absent in [
+        "threshold",
+        "rolloff",
+        "strength",
+        "smoothing",
+        "scene_detect",
+        "auto",
+        "temporal",
+        "scene",
+    ] {
         assert!(
             fresh.properties.property(&path(absent)).is_none(),
             "no alias key {absent}"
         );
     }
-    assert_ne!(id("threshold"), id("shadow_amount"));
-    for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
-        .into_iter()
-        .chain(SHADOW_HIGHLIGHT_V2_PARAMETER_IDS)
-    {
+    for parameter in SHADOW_HIGHLIGHT_PARAMETER_IDS {
         assert_eq!(
             id(parameter).as_str(),
             format!("mondrian.effect.builtin.highlight_recovery.{parameter}"),
@@ -652,44 +615,12 @@ fn fresh_shadow_highlight_schema_has_legacy_rows_plus_14_workbook_rows_in_order(
         assert_eq!(numeric[0].step, Some(step), "{parameter} step");
     }
 
-    // Frozen legacy schema is exactly the original three descriptors under
-    // 高光恢复; the fresh node carries them byte-identically and adds none of
-    // the v2 keys to the frozen helper.
-    let legacy = crate::effect::legacy_highlight_recovery_properties();
-    assert_eq!(legacy.iter().count(), 3);
-    for (parameter, default, minimum, maximum, step) in [
-        ("threshold", 1.0_f32, 0.0_f64, 16.0_f64, 0.01_f64),
-        ("rolloff", 1.0, 0.01, 16.0, 0.01),
-        ("strength", 1.0, 0.0, 1.0, 0.01),
-    ] {
-        assert_eq!(
-            legacy.property(&path(parameter)).expect("legacy descriptor").descriptor,
-            fresh
-                .properties
-                .property(&path(parameter))
-                .expect("fresh legacy row")
-                .descriptor,
-            "{parameter} legacy descriptor is frozen"
-        );
-        let schema = legacy.property(&path(parameter)).expect("legacy").descriptor.schema.clone();
-        assert_eq!(schema.value_type, PropertyValueType::Float);
-        assert_eq!(schema.default_value, float(default));
-        assert_eq!(schema.unit, ParameterUnit::Unitless);
-        let numeric = schema.numeric.as_ref().expect("legacy numeric");
-        assert_eq!(numeric[0].hard_range.min, minimum);
-        assert_eq!(numeric[0].hard_range.max, maximum);
-        assert_eq!(numeric[0].step, Some(step));
-    }
-    for parameter in SHADOW_HIGHLIGHT_V2_PARAMETER_IDS {
-        assert!(legacy.property(&path(parameter)).is_none());
-    }
-
     // Fresh graphs retain GPU admission and require a full input raster.
     let definition = effect_definition(&EffectType::HighlightRecovery).expect("definition");
     assert_eq!(
         definition.execution_contract().execution_modes,
         EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-        "both legacy and fresh graphs support Float32 GPU execution"
+        "Shadow/Highlight supports Float32 GPU execution"
     );
 
     assert!(!node_grade(&fresh).is_identity());
@@ -697,87 +628,33 @@ fn fresh_shadow_highlight_schema_has_legacy_rows_plus_14_workbook_rows_in_order(
 }
 
 // ---------------------------------------------------------------------------
-// Frozen legacy dialect: schema, serialization, op hash/route and pixels
+// Directly constructed chroma recovery operator
 // ---------------------------------------------------------------------------
 
 #[test]
-fn legacy_highlight_recovery_schema_subsets_op_hash_route_and_pixels_are_frozen() {
-    let full = legacy_node(&[
-        ("threshold", float(2.0)),
-        ("rolloff", float(0.75)),
-        ("strength", float(0.63)),
-    ]);
-    let threshold_only = legacy_subset(&[("threshold", float(2.0))], &["threshold"]);
-    let rolloff_only = legacy_subset(&[("rolloff", float(0.75))], &["rolloff"]);
-    let strength_only = legacy_subset(&[("strength", float(0.63))], &["strength"]);
-    let archived = legacy_subset(
-        &[("threshold", float(2.0)), ("strength", float(0.63))],
-        &["threshold", "strength"],
-    );
-    let empty = legacy_subset(&[], &[]);
-    let identity_strength = legacy_subset(&[("strength", float(0.0))], &["strength"]);
-
-    for subset in [
-        &full,
-        &threshold_only,
-        &rolloff_only,
-        &strength_only,
-        &archived,
-        &empty,
-    ] {
-        assert!(!shadow_highlight_uses_shadow_highlight_dialect(subset));
-        assert_eq!(
-            shadow_highlight_dialect(subset),
-            Ok(ShadowHighlightDialect::Legacy)
-        );
-        assert_eq!(
-            shadow_highlight_grade_from_node(subset, tt(0), WS),
-            Ok(None)
-        );
-        assert_eq!(shadow_op(&build(subset).expect("legacy builds")), None);
-    }
-    assert_eq!(
-        shadow_highlight_grade_from_node(&identity_strength, tt(0), WS),
-        Ok(None)
-    );
-    let identity_graph = build(&identity_strength).expect("identity legacy builds");
-    assert_eq!(legacy_op(&identity_graph), None);
-    assert_eq!(shadow_op(&identity_graph), None);
-
-    // Old builder defaults and full subset compile to the old chroma grade.
-    let expected_full = HighlightRecoveryGrade::new(2.0, 0.75, 0.63, WS).expect("legacy grade");
-    assert_eq!(
-        legacy_op(&build(&full).expect("full builds")),
-        Some(expected_full)
-    );
-    assert_eq!(
-        legacy_op(&build(&threshold_only).expect("threshold builds")),
-        Some(HighlightRecoveryGrade::new(2.0, 1.0, 1.0, WS).expect("grade"))
-    );
-    assert_eq!(
-        legacy_op(&build(&rolloff_only).expect("rolloff builds")),
-        Some(HighlightRecoveryGrade::new(1.0, 0.75, 1.0, WS).expect("grade"))
-    );
-    assert_eq!(
-        legacy_op(&build(&strength_only).expect("strength builds")),
-        Some(HighlightRecoveryGrade::new(1.0, 1.0, 0.63, WS).expect("grade"))
-    );
-    assert_eq!(
-        legacy_op(&build(&archived).expect("archived builds")),
-        Some(HighlightRecoveryGrade::new(2.0, 1.0, 0.63, WS).expect("grade"))
-    );
-    assert_eq!(
-        legacy_op(&build(&empty).expect("empty legacy builds")),
-        Some(HighlightRecoveryGrade::new(1.0, 1.0, 1.0, WS).expect("grade")),
-        "empty legacy bags keep the old threshold=rolloff=strength=1 defaults"
-    );
-
-    // Old CPU Float32 pixels are frozen: the node path equals the old
-    // HighlightRecoveryGrade math applied to every positive-coverage pixel.
+fn direct_highlight_recovery_keeps_pixel_hash_and_gpu_contracts() {
+    let expected_full = HighlightRecoveryGrade::new(2.0, 0.75, 0.63, WS).unwrap();
+    let full_op = EffectRenderOp::HighlightRecovery { grade: expected_full };
+    let mut builder = crate::EffectGraphBuilderState::new();
+    builder.append_unary(full_op.clone());
+    let compiled = crate::compile_reference_render_graph(builder.finish()).unwrap();
     let width = 13usize;
     let height = 11usize;
     let pixels = test_frame(width, height);
-    let actual = run_frame(&full, &pixels, width as u32, height as u32, tt(0));
+    let view = EffectFloatFrameView::new(
+        EffectFrameExtent::new(width as u32, height as u32),
+        EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        ),
+        ImageSampling::UNIT_SQUARE,
+        &pixels,
+    );
+    let actual = apply_compiled_effect_graph_rgba_f32(view, &compiled, 0)
+        .unwrap()
+        .pixels()
+        .to_vec();
     let mut expected_pixels = pixels.clone();
     for pixel in &mut expected_pixels {
         if pixel[3].clamp(0.0, 1.0) > 0.0 {
@@ -789,7 +666,7 @@ fn legacy_highlight_recovery_schema_subsets_op_hash_route_and_pixels_are_frozen(
     }
     assert_eq!(
         actual, expected_pixels,
-        "legacy CPU Float32 pixels are frozen"
+        "point CPU Float32 pixels are frozen"
     );
     assert_eq!(
         run_ops(
@@ -799,7 +676,7 @@ fn legacy_highlight_recovery_schema_subsets_op_hash_route_and_pixels_are_frozen(
             height as u32,
         ),
         actual,
-        "legacy node path equals its old op path"
+        "direct unary graph agrees with reference plan"
     );
     for (index, original) in pixels.iter().enumerate() {
         assert_eq!(
@@ -810,21 +687,20 @@ fn legacy_highlight_recovery_schema_subsets_op_hash_route_and_pixels_are_frozen(
     }
 
     // Raw RGBA8 path still transforms pixels and leaves alpha-0 pixels alone.
-    // (The full legacy fixture's threshold=2 is above the normalized 8-bit
-    // range, so this probe uses a low-threshold legacy grade to observe the
+    // (The full point fixture's threshold=2 is above the normalized 8-bit
+    // range, so this probe uses a low-threshold point grade to observe the
     // unchanged old raw computation.)
-    let legacy_grade_op = EffectRenderOp::HighlightRecovery { grade: expected_full };
     let raw_grade_op = EffectRenderOp::HighlightRecovery {
-        grade: HighlightRecoveryGrade::new(0.2, 0.5, 1.0, WS).expect("raw legacy grade"),
+        grade: HighlightRecoveryGrade::new(0.2, 0.5, 1.0, WS).expect("raw point grade"),
     };
     let mut raw = vec![0u8, 64, 128, 255, 255, 40, 90, 0, 10, 20, 30, 1];
     let before_raw = raw.clone();
     crate::adjustment::apply_render_op(&mut raw, 3, 1, &raw_grade_op, 0)
-        .expect("legacy raw u8 path");
+        .expect("point raw u8 path");
     assert_ne!(raw, before_raw);
-    assert_eq!(raw[7], 0, "alpha 0 pixel untouched by legacy raw path");
+    assert_eq!(raw[7], 0, "alpha 0 pixel untouched by point raw path");
 
-    // Frozen old hash bytes/tag/shape/cost/contract.
+    // Point operation hash bytes/tag/shape/cost/contract.
     let mut expected_hash = RecordingHasher::default();
     17u8.hash(&mut expected_hash);
     for value in [2.0_f32, 0.75, 0.63] {
@@ -833,25 +709,22 @@ fn legacy_highlight_recovery_schema_subsets_op_hash_route_and_pixels_are_frozen(
     for value in WS.luminance_coefficients() {
         value.to_bits().hash(&mut expected_hash);
     }
-    let legacy_hash = op_hash_bytes(&legacy_grade_op);
+    let point_hash = op_hash_bytes(&full_op);
     assert_eq!(
-        legacy_hash, expected_hash.bytes,
-        "legacy hash bytes are frozen"
+        point_hash, expected_hash.bytes,
+        "point hash bytes are frozen"
     );
-    assert_eq!(hash_tag(&legacy_grade_op), 17);
-    assert_eq!(shape_tag(&legacy_grade_op), 18);
-    assert_eq!(legacy_grade_op.estimated_cost(), 1);
-    assert_eq!(
-        crate::adjustment::render_op_f32_scratch_frames(&legacy_grade_op),
-        0
-    );
-    let requirements = crate::graph::render_op_requirements(&legacy_grade_op);
+    assert_eq!(hash_tag(&full_op), 17);
+    assert_eq!(shape_tag(&full_op), 18);
+    assert_eq!(full_op.estimated_cost(), 1);
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&full_op), 0);
+    let requirements = crate::graph::render_op_requirements(&full_op);
     assert_eq!(
         requirements.execution_modes,
         EffectExecutionModes::CPU_U8
             .union(EffectExecutionModes::CPU_F32)
             .union(EffectExecutionModes::GPU_F32),
-        "legacy HighlightRecovery keeps its raw CPU U8 path plus CPU/GPU Float32"
+        "point HighlightRecovery keeps its raw CPU U8 path plus CPU/GPU Float32"
     );
     assert_eq!(requirements.determinism, EffectDeterminism::Deterministic);
     assert_eq!(
@@ -862,12 +735,8 @@ fn legacy_highlight_recovery_schema_subsets_op_hash_route_and_pixels_are_frozen(
         requirements.temporal_input,
         EffectTemporalInputExtent::CURRENT_FRAME
     );
-    assert!(crate::gpu_pipeline::spatial_pass_for(&legacy_grade_op).is_none());
+    assert!(crate::gpu_pipeline::spatial_pass_for(&full_op).is_none());
 
-    // Legacy GPU admission, lowering to the old point op and point-kind lane
-    // are unchanged.
-    let compiled = compile_clip_effect_graph(std::slice::from_ref(&full), &[], tt(0), WS)
-        .expect("legacy compile");
     assert!(compiled
         .execution_envelope()
         .admit_single_frame_backend(
@@ -875,99 +744,35 @@ fn legacy_highlight_recovery_schema_subsets_op_hash_route_and_pixels_are_frozen(
             EffectWorkingPrecision::Float32
         )
         .is_ok());
-    let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("legacy GPU plan");
+    let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("point GPU plan");
     assert!(matches!(
         plan.operations(),
         [crate::EffectGpuPointOp::HighlightRecovery { grade }] if *grade == expected_full
     ));
     assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
 
-    // Serialization: legacy rows only, never backfilled with v2 keys; every
-    // legal subset validates against the frozen contract.
-    let serialized = serde_json::to_value(&full).expect("serialize legacy");
-    let bag = serialized["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 3);
-    for parameter in SHADOW_HIGHLIGHT_V2_PARAMETER_IDS {
-        assert!(
-            !bag.contains_key(&path(parameter)),
-            "legacy JSON grew {parameter}"
-        );
-    }
-    let reopened: EffectNode = serde_json::from_value(serialized).expect("reopen legacy");
-    assert_eq!(reopened.properties.iter().count(), 3);
-    assert_eq!(signature(&reopened), signature(&full));
-    assert_eq!(
-        run_frame(&reopened, &pixels, width as u32, height as u32, tt(0)),
-        actual
-    );
-    let archived_json = serde_json::to_value(&archived).expect("serialize archived");
-    assert_eq!(
-        archived_json["properties"]["properties"]
-            .as_object()
-            .expect("property map")
-            .len(),
-        2,
-        "the archived threshold+strength subset is never backfilled"
-    );
-    for legal in [
-        &full,
-        &threshold_only,
-        &rolloff_only,
-        &strength_only,
-        &archived,
-        &empty,
-        &identity_strength,
-    ] {
-        validate_prepared(legal).expect("legal legacy subset validates");
-    }
-
-    // A tampered legacy descriptor fails against the frozen contract, not the
-    // fresh v2 schema.
-    let mut tampered = serde_json::to_value(&threshold_only).expect("serialize legacy");
-    tampered["properties"]["properties"][path("threshold")]["descriptor"]["schema"]
-        ["default_value"] = serde_json::json!({"Float": 0.5});
-    let tampered: EffectNode = serde_json::from_value(tampered).expect("deserialize tampered");
-    let error = validate_prepared(&tampered).expect_err("tampered legacy schema must fail");
-    invalid(&error, "frozen contract");
-    invalid(&error, "threshold");
-
-    // Legacy-only value validation stays the old grade's business: out-of-range
-    // threshold fails closed with the old parameter name, never a v2 error.
-    // (The JSON round-trip bypasses the authoring setter's own range check, as
-    // an older/edited project file can carry such a value.)
-    let bad_threshold = replace(
-        &legacy_node(&[]),
-        "threshold",
-        serde_json::json!({"Float": 17.0}),
-    );
-    let error = build(&bad_threshold).expect_err("legacy threshold 17 must fail");
-    invalid(&error, "highlight");
-    invalid(&error, "threshold");
+    assert!(HighlightRecoveryGrade::new(2., 0.75, 0., WS).unwrap().is_identity());
+    assert_eq!(raw[4..8], before_raw[4..8]);
 }
 
 // ---------------------------------------------------------------------------
-// Fresh default graph parity, serialization and inert legacy rows
+// Static graph parity and serialization
 // ---------------------------------------------------------------------------
 
 #[test]
 fn fresh_default_emits_one_shadow_highlight_op_and_cpu_pixels_match_frame_kernel() {
     let fresh = fresh_node(&[]);
-    assert!(shadow_highlight_uses_shadow_highlight_dialect(&fresh));
-    assert_eq!(
-        shadow_highlight_dialect(&fresh),
-        Ok(ShadowHighlightDialect::ShadowHighlightTemporal)
-    );
     assert_eq!(
         shadow_highlight_grade_from_node(&fresh, tt(0), WS),
-        Ok(Some(ShadowHighlightGrade::default()))
+        Ok(ShadowHighlightGrade::default())
     );
     let graph = build(&fresh).expect("default fresh Highlight Recovery compiles");
     assert_eq!(shadow_op(&graph), Some(ShadowHighlightGrade::default()));
     assert_eq!(shadow_op_count(&graph), 1);
     assert_eq!(
-        legacy_op(&graph),
+        recovery_op(&graph),
         None,
-        "fresh default must not emit the legacy op"
+        "fresh default must not emit the point op"
     );
 
     let width = 19usize;
@@ -1026,27 +831,23 @@ fn fresh_default_emits_one_shadow_highlight_op_and_cpu_pixels_match_frame_kernel
     assert!(node_grade(&identity).is_identity());
     let identity_graph = build(&identity).expect("blend-100 compiles");
     assert_eq!(shadow_op(&identity_graph), None);
-    assert_eq!(legacy_op(&identity_graph), None);
+    assert_eq!(recovery_op(&identity_graph), None);
     assert_eq!(
         run_frame(&identity, &pixels, width as u32, height as u32, tt(0)),
         pixels
     );
 
-    // Fresh serialization carries all 17 rows and round-trips exactly.
     let serialized = serde_json::to_value(&fresh).expect("serialize fresh");
     let bag = serialized["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 17);
-    for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
-        .into_iter()
-        .chain(SHADOW_HIGHLIGHT_V2_PARAMETER_IDS)
-    {
+    assert_eq!(bag.len(), 14);
+    for parameter in SHADOW_HIGHLIGHT_PARAMETER_IDS {
         assert!(
             bag.contains_key(&path(parameter)),
             "fresh JSON missing {parameter}"
         );
     }
-    let reopened: EffectNode = serde_json::from_value(serialized).expect("deserialize fresh v2");
-    assert_eq!(reopened.properties.iter().count(), 17);
+    let reopened: EffectNode = serde_json::from_value(serialized).expect("deserialize fresh");
+    assert_eq!(reopened.properties.iter().count(), 14);
     assert_eq!(node_grade(&reopened), ShadowHighlightGrade::default());
     assert_eq!(signature(&reopened), signature(&fresh));
     assert_eq!(
@@ -1054,43 +855,9 @@ fn fresh_default_emits_one_shadow_highlight_op_and_cpu_pixels_match_frame_kernel
         actual
     );
 
-    // Preserved Stage-A 15-descriptor bag: accepted as temporal-off, emits the
-    // unchanged Stage-A op with the same bytes and bit-identical pixels as the
-    // fresh Stage-B default instance (whose smoothing is zero/inactive because
-    // auto_amounts is false).
-    let stage_a = stage_a_bag(&[]);
-    assert_eq!(stage_a.properties.iter().count(), 15);
-    assert!(stage_a.properties.property(&path("temporal_smoothing")).is_none());
-    assert!(stage_a.properties.property(&path("scene_detection")).is_none());
-    assert!(shadow_highlight_uses_shadow_highlight_dialect(&stage_a));
-    assert_eq!(
-        shadow_highlight_dialect(&stage_a),
-        Ok(ShadowHighlightDialect::ShadowHighlight)
-    );
-    assert_eq!(node_grade(&stage_a), ShadowHighlightGrade::default());
-    let stage_a_graph = build(&stage_a).expect("Stage-A bag compiles");
-    assert_eq!(
-        shadow_op(&stage_a_graph),
-        Some(ShadowHighlightGrade::default())
-    );
-    assert!(temporal_ops(&stage_a_graph).is_empty());
-    assert_eq!(
-        op_hash_bytes(&EffectRenderOp::ShadowHighlight { grade: node_grade(&stage_a) }),
-        op_hash_bytes(&EffectRenderOp::ShadowHighlight { grade: node_grade(&fresh) }),
-        "Stage-A 15 bag and fresh Stage-B default share the unchanged Stage-A hash bytes"
-    );
-    assert_eq!(
-        run_frame(&stage_a, &pixels, width as u32, height as u32, tt(0)),
-        actual,
-        "Stage-A bag is temporal-off and byte-identical to fresh default pixels"
-    );
     // A nonzero temporal smoothing with auto_amounts=false is inert: still the
-    // static Stage-A op (and still the same hash bytes / pixels).
+    // static spatial op (and still the same hash bytes / pixels).
     let inert_temporal = fresh_node(&[("temporal_smoothing", float(2.0))]);
-    assert_eq!(
-        shadow_highlight_dialect(&inert_temporal),
-        Ok(ShadowHighlightDialect::ShadowHighlightTemporal)
-    );
     let inert_graph = build(&inert_temporal).expect("inert temporal smoothing compiles");
     assert_eq!(shadow_op(&inert_graph), Some(node_grade(&inert_temporal)));
     assert!(temporal_ops(&inert_graph).is_empty());
@@ -1100,33 +867,7 @@ fn fresh_default_emits_one_shadow_highlight_op_and_cpu_pixels_match_frame_kernel
         "smoothing without Auto Amounts is inert"
     );
 
-    // Inert legacy rows: editing threshold/rolloff/strength on a v2 bag changes
-    // neither grade, hash/signature nor pixels.
-    let inert = fresh_node(&[
-        ("threshold", float(7.0)),
-        ("rolloff", float(4.0)),
-        ("strength", float(0.2)),
-    ]);
-    assert_eq!(node_grade(&inert), ShadowHighlightGrade::default());
-    assert_eq!(signature(&inert), signature(&fresh));
-    assert_eq!(
-        run_frame(&inert, &pixels, width as u32, height as u32, tt(0)),
-        actual
-    );
-
-    // A v2 blend-100 identity bag cannot fall back to the legacy op even when
-    // the inert legacy rows carry an active old strength.
-    let identity_with_old_strength = fresh_node(&[
-        ("blend_with_original", float(100.0)),
-        ("threshold", float(2.0)),
-        ("rolloff", float(0.75)),
-        ("strength", float(0.9)),
-    ]);
-    let identity_old_graph =
-        build(&identity_with_old_strength).expect("blend-100 + legacy values compiles");
-    assert_eq!(shadow_op(&identity_old_graph), None);
-    assert_eq!(legacy_op(&identity_old_graph), None);
-
+    assert_eq!(signature(&inert_temporal), signature(&fresh));
     // A fresh non-default grade equals the kernel for explicitly authored
     // workbook controls (stage order survives the graph).
     let configured = fresh_node(&[
@@ -1163,192 +904,63 @@ fn fresh_default_emits_one_shadow_highlight_op_and_cpu_pixels_match_frame_kernel
     assert_eq!(
         run_frame(&configured, &pixels, width as u32, height as u32, tt(0)),
         kernel,
-        "configured v2 graph equals the frame kernel"
+        "configured graph equals the frame kernel"
     );
 }
 
 // ---------------------------------------------------------------------------
-// Structural dialect selection and fail-closed malformed bags
+// Structural errors
 // ---------------------------------------------------------------------------
 
 #[test]
-fn dialect_selection_is_structural_and_requires_the_complete_seventeen_key_bag() {
+fn shadow_highlight_requires_fourteen_distinct_controls() {
     let fresh = fresh_node(&[]);
-    let legacy = legacy_node(&[
-        ("threshold", float(2.0)),
-        ("rolloff", float(0.75)),
-        ("strength", float(0.63)),
-    ]);
-    let empty_legacy = legacy_subset(&[], &[]);
-
-    // Removing any one of the 17 canonical keys (including either temporal key)
-    // keeps the bag structurally v2 when a v2 key remains, and fails as
-    // MissingParameter naming that key.
-    for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
-        .into_iter()
-        .chain(SHADOW_HIGHLIGHT_V2_PARAMETER_IDS)
-    {
+    for parameter in SHADOW_HIGHLIGHT_PARAMETER_IDS {
         let partial = remove(&fresh, parameter);
-        assert!(
-            shadow_highlight_uses_shadow_highlight_dialect(&partial),
-            "missing {parameter} is still structurally v2"
-        );
         assert_eq!(
-            shadow_highlight_dialect(&partial),
-            Err(ShadowHighlightError::MissingParameter { parameter }),
-            "removing {parameter}"
+            shadow_highlight_grade_from_node(&partial, tt(0), WS),
+            Err(ShadowHighlightError::MissingParameter { parameter })
         );
-        let error = build(&partial).expect_err("partial v2 must fail graph build");
-        invalid(&error, "shadow/highlight");
-        invalid(&error, parameter);
-        let error = validate_prepared(&partial).expect_err("partial v2 must fail prepared gate");
-        invalid(&error, parameter);
+        reject_layout(&partial);
     }
-
-    // Explicit Stage-A 15-descriptor bag (no temporal key) is accepted as
-    // temporal-off and compiles to the old Stage-A op. Removing any Stage-A
-    // key from that bag stays a partial Stage-A bag and fails closed.
-    let stage_a = stage_a_bag(&[]);
-    assert!(shadow_highlight_uses_shadow_highlight_dialect(&stage_a));
-    assert_eq!(
-        shadow_highlight_dialect(&stage_a),
-        Ok(ShadowHighlightDialect::ShadowHighlight)
-    );
-    assert_eq!(
-        shadow_op(&build(&stage_a).expect("Stage-A bag builds")),
-        Some(ShadowHighlightGrade::default())
-    );
-    validate_prepared(&stage_a).expect("Stage-A 15 bag validates");
-    for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
-        .into_iter()
-        .chain(SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS)
-    {
-        let partial = remove(&stage_a, parameter);
-        assert!(
-            shadow_highlight_uses_shadow_highlight_dialect(&partial),
-            "Stage-A partial missing {parameter} still carries other v2 keys"
-        );
-        assert_eq!(
-            shadow_highlight_dialect(&partial),
-            Err(ShadowHighlightError::MissingParameter { parameter }),
-            "Stage-A bag missing {parameter}"
-        );
-        assert!(build(&partial).is_err());
-        assert!(validate_prepared(&partial).is_err());
+    let no_time = remove(&remove(&fresh, "scene_detection"), "temporal_smoothing");
+    reject_layout(&no_time);
+    let retired = retired_controls();
+    for mask in 0u32..8 {
+        let mut subset = retired.clone();
+        for (bit, key) in ["threshold", "rolloff", "strength"].iter().enumerate() {
+            if (mask & (1 << bit)) == 0 {
+                subset = remove(&subset, key);
+            }
+        }
+        reject_layout(&subset);
+        if mask == 0 {
+            continue;
+        }
+        for mut incompatible in [fresh.clone(), no_time.clone()] {
+            for (_, row) in subset.properties.iter() {
+                incompatible.properties.upsert(row.clone());
+            }
+            reject_layout(&incompatible);
+        }
     }
-    // A Stage-A bag plus only one temporal key is a malformed Stage-B bag, not
-    // a Stage-A bag with a default silently filled for the other key.
-    let one_temporal = fresh_node(&[]);
-    let one_temporal = remove(&one_temporal, "scene_detection");
-    assert_eq!(
-        shadow_highlight_dialect(&one_temporal),
-        Err(ShadowHighlightError::MissingParameter { parameter: "scene_detection" })
-    );
-    let other_temporal = remove(&fresh_node(&[]), "temporal_smoothing");
-    assert_eq!(
-        shadow_highlight_dialect(&other_temporal),
-        Err(ShadowHighlightError::MissingParameter { parameter: "temporal_smoothing" })
-    );
-
-    // Legacy subsets (including the empty bag and one-key subsets) are legal.
-    for subset in [
-        &legacy,
-        &legacy_subset(&[("threshold", float(2.0))], &["threshold"]),
-        &legacy_subset(&[("rolloff", float(0.75))], &["rolloff"]),
-        &legacy_subset(&[("strength", float(0.63))], &["strength"]),
-        &empty_legacy,
-    ] {
-        assert!(!shadow_highlight_uses_shadow_highlight_dialect(subset));
-        assert_eq!(
-            shadow_highlight_dialect(subset),
-            Ok(ShadowHighlightDialect::Legacy)
-        );
-        validate_prepared(subset).expect("legacy subset validates");
+    for other in [with_duplicate_identity(&fresh), with_unknown_key(&fresh)] {
+        reject_layout(&other);
     }
-
-    // A legacy bag carrying one v2 key is structurally v2: the first missing
-    // canonical key (shadow_amount, since the three legacy keys are present)
-    // is reported and the old builder/legacy fallback is never used.
-    let mut mixed = legacy.clone();
-    add_v2_descriptor(&mut mixed, "auto_amounts");
-    assert!(shadow_highlight_uses_shadow_highlight_dialect(&mixed));
-    assert_eq!(
-        shadow_highlight_dialect(&mixed),
-        Err(ShadowHighlightError::MissingParameter { parameter: "shadow_amount" })
-    );
-    let error = build(&mixed).expect_err("mixed legacy+one-v2 bag fails closed");
-    invalid(&error, "shadow_amount");
-    let error = validate_prepared(&mixed).expect_err("mixed bag fails prepared gate");
-    invalid(&error, "shadow_amount");
-    assert_eq!(
-        shadow_op(&build(&fresh).expect("fresh builds")),
-        Some(ShadowHighlightGrade::default())
-    );
-
-    // Extra unknown key, duplicate identity and duplicate canonical identity
-    // are MixedDialect; the structural predicate still classifies malformed v2
-    // bags as v2 so the Inspector never shows them as editable legacy rows.
-    let unknown = with_unknown_key(&fresh);
-    assert!(shadow_highlight_uses_shadow_highlight_dialect(&unknown));
-    assert_eq!(
-        shadow_highlight_dialect(&unknown),
-        Err(ShadowHighlightError::MixedDialect)
-    );
-    let error = build(&unknown).expect_err("unknown key fails closed");
-    invalid(&error, "shadow/highlight");
-    let error = validate_prepared(&unknown).expect_err("unknown key fails prepared gate");
-    invalid(&error, "shadow/highlight");
-    let duplicate = with_duplicate_identity(&fresh);
-    assert!(shadow_highlight_uses_shadow_highlight_dialect(&duplicate));
-    assert_eq!(
-        shadow_highlight_dialect(&duplicate),
-        Err(ShadowHighlightError::MixedDialect)
-    );
-    assert!(build(&duplicate).is_err());
-    assert!(validate_prepared(&duplicate).is_err());
-
-    // Unknown keys on a legacy bag are MixedDialect too (and do not select v2).
-    let legacy_unknown = with_unknown_key(&legacy);
-    assert!(!shadow_highlight_uses_shadow_highlight_dialect(
-        &legacy_unknown
-    ));
-    assert_eq!(
-        shadow_highlight_dialect(&legacy_unknown),
-        Err(ShadowHighlightError::MixedDialect)
-    );
-
-    // Wrong effect type is a typed error for both classification and grade.
+    // Wrong effect type must fail before parameter evaluation.
     for other in [
         EffectNode::with_defaults(EffectType::BasicCorrection),
         EffectNode::with_defaults(EffectType::LumaKey),
     ] {
-        assert!(!shadow_highlight_uses_shadow_highlight_dialect(&other));
-        assert_eq!(
-            shadow_highlight_dialect(&other),
-            Err(ShadowHighlightError::WrongEffectType)
-        );
         assert_eq!(
             shadow_highlight_grade_from_node(&other, tt(0), WS),
             Err(ShadowHighlightError::WrongEffectType)
         );
     }
-
-    // Complete fresh: both legacy edits and v2 edits are structurally valid and
-    // only the v2 values affect the grade/hash.
-    let mut edited = fresh.clone();
-    edited
-        .set_static_value_by_parameter(&id("threshold"), float(7.0))
-        .expect("edit inert threshold");
-    assert_eq!(
-        shadow_highlight_dialect(&edited),
-        Ok(ShadowHighlightDialect::ShadowHighlightTemporal)
-    );
-    assert_eq!(node_grade(&edited), ShadowHighlightGrade::default());
-    validate_prepared(&edited).expect("v2 with valid in-range legacy edits validates");
 }
 
 #[test]
-fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
+fn shadow_highlight_validation_fails_closed_with_parameter_names_for_every_control() {
     let base = fresh_node(&[]);
     let definition = effect_definition(&EffectType::HighlightRecovery).expect("definition");
     let mut invalid_cases: Vec<(&str, serde_json::Value, &str)> = vec![
@@ -1503,8 +1115,6 @@ fn v2_validation_fails_closed_with_parameter_names_for_every_control() {
     assert!(!min_grade.is_identity());
     validate_prepared(&minimum).expect("all-min endpoints validate");
 
-    // Auto is a Bool switch with both values accepted; legacy v2 rows are not
-    // read by grade evaluation even when they are edited in range.
     let auto_on = fresh_node(&[("auto_amounts", boolean(true))]);
     assert!(node_grade(&auto_on).parameters().auto_amounts);
     let auto_off = fresh_node(&[("auto_amounts", boolean(false))]);
@@ -1540,7 +1150,7 @@ fn animation_evaluates_controls_per_frame_and_invalid_frames_fail_closed() {
     }
     assert_eq!(
         node.properties.iter().count(),
-        17,
+        14,
         "animation adds no scalar aliases"
     );
     let at0 = node_grade_at(&node, tt(0));
@@ -1601,11 +1211,11 @@ fn animation_evaluates_controls_per_frame_and_invalid_frames_fail_closed() {
 }
 
 // ---------------------------------------------------------------------------
-// Hash sensitivity: all twelve controls + working space; inert legacy rows
+// Hash sensitivity of spatial controls and working space
 // ---------------------------------------------------------------------------
 
 #[test]
-fn hash_includes_all_12_controls_and_working_space_and_ignores_legacy_rows() {
+fn hash_includes_all_spatial_controls_and_working_space() {
     let fresh = fresh_node(&[]);
     let base_grade = node_grade(&fresh);
     let base_op = EffectRenderOp::ShadowHighlight { grade: base_grade };
@@ -1704,15 +1314,17 @@ fn hash_includes_all_12_controls_and_working_space_and_ignores_legacy_rows() {
         assert_eq!(node_grade(&changed_node), changed_grade);
     }
 
-    // Legacy three values are never hashed or read in v2; even swapped within
-    // valid ranges they leave grade, hash and pixels intact.
+    // With automatic amounts disabled, time parameters do not affect spatial output.
     let width = 9usize;
     let height = 5usize;
     let pixels = test_frame(width, height);
     let base_pixels = run_frame(&fresh, &pixels, width as u32, height as u32, tt(0));
-    for (parameter, value) in [("threshold", 7.0_f32), ("rolloff", 4.0), ("strength", 0.2)] {
+    for (parameter, value) in [("temporal_smoothing", 7.), ("scene_detection", 0.2)] {
         let changed = fresh_node(&[(parameter, float(value))]);
-        assert_eq!(node_grade(&changed), base_grade);
+        assert_eq!(
+            node_grade(&changed).parameters().auto_amounts,
+            base_grade.parameters().auto_amounts
+        );
         assert_eq!(
             signature(&changed),
             signature(&fresh),
@@ -1724,12 +1336,6 @@ fn hash_includes_all_12_controls_and_working_space_and_ignores_legacy_rows() {
             "{parameter} must not change pixels"
         );
     }
-    let inert = fresh_node(&[
-        ("threshold", float(7.0)),
-        ("rolloff", float(4.0)),
-        ("strength", float(0.2)),
-    ]);
-    assert_eq!(signature(&inert), signature(&fresh));
 
     // Under auto the manual amounts are ignored by the formula but still
     // hashed: different manual amounts change the key yet render identically.
@@ -1768,7 +1374,7 @@ fn hash_includes_all_12_controls_and_working_space_and_ignores_legacy_rows() {
             ShadowHighlightGrade::new(ShadowHighlightParameters::default(), space).expect("space");
         assert_eq!(
             shadow_highlight_grade_from_node(&fresh, tt(0), space),
-            Ok(Some(space_grade))
+            Ok(space_grade)
         );
         space_hashes.insert(op_hash_bytes(&EffectRenderOp::ShadowHighlight {
             grade: space_grade,
@@ -1796,7 +1402,7 @@ fn hash_includes_all_12_controls_and_working_space_and_ignores_legacy_rows() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn shadow_highlight_rejects_explicit_display_histograms_for_both_dialects() {
+fn shadow_highlight_rejects_explicit_display_histograms_for_both_operations() {
     let domain =
         crate::EffectColorDomainContract::preserving(EffectColorDomain::DisplayEncodedRgb {
             color_space: mondrian_core::ColorSpace::Rec709,
@@ -1819,36 +1425,17 @@ fn shadow_highlight_rejects_explicit_display_histograms_for_both_dialects() {
 }
 
 #[test]
-fn shadow_highlight_previous_captions_preserve_animated_values() {
-    for mut node in [fresh_node(&[]), stage_a_bag(&[])] {
-        let has_temporal = node.properties.property(&path("scene_detection")).is_some();
-        let parameter = if has_temporal {
-            "scene_detection"
-        } else {
-            "shadow_amount"
-        };
+fn shadow_highlight_roundtrips_animated_spatial_and_temporal_parameters() {
+    for parameter in ["scene_detection", "shadow_amount"] {
+        let mut node = fresh_node(&[]);
         for (t, value) in [(0, 0.25), (10, 0.75)] {
             node.properties
                 .set_keyframe(&path(parameter), Keyframe::linear(tt(t), float(value)))
                 .unwrap();
         }
-        let mut saved = serde_json::to_value(&node).unwrap();
-        if has_temporal {
-            for (name, caption) in [
-                ("temporal_smoothing", "瞬时平滑（秒）"),
-                ("scene_detection", "场景检测"),
-            ] {
-                saved["properties"]["properties"][path(name)]["descriptor"]["display_name"] =
-                    caption.into();
-            }
-        }
-        let previous: EffectNode = serde_json::from_value(saved).unwrap();
-        if has_temporal {
-            assert_eq!(
-                previous.properties.property(&path(parameter)).unwrap().descriptor.display_name,
-                "场景检测"
-            );
-        }
+        let previous: EffectNode =
+            serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+        assert_eq!(previous, node);
         for frame in [0, 5, 10] {
             let graph =
                 compile_clip_effect_graph(std::slice::from_ref(&previous), &[], tt(frame), WS)
@@ -1878,13 +1465,13 @@ fn shadow_highlight_tags_cost_scratch_requirements_names_and_gpu_admission() {
         2
     );
 
-    let legacy_op = EffectRenderOp::HighlightRecovery {
-        grade: HighlightRecoveryGrade::new(2.0, 0.75, 0.63, WS).expect("legacy grade"),
+    let recovery_op = EffectRenderOp::HighlightRecovery {
+        grade: HighlightRecoveryGrade::new(2.0, 0.75, 0.63, WS).expect("point grade"),
     };
-    assert_eq!(hash_tag(&legacy_op), 17);
-    assert_eq!(shape_tag(&legacy_op), 18);
-    assert_ne!(hash_tag(&op), hash_tag(&legacy_op));
-    assert_ne!(shape_tag(&op), shape_tag(&legacy_op));
+    assert_eq!(hash_tag(&recovery_op), 17);
+    assert_eq!(shape_tag(&recovery_op), 18);
+    assert_ne!(hash_tag(&op), hash_tag(&recovery_op));
+    assert_ne!(shape_tag(&op), shape_tag(&recovery_op));
     for consumed in [1u8, 5, 6, 17, 18, 194, 195, 196, 197] {
         assert_ne!(
             hash_tag(&op),
@@ -1940,15 +1527,15 @@ fn shadow_highlight_tags_cost_scratch_requirements_names_and_gpu_admission() {
         "shadow_highlight"
     );
     assert_eq!(
-        crate::execution::effect_render_op_name(&legacy_op),
+        crate::execution::effect_render_op_name(&recovery_op),
         "highlight_recovery"
     );
     assert_eq!(
-        crate::gpu_plan::operation_name(&legacy_op),
+        crate::gpu_plan::operation_name(&recovery_op),
         "highlight_recovery"
     );
     assert_eq!(
-        crate::temporal_execution::render_op_name(&legacy_op),
+        crate::temporal_execution::render_op_name(&recovery_op),
         "highlight_recovery"
     );
 
@@ -2021,20 +1608,16 @@ fn shadow_highlight_tags_cost_scratch_requirements_names_and_gpu_admission() {
         "five f32 planes (20 bytes/px) are charged as two frame-equivalents"
     );
 
-    // Legacy HighlightRecovery still gets GPU admission and lowers to the old
-    // fused point op.
-    let legacy_fixture = legacy_node(&[("threshold", float(2.0)), ("strength", float(0.63))]);
-    let legacy_compiled =
-        compile_clip_effect_graph(std::slice::from_ref(&legacy_fixture), &[], tt(0), WS)
-            .expect("legacy compile");
-    assert!(legacy_compiled
+    let compiled_point =
+        compile_reference_effect_graph(&EffectRenderPlan { ops: vec![recovery_op] }).unwrap();
+    assert!(compiled_point
         .execution_envelope()
         .admit_single_frame_backend(
             EffectProcessingBackend::Gpu,
             EffectWorkingPrecision::Float32
         )
         .is_ok());
-    let plan = lower_effect_graph_to_gpu_plan(&legacy_compiled).expect("legacy GPU plan");
+    let plan = lower_effect_graph_to_gpu_plan(&compiled_point).unwrap();
     assert!(matches!(
         plan.operations(),
         [crate::EffectGpuPointOp::HighlightRecovery { .. }]
@@ -2046,20 +1629,10 @@ fn shadow_highlight_tags_cost_scratch_requirements_names_and_gpu_admission() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn prepared_schema_gate_accepts_legacy_subsets_and_complete_v2_and_rejects_partial_or_mixed() {
+fn prepared_schema_gate_rejects_noncanonical_shadow_highlight() {
     let fresh = fresh_node(&[]);
-    let legacy = legacy_node(&[
-        ("threshold", float(2.0)),
-        ("rolloff", float(0.75)),
-        ("strength", float(0.63)),
-    ]);
-    let empty_legacy = legacy_subset(&[], &[]);
-    let threshold_only = legacy_subset(&[("threshold", float(2.0))], &["threshold"]);
-
-    for legal in [&fresh, &legacy, &empty_legacy, &threshold_only] {
-        validate_prepared(legal).expect("legal bag validates against the bound definition");
-    }
-    // The prepared gate validates the v2 grade at time zero with the canonical
+    validate_prepared(&fresh).expect("complete schema");
+    // The prepared gate validates the grade at time zero with the canonical
     // working space; every valid endpoint passes.
     let maximum = fresh_node(&[
         ("shadow_amount", float(100.0)),
@@ -2072,56 +1645,21 @@ fn prepared_schema_gate_accepts_legacy_subsets_and_complete_v2_and_rejects_parti
     ]);
     validate_prepared(&maximum).expect("max endpoints validate in prepared");
 
-    // Tampered v2 descriptor schema must match the bound definition.
-    let mut tampered_v2 = serde_json::to_value(&fresh).expect("serialize fresh");
-    tampered_v2["properties"]["properties"][path("shadow_amount")]["descriptor"]["schema"]
+    // Tampered descriptor schema must match the bound definition.
+    let mut tampered_member = serde_json::to_value(&fresh).expect("serialize fresh");
+    tampered_member["properties"]["properties"][path("shadow_amount")]["descriptor"]["schema"]
         ["default_value"] = serde_json::json!({"Float": 12.0});
-    let tampered_v2: EffectNode =
-        serde_json::from_value(tampered_v2).expect("deserialize tampered v2");
-    let error = validate_prepared(&tampered_v2).expect_err("tampered v2 descriptor schema");
+    let tampered_member: EffectNode =
+        serde_json::from_value(tampered_member).expect("deserialize tampered");
+    let error = validate_prepared(&tampered_member).expect_err("tampered descriptor schema");
     invalid(&error, "bound definition");
     invalid(&error, "shadow_amount");
 
-    // A partial v2 bag (any v2 key present, one canonical key missing) fails.
-    for missing in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
-        .into_iter()
-        .chain(SHADOW_HIGHLIGHT_V2_PARAMETER_IDS)
-    {
-        let partial = remove(&fresh, missing);
-        let error = validate_prepared(&partial).expect_err("partial v2 must fail prepared");
-        invalid(&error, missing);
+    for key in SHADOW_HIGHLIGHT_PARAMETER_IDS {
+        let error = validate_prepared(&remove(&fresh, key)).expect_err("partial schema");
+        invalid(&error, key);
     }
-
-    // Extra / duplicate identities fail as MixedDialect or exact-count errors.
-    for malformed in [with_unknown_key(&fresh), with_duplicate_identity(&fresh)] {
-        let error = validate_prepared(&malformed).expect_err("mixed/duplicate bag fails");
-        invalid(&error, "shadow/highlight");
-    }
-
-    // Mixed legacy + partially-added v2 keys fail (no silent upgrade/backfill).
-    let mut mixed = legacy.clone();
-    add_v2_descriptor(&mut mixed, "auto_amounts");
-    let error = validate_prepared(&mixed).expect_err("mixed legacy+one v2 key fails");
-    invalid(&error, "shadow_amount");
-
-    // A legacy bag missing its descriptors is simply a legacy subset (empty
-    // subset allowed); a legacy bag with a non-frozen descriptor is rejected by
-    // the frozen contract even after it becomes a legacy subset.
-    let legacy_empty_plus = with_unknown_key(&empty_legacy);
-    let error = validate_prepared(&legacy_empty_plus).expect_err("legacy unknown key fails");
-    invalid(&error, "legacy");
-
-    // Tampered legacy descriptor fails against the frozen contract, not v2.
-    let mut tampered_legacy = serde_json::to_value(&threshold_only).expect("serialize legacy");
-    tampered_legacy["properties"]["properties"][path("threshold")]["descriptor"]["schema"]
-        ["default_value"] = serde_json::json!({"Float": 0.5});
-    let tampered_legacy: EffectNode =
-        serde_json::from_value(tampered_legacy).expect("deserialize tampered legacy");
-    let error = validate_prepared(&tampered_legacy).expect_err("tampered legacy fails");
-    invalid(&error, "frozen contract");
-    invalid(&error, "threshold");
-
-    // Invalid v2 values fail at the prepared gate with the parameter name.
+    // Invalid values fail at the prepared gate with the parameter name.
     for (parameter, value) in [
         ("auto_amounts", serde_json::json!({"Float": 1.0})),
         ("shadow_amount", serde_json::json!({"Float": 101.0})),
@@ -2131,7 +1669,7 @@ fn prepared_schema_gate_accepts_legacy_subsets_and_complete_v2_and_rejects_parti
         ("blend_with_original", serde_json::json!({"Float": -1.0})),
     ] {
         let tampered = replace(&fresh, parameter, value);
-        let error = validate_prepared(&tampered).expect_err("invalid v2 value fails prepared");
+        let error = validate_prepared(&tampered).expect_err("invalid value fails prepared");
         invalid(&error, parameter);
     }
 }
@@ -2141,7 +1679,7 @@ fn prepared_schema_gate_accepts_legacy_subsets_and_complete_v2_and_rejects_parti
 // ---------------------------------------------------------------------------
 
 #[test]
-fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_handling() {
+fn placement_namespacing_keeps_control_identity_and_evaluation() {
     let mut fresh = fresh_node(&[]);
     fresh.instantiate_for_clip("高光恢复".to_owned());
     assert!(
@@ -2153,75 +1691,39 @@ fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_han
         "clip placement must namespace authoring paths"
     );
     assert!(fresh.properties.iter().all(|(stored_path, _)| {
-        SHADOW_HIGHLIGHT_V2_PARAMETER_IDS
+        SHADOW_HIGHLIGHT_PARAMETER_IDS
             .iter()
             .any(|parameter| stored_path.ends_with(&format!(".{parameter}")))
-            || SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
-                .iter()
-                .any(|parameter| stored_path.ends_with(&format!(".{parameter}")))
     }));
-    assert!(shadow_highlight_uses_shadow_highlight_dialect(&fresh));
-    assert_eq!(
-        shadow_highlight_dialect(&fresh),
-        Ok(ShadowHighlightDialect::ShadowHighlightTemporal)
-    );
     validate_prepared(&fresh).expect("placed fresh node validates");
     let placed_grade = node_grade(&fresh);
     assert_eq!(placed_grade, ShadowHighlightGrade::default());
     assert_eq!(signature(&fresh), signature(&fresh_node(&[])));
 
-    // Editing v2 properties after placement is found by stable parameter id.
+    // Editing properties after placement is found by stable parameter id.
     let mut placed_changed = fresh.clone();
     placed_changed
         .set_static_value_by_parameter(&id("shadow_amount"), float(77.0))
-        .expect("set placed v2 shadow_amount");
+        .expect("set placed shadow_amount");
     assert_eq!(node_grade(&placed_changed).parameters().shadow_amount, 77.0);
-    // Setting the inert placed legacy rows does not change the grade, hash or
-    // pixels.
-    let mut placed_inert = fresh.clone();
-    placed_inert
-        .set_static_value_by_parameter(&id("threshold"), float(7.0))
-        .expect("set placed inert threshold");
-    placed_inert
-        .set_static_value_by_parameter(&id("strength"), float(0.2))
-        .expect("set placed inert strength");
-    assert_eq!(node_grade(&placed_inert), placed_grade);
-    assert_eq!(signature(&placed_inert), signature(&fresh));
     let pixels = test_frame(9, 5);
     assert_eq!(
-        run_frame(&placed_inert, &pixels, 9, 5, tt(0)),
-        run_frame(&fresh_node(&[]), &pixels, 9, 5, tt(0)),
-        "placement and inert legacy edits change no v2 pixels"
+        run_frame(&fresh, &pixels, 9, 5, tt(0)),
+        run_frame(&fresh_node(&[]), &pixels, 9, 5, tt(0))
     );
-
-    // A placed legacy subset keeps the frozen dialect and old op.
-    let mut legacy = legacy_node(&[("strength", float(0.63))]);
-    legacy.instantiate_for_clip("高光恢复".to_owned());
-    assert!(!shadow_highlight_uses_shadow_highlight_dialect(&legacy));
     assert_eq!(
-        shadow_highlight_dialect(&legacy),
-        Ok(ShadowHighlightDialect::Legacy)
-    );
-    validate_prepared(&legacy).expect("placed legacy node validates");
-    let legacy_graph = build(&legacy).expect("placed legacy compiles");
-    assert_eq!(
-        legacy_op(&legacy_graph),
-        Some(HighlightRecoveryGrade::new(1.0, 1.0, 0.63, WS).expect("grade"))
-    );
-    assert_eq!(shadow_op(&legacy_graph), None);
-    assert_eq!(
-        run_frame(&legacy, &pixels, 9, 5, tt(0)),
+        run_frame(&placed_changed, &pixels, 9, 5, tt(0)),
         run_frame(
-            &legacy_node(&[("strength", float(0.63))]),
+            &fresh_node(&[("shadow_amount", float(77.))]),
             &pixels,
             9,
             5,
             tt(0)
-        ),
-        "placement changes no legacy pixels"
+        )
     );
-
-    // A placed malformed v2 bag is still structurally v2 (never legacy).
+    let mut retired = retired_controls();
+    retired.instantiate_for_clip("高光恢复".to_owned());
+    reject_layout(&retired);
     let mut malformed = fresh.clone();
     let shadow_path = malformed
         .properties
@@ -2230,9 +1732,8 @@ fn placement_namespacing_keeps_dialect_selection_evaluation_and_inert_legacy_han
         .map(|(path, _)| path.to_owned())
         .expect("placed shadow_amount path");
     assert!(malformed.properties.remove_property(&shadow_path).is_some());
-    assert!(shadow_highlight_uses_shadow_highlight_dialect(&malformed));
     assert_eq!(
-        shadow_highlight_dialect(&malformed),
+        shadow_highlight_grade_from_node(&malformed, tt(0), WS),
         Err(ShadowHighlightError::MissingParameter { parameter: "shadow_amount" })
     );
     assert!(build(&malformed).is_err());

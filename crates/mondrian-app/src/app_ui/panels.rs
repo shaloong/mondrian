@@ -3259,8 +3259,6 @@ pub struct InspectorEffectModel {
     pub label: String,
     /// Whether the effect is enabled.
     pub enabled: bool,
-    /// Whether this is a Vignette with no controlled-dialect keys yet.
-    pub legacy_vignette: bool,
     /// Whether the registered definition exposes editable named image ports.
     pub has_image_inputs: bool,
     /// Momentary commands declared for this effect.
@@ -4275,49 +4273,7 @@ impl InspectorPanelModel {
                                     }
                                 })
                             });
-                        let vignette_controlled = effect.effect_type == EffectType::Vignette
-                            && mondrian_effects::vignette::vignette_is_controlled(effect);
-                        // STY-17 additive v2 on the legacy Chromatic Aberration
-                        // builtin: the fresh bag hides the inert legacy `amount`
-                        // row behind the six Prism Blur rows, the legacy bag
-                        // keeps only `amount`, and a malformed bag carrying any
-                        // v2 key stays v2 (never shown as editable legacy).
-                        let prism_controlled = effect.effect_type == EffectType::ChromaticAberration
-                            && mondrian_effects::prism_blur::chromatic_aberration_uses_prism_dialect(
-                                effect,
-                            );
-                        // FLM-01 additive v2 on the legacy Grain builtin: the
-                        // fresh 51-property bag hides the inert legacy
-                        // `amount`/`size` rows behind the 31 Stage-A/B, 11
-                        // Stage C and 7 Stage D controls; the legacy bag keeps
-                        // only `amount`/`size`, preserved Stage-C (44) and
-                        // Stage-A/B (33) bags show only their stored rows
-                        // without synthesized later-stage rows, and a malformed
-                        // bag carrying any v2 key stays v2 (never shown as
-                        // editable legacy rows).
-                        let film_grain_controlled = effect.effect_type == EffectType::Grain
-                            && mondrian_effects::grain_uses_film_grain_dialect(effect);
-                        // COL-14 additive v2 Stage A/B on the legacy Highlight
-                        // Recovery builtin: the fresh 17-property bag hides the
-                        // inert legacy threshold/rolloff/strength rows behind
-                        // the 12 Stage-A + 2 Stage-B temporal workbook controls;
-                        // a legacy bag keeps only those three rows, and a
-                        // malformed bag carrying any v2 key stays v2 (never
-                        // shown as editable legacy rows). A preserved Stage-A
-                        // 15-property bag shows only the 12 rows it stores.
-                        let shadow_highlight_controlled = effect.effect_type
-                            == EffectType::HighlightRecovery
-                            && mondrian_effects::shadow_highlight_uses_shadow_highlight_dialect(
-                                effect,
-                            );
-                        // COL-09 additive v2 on builtin.color_wheel: the fresh
-                        // 35-property bag hides the frozen legacy Primaries
-                        // rows; a legacy bag (0–4 keys) keeps only those old
-                        // rows, and a malformed bag carrying any v2 key stays
-                        // v2 (never shown as editable legacy rows).
-                        let color_wheel_three_way = effect.effect_type
-                            == EffectType::ColorWheel
-                            && mondrian_effects::color_wheel_uses_three_way_dialect(effect);
+
                         let mut properties = effect.properties.iter().collect::<Vec<_>>();
                         properties.sort_by(|(left_path, left), (right_path, right)| {
                             left.descriptor
@@ -4332,105 +4288,7 @@ impl InspectorPanelModel {
                         properties
                             .into_iter()
                             .filter(|(_, property)| {
-                                if effect.effect_type == EffectType::Vignette {
-                                    let parameter = property.descriptor.parameter_id();
-                                    let name =
-                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
-                                    let belongs = match name {
-                                        "intensity" | "feather" => !vignette_controlled,
-                                        "amount"
-                                        | "angle_of_view"
-                                        | "center_x"
-                                        | "center_y"
-                                        | "pin_highlights" => vignette_controlled,
-                                        _ => true,
-                                    };
-                                    if !belongs {
-                                        return false;
-                                    }
-                                }
-                                if effect.effect_type == EffectType::BasicCorrection
-                                    && (mondrian_effects::basic_correction_uses_exposure_dialect(effect)
-                                        || mondrian_effects::basic_correction_dialect(effect).is_err())
-                                {
-                                    let parameter = property.descriptor.parameter_id();
-                                    let name =
-                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
-                                    if matches!(name, "exposure" | "contrast" | "saturation") {
-                                        return false;
-                                    }
-                                }
-                                if effect.effect_type == EffectType::ChromaticAberration {
-                                    let parameter = property.descriptor.parameter_id();
-                                    let name =
-                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
-                                    let belongs = match name {
-                                        "amount" => !prism_controlled,
-                                        "position"
-                                        | "blur_strength"
-                                        | "aberration_distance"
-                                        | "aberration_strength"
-                                        | "vignette_size"
-                                        | "vignette_sharpness" => prism_controlled,
-                                        _ => true,
-                                    };
-                                    if !belongs {
-                                        return false;
-                                    }
-                                }
-                                if effect.effect_type == EffectType::Grain {
-                                    let parameter = property.descriptor.parameter_id();
-                                    let name =
-                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
-                            let belongs = match name {
-                                "amount" | "size" => !film_grain_controlled,
-                                _ => {
-                                    !(mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS
-                                        .contains(&name)
-                                        || mondrian_effects::FILM_GRAIN_STAGE_C_PARAMETER_IDS
-                                            .contains(&name)
-                                        || mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS
-                                            .contains(&name))
-                                        || film_grain_controlled
-                                }
-                            };
-                                    if !belongs {
-                                        return false;
-                                    }
-                                }
-                                if effect.effect_type == EffectType::HighlightRecovery {
-                                    let parameter = property.descriptor.parameter_id();
-                                    let name =
-                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
-                                    let belongs = match name {
-                                        "threshold" | "rolloff" | "strength" => {
-                                            !shadow_highlight_controlled
-                                        }
-                                        _ => {
-                                            !mondrian_effects::SHADOW_HIGHLIGHT_V2_PARAMETER_IDS
-                                                .contains(&name)
-                                                || shadow_highlight_controlled
-                                        }
-                                    };
-                                    if !belongs {
-                                        return false;
-                                    }
-                                }
-                                if effect.effect_type == EffectType::ColorWheel {
-                                    let parameter = property.descriptor.parameter_id();
-                                    let name =
-                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
-                                    let belongs = if color_wheel_three_way {
-                                        !mondrian_effects::LEGACY_COLOR_WHEEL_PARAMETER_IDS
-                                            .contains(&name)
-                                    } else {
-                                        mondrian_effects::LEGACY_COLOR_WHEEL_PARAMETER_IDS
-                                            .contains(&name)
-                                    };
-                                    if !belongs {
-                                        return false;
-                                    }
-                                }
+
                                 let Some([columns, rows]) = collage_grid else {
                                     return true;
                                 };
@@ -4478,8 +4336,6 @@ impl InspectorPanelModel {
                         ),
                         label: localized_effect_name(&effect.effect_type, Some(localizer)),
                         enabled: effect.is_enabled,
-                        legacy_vignette: effect.effect_type == EffectType::Vignette
-                            && !mondrian_effects::vignette::vignette_is_controlled(effect),
                         has_image_inputs: definition.as_ref().is_some_and(|definition| {
                             !definition.image_input_declaration().is_empty()
                         }),

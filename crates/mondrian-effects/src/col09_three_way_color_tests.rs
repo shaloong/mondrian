@@ -1,7 +1,7 @@
 //! COL-09 Stage A+B Three-Way Color Corrector integration tests.
 //!
-//! Covers fresh 53-key, preserved 50-key and 35-key bags and the frozen legacy
-//! dialect (hash 11 / shape 12 / CPU+GPU pixels), op tag 203 / shape 203 CPU+GPU
+//! Covers input trim (hash 11 / shape 12) and the complete three-way
+//! correction and comparison (hash 203 / shape 203), CPU/GPU
 //! admission, hash sensitivity, effective controls, animation/placement, and
 //! graph-vs-kernel parity. Kernel unit oracles live in `three_way_color.rs`.
 
@@ -17,19 +17,18 @@ use mondrian_core::{
 };
 
 use crate::{
-    apply_compiled_effect_graph_rgba_f32, build_effect_render_graph, color_wheel_dialect,
-    color_wheel_uses_three_way_dialect, compile_clip_effect_graph,
+    apply_compiled_effect_graph_rgba_f32, build_effect_render_graph, compile_clip_effect_graph,
     compiled_effect_graph_supports_rgba_f32, effect_definition, effect_library_types,
-    instantiate_effect_node, legacy_color_wheel_properties, three_way_color_parameters,
-    ColorWheelDialect, EffectColorDomain, EffectDeterminism, EffectExecutionModes,
-    EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeKind,
-    EffectGraphTopology, EffectNode, EffectNodeExt, EffectProcessingBackend, EffectRenderGraph,
-    EffectRenderOp, EffectRoiPropagation, EffectTemporalInputExtent, EffectType, EffectValueFormat,
-    EffectWorkingPrecision, ThreeWayColorError, ThreeWayColorGrade, ThreeWayColorInvert,
-    LEGACY_COLOR_WHEEL_PARAMETER_IDS, THREE_WAY_COLOR_ESTIMATED_COST,
-    THREE_WAY_COLOR_GROUP_BALANCE, THREE_WAY_COLOR_GROUP_HIGHLIGHTS, THREE_WAY_COLOR_GROUP_LEVELS,
+    instantiate_effect_node, three_way_color_parameters, EffectColorDomain, EffectDeterminism,
+    EffectExecutionModes, EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError,
+    EffectGraphNodeKind, EffectGraphTopology, EffectNode, EffectNodeExt, EffectProcessingBackend,
+    EffectRenderGraph, EffectRenderOp, EffectRoiPropagation, EffectTemporalInputExtent, EffectType,
+    EffectValueFormat, EffectWorkingPrecision, ThreeWayColorError, ThreeWayColorGrade,
+    ThreeWayColorInvert, THREE_WAY_COLOR_ESTIMATED_COST, THREE_WAY_COLOR_GROUP_BALANCE,
+    THREE_WAY_COLOR_GROUP_HIGHLIGHTS, THREE_WAY_COLOR_GROUP_INPUT, THREE_WAY_COLOR_GROUP_LEVELS,
     THREE_WAY_COLOR_GROUP_MASTER, THREE_WAY_COLOR_GROUP_MIDTONES, THREE_WAY_COLOR_GROUP_SECONDARY,
-    THREE_WAY_COLOR_GROUP_SHADOWS, THREE_WAY_COLOR_GROUP_TONE_RANGE, THREE_WAY_COLOR_PARAMETER_IDS,
+    THREE_WAY_COLOR_GROUP_SHADOWS, THREE_WAY_COLOR_GROUP_TONE_RANGE,
+    THREE_WAY_COLOR_INPUT_PARAMETER_IDS, THREE_WAY_COLOR_PARAMETER_IDS,
     THREE_WAY_COLOR_REFERENCE_GRAY, THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS,
     THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS,
 };
@@ -59,17 +58,6 @@ fn fresh(parameters: &[(&str, PropertyValue)]) -> EffectNode {
         effect
             .set_static_value_by_parameter(&parameter_id(parameter), value.clone())
             .unwrap_or_else(|error| panic!("set {parameter}: {error:?}"));
-    }
-    effect
-}
-
-fn legacy_node(parameters: &[(&str, glam::Vec3)]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::ColorWheel);
-    effect.properties = legacy_color_wheel_properties();
-    for (parameter, value) in parameters {
-        effect
-            .set_static_value_by_parameter(&parameter_id(parameter), PropertyValue::Vec3(*value))
-            .unwrap_or_else(|error| panic!("set legacy {parameter}: {error:?}"));
     }
     effect
 }
@@ -138,14 +126,16 @@ fn with_duplicate_property(effect: &EffectNode, parameter: &str) -> EffectNode {
     copy
 }
 
-fn with_legacy_property(effect: &EffectNode, parameter: &str) -> EffectNode {
-    let legacy = legacy_color_wheel_properties();
-    let property = legacy
-        .property(&parameter_path(parameter))
-        .unwrap_or_else(|| panic!("legacy {parameter} should exist"))
-        .clone();
+fn with_removed_control(effect: &EffectNode, name: &str) -> EffectNode {
     let mut copy = effect.clone();
-    copy.properties.upsert(property);
+    copy.properties.define(
+        PropertyDescriptor::new(
+            parameter_path(name),
+            name,
+            PropertyValue::Vec3(glam::Vec3::ONE),
+        )
+        .with_parameter_id(parameter_id(name)),
+    );
     copy
 }
 
@@ -155,7 +145,10 @@ fn enum_value(key: &str) -> PropertyValue {
 
 fn stage_b_50_bag(parameters: &[(&str, PropertyValue)]) -> EffectNode {
     let mut effect = fresh(parameters);
-    for key in THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS {
+    for key in THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS
+        .into_iter()
+        .chain(THREE_WAY_COLOR_INPUT_PARAMETER_IDS)
+    {
         effect = remove_parameter(&effect, key);
     }
     assert_eq!(effect.properties.iter().count(), 50);
@@ -290,6 +283,11 @@ fn node_grade(node: &EffectNode, time: TimelineTime) -> ThreeWayColorGrade {
 #[derive(Clone, Copy)]
 enum ExpectedKind {
     Toggle,
+    Rgb {
+        default: glam::Vec3,
+        minimum: f64,
+        maximum: f64,
+    },
     Color {
         default: [f32; 3],
     },
@@ -697,16 +695,32 @@ fn expected_schema() -> Vec<ExpectedRow> {
             unit: Percent,
         },
     ));
+    rows.push((
+        "gain",
+        "RGB 增益",
+        THREE_WAY_COLOR_GROUP_INPUT,
+        ExpectedKind::Rgb { default: glam::Vec3::ONE, minimum: 0., maximum: 4. },
+    ));
+    rows.push((
+        "offset",
+        "RGB 偏移",
+        THREE_WAY_COLOR_GROUP_INPUT,
+        ExpectedKind::Rgb {
+            default: glam::Vec3::ZERO,
+            minimum: -2.,
+            maximum: 2.,
+        },
+    ));
     rows
 }
 
 #[test]
-fn fresh_schema_has_exactly_the_53_ordered_rows_defaults_ranges_steps_units_options_and_groups() {
+fn fresh_schema_has_exactly_the_55_ordered_rows_defaults_ranges_steps_units_options_and_groups() {
     let effect = instantiate_effect_node(EffectType::ColorWheel).expect("Color Wheel definition");
-    assert_eq!(effect.properties.iter().count(), 53);
+    assert_eq!(effect.properties.iter().count(), 55);
     assert_eq!(
         EffectNode::with_defaults(EffectType::ColorWheel).properties.iter().count(),
-        53
+        55
     );
     assert_eq!(
         EffectNode::new(EffectType::ColorWheel).properties.iter().count(),
@@ -714,12 +728,13 @@ fn fresh_schema_has_exactly_the_53_ordered_rows_defaults_ranges_steps_units_opti
     );
 
     let expected = expected_schema();
-    assert_eq!(expected.len(), 53);
+    assert_eq!(expected.len(), 55);
     assert_eq!(
         expected.iter().map(|(key, _, _, _)| *key).collect::<Vec<_>>(),
         THREE_WAY_COLOR_PARAMETER_IDS
             .into_iter()
             .chain(THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS)
+            .chain(THREE_WAY_COLOR_INPUT_PARAMETER_IDS)
             .collect::<Vec<_>>()
     );
 
@@ -763,6 +778,22 @@ fn fresh_schema_has_exactly_the_53_ordered_rows_defaults_ranges_steps_units_opti
             "{key} is not spatial"
         );
         match kind {
+            ExpectedKind::Rgb { default, minimum, maximum } => {
+                assert_eq!(descriptor.schema.value_type, PropertyValueType::Vec3);
+                assert_eq!(
+                    descriptor.schema.default_value,
+                    PropertyValue::Vec3(*default)
+                );
+                assert!(descriptor.schema.is_animatable);
+                let channels = descriptor.schema.numeric.as_ref().unwrap();
+                assert_eq!(channels.len(), 3);
+                for channel in channels.iter() {
+                    assert_eq!(channel.hard_range.min, *minimum);
+                    assert_eq!(channel.hard_range.max, *maximum);
+                    assert_eq!(channel.soft_range, channel.hard_range);
+                    assert_eq!(channel.step, Some(0.001));
+                }
+            }
             ExpectedKind::Toggle => {
                 assert_eq!(descriptor.schema.value_type, PropertyValueType::Bool);
                 assert_eq!(descriptor.schema.default_value, PropertyValue::Bool(false));
@@ -881,6 +912,7 @@ fn fresh_schema_has_exactly_the_53_ordered_rows_defaults_ranges_steps_units_opti
             THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
             THREE_WAY_COLOR_GROUP_SECONDARY,
             THREE_WAY_COLOR_GROUP_PREVIEW,
+            THREE_WAY_COLOR_GROUP_INPUT,
         ]
     );
     assert_eq!(
@@ -895,11 +927,10 @@ fn fresh_schema_has_exactly_the_53_ordered_rows_defaults_ranges_steps_units_opti
             (THREE_WAY_COLOR_GROUP_HIGHLIGHTS, 5),
             (THREE_WAY_COLOR_GROUP_SECONDARY, 15),
             (THREE_WAY_COLOR_GROUP_PREVIEW, 3),
+            (THREE_WAY_COLOR_GROUP_INPUT, 2),
         ]
     );
-    // Legacy old four keys never appear in the fresh schema and none of the 53
-    // keys reuse them.
-    for legacy in LEGACY_COLOR_WHEEL_PARAMETER_IDS {
+    for legacy in ["gamma", "lift"] {
         assert!(
             effect.properties.property(&parameter_path(legacy)).is_none(),
             "fresh bag must not carry legacy {legacy}"
@@ -916,10 +947,9 @@ fn fresh_schema_has_exactly_the_53_ordered_rows_defaults_ranges_steps_units_opti
     assert_eq!(
         effect.effect_type.key(),
         "builtin.color_wheel",
-        "additive v2 keeps the existing builtin key"
+        "stable builtin key"
     );
     assert_eq!(effect.effect_type.display_name(), "Primaries");
-    assert_eq!(legacy_color_wheel_properties().iter().count(), 4);
 }
 
 #[test]
@@ -1026,7 +1056,7 @@ fn fresh_default_is_identity_and_threshold_changes_leave_no_op_while_primary_cha
     assert_eq!(run_frame(&gain_only, &pixels, 4, 1), output);
     assert_ne!(signature(&gain_only), signature(&default_node));
 
-    // FullFrame covers both three-way dialects at every keyframe.
+    // FullFrame covers all possible correction and mask settings at every keyframe.
     let definition = effect_definition(&EffectType::ColorWheel).expect("definition");
     let envelope = definition.execution_contract();
     assert_eq!(
@@ -1049,47 +1079,37 @@ fn fresh_default_is_identity_and_threshold_changes_leave_no_op_while_primary_cha
 }
 
 #[test]
-fn frozen_legacy_four_key_bags_keep_primaries_tag_11_shape_12_gpu_and_pixels() {
-    let legacy = legacy_node(&[
-        ("gain", glam::Vec3::splat(1.6)),
-        ("offset", glam::Vec3::new(0.1, -0.05, 0.2)),
-        ("gamma", glam::Vec3::new(1.1, 0.9, 1.0)),
-        ("lift", glam::Vec3::new(0.85, 1.0, 1.05)),
+fn rgb_input_trim_uses_the_point_kernel_and_preserves_extended_values() {
+    let trim = fresh(&[
+        ("gain", PropertyValue::Vec3(glam::Vec3::splat(1.6))),
+        (
+            "offset",
+            PropertyValue::Vec3(glam::Vec3::new(0.1, -0.05, 0.2)),
+        ),
     ]);
-    assert_eq!(legacy.properties.iter().count(), 4);
-    assert_eq!(
-        color_wheel_dialect(&legacy).expect("legacy dialect"),
-        ColorWheelDialect::Legacy
-    );
-    assert!(!color_wheel_uses_three_way_dialect(&legacy));
-    let graph = built_graph(&legacy);
+    let graph = built_graph(&trim);
     let operations = graph_ops(&graph);
     assert_eq!(operations.len(), 1);
     assert!(matches!(operations[0], EffectRenderOp::Primaries { .. }));
     assert!(
         operations.iter().all(|op| !matches!(op, EffectRenderOp::ThreeWayColor { .. })),
-        "legacy bag must never emit the three-way op"
+        "trim bag must never emit the three-way op"
     );
     let op = operations[0];
-    assert_eq!(shape_tag(op), 12, "legacy shape tag 12");
-    assert_eq!(op_hash_bytes(op)[0], 11, "legacy hash tag 11");
+    assert_eq!(shape_tag(op), 12, "trim shape tag 12");
+    assert_eq!(op_hash_bytes(op)[0], 11, "trim hash tag 11");
     assert_eq!(op.estimated_cost(), 1);
     let EffectRenderOp::Primaries { grade } = op else {
         unreachable!()
     };
-    let direct = crate::PrimariesGrade::new(
-        [0.1, -0.05, 0.2],
-        [0.85, 1.0, 1.05],
-        [1.1, 0.9, 1.0],
-        [1.6, 1.6, 1.6],
-    )
-    .expect("direct legacy grade");
+    let direct = crate::PrimariesGrade::new([0.1, -0.05, 0.2], [1.; 3], [1.; 3], [1.6, 1.6, 1.6])
+        .expect("direct trim grade");
     let direct_op = EffectRenderOp::Primaries { grade: direct };
     assert_eq!(op_hash_bytes(op), op_hash_bytes(&direct_op));
     assert_eq!(grade.offset(), direct.offset());
 
-    let compiled = compile_clip_effect_graph(std::slice::from_ref(&legacy), &[], tt(0), WS)
-        .expect("compile legacy Primaries");
+    let compiled = compile_clip_effect_graph(std::slice::from_ref(&trim), &[], tt(0), WS)
+        .expect("compile trim Primaries");
     assert!(compiled
         .execution_envelope()
         .admit_single_frame_backend(
@@ -1101,121 +1121,118 @@ fn frozen_legacy_four_key_bags_keep_primaries_tag_11_shape_12_gpu_and_pixels() {
     assert_eq!(
         contract.execution_modes,
         EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-        "legacy keeps the GPU-admitted lane"
+        "trim keeps the GPU-admitted lane"
+    );
+    // The definition admits animated secondary masks. This exact frame
+    // emits only Primaries, so a tile needs no other pixels.
+    let definition = effect_definition(&EffectType::ColorWheel).unwrap();
+    assert_eq!(
+        definition.execution_contract().roi_propagation,
+        EffectRoiPropagation::FullFrame
     );
     assert_eq!(contract.roi_propagation, EffectRoiPropagation::PixelLocal);
     assert_eq!(contract.topology, EffectGraphTopology::LinearChain);
 
-    // Old pixels equal the direct legacy grade application and the old
-    // Primaries op hash/shape. Alpha is preserved by the legacy point path.
+    // The fused trim must be bit-exact to Primaries for HDR and negative input.
     let pixels = [
-        [0.2_f32, 0.4, 0.8, 0.5],
+        [-0.5_f32, 0.4, 2.1, 0.5],
         [0.9, 0.1, 0.3, 1.0],
         [0.0, 0.0, 0.0, 0.25],
     ];
-    let output = run_frame(&legacy, &pixels, 3, 1);
+    let output = run_frame(&trim, &pixels, 3, 1);
     for (index, input) in pixels.iter().enumerate() {
-        assert_eq!(output[index][3], input[3], "legacy alpha at {index}");
+        assert_eq!(output[index][3], input[3], "trim alpha at {index}");
         let expected = direct.apply([input[0], input[1], input[2]]);
         for channel in 0..3 {
             assert_eq!(
                 output[index][channel].to_bits(),
                 expected[channel].to_bits(),
-                "legacy pixel {index} channel {channel}"
+                "trim pixel {index} channel {channel}"
             );
         }
     }
+    let mut placed = trim.clone();
+    placed.instantiate_for_clip("Trim".to_owned());
+    assert_eq!(signature(&placed), signature(&trim));
+    assert_eq!(run_frame(&placed, &pixels, 3, 1), output);
+    assert_ne!(signature(&trim), signature(&fresh(&[])));
+    assert_ne!(
+        signature(&trim),
+        signature(&fresh(&[(
+            "gain",
+            PropertyValue::Vec3(glam::Vec3::splat(1.6))
+        )]))
+    );
+}
 
-    // Any saved subset 0–4 is legal, absent keys take the frozen defaults, and
-    // the empty subset is the identity without falling back to three-way.
-    let empty = legacy_node(&[]);
-    assert_eq!(
-        color_wheel_dialect(&empty).expect("empty legacy dialect"),
-        ColorWheelDialect::Legacy
-    );
-    assert!(!color_wheel_uses_three_way_dialect(&empty));
-    assert!(graph_ops(&built_graph(&empty)).is_empty());
-    let empty_compiled = compile_clip_effect_graph(std::slice::from_ref(&empty), &[], tt(0), WS)
-        .expect("compile empty legacy");
-    assert!(empty_compiled
-        .execution_envelope()
-        .admit_single_frame_backend(
-            EffectProcessingBackend::Gpu,
-            EffectWorkingPrecision::Float32
-        )
-        .is_ok());
-    assert_eq!(
-        empty_compiled.stage_bindings()[0].contract().execution_modes,
-        EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
-    );
-    assert_eq!(
-        empty_compiled.stage_bindings()[0].contract().roi_propagation,
-        EffectRoiPropagation::PixelLocal
-    );
-    let gain_only = legacy_node(&[("gain", glam::Vec3::splat(1.6))]);
-    assert_eq!(graph_ops(&built_graph(&gain_only)).len(), 1);
-    let gain_only_graph = built_graph(&gain_only);
-    let gain_only_op = graph_ops(&gain_only_graph)[0];
-    let default_op = EffectRenderOp::Primaries {
-        grade: crate::PrimariesGrade::new([0.0; 3], [1.0; 3], [1.0; 3], [1.6; 3])
-            .expect("defaults plus gain"),
-    };
-    assert_eq!(op_hash_bytes(gain_only_op), op_hash_bytes(&default_op));
-    let pair = legacy_node(&[
-        ("gain", glam::Vec3::splat(1.6)),
-        ("offset", glam::Vec3::new(0.1, -0.05, 0.2)),
-    ]);
-    assert_eq!(graph_ops(&built_graph(&pair)).len(), 1);
-    let three = legacy_node(&[
-        ("gain", glam::Vec3::splat(1.6)),
-        ("offset", glam::Vec3::new(0.1, -0.05, 0.2)),
-        ("lift", glam::Vec3::new(0.85, 1.0, 1.05)),
-    ]);
-    assert_eq!(graph_ops(&built_graph(&three)).len(), 1);
-    for subset in [&empty, &gain_only, &pair, &three, &legacy] {
-        let definition = effect_definition(&EffectType::ColorWheel).expect("definition");
-        crate::prepared::validate_effect_schema_in_project(subset, &definition, None)
-            .expect("legacy subset schema validates");
+#[test]
+fn rgb_trim_precedes_secondary_mask_and_evaluates_in_the_clip_working_space() {
+    let correction = [
+        ("master_saturation", PropertyValue::Float(20.)),
+        ("saturation_start_threshold", PropertyValue::Float(30.)),
+        ("saturation_start_softness", PropertyValue::Float(5.)),
+        ("soften", PropertyValue::Float(1.)),
+    ];
+    let mut combined = fresh(&correction);
+    let mut trim = fresh(&[]);
+    for node in [&mut combined, &mut trim] {
+        for (frame, value) in [(0, glam::Vec3::ONE), (10, glam::Vec3::new(0.1, 2., 1.))] {
+            node.properties
+                .set_keyframe(
+                    &parameter_path("gain"),
+                    Keyframe::linear(tt(frame), PropertyValue::Vec3(value)),
+                )
+                .unwrap();
+        }
+    }
+    let reopened: EffectNode =
+        serde_json::from_slice(&serde_json::to_vec(&combined).unwrap()).unwrap();
+    assert_eq!(combined, reopened);
+    let pixels = stage_b_probe_frame();
+    for space in [WS, WorkingColorSpace::LinearRec2020] {
+        let at = |node: &EffectNode, t| {
+            compile_clip_effect_graph(std::slice::from_ref(node), &[], tt(t), space).unwrap()
+        };
+        let original = at(&fresh(&correction), 0);
+        assert_eq!(at(&reopened, 0).signature_hash(), original.signature_hash());
+        for frame in [5, 10] {
+            let both = at(&reopened, frame);
+            let first = run_compiled(&at(&trim, frame), &pixels, 8, 5);
+            let expected = run_compiled(&original, &first, 8, 5);
+            assert_ne!(expected, first);
+            assert_eq!(run_compiled(&both, &pixels, 8, 5), expected);
+            assert_ne!(both.signature_hash(), original.signature_hash());
+            both.execution_envelope()
+                .admit_single_frame_backend(
+                    EffectProcessingBackend::Gpu,
+                    EffectWorkingPrecision::Float32,
+                )
+                .unwrap();
+        }
     }
 }
 
 #[test]
 fn partial_mixed_stale_unknown_duplicate_and_partial_stage_b_bags_fail_closed() {
-    let base = stage_b_50_bag(&[]);
+    let base = fresh(&[]);
     let stage_a = stage_a_35_bag();
-    assert_eq!(base.properties.iter().count(), 50);
-    assert_eq!(
-        color_wheel_dialect(&base).expect("saved 50-key dialect"),
-        ColorWheelDialect::ThreeWayStageB
-    );
-    assert_eq!(
-        color_wheel_dialect(&stage_a).expect("saved 35-key Stage A dialect"),
-        ColorWheelDialect::ThreeWay
-    );
-    assert!(color_wheel_uses_three_way_dialect(&stage_a));
-
-    // Remove each of the 50 controls in turn from the saved bag: every partial
-    // bag (49 keys, or a 35-key Stage A bag missing one) fails naming the
-    // missing parameter and never falls back to legacy.
-    for parameter in THREE_WAY_COLOR_PARAMETER_IDS {
+    for parameter in THREE_WAY_COLOR_PARAMETER_IDS
+        .into_iter()
+        .chain(THREE_WAY_COLOR_INPUT_PARAMETER_IDS)
+        .chain(THREE_WAY_COLOR_PREVIEW_PARAMETER_IDS)
+    {
         let partial = remove_parameter(&base, parameter);
         let error = build_effect_render_graph(std::slice::from_ref(&partial), tt(0), WS)
             .expect_err("partial fresh bag must fail");
-        assert_invalid_author(
-            &error,
-            "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag",
-        );
+        assert_invalid_author(&error, "definition declares 55 parameters");
         assert_invalid_author(&error, parameter);
-        assert_eq!(partial.properties.iter().count(), 49);
+        assert_eq!(partial.properties.iter().count(), 54);
     }
     for parameter in THREE_WAY_COLOR_STAGE_A_PARAMETER_IDS {
         let partial = remove_parameter(&stage_a, parameter);
         let error = build_effect_render_graph(std::slice::from_ref(&partial), tt(0), WS)
             .expect_err("partial Stage A bag must fail");
-        assert_invalid_author(
-            &error,
-            "three-way color bag must carry exactly the 35 Stage-A controls or the complete 50-key Stage-A+B bag",
-        );
+        assert_invalid_author(&error, "definition declares 55 parameters");
         assert_invalid_author(&error, parameter);
     }
     let error = build_effect_render_graph(
@@ -1226,64 +1243,12 @@ fn partial_mixed_stale_unknown_duplicate_and_partial_stage_b_bags_fail_closed() 
     .expect_err("34-key bag");
     assert_invalid_author(&error, "master_hue_angle");
 
-    // Legacy + one fresh key is a mixed bag: rejected as an incomplete three-way
-    // bag, not treated as legacy.
-    let legacy = legacy_node(&[("gain", glam::Vec3::splat(1.6))]);
-    let mut legacy_plus_new = legacy.clone();
-    let property = base
-        .properties
-        .iter()
-        .find(|(_, property)| {
-            property.descriptor.parameter_id() == &parameter_id("master_hue_angle")
-        })
-        .map(|(_, property)| property.clone())
-        .expect("fresh property");
-    legacy_plus_new.properties.upsert(property);
-    let error = build_effect_render_graph(std::slice::from_ref(&legacy_plus_new), tt(0), WS)
-        .expect_err("mixed legacy/fresh bag must fail");
-    assert_invalid_author(&error, "three-way color bag must carry exactly");
-    assert_invalid_author(&error, "black_balance");
-    assert_invalid_author(&error, "unexpected");
-    assert_invalid_author(&error, "offset");
-
-    // Fresh + one legacy key is unexpected and explicitly not legacy.
-    let mixed = with_legacy_property(&base, "offset");
-    let error = build_effect_render_graph(std::slice::from_ref(&mixed), tt(0), WS)
-        .expect_err("fresh plus legacy key must fail");
-    assert_invalid_author(&error, "three-way color bag must carry exactly");
-    assert_invalid_author(&error, "offset");
-    // A saved 35-key Stage A bag plus a legacy key is mixed too.
-    let stage_a_mixed = with_legacy_property(&stage_a, "offset");
-    assert_build_invalid(&stage_a_mixed, "offset");
-    assert_build_invalid(&stage_a_mixed, "unexpected");
-
-    // Legacy full plus a fresh key: mixed, never legacy.
-    let mut legacy_plus_2 = legacy.clone();
-    legacy_plus_2.properties.upsert(
-        base.properties
-            .iter()
-            .find(|(_, property)| {
-                property.descriptor.parameter_id() == &parameter_id("master_saturation")
-            })
-            .map(|(_, property)| property.clone())
-            .expect("fresh saturation"),
-    );
-    assert_build_invalid(&legacy_plus_2, "three-way color bag must carry exactly");
-    assert_build_invalid(&legacy_plus_2, "unexpected");
-
-    // Unknown keys fail in both dialects.
-    assert_build_invalid(&with_unknown_property(&base), "unexpected");
-    assert_build_invalid(&with_unknown_property(&stage_a), "unexpected");
-    assert_build_invalid(&with_unknown_property(&legacy), "unexpected");
-    assert_build_invalid(&with_unknown_property(&legacy_node(&[])), "unexpected");
-
-    // Duplicate definition-stable identities fail before any recovery path.
-    for parameter in ["master_hue_angle", "soften", "invert", "offset"] {
-        let duplicate = if parameter == "offset" {
-            with_duplicate_property(&legacy, parameter)
-        } else {
-            with_duplicate_property(&base, parameter)
-        };
+    for node in [&base, &stage_a] {
+        assert_build_invalid(&with_removed_control(node, "lift"), "lift");
+        assert_build_invalid(&with_unknown_property(node), "unexpected");
+    }
+    for parameter in ["master_hue_angle", "soften", "invert", "offset", "gain"] {
+        let duplicate = with_duplicate_property(&base, parameter);
         let error = build_effect_render_graph(std::slice::from_ref(&duplicate), tt(0), WS)
             .expect_err("duplicate identity must fail");
         match &error {
@@ -1295,9 +1260,7 @@ fn partial_mixed_stale_unknown_duplicate_and_partial_stage_b_bags_fail_closed() 
         }
     }
 
-    // Stale descriptors: a bound v2 row with an altered schema default must not
-    // be silently accepted as a fresh row. A legacy row whose schema is stale
-    // also fails against the frozen contract.
+    // A bound row with an altered schema default must be rejected.
     let mut stale_fresh = base.clone();
     let path = parameter_path("master_hue_angle");
     let mut stale_property = stale_fresh.properties.property(&path).expect("fresh row").clone();
@@ -1323,33 +1286,15 @@ fn partial_mixed_stale_unknown_duplicate_and_partial_stage_b_bags_fail_closed() 
         .expect_err("stale Stage B schema must fail");
     assert_invalid_author(&error, "soften");
 
-    let mut stale_legacy = legacy.clone();
+    let mut stale_trim = base.clone();
     let gain_path = parameter_path("gain");
-    let mut stale_gain = stale_legacy.properties.property(&gain_path).expect("legacy gain").clone();
+    let mut stale_gain = stale_trim.properties.property(&gain_path).expect("trim gain").clone();
     stale_gain.descriptor.schema.default_value = PropertyValue::Vec3(glam::Vec3::splat(2.0));
-    stale_legacy.properties.upsert(stale_gain);
-    assert_build_invalid(&stale_legacy, "frozen contract");
-    let error = build_effect_render_graph(std::slice::from_ref(&stale_legacy), tt(0), WS)
-        .expect_err("stale legacy schema must fail");
+    stale_trim.properties.upsert(stale_gain);
+    assert_build_invalid(&stale_trim, "differs from the bound definition");
+    let error = build_effect_render_graph(std::slice::from_ref(&stale_trim), tt(0), WS)
+        .expect_err("stale trim schema must fail");
     assert_invalid_author(&error, "gain");
-
-    // Stage B partial bags: 36..49 keys fail closed and name the Stage B keys
-    // that are present and missing. The 36-key case is a preserved 35-key
-    // Stage A bag plus exactly one secondary key (`soften`).
-    let mut plus_one_stage_b = base.clone();
-    for parameter in THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS {
-        if parameter != "soften" {
-            plus_one_stage_b = remove_parameter(&plus_one_stage_b, parameter);
-        }
-    }
-    assert_eq!(plus_one_stage_b.properties.iter().count(), 36);
-    let error = build_effect_render_graph(std::slice::from_ref(&plus_one_stage_b), tt(0), WS)
-        .expect_err("36-key bag must fail");
-    assert_invalid_author(&error, "three-way color bag must carry exactly");
-    assert_invalid_author(&error, "soften");
-    assert_invalid_author(&error, "Stage-B controls present");
-    assert_invalid_author(&error, "hue_start_threshold");
-    assert_invalid_author(&error, "invert");
 
     for missing_count in 1..=14_usize {
         let removed = THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS
@@ -1362,10 +1307,10 @@ fn partial_mixed_stale_unknown_duplicate_and_partial_stage_b_bags_fail_closed() 
         for parameter in &removed {
             partial = remove_parameter(&partial, parameter);
         }
-        assert_eq!(partial.properties.iter().count(), 50 - missing_count);
+        assert_eq!(partial.properties.iter().count(), 55 - missing_count);
         let error = build_effect_render_graph(std::slice::from_ref(&partial), tt(0), WS)
-            .expect_err("36..49-key bag must fail");
-        assert_invalid_author(&error, "three-way color bag must carry exactly");
+            .expect_err("partial secondary controls must fail");
+        assert_invalid_author(&error, "definition declares 55 parameters");
         for parameter in &removed {
             assert_invalid_author(&error, parameter);
         }
@@ -1379,29 +1324,9 @@ fn partial_mixed_stale_unknown_duplicate_and_partial_stage_b_bags_fail_closed() 
         );
     }
 
-    // The complete 50-key Stage B bag is now valid and compiles; the 35-key
-    // Stage A bag stays valid as secondary-neutral.
-    assert_eq!(base.properties.iter().count(), 50);
-    assert_eq!(
-        color_wheel_dialect(&base).expect("complete Stage B dialect"),
-        ColorWheelDialect::ThreeWayStageB
-    );
-    assert!(color_wheel_uses_three_way_dialect(&base));
-    let definition = effect_definition(&EffectType::ColorWheel).expect("definition");
+    let definition = effect_definition(&EffectType::ColorWheel).unwrap();
     crate::prepared::validate_effect_schema_in_project(&base, &definition, None)
-        .expect("50-key Stage B validates");
-    crate::prepared::validate_effect_schema_in_project(&stage_a, &definition, None)
-        .expect("35-key Stage A substitute validates");
-    node_grade(&base, tt(0));
-    node_grade(&stage_a, tt(0));
-    let _ = built_graph(&base);
-    let _ = built_graph(&stage_a);
-
-    // Valid fresh and legacy bags pass prepared validation.
-    for valid in [&base, &stage_a, &legacy, &legacy_node(&[])] {
-        crate::prepared::validate_effect_schema_in_project(valid, &definition, None)
-            .expect("canonical bag validates");
-    }
+        .expect("complete schema");
     let error = crate::prepared::validate_effect_schema_in_project(
         &remove_parameter(&base, "input_gray_picker"),
         &definition,
@@ -1417,7 +1342,7 @@ fn partial_mixed_stale_unknown_duplicate_and_partial_stage_b_bags_fail_closed() 
     .expect_err("prepared partial Stage B validation fails");
     assert_invalid_author(&error, "invert");
     let error = crate::prepared::validate_effect_schema_in_project(
-        &with_legacy_property(&base, "lift"),
+        &with_removed_control(&base, "lift"),
         &definition,
         None,
     )
@@ -1701,21 +1626,17 @@ fn malformed_values_types_ranges_and_nonfinite_fail_closed_naming_the_parameter(
         );
     }
 
-    // Legacy wrong type/range still fails closed rather than defaulting.
-    let legacy = legacy_node(&[]);
-    let tampered = replace_static(&legacy, "gain", serde_json::json!({"Float": 1.5}));
+    // Input trim wrong type/range still fails closed rather than defaulting.
+
+    let tampered = replace_static(&base, "gain", serde_json::json!({"Float": 1.5}));
     assert_build_invalid(&tampered, "gain");
     let tampered = replace_static(
-        &legacy,
+        &base,
         "offset",
         serde_json::json!({"Vec3": [3.0, 0.0, 0.0]}),
     );
     assert_build_invalid(&tampered, "offset");
-    let tampered = replace_static(
-        &legacy,
-        "gain",
-        serde_json::json!({"Vec3": [5.0, 1.0, 1.0]}),
-    );
+    let tampered = replace_static(&base, "gain", serde_json::json!({"Vec3": [5.0, 1.0, 1.0]}));
     assert_build_invalid(&tampered, "gain");
 }
 
@@ -2097,7 +2018,7 @@ fn serialization_round_trip_animation_and_exact_time_hash_and_pixels() {
     ]);
     let wire = serde_json::to_vec(&static_node).expect("serialize three-way node");
     let reopened: EffectNode = serde_json::from_slice(&wire).expect("reopen three-way node");
-    assert_eq!(reopened.properties.iter().count(), 53);
+    assert_eq!(reopened.properties.iter().count(), 55);
     assert_eq!(reopened, static_node);
     assert_eq!(signature(&reopened), signature(&static_node));
     let pixels = [
@@ -2257,12 +2178,7 @@ fn placement_namespacing_keeps_parameter_ids_signature_pixels_and_validation() {
             .count(),
         1
     );
-    assert_eq!(placed.properties.iter().count(), 53);
-    assert_eq!(
-        color_wheel_dialect(&placed).expect("placed dialect"),
-        ColorWheelDialect::ThreeWayStageB
-    );
-    assert!(color_wheel_uses_three_way_dialect(&placed));
+    assert_eq!(placed.properties.iter().count(), 55);
     let placed_grade = node_grade(&placed, tt(0));
     let unplaced_grade = node_grade(&unplaced, tt(0));
     assert_eq!(
@@ -2304,51 +2220,10 @@ fn placement_namespacing_keeps_parameter_ids_signature_pixels_and_validation() {
         run_frame(&placed, &pixels, 3, 1)
     );
 
-    // A placed 35-key Stage A bag stays the Stage A dialect and remains valid;
-    // its secondary-neutral grade equals the explicit 50-key default.
-    let stage_a_unplaced = stage_a_35_bag();
-    let mut stage_a_placed = stage_a_unplaced.clone();
-    stage_a_placed.instantiate_for_clip("三向色轮 Stage A".to_owned());
-    assert_eq!(
-        color_wheel_dialect(&stage_a_placed).expect("placed Stage A dialect"),
-        ColorWheelDialect::ThreeWay
-    );
-    assert_eq!(stage_a_placed.properties.iter().count(), 35);
-    assert!(color_wheel_uses_three_way_dialect(&stage_a_placed));
-    assert_eq!(
-        grade_hash_bytes(&node_grade(&stage_a_placed, tt(0))),
-        grade_hash_bytes(&node_grade(&fresh(&[]), tt(0))),
-        "placement and Stage-A tail neutrality preserve the 50-field hash"
-    );
-    assert_eq!(
-        signature(&stage_a_placed),
-        signature(&fresh(&[])),
-        "a default Stage-A bag is the same identity as the explicit 50-key default"
-    );
-    assert_eq!(signature(&stage_a_placed), signature(&stage_a_unplaced));
-    crate::prepared::validate_effect_schema_in_project(&stage_a_placed, &definition, None)
-        .expect("placed Stage A bag validates");
-
-    // Placed legacy bag keeps the frozen four rows and same Primaries hash.
-    let legacy_unplaced = legacy_node(&[("gain", glam::Vec3::splat(1.6))]);
-    let mut legacy_placed = legacy_unplaced.clone();
-    legacy_placed.instantiate_for_clip("Primaries".to_owned());
-    assert_eq!(
-        color_wheel_dialect(&legacy_placed).expect("placed legacy dialect"),
-        ColorWheelDialect::Legacy
-    );
-    assert!(!color_wheel_uses_three_way_dialect(&legacy_placed));
-    assert_eq!(
-        op_hash_bytes(graph_ops(&built_graph(&legacy_placed))[0]),
-        op_hash_bytes(graph_ops(&built_graph(&legacy_unplaced))[0])
-    );
-    crate::prepared::validate_effect_schema_in_project(&legacy_placed, &definition, None)
-        .expect("placed legacy bag validates");
-
-    // A malformed placed bag carrying a v2 key stays v2 and never becomes legacy.
-    let malformed = with_legacy_property(&placed, "offset");
-    assert!(color_wheel_uses_three_way_dialect(&malformed));
-    assert_build_invalid(&malformed, "offset");
+    let malformed = remove_parameter(&unplaced, "gain");
+    let mut placed_malformed = malformed.clone();
+    placed_malformed.instantiate_for_clip("Trim".to_owned());
+    assert_build_invalid(&placed_malformed, "gain");
 }
 
 #[test]
@@ -2908,128 +2783,45 @@ fn bits_of(pixels: &[[f32; 4]]) -> Vec<[u32; 4]> {
 }
 
 #[test]
-fn stage_a_35_key_bags_stay_valid_and_match_explicit_50_defaults() {
-    let stage_a = stage_a_35_bag();
-    let fifty = stage_b_50_bag(&[]);
-    assert_eq!(stage_a.properties.iter().count(), 35);
-    assert_eq!(fifty.properties.iter().count(), 50);
-    assert_eq!(
-        color_wheel_dialect(&stage_a).expect("35-key dialect"),
-        ColorWheelDialect::ThreeWay
-    );
-    assert_eq!(
-        color_wheel_dialect(&fifty).expect("50-key dialect"),
-        ColorWheelDialect::ThreeWayStageB
-    );
-    assert!(color_wheel_uses_three_way_dialect(&stage_a));
-    assert!(color_wheel_uses_three_way_dialect(&fifty));
-
-    // Neutral Stage A tail: equal compiled grade, hash, fingerprint, signature
-    // and pixels with the explicit 50-key default.
-    let stage_a_grade = node_grade(&stage_a, tt(0));
-    let fifty_grade = node_grade(&fifty, tt(0));
-    assert_eq!(stage_a_grade, fifty_grade);
-    assert!(stage_a_grade.parameters().stage_b_is_neutral());
-    assert_eq!(
-        grade_hash_bytes(&stage_a_grade),
-        grade_hash_bytes(&fifty_grade)
-    );
-    assert_eq!(
-        stage_a_grade.semantic_fingerprint(),
-        fifty_grade.semantic_fingerprint()
-    );
-    assert_eq!(signature(&stage_a), signature(&fifty));
-    assert!(graph_ops(&built_graph(&stage_a)).is_empty());
-    assert!(graph_ops(&built_graph(&fifty)).is_empty());
-
-    let default_pixels = [
-        [0.2_f32, 0.4, 0.8, 0.5],
-        [-0.25, 2.0, 3.5, 1.0],
-        [0.5, 0.5, 0.5, 0.0],
-        [0.2, 0.4, 0.8, 0.75],
-    ];
-    let default_output = run_frame(&fifty, &default_pixels, 4, 1);
-    for (source, output) in default_pixels.iter().zip(default_output.iter()) {
-        assert_eq!(source.map(f32::to_bits), output.map(f32::to_bits));
+fn incomplete_color_wheel_layouts_are_rejected_even_after_placement_and_reopen() {
+    let mut four = fresh(&[]);
+    four.properties = Default::default();
+    for name in ["gain", "offset", "gamma", "lift"] {
+        let value = if name == "offset" {
+            glam::Vec3::ZERO
+        } else {
+            glam::Vec3::ONE
+        };
+        four.properties.define(
+            PropertyDescriptor::new(parameter_path(name), name, PropertyValue::Vec3(value))
+                .with_parameter_id(parameter_id(name)),
+        );
     }
-    assert_eq!(
-        bits_of(&run_frame(&stage_a, &default_pixels, 4, 1)),
-        bits_of(&default_output)
-    );
-
-    // Non-neutral primary: the 35-key bag compiles the identical 50-field
-    // grade, op bytes, signature and pixels as the explicit 50-key default.
-    let non_neutral_50 = stage_b_50_bag(&[
-        ("master_hue_angle", PropertyValue::Float(37.0)),
-        ("input_gray_level", PropertyValue::Float(1.4)),
-        ("shadow_saturation", PropertyValue::Float(60.0)),
-        ("output_black_level", PropertyValue::Float(12.0)),
-    ]);
-    assert_eq!(non_neutral_50.properties.iter().count(), 50);
-    let mut non_neutral_35 = non_neutral_50.clone();
-    for parameter in THREE_WAY_COLOR_STAGE_B_PARAMETER_IDS {
-        non_neutral_35 = remove_parameter(&non_neutral_35, parameter);
+    let mut old = fresh(&[]);
+    for parameter in THREE_WAY_COLOR_INPUT_PARAMETER_IDS {
+        old = remove_parameter(&old, parameter);
     }
-    assert_eq!(non_neutral_35.properties.iter().count(), 35);
-    assert_eq!(
-        color_wheel_dialect(&non_neutral_35).expect("35-key non-neutral dialect"),
-        ColorWheelDialect::ThreeWay
-    );
-    let grade_35 = node_grade(&non_neutral_35, tt(0));
-    let grade_50 = node_grade(&non_neutral_50, tt(0));
-    assert_eq!(grade_35, grade_50);
-    assert!(!grade_35.is_identity());
-    assert_eq!(grade_hash_bytes(&grade_35), grade_hash_bytes(&grade_50));
-    assert_eq!(
-        grade_35.semantic_fingerprint(),
-        grade_50.semantic_fingerprint()
-    );
-    let graph_35 = built_graph(&non_neutral_35);
-    let graph_50 = built_graph(&non_neutral_50);
-    assert_eq!(graph_ops(&graph_35).len(), 1);
-    assert_eq!(graph_ops(&graph_50).len(), 1);
-    assert_eq!(
-        op_hash_bytes(graph_ops(&graph_35)[0]),
-        op_hash_bytes(graph_ops(&graph_50)[0])
-    );
-    assert_eq!(signature(&non_neutral_35), signature(&non_neutral_50));
-    let pixels = stage_b_probe_frame();
-    assert_eq!(
-        bits_of(&run_frame(&non_neutral_35, &pixels, 40, 1)),
-        bits_of(&run_frame(&non_neutral_50, &pixels, 40, 1))
-    );
-
-    // Serialization roundtrip preserves the 35 stored rows exactly.
-    let wire = serde_json::to_vec(&stage_a).expect("serialize Stage A bag");
-    let reopened: EffectNode = serde_json::from_slice(&wire).expect("reopen Stage A bag");
-    assert_eq!(reopened.properties.iter().count(), 35);
-    assert_eq!(reopened, stage_a);
-    assert_eq!(
-        grade_hash_bytes(&node_grade(&reopened, tt(0))),
-        grade_hash_bytes(&fifty_grade)
-    );
-
-    let definition = effect_definition(&EffectType::ColorWheel).expect("definition");
-    for valid in [&stage_a, &fifty, &non_neutral_35, &non_neutral_50] {
-        crate::prepared::validate_effect_schema_in_project(valid, &definition, None)
-            .expect("both dialect bags validate");
+    let definition = effect_definition(&EffectType::ColorWheel).unwrap();
+    for (mut node, n) in [
+        (EffectNode::new(EffectType::ColorWheel), 0),
+        (four, 4),
+        (stage_a_35_bag(), 35),
+        (stage_b_50_bag(&[]), 50),
+        (old, 53),
+    ] {
+        assert_eq!(node.properties.iter().count(), n);
+        assert_build_invalid(&node, "definition declares 55 parameters");
+        node.instantiate_for_clip("Three-way".to_owned());
+        let reopened: EffectNode =
+            serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+        assert!(
+            crate::prepared::validate_effect_schema_in_project(&reopened, &definition, None)
+                .is_err()
+        );
+        assert!(three_way_color_parameters(&reopened, tt(0), WS).is_err());
+        assert_build_invalid(&reopened, "missing");
     }
-    // Stage A bag plus a Stage B key is a partial 36-key bag and fails naming
-    // the present secondary key.
-    let mut partial = stage_a.clone();
-    let soften = fifty
-        .properties
-        .property(&parameter_path("soften"))
-        .expect("soften descriptor")
-        .clone();
-    partial.properties.upsert(soften);
-    assert_eq!(partial.properties.iter().count(), 36);
-    let error = build_effect_render_graph(std::slice::from_ref(&partial), tt(0), WS)
-        .expect_err("Stage A plus one secondary key must fail");
-    assert_invalid_author(&error, "soften");
-    assert_invalid_author(&error, "Stage-B controls present");
 }
-
 #[test]
 fn stage_b_invert_limit_color_and_mask_modes_differ_after_refine_and_agree_without() {
     let with_secondary = |invert: &str, soften: f32, edge: f32| {

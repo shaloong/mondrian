@@ -1,25 +1,6 @@
-//! FLM-01 Film Grain Stage D: the clean-room 14-option `preset` menu and the
-//! viewer-only preview-region controls (`view`, `preview_center`,
-//! `preview_width`, `preview_height`, `preview_border`,
-//! `preview_border_color`).
-//!
-//! Stage D is additive on the existing Float32 `FilmGrain` op:
-//!
-//! * the complete fresh bag is 51 descriptors (legacy 2 + Stage A/B 31 + Stage
-//!   C 11 + Stage D 7); preserved 33-property Stage-A/B and 44-property
-//!   Stage-C bags stay valid, and legacy subsets keep the old `Grain { amount }`
-//!   op (hash 5 / shape 6);
-//! * `preset = none` takes the exact neutral fast path (Stage-C pixels and hash
-//!   bytes are unchanged); each of the thirteen Mondrian clean-room stock
-//!   profiles scales the existing lattice kernel through `intensity_gain`,
-//!   per-channel `strength_gain`, `size_gain` and `pattern_salt`;
-//! * `view = final` (the default) validates and then ignores all five preview
-//!   region values; only `view = preview` emits the existing generic
-//!   `PreviewWindow` node (after any Stage C `MatteMix`), so Final Output
-//!   pixels and graph identity are untouched by the viewer-only controls.
-//!
-//! Both Float32 paths share tag 197. Matching an external grain sample
-//! remains outside these 46 controls.
+//! Film grain presets and preview regions share the same 49-property schema.
+//! The neutral preset leaves the base lattice unchanged. Final view ignores
+//! valid preview controls. Preview view composites the window after matte mix.
 
 use std::collections::BTreeSet;
 use std::hash::Hasher;
@@ -80,68 +61,6 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
     effect
 }
 
-fn legacy_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::Grain);
-    effect.properties = crate::effect::legacy_grain_properties();
-    for (parameter, value) in params {
-        effect
-            .set_static_value_by_parameter(&id(parameter), value.clone())
-            .expect("set legacy Grain parameter");
-    }
-    effect
-}
-
-/// Removes the seven Stage D descriptors, producing the preserved 44-property
-/// Stage-C bag while keeping the exact stored authoring paths (including the
-/// namespaced paths of a placed clip).
-fn strip_stage_d(effect: &EffectNode) -> EffectNode {
-    let mut value = serde_json::to_value(effect).expect("serialize Grain");
-    let bag = value["properties"]["properties"].as_object_mut().expect("property map");
-    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
-        let expected = id(parameter);
-        let stored_path = effect
-            .properties
-            .iter()
-            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
-            .map(|(path, _)| path)
-            .unwrap_or_else(|| panic!("stored Stage D path for {parameter}"));
-        assert!(
-            bag.remove(stored_path).is_some(),
-            "remove stored Stage D {parameter}"
-        );
-    }
-    serde_json::from_value(value).expect("deserialize Stage-C bag")
-}
-
-/// Removes the eleven Stage C descriptors from an already Stage-C-only bag,
-/// producing the preserved 33-property Stage-A/B bag.
-fn strip_stage_c(effect: &EffectNode) -> EffectNode {
-    let mut value = serde_json::to_value(effect).expect("serialize Stage-C Grain");
-    let bag = value["properties"]["properties"].as_object_mut().expect("property map");
-    for parameter in FILM_GRAIN_STAGE_C_PARAMETER_IDS {
-        let expected = id(parameter);
-        let stored_path = effect
-            .properties
-            .iter()
-            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
-            .map(|(path, _)| path)
-            .unwrap_or_else(|| panic!("stored Stage C path for {parameter}"));
-        assert!(
-            bag.remove(stored_path).is_some(),
-            "remove stored Stage C {parameter}"
-        );
-    }
-    serde_json::from_value(value).expect("deserialize Stage-A/B bag")
-}
-
-fn stage_c_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    strip_stage_d(&fresh_node(params))
-}
-
-fn stage_ab_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    strip_stage_c(&stage_c_node(params))
-}
-
 fn remove(effect: &EffectNode, parameter: &str) -> EffectNode {
     let mut value = serde_json::to_value(effect).expect("serialize effect");
     let bag = value["properties"]["properties"].as_object_mut().expect("property map");
@@ -165,29 +84,6 @@ fn replace(effect: &EffectNode, parameter: &str, value: serde_json::Value) -> Ef
         .expect("property object");
     property.insert("static_value".into(), value);
     serde_json::from_value(serialized).expect("deserialize replacement effect")
-}
-
-/// Adds a bogus stored property copying the legacy `amount` descriptor, so the
-/// bag is both non-canonical and has a duplicate parameter identity.
-fn with_extra_key(effect: &EffectNode) -> EffectNode {
-    let mut value = serde_json::to_value(effect).expect("serialize effect");
-    let amount = value["properties"]["properties"][path("amount")].clone();
-    value["properties"]["properties"]
-        .as_object_mut()
-        .expect("property object")
-        .insert(path("bogus"), amount);
-    serde_json::from_value(value).expect("deserialize extra-key effect")
-}
-
-/// Inserts one fresh Stage D (or C) property into another Grain bag.
-fn with_fresh_property(base: &EffectNode, fresh: &EffectNode, parameter: &str) -> EffectNode {
-    let mut value = serde_json::to_value(base).expect("serialize base");
-    let fresh_value = serde_json::to_value(fresh).expect("serialize fresh");
-    value["properties"]["properties"].as_object_mut().expect("property map").insert(
-        path(parameter),
-        fresh_value["properties"]["properties"][path(parameter)].clone(),
-    );
-    serde_json::from_value(value).expect("deserialize inserted property")
 }
 
 #[derive(Default)]
@@ -332,18 +228,6 @@ fn node_grade(effect: &EffectNode) -> FilmGrainGrade {
 
 fn film_grain_op_count(effect: &EffectNode) -> usize {
     film_grain_graphs(effect).len()
-}
-
-fn legacy_op(effect: &EffectNode) -> Option<f32> {
-    build(effect).expect("build legacy Grain graph").nodes.iter().find_map(|node| {
-        match &node.kind {
-            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Grain { amount }, .. }
-            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Grain { amount }, .. } => {
-                Some(*amount)
-            }
-            _ => None,
-        }
-    })
 }
 
 fn preview_window_nodes(graph: &EffectRenderGraph) -> Vec<EffectPreviewWindow> {
@@ -677,14 +561,9 @@ fn grid_pixels(width: u32, height: u32) -> Vec<[f32; 4]> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn stage_d_schema_is_the_fresh_51_row_contract_in_exact_order() {
+fn stage_d_schema_is_the_full_49_row_contract_in_exact_order() {
     let fresh = EffectNode::with_defaults(EffectType::Grain);
-    assert_eq!(fresh.properties.iter().count(), 51);
-    assert!(grain_uses_film_grain_dialect(&fresh));
-    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::StageD));
-
-    // Display order: legacy amount/size first, then the 31 Stage-A/B, then the
-    // 11 Stage C rows, then the seven Stage D rows in schema order.
+    assert_eq!(fresh.properties.iter().count(), 49);
     let mut ordered = fresh.properties.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|(_, property)| {
         property.descriptor.ui_metadata.display_order.unwrap_or(u32::MAX)
@@ -703,16 +582,12 @@ fn stage_d_schema_is_the_fresh_51_row_contract_in_exact_order() {
                 .to_owned()
         })
         .collect::<Vec<_>>();
-    assert_eq!(keys_in_order.len(), 51);
-    assert_eq!(
-        keys_in_order[44..].iter().map(String::as_str).collect::<Vec<_>>(),
-        FILM_GRAIN_STAGE_D_PARAMETER_IDS
-    );
-    assert_eq!(
-        keys_in_order[33..44].iter().map(String::as_str).collect::<Vec<_>>(),
-        FILM_GRAIN_STAGE_C_PARAMETER_IDS,
-        "Stage C stays the preserved 44-property shape before Stage D"
-    );
+    let ids = FILM_GRAIN_V2_PARAMETER_IDS
+        .into_iter()
+        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+        .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS);
+    assert_eq!(keys_in_order.len(), 49);
+    assert!(keys_in_order.iter().map(String::as_str).eq(ids));
 
     let row = |parameter: &str| {
         fresh
@@ -925,17 +800,17 @@ fn stage_d_schema_is_the_fresh_51_row_contract_in_exact_order() {
     let fresh = fresh_node(&[]);
     assert_eq!(
         film_grain_stage_d_from_node(&fresh, tt(0)),
-        Ok(Some(FilmGrainStageD {
+        Ok(FilmGrainStageD {
             preset: FilmGrainPreset::None,
             view: FilmGrainView::Final,
             center: [128.0, 128.0],
             width: 200.0,
             height: 200.0,
             border: [1.0, 1.0, 1.0, 1.0],
-        }))
+        })
     );
     assert_eq!(
-        film_grain_grade_from_node(&fresh, tt(0), None).unwrap().unwrap().preset(),
+        film_grain_grade_from_node(&fresh, tt(0), None).unwrap().preset(),
         FilmGrainPreset::None
     );
 
@@ -968,69 +843,46 @@ fn stage_d_schema_is_the_fresh_51_row_contract_in_exact_order() {
 }
 
 // ---------------------------------------------------------------------------
-// Compatibility: fresh 51, Stage C 44, Stage A/B 33, legacy subsets
+// Neutral controls, persisted identities and independent point operations
 // ---------------------------------------------------------------------------
-
-fn legacy_grain_noise(x: u32, y: u32, frame_seed: i64) -> f32 {
-    let mut value = x
-        .wrapping_mul(1973)
-        .wrapping_add(y.wrapping_mul(9277))
-        .wrapping_add((frame_seed as u32).wrapping_mul(26699))
-        .wrapping_add(0x68bc_21eb);
-    value ^= value << 13;
-    value ^= value >> 17;
-    value ^= value << 5;
-    (value as f32 / u32::MAX as f32) * 2.0 - 1.0
-}
-
 #[test]
-fn stage_d_default_equals_stage_c_and_preserves_33_44_and_legacy_shapes() {
+fn stage_d_neutral_preset_and_final_view_have_no_pixel_or_hash_cost() {
     let width = 19u32;
     let height = 13u32;
     let pixels = test_frame(width as usize, height as usize);
     let fresh = fresh_node(&[]);
-    let stage_c = stage_c_node(&[]);
-    let stage_ab = stage_ab_node(&[]);
-    let legacy = legacy_node(&[("amount", float(0.25))]);
-
-    assert_eq!(stage_c.properties.iter().count(), 44);
-    assert_eq!(stage_ab.properties.iter().count(), 33);
-    assert!(grain_uses_film_grain_dialect(&fresh));
-    assert!(grain_uses_film_grain_dialect(&stage_c));
-    assert!(grain_uses_film_grain_dialect(&stage_ab));
-    assert!(!grain_uses_film_grain_dialect(&legacy));
-    assert_eq!(film_grain_dialect(&fresh), Ok(FilmGrainDialect::StageD));
-    assert_eq!(film_grain_dialect(&stage_c), Ok(FilmGrainDialect::StageC));
-    assert_eq!(film_grain_dialect(&stage_ab), Ok(FilmGrainDialect::StageAb));
-    assert_eq!(film_grain_dialect(&legacy), Ok(FilmGrainDialect::Legacy));
-
-    // Stage-D default is the exact Stage-C default and the preserved Stage-A/B
-    // default: same grade, matte snapshot, graph identity and pixels.
+    let stage_c = fresh_node(&[
+        ("preview_width", float(50.0)),
+        ("preview_border", boolean(false)),
+    ]);
+    let stage_ab = fresh_node(&[
+        ("match_mode", menu("off")),
+        ("preview_height", float(1024.0)),
+        ("matte_blur", float(100.0)),
+    ]);
     assert_eq!(
         film_grain_stage_d_from_node(&fresh, tt(0)),
-        Ok(Some(FilmGrainStageD::default()))
+        Ok(FilmGrainStageD::default())
     );
-    assert_eq!(film_grain_stage_d_from_node(&stage_c, tt(0)), Ok(None));
-    assert_eq!(film_grain_stage_d_from_node(&stage_ab, tt(0)), Ok(None));
-    assert_eq!(film_grain_stage_d_from_node(&legacy, tt(0)), Ok(None));
     assert_eq!(
         film_grain_stage_c_from_node(&fresh, tt(0)),
-        Ok(Some(FilmGrainStageC::default())),
+        Ok(FilmGrainStageC::default()),
         "Stage D still exposes the Stage C matte snapshot"
     );
     assert_eq!(
         film_grain_stage_c_from_node(&stage_c, tt(0)),
-        Ok(Some(FilmGrainStageC::default()))
+        Ok(FilmGrainStageC::default())
     );
-    assert_eq!(film_grain_stage_c_from_node(&stage_ab, tt(0)), Ok(None));
-    assert_eq!(film_grain_stage_c_from_node(&legacy, tt(0)), Ok(None));
+    let inactive = film_grain_stage_c_from_node(&stage_ab, tt(0)).unwrap();
+    assert_eq!(inactive.matte_blur, 100.0);
+    assert_eq!(inactive.blend_amount, 0.0);
 
     assert_eq!(node_grade(&fresh), FilmGrainGrade::default());
     assert_eq!(node_grade(&stage_c), FilmGrainGrade::default());
     assert_eq!(node_grade(&stage_ab), FilmGrainGrade::default());
     assert_eq!(node_grade(&fresh).preset(), FilmGrainPreset::None);
     assert_eq!(
-        film_grain_stage_d_from_node(&fresh, tt(0)).unwrap().unwrap().preset,
+        film_grain_stage_d_from_node(&fresh, tt(0)).unwrap().preset,
         FilmGrainPreset::None
     );
 
@@ -1054,13 +906,11 @@ fn stage_d_default_equals_stage_c_and_preserves_33_44_and_legacy_shapes() {
     assert_eq!(fresh_pixels, stage_ab_pixels);
     assert_ne!(fresh_pixels, pixels, "fresh default is non-identity");
 
-    // All four structural shapes pass the prepared project schema gate.
-    for legal in [&fresh, &stage_c, &stage_ab, &legacy] {
+    for legal in [&fresh, &stage_c, &stage_ab] {
         schema(legal).expect("Grain shape validates against the bound definition");
     }
 
-    // Non-default Stage C and Stage A/B bags remain equivalent to a Stage-D bag
-    // carrying the same authored values and the inert Stage-D defaults.
+    // An active matte still ignores the preview region on final output.
     let stage_c_params: &[(&str, PropertyValue)] = &[
         ("intensity", float(2.0)),
         ("grain_size", float(2.5)),
@@ -1068,7 +918,10 @@ fn stage_d_default_equals_stage_c_and_preserves_33_44_and_legacy_shapes() {
         ("match_mode", menu("red")),
         ("blend_mode", menu("screen")),
     ];
-    let stage_c_changed = stage_c_node(stage_c_params);
+    let mut stage_c_changed = fresh_node(stage_c_params);
+    stage_c_changed
+        .set_static_value_by_parameter(&id("preview_height"), float(70.0))
+        .unwrap();
     let stage_d_changed = fresh_node(stage_c_params);
     let stage_c_sig = signature(&stage_c_changed);
     let stage_d_sig = signature(&stage_d_changed);
@@ -1083,33 +936,28 @@ fn stage_d_default_equals_stage_c_and_preserves_33_44_and_legacy_shapes() {
     );
     let stage_ab_params: &[(&str, PropertyValue)] =
         &[("intensity", float(2.0)), ("tint_amount", float(40.0))];
-    let stage_ab_changed = stage_ab_node(stage_ab_params);
+    let mut stage_ab_changed = fresh_node(stage_ab_params);
+    stage_ab_changed
+        .set_static_value_by_parameter(&id("match_mode"), menu("off"))
+        .unwrap();
+    stage_ab_changed
+        .set_static_value_by_parameter(&id("preview_width"), float(90.0))
+        .unwrap();
     let stage_d_ab = fresh_node(stage_ab_params);
     assert_eq!(signature(&stage_ab_changed), signature(&stage_d_ab));
     assert_eq!(
         run_plain(&stage_ab_changed, &pixels, width, height, tt(0)),
         run_plain(&stage_d_ab, &pixels, width, height, tt(0))
     );
-    // Stage-C-only bags with a partial later-stage value would fail closed;
-    // here a non-default Stage-C matte with the default Stage-D values reaches
-    // the same pixels as the explicit Stage-D equivalent.
-    assert_eq!(
-        film_grain_dialect(&stage_c_changed),
-        Ok(FilmGrainDialect::StageC)
+    assert_ne!(
+        film_grain_stage_d_from_node(&stage_c_changed, tt(0)).unwrap(),
+        film_grain_stage_d_from_node(&stage_d_changed, tt(0)).unwrap()
     );
-    assert_eq!(
-        film_grain_dialect(&stage_d_changed),
-        Ok(FilmGrainDialect::StageD)
-    );
-
-    // 51-row serialization reopens as the intact Stage-D bag; every descriptor
-    // (legacy, A/B, C, D) is stored.
     let serialized = serde_json::to_value(&fresh).expect("serialize fresh Stage D");
     let bag = serialized["properties"]["properties"].as_object().expect("property map");
-    assert_eq!(bag.len(), 51);
-    for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS
+    assert_eq!(bag.len(), 49);
+    for parameter in FILM_GRAIN_V2_PARAMETER_IDS
         .into_iter()
-        .chain(FILM_GRAIN_V2_PARAMETER_IDS)
         .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
         .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS)
     {
@@ -1120,8 +968,7 @@ fn stage_d_default_equals_stage_c_and_preserves_33_44_and_legacy_shapes() {
     }
     let reopened: EffectNode =
         serde_json::from_value(serialized).expect("deserialize fresh Stage D node");
-    assert_eq!(reopened.properties.iter().count(), 51);
-    assert_eq!(film_grain_dialect(&reopened), Ok(FilmGrainDialect::StageD));
+    assert_eq!(reopened.properties.iter().count(), 49);
     assert_eq!(node_grade(&reopened), FilmGrainGrade::default());
     assert_eq!(signature(&reopened), signature(&fresh));
     assert_eq!(
@@ -1130,175 +977,80 @@ fn stage_d_default_equals_stage_c_and_preserves_33_44_and_legacy_shapes() {
     );
     schema(&reopened).expect("reopened Stage-D bag validates");
 
-    // Frozen legacy subsets keep the old amount-only op (hash 5 / shape 6),
-    // its independent pixel oracle and the absence of any FilmGrain op.
-    let amount_only = legacy_node(&[("amount", float(0.25))]);
-    let legacy_graph = build(&amount_only).expect("legacy amount compiles");
-    assert_eq!(legacy_op(&amount_only), Some(0.25));
-    assert_eq!(film_grain_op_count(&amount_only), 0);
-    assert_eq!(film_grain_stage_d_from_node(&amount_only, tt(0)), Ok(None));
+    let mut builder = EffectGraphBuilderState::new();
+    builder.append_unary(EffectRenderOp::Grain { amount: 0.25 });
+    let point_graph = compile_reference_render_graph(builder.finish()).unwrap();
     assert_eq!(hash_tag(&EffectRenderOp::Grain { amount: 0.25 }), 5);
     assert_eq!(shape_tag(&EffectRenderOp::Grain { amount: 0.25 }), 6);
-    assert_eq!(legacy_graph.nodes.len(), 2);
-    let legacy_pixels = run_plain(&amount_only, &pixels, width, height, tt(0));
-    let mut expected_legacy = pixels.clone();
-    for (index, pixel) in expected_legacy.iter_mut().enumerate() {
-        if pixel[3].clamp(0.0, 1.0) <= 0.0 {
-            continue;
-        }
-        let noise = legacy_grain_noise(index as u32 % width, index as u32 / width, 0) * 0.25 * 0.18;
-        pixel[0] += noise;
-        pixel[1] += noise;
-        pixel[2] += noise;
-    }
-    assert_pixels_bits(&legacy_pixels, &expected_legacy);
-    // A legacy bag carrying only `size` (or nothing) still emits no op.
-    let mut size_only = EffectNode::with_defaults(EffectType::Grain);
-    size_only.properties = crate::effect::legacy_grain_properties();
-    size_only = remove(&size_only, "amount");
-    assert_eq!(film_grain_dialect(&size_only), Ok(FilmGrainDialect::Legacy));
-    assert_eq!(legacy_op(&size_only), None);
-    schema(&size_only).expect("legacy size-only subset still validates");
+    assert_eq!(point_graph.graph().nodes.len(), 2);
+    assert_ne!(point_graph.signature_hash(), fresh_graph.signature_hash());
+    let point_pixels = run_compiled_with_sampling(
+        &point_graph,
+        &pixels,
+        width,
+        height,
+        ImageSampling::UNIT_SQUARE,
+    );
+    let expected = crate::flm01_film_grain_tests::point_expected_pixels(
+        &pixels,
+        width as usize,
+        height as usize,
+        0.25,
+        0,
+    );
+    assert_pixels_bits(&point_pixels, &expected);
+    assert_ne!(point_pixels, fresh_pixels);
 }
 
 #[test]
-fn stage_d_dialect_requires_all_51_and_fails_closed_for_partial_and_mixed_bags() {
+fn stage_d_requires_complete_preview_and_matte_blocks_even_when_inactive() {
     let fresh = fresh_node(&[]);
-
-    // Every Stage-D key is mandatory in a Stage-D bag; removing any one names
-    // that parameter and stays v2 for the Inspector.
-    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
+    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS
+        .into_iter()
+        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS)
+    {
         let partial = remove(&fresh, parameter);
-        assert!(
-            grain_uses_film_grain_dialect(&partial),
-            "missing Stage D {parameter} stays v2 for the Inspector"
-        );
-        assert_eq!(
-            film_grain_dialect(&partial),
-            Err(FilmGrainError::MissingParameter { parameter }),
-            "missing Stage D {parameter}"
-        );
-        let error = build(&partial).expect_err("partial Stage-D bag must fail closed");
-        invalid(&error, "film grain");
-        invalid(&error, parameter);
-        assert_eq!(
+        assert!(matches!(
             film_grain_stage_d_from_node(&partial, tt(0)),
-            Err(FilmGrainError::MissingParameter { parameter })
-        );
-    }
-    // Missing Stage C keys on a Stage-D bag are still caught by the Stage-D
-    // complete-bag rule and name the first missing parameter.
-    for parameter in ["blend_amount", "matte_size"] {
-        let partial = remove(&fresh, parameter);
-        assert_eq!(
-            film_grain_dialect(&partial),
-            Err(FilmGrainError::MissingParameter { parameter })
-        );
-        let error = build(&partial).expect_err("Stage-D bag missing Stage C key must fail");
+            Err(FilmGrainError::InvalidLayout(_))
+        ));
+        let error = build(&partial).unwrap_err();
+        invalid(&error, "missing:");
         invalid(&error, parameter);
+        invalid(&schema(&partial).unwrap_err(), parameter);
     }
-    // The inert legacy rows are stored and mandatory in every v2 shape.
-    for parameter in FILM_GRAIN_LEGACY_PARAMETER_IDS {
-        let partial = remove(&fresh, parameter);
-        assert_eq!(
-            film_grain_dialect(&partial),
-            Err(FilmGrainError::MissingParameter { parameter })
-        );
-        let error = build(&partial).expect_err("Stage-D bag missing a legacy row must fail");
-        invalid(&error, parameter);
-    }
-
-    // 33-property Stage-A/B bag plus only the `preset` Stage-D key: any Stage-D
-    // key selects Stage-D and requires all 51, so the first missing Stage C
-    // descriptor is named.
-    let stage_ab = stage_ab_node(&[]);
-    let ab_with_preset = with_fresh_property(&stage_ab, &fresh, "preset");
-    assert!(grain_uses_film_grain_dialect(&ab_with_preset));
-    assert_eq!(
-        film_grain_dialect(&ab_with_preset),
-        Err(FilmGrainError::MissingParameter { parameter: "blend_amount" })
-    );
-    invalid(
-        &build(&ab_with_preset).expect_err("33 + Stage D key must fail"),
-        "blend_amount",
-    );
-
-    // Preserved 44-property Stage-C bag plus only `preset`: any Stage-D key
-    // requires the seven Stage-D descriptors, so the first missing one (`view`)
-    // is named instead of silently accepting 44 + 1.
-    let stage_c = stage_c_node(&[]);
-    let c_with_preset = with_fresh_property(&stage_c, &fresh, "preset");
-    assert!(grain_uses_film_grain_dialect(&c_with_preset));
-    assert_eq!(
-        film_grain_dialect(&c_with_preset),
-        Err(FilmGrainError::MissingParameter { parameter: "view" })
-    );
-    invalid(
-        &build(&c_with_preset).expect_err("44 + Stage D key must fail"),
-        "view",
-    );
-
-    // A legacy bag plus any Stage-D key stays structurally v2 and then fails as
-    // an incomplete v2 bag; it is never silently kept as legacy.
-    let legacy = legacy_node(&[("amount", float(0.25))]);
-    for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
-        let legacy_with_key = with_fresh_property(&legacy, &fresh, parameter);
-        assert!(
-            grain_uses_film_grain_dialect(&legacy_with_key),
-            "legacy + Stage D {parameter} must stay structurally v2"
-        );
-        assert_eq!(
-            film_grain_dialect(&legacy_with_key),
-            Err(FilmGrainError::MissingParameter { parameter: "intensity" }),
-            "legacy + Stage D {parameter}"
-        );
-    }
-    let legacy_with_preset = with_fresh_property(&legacy, &fresh, "preset");
-    invalid(
-        &build(&legacy_with_preset).expect_err("legacy + Stage D key must fail"),
-        "intensity",
-    );
-
-    // A bag carrying all 51 descriptors plus a non-canonical duplicate key is
-    // MixedDialect; the 51 wording replaces the old 44-only message.
-    let extra = with_extra_key(&fresh);
-    assert_eq!(
-        film_grain_dialect(&extra),
-        Err(FilmGrainError::MixedDialect)
-    );
-    let error = build(&extra).expect_err("Stage-D extra key must fail");
-    invalid(&error, "legacy amount/size subset");
-    invalid(&error, "fresh 51-property v2 bag");
-
-    // A bag with all seven Stage-D descriptors and only a subset of Stage C is
-    // Stage-D and names the missing Stage C key (not a Stage-C-only shape).
-    let d_only = fresh_node(&[]);
-    let mut c_subset = strip_stage_d(&d_only);
-    c_subset = remove(&c_subset, "matte_size");
-    let with_all_d = {
-        let mut effect = c_subset;
-        for parameter in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
-            effect = with_fresh_property(&effect, &fresh, parameter);
+    for include_matte in [false, true] {
+        let mut partial = fresh.clone();
+        if !include_matte {
+            for name in FILM_GRAIN_STAGE_C_PARAMETER_IDS {
+                partial.properties.remove_property(&path(name)).unwrap();
+            }
         }
-        effect
-    };
-    assert_eq!(
-        film_grain_dialect(&with_all_d),
-        Err(FilmGrainError::MissingParameter { parameter: "matte_size" })
-    );
-    invalid(
-        &build(&with_all_d).expect_err("Stage C subset + all Stage D must fail"),
-        "matte_size",
-    );
-
-    // Wrong effect type is still rejected by the dialect helper and no other
-    // effect type is interpreted as Grain.
+        for name in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
+            partial.properties.remove_property(&path(name)).unwrap();
+        }
+        // Whole blocks, and a lone control from the next block, are both rejected.
+        let error = build(&partial).unwrap_err();
+        invalid(&error, "preset");
+        if !include_matte {
+            invalid(&error, "blend_amount");
+        }
+        for name in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
+            let mut single = partial.clone();
+            single
+                .properties
+                .upsert(fresh.properties.property(&path(name)).unwrap().clone());
+            assert!(matches!(
+                film_grain_stage_d_from_node(&single, tt(0)),
+                Err(FilmGrainError::InvalidLayout(_))
+            ));
+            invalid(
+                &build(&single).unwrap_err(),
+                if name == "preset" { "view" } else { "preset" },
+            );
+        }
+    }
     let other = EffectNode::with_defaults(EffectType::GaussianBlur);
-    assert!(!grain_uses_film_grain_dialect(&other));
-    assert_eq!(
-        film_grain_dialect(&other),
-        Err(FilmGrainError::WrongEffectType)
-    );
     assert_eq!(
         film_grain_stage_d_from_node(&other, tt(0)),
         Err(FilmGrainError::WrongEffectType)
@@ -1411,7 +1163,7 @@ fn stage_d_control_validation_fails_closed_for_every_new_key() {
             let effect = fresh_node(&[(parameter, float(good))]);
             assert!(build(&effect).is_ok(), "{parameter}={good} is inclusive");
             assert_eq!(
-                film_grain_stage_d_from_node(&effect, tt(0)).unwrap().unwrap().center,
+                film_grain_stage_d_from_node(&effect, tt(0)).unwrap().center,
                 [128.0, 128.0]
             );
             schema(&effect).expect("in-range preview size validates");
@@ -1504,7 +1256,7 @@ fn stage_d_view_final_ignores_preview_values_while_preview_hashes_the_window() {
     ];
     for (parameter, value) in final_changes {
         let effect = fresh_node(&[(parameter, value.clone())]);
-        let parsed = film_grain_stage_d_from_node(&effect, tt(0)).unwrap().unwrap();
+        let parsed = film_grain_stage_d_from_node(&effect, tt(0)).unwrap();
         assert_eq!(parsed.view, FilmGrainView::Final);
         if *parameter == "preset" {
             assert_ne!(
@@ -1538,7 +1290,7 @@ fn stage_d_view_final_ignores_preview_values_while_preview_hashes_the_window() {
         ("preview_border", boolean(true)),
         ("preview_border_color", rgba(0.1, 0.2, 0.3, 0.4)),
     ]);
-    let parsed = film_grain_stage_d_from_node(&nondefault, tt(0)).unwrap().unwrap();
+    let parsed = film_grain_stage_d_from_node(&nondefault, tt(0)).unwrap();
     assert_eq!(parsed.center, [42.5, 17.25]);
     assert_eq!((parsed.width, parsed.height), (51.0, 1023.0));
     assert_eq!(parsed.border, [0.1, 0.2, 0.3, 0.4]);
@@ -1556,7 +1308,6 @@ fn stage_d_view_final_ignores_preview_values_while_preview_hashes_the_window() {
         ]),
         tt(0),
     )
-    .unwrap()
     .unwrap();
     assert_eq!(no_border.border, [0.0; 4]);
 
@@ -1624,7 +1375,7 @@ fn stage_d_view_final_ignores_preview_values_while_preview_hashes_the_window() {
     ]);
     assert_ne!(signature(&moved), preview_sig);
     // The compiled preview snapshot still validates and parses all seven keys.
-    let parsed = film_grain_stage_d_from_node(&moved, tt(0)).unwrap().unwrap();
+    let parsed = film_grain_stage_d_from_node(&moved, tt(0)).unwrap();
     assert_eq!(parsed.view, FilmGrainView::Preview);
     assert_eq!(parsed.center, [128.5, 128.5]);
 }
@@ -2670,7 +2421,7 @@ fn stage_d_preview_adds_no_history_and_retimed_matte_extent_is_unchanged() {
         ),
         ("matte_channel", menu("alpha")),
     ];
-    let retimed_c = stage_c_node(matte_params);
+    let retimed_c = fresh_node(matte_params);
     let mut retimed_d_params = matte_params.to_vec();
     retimed_d_params.push(("view", menu("preview")));
     let retimed_d = fresh_node(&retimed_d_params);
@@ -2757,7 +2508,7 @@ fn stage_d_preview_adds_no_history_and_retimed_matte_extent_is_unchanged() {
 }
 
 #[test]
-fn stage_d_placement_namespacing_keeps_dialect_validation_and_values() {
+fn stage_d_placement_namespacing_keeps_validation_and_values() {
     let params: &[(&str, PropertyValue)] = &[
         ("preset", menu("kodak_vision_800t_5289")),
         ("view", menu("preview")),
@@ -2774,11 +2525,9 @@ fn stage_d_placement_namespacing_keeps_dialect_validation_and_values() {
             && !stored_path.starts_with("effect.grain.")),
         "clip placement must namespace the Stage D authoring paths"
     );
-    assert!(placed.properties.iter().count() == 51);
-    assert!(grain_uses_film_grain_dialect(&placed));
-    assert_eq!(film_grain_dialect(&placed), Ok(FilmGrainDialect::StageD));
+    assert_eq!(placed.properties.iter().count(), 49);
     schema(&placed).expect("placed fresh Stage-D node validates");
-    let parsed = film_grain_stage_d_from_node(&placed, tt(0)).unwrap().unwrap();
+    let parsed = film_grain_stage_d_from_node(&placed, tt(0)).unwrap();
     assert_eq!(parsed.preset, FilmGrainPreset::KodakVision800t5289);
     assert_eq!(parsed.view, FilmGrainView::Preview);
     assert_eq!(parsed.center, [42.5, 24.25]);
@@ -2795,7 +2544,7 @@ fn stage_d_placement_namespacing_keeps_dialect_validation_and_values() {
         .set_static_value_by_parameter(&id("preset"), menu("eastman_exr_50d_5245"))
         .expect("set placed preset");
     assert_eq!(
-        film_grain_stage_d_from_node(&changed, tt(0)).unwrap().unwrap().preset,
+        film_grain_stage_d_from_node(&changed, tt(0)).unwrap().preset,
         FilmGrainPreset::EastmanExr50d5245
     );
     assert_ne!(signature(&changed), placed_signature);
@@ -2804,33 +2553,28 @@ fn stage_d_placement_namespacing_keeps_dialect_validation_and_values() {
         .set_static_value_by_parameter(&id("view"), menu("final"))
         .expect("set placed view final");
     assert_eq!(
-        film_grain_stage_d_from_node(&to_final, tt(0)).unwrap().unwrap().view,
+        film_grain_stage_d_from_node(&to_final, tt(0)).unwrap().view,
         FilmGrainView::Final
     );
     assert_eq!(build(&to_final).expect("placed final graph").nodes.len(), 2);
 
-    // Placed preserved Stage C / Stage-A/B / legacy bags keep their dialect,
-    // validate and never synthesize the Stage D rows they do not store.
-    let mut placed_c = stage_c_node(&[]);
-    placed_c.instantiate_for_clip("颗粒".to_owned());
-    assert_eq!(film_grain_dialect(&placed_c), Ok(FilmGrainDialect::StageC));
-    assert_eq!(film_grain_stage_d_from_node(&placed_c, tt(0)), Ok(None));
-    schema(&placed_c).expect("placed Stage-C bag validates");
-    let mut placed_ab = stage_ab_node(&[]);
-    placed_ab.instantiate_for_clip("颗粒".to_owned());
-    assert_eq!(
-        film_grain_dialect(&placed_ab),
-        Ok(FilmGrainDialect::StageAb)
-    );
-    assert_eq!(film_grain_stage_d_from_node(&placed_ab, tt(0)), Ok(None));
-    schema(&placed_ab).expect("placed Stage-A/B bag validates");
-    let mut placed_legacy = legacy_node(&[("amount", float(0.5))]);
-    placed_legacy.instantiate_for_clip("颗粒".to_owned());
-    assert_eq!(
-        film_grain_dialect(&placed_legacy),
-        Ok(FilmGrainDialect::Legacy)
-    );
-    assert!(!grain_uses_film_grain_dialect(&placed_legacy));
-    assert_eq!(legacy_op(&placed_legacy), Some(0.5));
-    schema(&placed_legacy).expect("placed legacy bag validates");
+    // Namespace changes do not make any preset or preview control optional.
+    for name in FILM_GRAIN_STAGE_D_PARAMETER_IDS {
+        let mut partial = placed.clone();
+        let target = id(name);
+        let address = partial
+            .properties
+            .iter()
+            .find(|(_, p)| p.descriptor.parameter_id() == &target)
+            .unwrap()
+            .0
+            .to_owned();
+        partial.properties.remove_property(&address).unwrap();
+        assert!(matches!(
+            film_grain_stage_d_from_node(&partial, tt(0)),
+            Err(FilmGrainError::InvalidLayout(_))
+        ));
+        invalid(&schema(&partial).unwrap_err(), name);
+        invalid(&build(&partial).unwrap_err(), name);
+    }
 }

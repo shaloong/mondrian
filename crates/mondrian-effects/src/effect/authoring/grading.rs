@@ -4,42 +4,6 @@ use super::*;
 
 pub(super) static BASIC_CORRECTION: Builtin = Builtin {
     define: |properties, effect_type| {
-        define_builtin_property(
-            properties,
-            effect_type,
-            "exposure",
-            "基础校正",
-            "曝光",
-            PropertyValue::Float(0.0),
-            Some(-4.0),
-            Some(4.0),
-            Some(0.01),
-        );
-        define_builtin_property(
-            properties,
-            effect_type,
-            "contrast",
-            "基础校正",
-            "对比度",
-            PropertyValue::Float(1.0),
-            Some(0.0),
-            Some(3.0),
-            Some(0.01),
-        );
-        define_builtin_property(
-            properties,
-            effect_type,
-            "saturation",
-            "基础校正",
-            "饱和度",
-            PropertyValue::Float(1.0),
-            Some(0.0),
-            Some(3.0),
-            Some(0.01),
-        );
-        // Additive Basic Correction v2 dialect. The old three properties
-        // stay first and unchanged; the sentinel is present only on fresh
-        // nodes (or nodes explicitly upgraded by the user).
         define_builtin_enum_property(
             properties,
             effect_type,
@@ -50,7 +14,7 @@ pub(super) static BASIC_CORRECTION: Builtin = Builtin {
             vec![
                 ParameterEnumOption::new(
                     "master",
-                    "主音轨",
+                    "主通道",
                     "builtin.basic_correction.exposure_channels.master",
                 ),
                 ParameterEnumOption::new(
@@ -67,10 +31,10 @@ pub(super) static BASIC_CORRECTION: Builtin = Builtin {
             ("Blue", "blue"),
         ] {
             let (exposure_name, offset_name, gamma_name) = match prefix {
-                "Master" | "master" => ("曝光度", "偏移", "灰度系数校正"),
-                "Red" | "red" => ("红色曝光度", "红色偏移", "红色灰度系数校正"),
-                "Green" | "green" => ("绿色曝光度", "绿色偏移", "绿色灰度系数校正"),
-                "Blue" | "blue" => ("蓝色曝光度", "蓝色偏移", "蓝色灰度系数校正"),
+                "master" => ("曝光度", "偏移", "灰度系数校正"),
+                "red" => ("红色曝光度", "红色偏移", "红色灰度系数校正"),
+                "green" => ("绿色曝光度", "绿色偏移", "绿色灰度系数校正"),
+                "blue" => ("蓝色曝光度", "蓝色偏移", "蓝色灰度系数校正"),
                 _ => unreachable!(),
             };
             define_builtin_property(
@@ -123,10 +87,7 @@ pub(super) static BASIC_CORRECTION: Builtin = Builtin {
         };
         properties.define(bypass);
     },
-    factory: Factory::Frame(|effect_type| {
-        let exposure_id = builtin_parameter_id(effect_type, "exposure");
-        let contrast_id = builtin_parameter_id(effect_type, "contrast");
-        let saturation_id = builtin_parameter_id(effect_type, "saturation");
+    factory: Factory::Frame(|_| {
         Arc::new(move |effect, context, graph| {
             let grade = crate::exposure_grade_from_node(effect, context.time).map_err(|error| {
                 EffectGraphBuildError::InvalidAuthorState {
@@ -135,25 +96,8 @@ pub(super) static BASIC_CORRECTION: Builtin = Builtin {
                     reason: error.to_string(),
                 }
             })?;
-            if let Some(grade) = grade {
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::ExposureGrade { grade });
-                }
-                return Ok(());
-            }
-            let exposure = effect.evaluate_f32_parameter(&exposure_id, context.time, 0.0);
-            let contrast = effect.evaluate_f32_parameter(&contrast_id, context.time, 1.0);
-            let saturation = effect.evaluate_f32_parameter(&saturation_id, context.time, 1.0);
-            if exposure.abs() > 1.0e-4
-                || (contrast - 1.0).abs() > 1.0e-4
-                || (saturation - 1.0).abs() > 1.0e-4
-            {
-                graph.append_unary(EffectRenderOp::ColorAdjust {
-                    exposure,
-                    contrast,
-                    saturation,
-                    working_color_space: context.working_color_space,
-                });
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::ExposureGrade { grade });
             }
             Ok(())
         })
@@ -207,34 +151,16 @@ pub(super) static WHITE_BALANCE: Builtin = Builtin {
             None,
         );
     },
-    factory: Factory::Frame(|effect_type| {
-        let temperature_id = builtin_parameter_id(effect_type, "temperature");
-        let tint_id = builtin_parameter_id(effect_type, "tint");
+    factory: Factory::Frame(|_| {
         Arc::new(move |effect, context, graph| {
-            let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                reason,
-            };
-            if white_balance_dialect(effect).map_err(&invalid)? == WhiteBalanceDialect::Workbook {
-                let grade =
-                    white_balance_workbook_parameters(effect, &context).map_err(&invalid)?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::WhiteBalanceWorkbook { grade });
-                }
-                return Ok(());
-            }
-            let temperature = effect.evaluate_f32_parameter(&temperature_id, context.time, 0.0);
-            let tint = effect.evaluate_f32_parameter(&tint_id, context.time, 0.0);
-            let grade =
-                crate::WhiteBalanceGrade::new(temperature, tint, context.working_color_space)
-                    .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: error.to_string(),
-                    })?;
+            let grade = white_balance_parameters(effect, context.working_color_space, context.time)
+                .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                })?;
             if !grade.is_identity() {
-                graph.append_unary(EffectRenderOp::WhiteBalance { grade });
+                graph.append_unary(EffectRenderOp::WhiteBalanceWorkbook { grade });
             }
             Ok(())
         })
@@ -329,7 +255,11 @@ pub(super) static LUT_3D: Builtin = Builtin {
         Arc::new(move |effect, _working_color_space, resources| {
             let processing_key = effect
                 .evaluate_enum_parameter(&processing_space_id, TimelineTime::ZERO)
-                .unwrap_or_else(|| "unassigned".to_owned());
+                .ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: "LUT processing space must be an enumeration".to_owned(),
+                })?;
             let Some(processing_domain) = lut_processing_domain(&processing_key) else {
                 return Err(EffectGraphBuildError::ResourceUnavailable {
                     effect_key: effect.effect_type.key(),
@@ -391,36 +321,36 @@ pub(super) static LUT_3D: Builtin = Builtin {
                 };
                 let interpolation =
                     match effect.evaluate_parameter(&evaluator_interpolation_id, context.time) {
-                        None => crate::LutInterpolation::Tetrahedral,
                         Some(PropertyValue::Enum(key)) => crate::LutInterpolation::from_key(&key)
                             .ok_or_else(|| {
                             invalid(format!("LUT interpolation {key} is not a declared option"))
                         })?,
-                        Some(_) => {
+                        _ => {
                             return Err(invalid(
                                 "LUT interpolation must be an enumeration".to_owned(),
                             ));
                         }
                     };
                 let invert = match effect.evaluate_parameter(&evaluator_invert_id, context.time) {
-                    None => false,
                     Some(PropertyValue::Bool(value)) => value,
-                    Some(_) => return Err(invalid("LUT invert must be a boolean".to_owned())),
+                    _ => return Err(invalid("LUT invert must be a boolean".to_owned())),
                 };
                 let input_range = match effect
                     .evaluate_parameter(&evaluator_input_range_id, context.time)
                 {
-                    None => crate::LutInputRange::Auto,
                     Some(PropertyValue::Enum(key)) => crate::LutInputRange::from_key(&key)
                         .ok_or_else(|| {
                             invalid(format!("LUT input range {key} is not a declared option"))
                         })?,
-                    Some(_) => {
+                    _ => {
                         return Err(invalid("LUT input range must be an enumeration".to_owned()));
                     }
                 };
-                let intensity =
-                    effect.evaluate_f32_parameter(&evaluator_intensity_id, context.time, 1.0);
+                let Some(PropertyValue::Float(intensity)) =
+                    effect.evaluate_parameter(&evaluator_intensity_id, context.time)
+                else {
+                    return Err(invalid("LUT intensity must be numeric".to_owned()));
+                };
                 if intensity > 1.0e-4 {
                     graph.append_unary_in_domain(
                         EffectRenderOp::Lut3D {
@@ -445,8 +375,6 @@ pub(super) static LUT_3D: Builtin = Builtin {
 
 pub(super) static COLOR_WHEEL: Builtin = Builtin {
     define: |properties, effect_type| {
-        // The viewer rows follow the grading controls to preserve all saved
-        // descriptor positions in the 35- and 50-key dialects.
         use crate::three_way_color::{
             THREE_WAY_COLOR_GROUP_BALANCE as BALANCE,
             THREE_WAY_COLOR_GROUP_HIGHLIGHTS as HIGHLIGHTS, THREE_WAY_COLOR_GROUP_LEVELS as LEVELS,
@@ -803,93 +731,45 @@ pub(super) static COLOR_WHEEL: Builtin = Builtin {
             Some(100.),
             Some(0.1),
         );
+        // A shot match writes these two controls. They remain editable and
+        // feed both the secondary selection and the three-way correction.
+        for (name, label, value, minimum, maximum) in [
+            ("gain", "RGB 增益", glam::Vec3::ONE, 0., 4.),
+            ("offset", "RGB 偏移", glam::Vec3::ZERO, -2., 2.),
+        ] {
+            define_builtin_property(
+                properties,
+                effect_type,
+                name,
+                crate::three_way_color::THREE_WAY_COLOR_GROUP_INPUT,
+                label,
+                PropertyValue::Vec3(value),
+                Some(minimum),
+                Some(maximum),
+                Some(0.001),
+            );
+        }
     },
     factory: Factory::Frame(|_| {
         Arc::new(move |effect, context, graph| {
-            let dialect =
-                crate::three_way_color::color_wheel_dialect(effect).map_err(|reason| {
-                    EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason,
-                    }
-                })?;
-            match dialect {
-                crate::three_way_color::ColorWheelDialect::Legacy => {
-                    // Frozen old Primaries path: absent legacy keys keep
-                    // their original defaults; every present value must be
-                    // the old Vec3 type. Nothing is migrated to v2.
-                    let mut values = [
-                        glam::Vec3::ZERO,
-                        glam::Vec3::ONE,
-                        glam::Vec3::ONE,
-                        glam::Vec3::ONE,
-                    ];
-                    for (index, (parameter, default)) in [
-                        ("offset", glam::Vec3::ZERO),
-                        ("lift", glam::Vec3::ONE),
-                        ("gamma", glam::Vec3::ONE),
-                        ("gain", glam::Vec3::ONE),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let parameter_id = builtin_parameter_id(&effect.effect_type, parameter);
-                        match effect.evaluate_parameter(&parameter_id, context.time) {
-                            Some(PropertyValue::Vec3(value)) => values[index] = value,
-                            Some(_) => {
-                                return Err(EffectGraphBuildError::InvalidAuthorState {
-                                        effect_key: effect.effect_type.key(),
-                                        effect_id: effect.id,
-                                        reason: format!(
-                                            "legacy Primaries color wheel parameter `{parameter}` must remain Vec3"
-                                        ),
-                                    });
-                            }
-                            None => values[index] = default,
-                        }
-                    }
-                    let [offset, lift, gamma, gain] = values;
-                    let grade = crate::PrimariesGrade::new(
-                        offset.to_array(),
-                        lift.to_array(),
-                        gamma.to_array(),
-                        gain.to_array(),
-                    )
-                    .map_err(|error| {
-                        EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: error.to_string(),
-                        }
-                    })?;
-                    if !grade.is_identity() {
-                        graph.append_unary(EffectRenderOp::Primaries { grade });
-                    }
-                    Ok(())
-                }
-                crate::three_way_color::ColorWheelDialect::ThreeWay
-                | crate::three_way_color::ColorWheelDialect::ThreeWayStageB => {
-                    let grade = crate::three_way_color::compile_grade(
-                        effect,
-                        context.time,
-                        context.working_color_space,
-                        dialect,
-                        graph.auxiliary_preview_enabled(),
-                    )
-                    .map_err(|error| {
-                        EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: error.to_string(),
-                        }
-                    })?;
-                    if !grade.is_identity() {
-                        graph.append_unary(EffectRenderOp::ThreeWayColor { grade });
-                    }
-                    Ok(())
-                }
+            let (input, grade) = crate::three_way_color::compile_grade(
+                effect,
+                context.time,
+                context.working_color_space,
+                graph.auxiliary_preview_enabled(),
+            )
+            .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: error.to_string(),
+            })?;
+            if !input.is_identity() {
+                graph.append_unary(EffectRenderOp::Primaries { grade: input });
             }
+            if !grade.is_identity() {
+                graph.append_unary(EffectRenderOp::ThreeWayColor { grade });
+            }
+            Ok(())
         })
     }),
 };

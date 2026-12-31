@@ -1477,6 +1477,12 @@ fn is_preview_gpu_transform_supported(transform: [f32; 6]) -> bool {
 }
 
 #[cfg(test)]
+use mondrian_effects as tracer_effects;
+#[cfg(test)]
+#[path = "../../../mondrian-effects/tests/support/heterogeneous_tracer.rs"]
+pub(crate) mod tracer;
+
+#[cfg(test)]
 mod heterogeneous_tests {
     use super::*;
     use crate::app::preview_media_frame::MediaPreviewGpuSourceFrame;
@@ -1502,28 +1508,7 @@ mod heterogeneous_tests {
     }
 
     fn tracer_graph() -> Arc<CompiledEffectGraph> {
-        let blur = EffectNode::with_defaults(EffectType::GaussianBlur);
-        let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
-        correction
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::BasicCorrection.property_path("master_exposure"),
-                value: PropertyValue::Float(0.25),
-            })
-            .expect("set Basic Correction exposure");
-        let mut grain = EffectNode::with_defaults(EffectType::Grain);
-        // This tracer deliberately exercises the frozen legacy amount-only
-        // Grain dialect (GPU point tail); a fresh Grain node is v2 CPU-only.
-        grain.properties = mondrian_effects::legacy_grain_properties();
-        grain
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::Grain.property_path("amount"),
-                value: PropertyValue::Float(0.1),
-            })
-            .expect("set Grain amount");
-        PreparedEffectProgram::prepare(&[blur, correction, grain], &[], WORKING_SPACE)
-            .expect("prepare heterogeneous tracer")
-            .evaluate(TimelineTime::ZERO)
-            .expect("compile heterogeneous tracer")
+        tracer::blur_exposure_grain(0.1)
     }
 
     #[test]

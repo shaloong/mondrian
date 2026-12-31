@@ -1,34 +1,8 @@
-//! COL-14 Shadow/Highlight additive v2 **Stage A + Stage B** on
-//! `builtin.highlight_recovery`.
+//! Scene-linear Shadow/Highlight for `builtin.highlight_recovery`.
 //!
-//! Fresh `builtin.highlight_recovery` nodes carry the frozen legacy HDR
-//! highlight-chroma rows (`threshold` / `rolloff` / `strength` under `高光恢复`)
-//! plus twelve workbook Shadow/Highlight controls under the `阴影/高光` group
-//! (`auto_amounts`, `shadow_amount`, `highlight_amount`, `shadow_tonal_width`,
-//! `shadow_radius`, `highlight_tonal_width`, `highlight_radius`,
-//! `color_correction`, `midtone_contrast`, `black_clip`, `white_clip`,
-//! `blend_with_original`), followed by the two Stage-B temporal controls
-//! `temporal_smoothing` (`瞬时平滑（秒）`, Float 0..10 default 0 step 0.01,
-//! `TimelineTime`) and `scene_detection` (`场景检测`, Float 0..1 default 0
-//! step 0.01, `Unitless`).
-//!
-//! Additive-v2 landing rule: storing any v2 key selects a fresh dialect and
-//! that bag must be structurally complete. The preserved legacy dialect is any
-//! saved subset of the frozen three rows with no v2 key. Any Stage-B temporal
-//! key selects the **Stage-B** dialect, which requires exactly all seventeen
-//! descriptors (legacy three + Stage-A twelve + temporal two). A Stage-A bag
-//! with exactly the fifteen legacy+Stage-A descriptors and no temporal key
-//! stays valid and is interpreted as temporal-off (smoothing 0, scene 0); it
-//! compiles to the unchanged Stage-A `ShadowHighlight` op. Missing temporal
-//! keys are never filled into any other malformed bag. Partial, mixed,
-//! duplicate, extra, wrong-type, non-finite and out-of-range bags fail closed
-//! as `InvalidAuthorState`; nothing is defaulted, clamped or auto-upgraded.
-//! The legacy three values are inert in both v2 dialects: they never enter the
-//! grade, hash, op or pixels.
-//!
-//! Legacy bags keep the old `HighlightRecovery { grade }` op (hash 17, shape
-//! 18), its scene-linear chroma-reconstruction pixels and its CPU+GPU point
-//! admission. Temporal-off fresh bags emit [`crate::EffectRenderOp::ShadowHighlight`]
+//! All fourteen parameters are authored together. Whether the graph needs
+//! temporal inputs depends on the controls and their animation. A static
+//! grade emits [`crate::EffectRenderOp::ShadowHighlight`]
 //! (hash/shape tag 198), CPU and GPU Float32, FullFrame, cost 8, two frame-owned
 //! scratch equivalents and no temporal reads. Temporal-capable bags emit
 //! [`crate::EffectRenderOp::ShadowHighlightTemporal`] (hash/shape tag 200),
@@ -83,7 +57,7 @@
 //!    (possible only from pathological extended inputs) leaves the original
 //!    pixel untouched.
 //!
-//! **Stage B temporal contract (bounded, EXACT-sampled; not contiguous).**
+//! **Temporal contract (bounded, EXACT-sampled; not contiguous).**
 //! The smoothing value `W` seconds is resolved on the owner frame grid with
 //! the COL-18 bounded symmetric planner (`plan_auto_correct_temporal`):
 //! `R = max(1, floor(W * fps) / 2)` for `W > 0`, offsets `{-R, -1, 0, +1, +R}`
@@ -99,7 +73,7 @@
 //! histogram CDF-L1/Wasserstein score is `>= threshold`; only the maximal
 //! contiguous same-scene run containing the current sample contributes.
 //!
-//! For each contributing sample frame the unchanged Stage-A auto-amount
+//! For each contributing sample frame the unchanged spatial auto-amount
 //! heuristic (§5.4) is evaluated on that frame itself: its own eligible-luma
 //! histogram supplies its own whole-bin black/white clip anchors, its own
 //! stretched tone histogram supplies `dark`/`bright`, and its own `(As, Ah)`
@@ -111,53 +85,16 @@
 //! its own local box means, and midtone contrast remain current-frame output
 //! operations; neighbour colours are never blended into the output. With a
 //! one-sample window or current-only contributing run the result is bit-equal
-//! to the Stage-A automatic-amount kernel. All temporal rules are Mondrian
-//! clean-room semantics, not Adobe/Resolve parity.
+//! to the current-frame automatic-amount kernel.
 
-use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 use mondrian_core::{PropertyValue, TimelineTime, WorkingColorSpace};
 
 use crate::{EffectNode, EffectType};
 
-/// Stored key of the frozen legacy Threshold row.
-pub const HIGHLIGHT_RECOVERY_LEGACY_THRESHOLD_PARAMETER: &str = "threshold";
-/// Stored key of the frozen legacy Rolloff row.
-pub const HIGHLIGHT_RECOVERY_LEGACY_ROLLOFF_PARAMETER: &str = "rolloff";
-/// Stored key of the frozen legacy Strength row.
-pub const HIGHLIGHT_RECOVERY_LEGACY_STRENGTH_PARAMETER: &str = "strength";
-
-/// The three frozen legacy property IDs, in legacy schema order.
-pub const SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS: [&str; 3] = [
-    HIGHLIGHT_RECOVERY_LEGACY_THRESHOLD_PARAMETER,
-    HIGHLIGHT_RECOVERY_LEGACY_ROLLOFF_PARAMETER,
-    HIGHLIGHT_RECOVERY_LEGACY_STRENGTH_PARAMETER,
-];
-
-/// The twelve Stage-A workbook controls, in workbook/schema and hash order.
-pub const SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS: [&str; 12] = [
-    "auto_amounts",
-    "shadow_amount",
-    "highlight_amount",
-    "shadow_tonal_width",
-    "shadow_radius",
-    "highlight_tonal_width",
-    "highlight_radius",
-    "color_correction",
-    "midtone_contrast",
-    "black_clip",
-    "white_clip",
-    "blend_with_original",
-];
-
-/// The two Stage-B temporal controls, in schema and hash order.
-pub const SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS: [&str; 2] =
-    ["temporal_smoothing", "scene_detection"];
-
-/// Every v2-exclusive stored property ID, in workbook/schema and hash order:
-/// the twelve Stage-A controls followed by the two Stage-B temporal controls.
-pub const SHADOW_HIGHLIGHT_V2_PARAMETER_IDS: [&str; 14] = [
+/// Canonical stored controls in inspector order.
+pub const SHADOW_HIGHLIGHT_PARAMETER_IDS: [&str; 14] = [
     "auto_amounts",
     "shadow_amount",
     "highlight_amount",
@@ -266,8 +203,7 @@ const TONE_PREP_CHUNK: usize = 4_096;
 /// Final-map chunk size in pixels (one checkpoint per chunk).
 const FINAL_MAP_CHUNK: usize = 4_096;
 
-/// The fourteen authored workbook controls: twelve Stage-A controls plus the
-/// two Stage-B temporal controls.
+/// Spatial and temporal controls for the Shadow/Highlight grade.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadowHighlightParameters {
     /// Per-frame auto amounts from the current post-clip tone histogram.
@@ -321,20 +257,7 @@ impl Default for ShadowHighlightParameters {
     }
 }
 
-/// Legacy/v2 structural classification of a `builtin.highlight_recovery` bag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShadowHighlightDialect {
-    /// The frozen legacy high-chroma-recovery subset: old `HighlightRecovery` op.
-    Legacy,
-    /// The complete Stage-A fifteen-property bag (legacy three plus the twelve
-    /// Stage-A controls, no temporal key): temporal-off `ShadowHighlight` op.
-    ShadowHighlight,
-    /// The complete Stage-B seventeen-property bag (legacy three, the twelve
-    /// Stage-A controls and both temporal controls): the temporal dialect.
-    ShadowHighlightTemporal,
-}
-
-/// Why Shadow/Highlight v2 controls or a frame could not be accepted.
+/// Why Shadow/Highlight controls or a frame could not be accepted.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ShadowHighlightError {
     /// The parameter is NaN or infinite.
@@ -355,17 +278,15 @@ pub enum ShadowHighlightError {
         /// Parameter identifier.
         parameter: &'static str,
     },
-    /// A fresh v2 bag is missing a canonical key.
+    /// A required control is absent or could not be evaluated.
     #[error("Shadow/Highlight bag is missing parameter `{parameter}`")]
     MissingParameter {
         /// Parameter identifier.
         parameter: &'static str,
     },
-    /// The stored bag is not a legacy subset or the complete fresh bag.
-    #[error(
-        "Shadow/Highlight bag must be a legacy threshold/rolloff/strength subset or the complete fresh v2 bag"
-    )]
-    MixedDialect,
+    /// Unexpected or duplicate controls.
+    #[error("Shadow/Highlight requires exactly fourteen controls")]
+    UnexpectedParameters,
     /// Shadow/Highlight controls were requested for a different effect type.
     #[error("Shadow/Highlight controls may only be evaluated on builtin.highlight_recovery")]
     WrongEffectType,
@@ -406,7 +327,7 @@ fn validate_parameter(
     Ok(canonical_zero(value))
 }
 
-/// A validated, canonical Shadow/Highlight Stage-A grade compiled for one
+/// A validated, canonical Shadow/Highlight spatial grade compiled for one
 /// working colour space. It holds only the twelve controls and their working
 /// space's luminance coefficients; there is no temporal state.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -416,7 +337,7 @@ pub struct ShadowHighlightGrade {
 }
 
 impl ShadowHighlightGrade {
-    /// Validates and compiles one Shadow/Highlight Stage-A grade.
+    /// Validates and compiles one Shadow/Highlight spatial grade.
     ///
     /// Validation follows schema order with finiteness checked before the
     /// inclusive hard range. Negative zero is canonicalised. `auto_amounts` is
@@ -611,7 +532,7 @@ impl ShadowHighlightGrade {
 
     /// Whether the configuration is the exact identity.
     ///
-    /// Per the Stage-A contract this is true iff `blend_with_original >= 100`.
+    /// Per the spatial contract this is true iff `blend_with_original >= 100`.
     /// Every other configuration is a non-identity grade even when a
     /// particular frame happens to render unchanged (for example a flat
     /// mid-gray frame under the default controls).
@@ -620,17 +541,15 @@ impl ShadowHighlightGrade {
         self.parameters.blend_with_original >= SHADOW_HIGHLIGHT_MAX_BLEND_WITH_ORIGINAL
     }
 
-    /// Hashes the temporal-off Stage-A op identity and every effective input in
-    /// fixed order: tag `198`, the Bool as one byte, the eleven Stage-A Floats
+    /// Hashes the temporal-off spatial op identity and every effective input in
+    /// fixed order: tag `198`, the Bool as one byte, the eleven spatial Floats
     /// in schema order as their bit patterns, then the three working-space
     /// luminance coefficients (negative zero canonicalised).
     ///
-    /// All twelve Stage-A controls are hashed even when `auto_amounts` ignores
+    /// All twelve spatial controls are hashed even when `auto_amounts` ignores
     /// the manual amounts or a stage is a no-op. The two temporal controls are
     /// deliberately absent from this temporal-off identity: they are inert
-    /// without a temporal window, so a Stage-A bag and a fresh default bag
-    /// (temporal controls at 0/0) produce the exact same Stage-A hash bytes.
-    /// The three inert legacy rows are also absent.
+    /// without a temporal window.
     pub fn hash_state(&self, state: &mut impl Hasher) {
         crate::effect::identity::SignatureTag::ShadowHighlight.write(state);
         self.hash_static_controls(state);
@@ -642,7 +561,7 @@ impl ShadowHighlightGrade {
 
     /// Hashes the effective controls shared by both op identities. With
     /// `include_temporal` the two resolved temporal controls follow the eleven
-    /// Stage-A Floats (schema order) before the luminance coefficients.
+    /// spatial Floats (schema order) before the luminance coefficients.
     fn hash_effective_controls(&self, state: &mut impl Hasher, include_temporal: bool) {
         u8::from(self.parameters.auto_amounts).hash(state);
         let p = &self.parameters;
@@ -671,7 +590,7 @@ impl ShadowHighlightGrade {
     }
 
     /// Hashes the temporal op payload *excluding* the leading tag: all fourteen
-    /// resolved workbook controls in schema order (Bool, the eleven Stage-A
+    /// resolved workbook controls in schema order (Bool, the eleven spatial
     /// Floats, the two temporal Floats) followed by the working-space
     /// coefficients. The caller writes tag `200` and then the resolved plan.
     pub fn temporal_hash_state(&self, state: &mut impl Hasher) {
@@ -697,147 +616,19 @@ fn shadow_highlight_parameter_id(parameter: &str) -> mondrian_core::ParameterId 
         .expect("builtin Highlight Recovery parameter identity")
 }
 
-/// Whether the bag stores one definition-stable parameter identity, regardless
-/// of instance-scoped authoring paths (placed clips namespace paths).
-fn has_parameter(effect: &EffectNode, parameter: &str) -> bool {
-    let expected = shadow_highlight_parameter_id(parameter);
-    effect
-        .properties
-        .iter()
-        .any(|(_, property)| property.descriptor.parameter_id() == &expected)
-}
-
-/// Structural presentation predicate: true when a Highlight Recovery bag
-/// stores at least one of the fourteen v2-exclusive keys (twelve Stage-A or
-/// two Stage-B), even when the rest of the bag is malformed. Legacy bags
-/// store none of them. Definition-stable identity keeps the answer unchanged
-/// after clip placement namespaces the authoring paths.
-#[must_use]
-pub fn shadow_highlight_uses_shadow_highlight_dialect(effect: &EffectNode) -> bool {
-    if effect.effect_type != EffectType::HighlightRecovery {
-        return false;
-    }
-    SHADOW_HIGHLIGHT_V2_PARAMETER_IDS
-        .iter()
-        .any(|parameter| has_parameter(effect, parameter))
-}
-
-/// Classifies a Highlight Recovery bag and enforces the complete-bag rule.
-///
-/// * The legacy dialect is any saved subset of `threshold`/`rolloff`/`strength`
-///   with no v2 key and no other key.
-/// * A bag storing either Stage-B temporal key selects the temporal dialect,
-///   which must carry exactly the seventeen canonical descriptors (legacy
-///   three + Stage-A twelve + temporal two). A missing temporal key in such a
-///   bag is `MissingParameter`; temporal keys are never backfilled.
-/// * A bag storing only Stage-A keys (no temporal key) selects the Stage-A
-///   dialect, which must carry exactly the fifteen canonical descriptors.
-///   That preserved Stage-A bag is accepted as temporal-off (smoothing 0,
-///   scene 0).
-///
-/// Partial, mixed, duplicate and extra-key bags fail closed; nothing is
-/// defaulted, inferred or migrated. Removing *both* temporal keys from a
-/// Stage-B bag yields a structurally valid Stage-A bag by construction.
+/// Evaluate the fourteen required controls at the exact authored time.
+/// Parameter identity is independent of instance-specific property paths.
 ///
 /// # Errors
 ///
-/// Returns [`ShadowHighlightError::WrongEffectType`] for another effect,
-/// [`ShadowHighlightError::MissingParameter`] for an incomplete Stage-A or
-/// Stage-B bag and [`ShadowHighlightError::MixedDialect`] for duplicate, extra
-/// or non-canonical keys.
-pub fn shadow_highlight_dialect(
-    effect: &EffectNode,
-) -> Result<ShadowHighlightDialect, ShadowHighlightError> {
-    if effect.effect_type != EffectType::HighlightRecovery {
-        return Err(ShadowHighlightError::WrongEffectType);
-    }
-    let stored = effect
-        .properties
-        .iter()
-        .map(|(_, property)| property.descriptor.parameter_id())
-        .collect::<Vec<&mondrian_core::ParameterId>>();
-    let mut unique = HashSet::with_capacity(stored.len());
-    for parameter_id in &stored {
-        if !unique.insert(*parameter_id) {
-            return Err(ShadowHighlightError::MixedDialect);
-        }
-    }
-    let has = |parameter: &str| {
-        let expected = shadow_highlight_parameter_id(parameter);
-        stored.contains(&&expected)
-    };
-    let has_stage_a = SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS.iter().any(|parameter| has(parameter));
-    let has_temporal =
-        SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS.iter().any(|parameter| has(parameter));
-    if !has_stage_a && !has_temporal {
-        let only_legacy = stored.iter().all(|parameter_id| {
-            SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
-                .iter()
-                .any(|parameter| shadow_highlight_parameter_id(parameter) == **parameter_id)
-        });
-        if !only_legacy {
-            return Err(ShadowHighlightError::MixedDialect);
-        }
-        return Ok(ShadowHighlightDialect::Legacy);
-    }
-    if has_temporal {
-        for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
-            .into_iter()
-            .chain(SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS)
-            .chain(SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS)
-        {
-            if !has(parameter) {
-                return Err(ShadowHighlightError::MissingParameter { parameter });
-            }
-        }
-        if stored.len()
-            != SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS.len()
-                + SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS.len()
-                + SHADOW_HIGHLIGHT_TEMPORAL_PARAMETER_IDS.len()
-        {
-            return Err(ShadowHighlightError::MixedDialect);
-        }
-        return Ok(ShadowHighlightDialect::ShadowHighlightTemporal);
-    }
-    for parameter in SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS
-        .into_iter()
-        .chain(SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS)
-    {
-        if !has(parameter) {
-            return Err(ShadowHighlightError::MissingParameter { parameter });
-        }
-    }
-    if stored.len()
-        != SHADOW_HIGHLIGHT_LEGACY_PARAMETER_IDS.len()
-            + SHADOW_HIGHLIGHT_STAGE_A_PARAMETER_IDS.len()
-    {
-        return Err(ShadowHighlightError::MixedDialect);
-    }
-    Ok(ShadowHighlightDialect::ShadowHighlight)
-}
-
-/// Evaluates a Highlight Recovery node at `time` and `working_color_space`.
-///
-/// Returns `Ok(None)` for the frozen legacy dialect (the caller keeps the old
-/// `threshold`/`rolloff`/`strength` path). A v2 node returns the validated
-/// canonical grade; the legacy three values are never read in that dialect.
-/// Every v2 property is evaluated at the exact authored time and validated, so
-/// animated values are checked per frame. Any failure is a typed error naming
-/// the parameter; the caller must fail closed as `InvalidAuthorState` and
-/// never fall back to legacy.
-///
-/// # Errors
-///
-/// Propagates structural/dialect errors from [`shadow_highlight_dialect`], the
-/// value readers and [`ShadowHighlightGrade::new`].
+/// Reports invalid values, missing or additional controls, or an unrelated effect.
 pub fn shadow_highlight_grade_from_node(
     effect: &EffectNode,
     time: TimelineTime,
     working_color_space: WorkingColorSpace,
-) -> Result<Option<ShadowHighlightGrade>, ShadowHighlightError> {
-    let dialect = shadow_highlight_dialect(effect)?;
-    if dialect == ShadowHighlightDialect::Legacy {
-        return Ok(None);
+) -> Result<ShadowHighlightGrade, ShadowHighlightError> {
+    if effect.effect_type != EffectType::HighlightRecovery {
+        return Err(ShadowHighlightError::WrongEffectType);
     }
     let value = |parameter: &'static str| -> Result<PropertyValue, ShadowHighlightError> {
         effect
@@ -856,19 +647,6 @@ pub fn shadow_highlight_grade_from_node(
             return Err(ShadowHighlightError::WrongType { parameter: "auto_amounts" });
         }
     };
-    // A validated Stage-A bag (fifteen descriptors, no temporal key) is
-    // explicitly temporal-off: both temporal controls resolve to their
-    // documented zero defaults. The Stage-B dialect guarantees both keys are
-    // present, so `None` there is a missing (not defaulted) parameter.
-    let temporal_number =
-        |parameter: &'static str, fallback: f32| -> Result<f32, ShadowHighlightError> {
-            match effect.evaluate_parameter(&shadow_highlight_parameter_id(parameter), time) {
-                Some(PropertyValue::Float(number)) => Ok(number),
-                Some(_) => Err(ShadowHighlightError::WrongType { parameter }),
-                None if dialect == ShadowHighlightDialect::ShadowHighlight => Ok(fallback),
-                None => Err(ShadowHighlightError::MissingParameter { parameter }),
-            }
-        };
     let parameters = ShadowHighlightParameters {
         auto_amounts,
         shadow_amount: number("shadow_amount")?,
@@ -882,19 +660,13 @@ pub fn shadow_highlight_grade_from_node(
         black_clip: number("black_clip")?,
         white_clip: number("white_clip")?,
         blend_with_original: number("blend_with_original")?,
-        temporal_smoothing: temporal_number(
-            "temporal_smoothing",
-            SHADOW_HIGHLIGHT_DEFAULT_TEMPORAL_SMOOTHING,
-        )?,
-        scene_detection: temporal_number(
-            "scene_detection",
-            SHADOW_HIGHLIGHT_DEFAULT_SCENE_DETECTION,
-        )?,
+        temporal_smoothing: number("temporal_smoothing")?,
+        scene_detection: number("scene_detection")?,
     };
-    Ok(Some(ShadowHighlightGrade::new(
-        parameters,
-        working_color_space,
-    )?))
+    if effect.properties.iter().count() != SHADOW_HIGHLIGHT_PARAMETER_IDS.len() {
+        return Err(ShadowHighlightError::UnexpectedParameters);
+    }
+    ShadowHighlightGrade::new(parameters, working_color_space)
 }
 
 /// Whether the instance can ever activate bounded temporal smoothing.
@@ -931,70 +703,35 @@ pub(crate) fn shadow_highlight_temporal_capability(
     auto_capable && smoothing_capable
 }
 
-/// Read an unanimated Bool control; `None` means animated or wrong-type.
-fn static_bool_control(effect: &EffectNode, parameter: &str, fallback: bool) -> Option<bool> {
-    let id = shadow_highlight_parameter_id(parameter);
-    if crate::auto_correct::parameter_is_animated(effect, &id) {
-        return None;
-    }
-    match effect.evaluate_parameter(&id, TimelineTime::ZERO) {
-        None => Some(fallback),
-        Some(PropertyValue::Bool(value)) => Some(value),
-        Some(_) => None,
-    }
-}
-
-/// Read an unanimated Float control; `None` means animated or wrong-type.
-fn static_float_control(effect: &EffectNode, parameter: &str, fallback: f32) -> Option<f32> {
-    let id = shadow_highlight_parameter_id(parameter);
-    if crate::auto_correct::parameter_is_animated(effect, &id) {
-        return None;
-    }
-    match effect.evaluate_parameter(&id, TimelineTime::ZERO) {
-        None => Some(fallback),
-        Some(PropertyValue::Float(value)) => Some(value),
-        Some(_) => None,
-    }
-}
-
-/// Instance-level temporal capability used by both `author_time_extent` and
-/// the graph builder. Stage-A bags (missing temporal keys) are temporal-off
-/// because their smoothing falls back to zero and is not animated.
+/// Read controls once, checking animation by stable identity.
 pub(crate) fn shadow_highlight_is_temporal_capable(effect: &EffectNode) -> bool {
-    let auto_animated = crate::auto_correct::parameter_is_animated(
-        effect,
-        &shadow_highlight_parameter_id("auto_amounts"),
-    );
-    let smoothing_animated = crate::auto_correct::parameter_is_animated(
-        effect,
-        &shadow_highlight_parameter_id("temporal_smoothing"),
-    );
-    let blend_animated = crate::auto_correct::parameter_is_animated(
-        effect,
-        &shadow_highlight_parameter_id("blend_with_original"),
-    );
-    let auto_static = static_bool_control(
-        effect,
-        "auto_amounts",
-        SHADOW_HIGHLIGHT_DEFAULT_AUTO_AMOUNTS,
-    );
-    let smoothing_static = static_float_control(
-        effect,
-        "temporal_smoothing",
-        SHADOW_HIGHLIGHT_DEFAULT_TEMPORAL_SMOOTHING,
-    );
-    let blend_static = static_float_control(
-        effect,
-        "blend_with_original",
-        SHADOW_HIGHLIGHT_DEFAULT_BLEND_WITH_ORIGINAL,
-    );
+    let control = |name: &str| {
+        let id = shadow_highlight_parameter_id(name);
+        let animated = crate::auto_correct::parameter_is_animated(effect, &id);
+        let value = if animated {
+            None
+        } else {
+            effect.evaluate_parameter(&id, TimelineTime::ZERO)
+        };
+        (animated, value)
+    };
+    let float = |v| match v {
+        Some(PropertyValue::Float(x)) => Some(x),
+        _ => None,
+    };
+    let (auto_animated, auto) = control("auto_amounts");
+    let (smoothing_animated, smoothing) = control("temporal_smoothing");
+    let (blend_animated, blend) = control("blend_with_original");
     shadow_highlight_temporal_capability(
         auto_animated,
-        auto_static,
+        match auto {
+            Some(PropertyValue::Bool(flag)) => Some(flag),
+            _ => None,
+        },
         smoothing_animated,
-        smoothing_static,
+        float(smoothing),
         blend_animated,
-        blend_static,
+        float(blend),
     )
 }
 
@@ -1003,7 +740,7 @@ pub(crate) fn shadow_highlight_is_temporal_capable(effect: &EffectNode) -> bool 
 /// Temporal-capable instances (see [`shadow_highlight_is_temporal_capable`])
 /// declare the conservative symmetric `±available_range.duration` envelope;
 /// the op's own requirement stays tight to the resolved shifts. Temporal-off
-/// instances (every legacy and Stage-A-compatible bag, every static
+/// instances (every static
 /// `auto_amounts=false` or static `temporal_smoothing=0` instance, and a
 /// statically 100% blend) keep `CURRENT_FRAME`. Without a frame grid the floor
 /// is `UNBOUNDED`, and the builder fails closed for temporal capability.
@@ -1023,9 +760,7 @@ pub(crate) fn author_time_extent(
     EffectTemporalInputExtent { past: span, future: span }
 }
 
-/// Keeps Shadow/Highlight v2 authoring errors parameter-named when the generic
-/// property-schema gate rejects a tampered or reopened node first. Legacy bags
-/// return `None` here and keep the generic legacy validation message.
+/// Preserve parameter-specific diagnostics on invalid values.
 pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> {
     if effect.effect_type != EffectType::HighlightRecovery {
         return None;
@@ -1074,7 +809,7 @@ fn highlight_tonal_weight(tone: f32, tonal_width: f32) -> f32 {
     ((tone - floor) / fraction).clamp(0.0, 1.0)
 }
 
-/// The Stage-A auto-amount heuristic from the post-clip 256-bin tone
+/// The spatial auto-amount heuristic from the post-clip 256-bin tone
 /// histogram: `dark = count(bin/255 < 0.25) / N`, `bright = count(bin/255 >
 /// 0.75) / N`, then `100 * mass / 0.50` clamped to `0..=100`.
 fn auto_amounts(histogram: &[u64; 256], count: u64) -> (f32, f32) {
@@ -1232,7 +967,7 @@ fn box_mean_vertical<E>(
     Ok(())
 }
 
-/// Applies one validated Shadow/Highlight Stage-A grade in place to a full
+/// Applies one validated Shadow/Highlight spatial grade in place to a full
 /// frame of straight working-space RGBA Float32 pixels.
 ///
 /// Returns `Ok(true)` when any output RGB bit differs from its input and
@@ -1265,7 +1000,7 @@ pub fn shadow_highlight_frame_f32(
         .map_err(|never| match never {})
 }
 
-/// Applies the temporal-off Stage-A pipeline in place to one full-frame CPU
+/// Applies the temporal-off spatial pipeline in place to one full-frame CPU
 /// Float32 buffer with cooperative cancellation.
 ///
 /// horizontal numerator, denominator and output mean) = 20 bytes/px, plus
@@ -1656,7 +1391,7 @@ fn scan_shadow_scene_histogram<E>(
     Ok(histogram)
 }
 
-/// Evaluate the unchanged Stage-A auto-amount heuristic on one sample frame.
+/// Evaluate the unchanged spatial auto-amount heuristic on one sample frame.
 ///
 /// The frame supplies its own eligible-luma histogram, its own whole-bin
 /// black/white clip anchors (from the authored clip percentages) and its own
@@ -1750,14 +1485,14 @@ fn temporal_window_pixels<'a>(
 ///
 /// `auto_amounts=false` makes the window entirely inert: no neighbour is
 /// examined, no scene histogram is built, the manual amounts are used and the
-/// shared Stage-A core runs on the current frame only (bit-equal to Stage A).
+/// shared spatial core runs on the current frame only (bit-equal to spatial).
 /// With `auto_amounts=true` the current frame must have at least one eligible
-/// pixel (otherwise `Ok(false)`, unchanged, like Stage A). Scene histograms
+/// pixel (otherwise `Ok(false)`, unchanged, like spatial). Scene histograms
 /// for all selected samples define the maximal same-scene run containing the
 /// current sample using the shared COL-18 score/cut/run rule; each contributing
 /// frame with tone evidence contributes its own `(As, Ah)` and the current
 /// frame receives the arithmetic mean in `f64`, cast once to `f32`. A
-/// one-sample window or current-only run is bit-equal to Stage A auto.
+/// one-sample window or current-only run is bit-equal to spatial auto.
 ///
 /// The current raster may be partially mutated when a checkpoint fails
 /// mid-map; callers must never publish it on error. Neighbour rasters are only
@@ -2143,7 +1878,7 @@ mod tests {
     }
 
     #[test]
-    fn hash_state_covers_tag_all_controls_and_working_space_and_ignores_legacy() {
+    fn hash_state_covers_tag_spatial_controls_and_working_space() {
         let default = ShadowHighlightGrade::default();
         let bytes = hash_bytes(default);
         assert_eq!(
@@ -3538,7 +3273,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Independent oracle for the normative Stage-A stage order
+    // Independent oracle for the normative spatial stage order
     // -----------------------------------------------------------------------
 
     fn oracle_tone(pixel: &[f32; 4], coefficients: [f32; 3]) -> Option<(f32, f32)> {

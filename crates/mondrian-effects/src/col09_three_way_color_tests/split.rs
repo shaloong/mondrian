@@ -6,7 +6,7 @@ fn preview(node: &EffectNode) -> crate::PreparedEffectProgram {
 }
 
 #[test]
-fn split_view_is_an_exact_optional_tail_and_old_projects_keep_their_grade() {
+fn split_view_requires_all_controls_and_retains_exact_grading_when_disabled() {
     let settings = [
         ("master_saturation", PropertyValue::Float(13.)),
         ("soften", PropertyValue::Float(2.)),
@@ -15,16 +15,15 @@ fn split_view_is_an_exact_optional_tail_and_old_projects_keep_their_grade() {
     let saved = stage_b_50_bag(&settings);
     let mut complete = fresh(&settings);
     let pixels = stage_b_probe_frame();
-    let expected = run_frame(&saved, &pixels, 8, 5);
+    assert_build_invalid(&saved, "split_view");
+    let expected = run_frame(&complete, &pixels, 8, 5);
     assert_ne!(pixels, expected);
-    for node in [&saved, &complete] {
-        let reopened: EffectNode =
-            serde_json::from_slice(&serde_json::to_vec(node).unwrap()).unwrap();
-        assert_eq!(&reopened, node);
-        let graph = preview(&reopened).evaluate(tt(0)).unwrap();
-        assert_eq!(graph.signature_hash(), signature(&saved));
-        assert_eq!(run_compiled(&graph, &pixels, 8, 5), expected);
-    }
+    let node = &complete;
+    let reopened: EffectNode = serde_json::from_slice(&serde_json::to_vec(node).unwrap()).unwrap();
+    assert_eq!(&reopened, node);
+    let graph = preview(&reopened).evaluate(tt(0)).unwrap();
+    assert_eq!(graph.signature_hash(), signature(&complete));
+    assert_eq!(run_compiled(&graph, &pixels, 8, 5), expected);
 
     for key in THREE_WAY_COLOR_PARAMETER_IDS
         .into_iter()

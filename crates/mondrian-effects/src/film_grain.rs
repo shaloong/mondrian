@@ -1,7 +1,4 @@
-//! FLM-01 Film Grain Stage A+B+C+D additive v2 dialect on `builtin.grain`.
-//!
-//! Fresh `builtin.grain` nodes carry the frozen legacy `amount` and `size`
-//! rows plus the 31 Stage-A/B controls of the workbook's Add Grain layout:
+//! FLM-01 Film Grain. The first 31 controls describe the lattice:
 //! intensity, grain size, softness, aspect ratio, per-channel strengths and
 //! sizes, monochrome, saturation, tint amount/colour, the five blending modes,
 //! the triangle tone weights (shadows/midtones/highlights/midpoint), the nine
@@ -38,22 +35,9 @@
 //!   `MatteMix`, which is the same observation path as Denoise/RES-01. The
 //!   region never changes Final Output pixels and adds no history read.
 //!
-//! Additive-v2 landing rule: a fresh bag carries all 51 descriptors (legacy
-//! `amount`/`size`, the 31 Stage-A/B keys, the 11 Stage C keys and the 7 Stage
-//! D keys). Any Stage D key selects the Stage-D shape, which requires exactly
-//! those 51 properties. A bag carrying only legacy + Stage-A/B + Stage C (no
-//! Stage D key) is the preserved 44-property Stage-C shape; a bag carrying
-//! only the 33 legacy + Stage-A/B descriptors is the preserved Stage-A/B shape
-//! and remains valid at its old defaults (no matte nodes). The preserved legacy
-//! dialect is any saved subset of the frozen `amount`/`size` pair with no v2
-//! key. Partial, mixed, extra, wrong-type, non-finite, out-of-range and
-//! unknown-option bags fail closed as `InvalidAuthorState`; nothing is
-//! defaulted, clamped or auto-upgraded. The legacy `amount` and `size` are
-//! inert in every v2 dialect: they never enter the grade, hash, op or pixels.
-//!
-//! Legacy bags keep [`crate::adjustment`]'s old `Grain { amount }` op (hash 5,
-//! shape 6), its raw RGBA8/CPU/GPU pixels and the legacy point kind 4. Fresh
-//! bags emit [`crate::EffectRenderOp::FilmGrain`] (hash/shape tag 197) which is
+//! The definition has 49 required controls, including the eleven matte
+//! controls and seven preset and preview controls. The lattice operation
+//! [`crate::EffectRenderOp::FilmGrain`] (hash/shape tag 197) is
 //! CPU/GPU Float32, PixelLocal, cost 2, zero frame-owned scratch and has no
 //! temporal reads. Fresh default nodes are non-identity.
 //!
@@ -108,15 +92,6 @@ use crate::{
     EffectType, EffectValueFormat, EffectWorkingPrecision, GrainColorMatchMode, MaskCombineMode,
     PreparedQualifier, SetMatteChannel,
 };
-
-/// Stored key of the frozen legacy Grain strength row.
-pub const GRAIN_LEGACY_AMOUNT_PARAMETER: &str = "amount";
-/// Stored key of the frozen legacy Grain size row (never read by any builder).
-pub const GRAIN_LEGACY_SIZE_PARAMETER: &str = "size";
-
-/// The two frozen legacy property IDs, in legacy schema order.
-pub const FILM_GRAIN_LEGACY_PARAMETER_IDS: [&str; 2] =
-    [GRAIN_LEGACY_AMOUNT_PARAMETER, GRAIN_LEGACY_SIZE_PARAMETER];
 
 /// The 31 Stage-A/B v2-exclusive stored property IDs, in schema and hash order.
 pub const FILM_GRAIN_V2_PARAMETER_IDS: [&str; 31] = [
@@ -934,23 +909,6 @@ impl Default for FilmGrainStageD {
     }
 }
 
-/// Legacy/Stage-A/B/Stage-C/Stage-D structural classification of a
-/// `builtin.grain` bag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FilmGrainDialect {
-    /// The frozen `amount`/`size` subset: old `Grain { amount }` op.
-    Legacy,
-    /// The preserved complete 33-property legacy + Stage-A/B bag: the additive
-    /// `FilmGrain` op with no matte nodes.
-    StageAb,
-    /// The preserved complete 44-property Stage-C bag: the additive `FilmGrain`
-    /// op plus optional Stage C matte/mask graph nodes.
-    StageC,
-    /// The complete 51-property fresh bag: Stage C plus the Stage D preset and
-    /// viewer-preview controls.
-    StageD,
-}
-
 /// Why Film Grain v2 controls or a frame could not be accepted.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FilmGrainError {
@@ -992,12 +950,9 @@ pub enum FilmGrainError {
         /// Parameter identifier.
         parameter: &'static str,
     },
-    /// The stored bag is not a legacy subset, the complete Stage-A/B bag, the
-    /// complete Stage-C bag or the complete fresh Stage-D bag.
-    #[error(
-        "Film Grain bag must be a legacy amount/size subset, the complete 33-property Stage-A/B bag, the complete 44-property Stage-C bag, or the complete fresh 51-property v2 bag"
-    )]
-    MixedDialect,
+    /// The stored layout differs from the bound definition.
+    #[error("invalid Film Grain layout: {0}")]
+    InvalidLayout(String),
     /// Film Grain controls were requested for a different effect type.
     #[error("Film Grain controls may only be evaluated on builtin.grain")]
     WrongEffectType,
@@ -1442,8 +1397,7 @@ impl FilmGrainGrade {
     /// in a fixed order: the 30 canonical floats, `monochrome` byte, three tint
     /// floats, blend-mode byte, the quantized seed, `k`, `k+1` and `w`.
     ///
-    /// The legacy `amount`/`size` are deliberately absent: editing them on a v2
-    /// bag changes neither this hash nor any pixel. Every v2 control is hashed
+    /// Every lattice control is hashed
     /// even when its mechanism is inactive (for example RGB strengths under
     /// monochrome), so changing any v2 parameter always produces a new key.
     ///
@@ -1519,144 +1473,29 @@ fn grain_parameter_id(parameter: &str) -> mondrian_core::ParameterId {
         .expect("builtin Grain parameter identity")
 }
 
-/// Whether the bag stores one definition-stable Grain parameter identity,
-/// regardless of instance-scoped authoring paths (placed clips namespace paths).
-fn has_grain_parameter(effect: &EffectNode, parameter: &str) -> bool {
-    let expected = grain_parameter_id(parameter);
-    effect
-        .properties
-        .iter()
-        .any(|(_, property)| property.descriptor.parameter_id() == &expected)
+/// Resolve all three parts from one snapshot. Preview mode can observe a
+/// border even when the grain itself is an identity operation.
+pub(crate) struct EvaluatedFilmGrain {
+    pub(crate) grade: FilmGrainGrade,
+    pub(crate) matte: FilmGrainStageC,
+    pub(crate) preview: FilmGrainStageD,
 }
 
-/// Structural presentation predicate: true when a Grain bag stores at least
-/// one of the 49 v2-exclusive keys (Stage A/B, Stage C or Stage D), even when
-/// the rest of the bag is malformed. Legacy bags store none of them.
-/// Definition-stable identity keeps the answer unchanged after clip placement
-/// namespaces the authoring paths.
-#[must_use]
-pub fn grain_uses_film_grain_dialect(effect: &EffectNode) -> bool {
-    if effect.effect_type != EffectType::Grain {
-        return false;
-    }
-    FILM_GRAIN_V2_PARAMETER_IDS
-        .iter()
-        .chain(FILM_GRAIN_STAGE_C_PARAMETER_IDS.iter())
-        .chain(FILM_GRAIN_STAGE_D_PARAMETER_IDS.iter())
-        .any(|parameter| has_grain_parameter(effect, parameter))
-}
-
-/// Classifies a Grain bag and enforces the complete-bag rule.
-///
-/// The legacy dialect is any saved subset of `amount`/`size` with no v2 key
-/// and no other key. A Stage-A/B-only v2 key selects the preserved complete
-/// 33-property shape (both legacy rows plus all 31 Stage-A/B keys). Any Stage C
-/// key (with no Stage D key) selects the preserved Stage-C shape, which must
-/// carry exactly all 44 canonical descriptors (legacy + 31 Stage-A/B + 11
-/// Stage C). Any Stage D key selects the fresh Stage-D shape, which must carry
-/// exactly all 51 descriptors (legacy + 31 Stage-A/B + 11 Stage C + 7 Stage
-/// D). Partial, mixed, duplicate and extra-key bags fail closed; nothing is
-/// defaulted, inferred or silently migrated here.
-///
-/// # Errors
-///
-/// Returns [`FilmGrainError::WrongEffectType`] for another effect,
-/// [`FilmGrainError::MissingParameter`] for an incomplete v2 bag and
-/// [`FilmGrainError::MixedDialect`] for duplicate, extra or non-canonical keys.
-pub fn film_grain_dialect(effect: &EffectNode) -> Result<FilmGrainDialect, FilmGrainError> {
+fn validate_layout(effect: &EffectNode) -> Result<(), FilmGrainError> {
     if effect.effect_type != EffectType::Grain {
         return Err(FilmGrainError::WrongEffectType);
     }
-    let stored = effect
-        .properties
-        .iter()
-        .map(|(_, property)| property.descriptor.parameter_id())
-        .collect::<Vec<&mondrian_core::ParameterId>>();
-    let mut unique = std::collections::HashSet::with_capacity(stored.len());
-    for parameter_id in &stored {
-        if !unique.insert(*parameter_id) {
-            return Err(FilmGrainError::MixedDialect);
-        }
-    }
-    let has = |parameter: &str| {
-        let expected = grain_parameter_id(parameter);
-        stored.contains(&&expected)
-    };
-    let has_stage_c = FILM_GRAIN_STAGE_C_PARAMETER_IDS.iter().any(|parameter| has(parameter));
-    let has_stage_d = FILM_GRAIN_STAGE_D_PARAMETER_IDS.iter().any(|parameter| has(parameter));
-    let has_stage_ab = FILM_GRAIN_V2_PARAMETER_IDS.iter().any(|parameter| has(parameter));
-    if !has_stage_ab && !has_stage_c && !has_stage_d {
-        let only_legacy = stored.iter().all(|parameter_id| {
-            FILM_GRAIN_LEGACY_PARAMETER_IDS
-                .iter()
-                .any(|parameter| grain_parameter_id(parameter) == **parameter_id)
-        });
-        if !only_legacy {
-            return Err(FilmGrainError::MixedDialect);
-        }
-        return Ok(FilmGrainDialect::Legacy);
-    }
-    let stage_c = has_stage_c || has_stage_d;
-    let mut required = FILM_GRAIN_LEGACY_PARAMETER_IDS.to_vec();
-    required.extend(FILM_GRAIN_V2_PARAMETER_IDS);
-    if stage_c {
-        required.extend(FILM_GRAIN_STAGE_C_PARAMETER_IDS);
-    }
-    if has_stage_d {
-        required.extend(FILM_GRAIN_STAGE_D_PARAMETER_IDS);
-    }
-    for parameter in &required {
-        if !has(parameter) {
-            return Err(FilmGrainError::MissingParameter { parameter });
-        }
-    }
-    if stored.len() != required.len() {
-        return Err(FilmGrainError::MixedDialect);
-    }
-    Ok(if has_stage_d {
-        FilmGrainDialect::StageD
-    } else if stage_c {
-        FilmGrainDialect::StageC
-    } else {
-        FilmGrainDialect::StageAb
-    })
+    let definition =
+        crate::effect::effect_definition(&EffectType::Grain).expect("registered Grain definition");
+    crate::prepared::validate_parameter_layout(&effect.properties, definition.default_properties())
+        .map_err(FilmGrainError::InvalidLayout)
 }
 
-/// Evaluates a Grain node at `time`.
-///
-/// Returns `Ok(None)` for the frozen legacy dialect (the caller keeps the old
-/// `amount` path, reading only `amount`). A Stage-A/B, Stage-C or Stage-D node
-/// returns the validated canonical grade compiled for the resolved frame
-/// coordinate; the legacy `amount` and `size` are never read in those
-/// dialects. Every Stage-A/B property is evaluated at the exact authored time
-/// and validated, so animated values are checked per frame. A Stage-C node
-/// also validates the 11 matte/mask controls (their nodes are appended by the
-/// builder, not folded into the grade); a Stage-D node additionally validates
-/// the preset and the six viewer-preview controls in schema order. A
-/// non-`none` preset is compiled into the grade without overwriting the 31
-/// authored controls. Any failure is a typed error naming the parameter; the
-/// caller must fail closed as `InvalidAuthorState` and never fall back to
-/// legacy.
-///
-/// `frame_context` is the owning sequence's frame grid: the frame coordinate is
-/// `frame_context.frame_coordinate(time)`, falling back to `time * 24` only
-/// when no context was supplied (the same fallback as FilmLook). A non-finite
-/// coordinate or compiled animation time is rejected, never used as a salt.
-///
-/// # Errors
-///
-/// Propagates the structural/dialect and per-parameter validation errors from
-/// [`film_grain_dialect`], the value readers, [`FilmGrainGrade::new_with_preset`],
-/// [`film_grain_stage_c_from_node`] and [`film_grain_stage_d_from_node`].
-pub fn film_grain_grade_from_node(
+pub(crate) fn evaluate_film_grain(
     effect: &EffectNode,
     time: TimelineTime,
     frame_context: Option<EffectFrameContext>,
-) -> Result<Option<FilmGrainGrade>, FilmGrainError> {
-    let dialect = film_grain_dialect(effect)?;
-    if dialect == FilmGrainDialect::Legacy {
-        return Ok(None);
-    }
+) -> Result<EvaluatedFilmGrain, FilmGrainError> {
     let value = |parameter: &'static str| -> Result<PropertyValue, FilmGrainError> {
         effect
             .evaluate_parameter(&grain_parameter_id(parameter), time)
@@ -1679,15 +1518,7 @@ pub fn film_grain_grade_from_node(
             .ok_or(FilmGrainError::UnknownOption { parameter: "blend_mode", key })?,
         _ => return Err(FilmGrainError::WrongType { parameter: "blend_mode" }),
     };
-    let preset = if dialect == FilmGrainDialect::StageD {
-        match value("preset")? {
-            PropertyValue::Enum(key) => FilmGrainPreset::from_key(&key)
-                .ok_or(FilmGrainError::UnknownOption { parameter: "preset", key })?,
-            _ => return Err(FilmGrainError::WrongType { parameter: "preset" }),
-        }
-    } else {
-        FilmGrainPreset::None
-    };
+    let preview = parse_stage_d(effect, time)?;
     let parameters = FilmGrainParameters {
         intensity: number("intensity")?,
         grain_size: number("grain_size")?,
@@ -1724,70 +1555,46 @@ pub fn film_grain_grade_from_node(
     let frame_coordinate = frame_context
         .map(|frames| frames.frame_coordinate(time))
         .unwrap_or_else(|| time.to_f64() * FILM_GRAIN_FALLBACK_FRAME_RATE);
-    let grade = FilmGrainGrade::new_with_preset(parameters, preset, frame_coordinate)?;
-    if matches!(dialect, FilmGrainDialect::StageC | FilmGrainDialect::StageD) {
-        parse_stage_c(effect, time)?;
-    }
-    if dialect == FilmGrainDialect::StageD {
-        parse_stage_d(effect, time)?;
-    }
-    Ok(Some(grade))
+    let grade = FilmGrainGrade::new_with_preset(parameters, preview.preset, frame_coordinate)?;
+    let matte = parse_stage_c(effect, time)?;
+    Ok(EvaluatedFilmGrain { grade, matte, preview })
 }
 
-/// Validates and compiles the eleven Stage C matte/mask controls for `time`.
-///
-/// Returns `Ok(None)` for the frozen legacy dialect and the preserved
-/// Stage-A/B dialect (which never reads a Stage C key). A Stage-C or Stage-D
-/// node returns the canonical controls in schema order with the same
-/// finiteness, hard-range and menu-key validation as the grade.
-/// `matte_source` must be a valid static [`PropertyValue::VisualSource`] (bound
-/// or explicitly `Unbound`); a wrong value type is
-/// [`FilmGrainError::WrongType`] and an invalid stored source binding is
-/// [`FilmGrainError::InvalidVisualSource`].
+/// Evaluate the full authoring state and return the lattice grade.
 ///
 /// # Errors
+/// Rejects incomplete layouts and invalid sampled values.
+pub fn film_grain_grade_from_node(
+    effect: &EffectNode,
+    time: TimelineTime,
+    frame_context: Option<EffectFrameContext>,
+) -> Result<FilmGrainGrade, FilmGrainError> {
+    validate_layout(effect)?;
+    evaluate_film_grain(effect, time, frame_context).map(|resolved| resolved.grade)
+}
+
+/// Read the matte controls at the requested sample.
 ///
-/// Propagates structural errors from [`film_grain_dialect`] and parameter-named
-/// value errors. Every Stage C control fails closed; nothing is defaulted,
-/// clamped or migrated.
+/// # Errors
+/// Rejects incomplete layouts and invalid matte controls.
 pub fn film_grain_stage_c_from_node(
     effect: &EffectNode,
     time: TimelineTime,
-) -> Result<Option<FilmGrainStageC>, FilmGrainError> {
-    if !matches!(
-        film_grain_dialect(effect)?,
-        FilmGrainDialect::StageC | FilmGrainDialect::StageD
-    ) {
-        return Ok(None);
-    }
-    parse_stage_c(effect, time).map(Some)
+) -> Result<FilmGrainStageC, FilmGrainError> {
+    validate_layout(effect)?;
+    parse_stage_c(effect, time)
 }
 
-/// Validates and compiles the seven Stage D preset and viewer-preview controls
-/// for `time`.
-///
-/// Returns `Ok(None)` for the frozen legacy dialect and the preserved
-/// Stage-A/B and Stage-C dialects (which never read a Stage D key). A Stage-D
-/// node returns the canonical controls in schema order: the `preset` and
-/// `view` menu keys, a finite `preview_center` vector, `preview_width` and
-/// `preview_height` in the inclusive `50..=1024` range, and the validated
-/// RGBA `preview_border_color`. `border` is that colour when `preview_border`
-/// is true and `[0.0; 4]` otherwise; all seven controls are still validated
-/// when `preview_border` is false or `view = final`.
+/// Read the preset and preview window at the requested sample.
 ///
 /// # Errors
-///
-/// Propagates structural errors from [`film_grain_dialect`] and parameter-named
-/// value errors. Every Stage D control fails closed; nothing is defaulted,
-/// clamped or migrated.
+/// Rejects incomplete layouts and invalid preset or preview controls.
 pub fn film_grain_stage_d_from_node(
     effect: &EffectNode,
     time: TimelineTime,
-) -> Result<Option<FilmGrainStageD>, FilmGrainError> {
-    if film_grain_dialect(effect)? != FilmGrainDialect::StageD {
-        return Ok(None);
-    }
-    parse_stage_d(effect, time).map(Some)
+) -> Result<FilmGrainStageD, FilmGrainError> {
+    validate_layout(effect)?;
+    parse_stage_d(effect, time)
 }
 
 /// Validates one stored RGBA color using the hard 0..1 contract and returns its
@@ -1973,9 +1780,7 @@ fn parse_stage_d(
     Ok(FilmGrainStageD { preset, view, center, width, height, border })
 }
 
-/// Keeps Film Grain v2 authoring errors parameter-named when the generic
-/// property-schema gate rejects a tampered or reopened node first. Legacy bags
-/// return `None` here and keep the generic legacy validation message.
+/// Include the offending control in property validation errors.
 pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> {
     if effect.effect_type != EffectType::Grain {
         return None;
@@ -1985,22 +1790,8 @@ pub(crate) fn authored_validation_reason(effect: &EffectNode) -> Option<String> 
         .map(|error| error.to_string())
 }
 
-/// Primitive temporal input extent declared for a Stage C or Stage D Grain
-/// instance.
-///
-/// Only a Stage-C/Stage-D bag with a potentially positive mix and a bound,
-/// retimed visual-source matte reads an auxiliary history sample. The finite
-/// extent is the exact authored retime offset; every other Stage-C/Stage-D
-/// (and every legacy or Stage-A/B) instance stays current-frame. The Stage D
-/// `view = preview` node is a current-frame comparison and adds no temporal
-/// read; the grain kernel never reads primary history.
+/// Only a potentially active matte with a retimed source reads history.
 pub(crate) fn author_time_extent(effect: &EffectNode) -> crate::EffectTemporalInputExtent {
-    if !matches!(
-        film_grain_dialect(effect),
-        Ok(FilmGrainDialect::StageC | FilmGrainDialect::StageD)
-    ) {
-        return crate::EffectTemporalInputExtent::CURRENT_FRAME;
-    }
     let amount = grain_parameter_id("blend_amount");
     let may_mix = effect.properties.iter().any(|(_, property)| {
         property.descriptor.parameter_id() == &amount

@@ -1,11 +1,5 @@
-//! STY-17 Prism Blur v2 additive dialect: schema, frozen legacy, structural
-//! dialect selection, validation, hashes, CPU graph execution and routing.
-//!
-//! The additive contract is a disclosed clean-room Mondrian product contract:
-//! one canonical normalized `position` centre (X/Y sliders and the aggregate
-//! `位置` workbook row share it), five optical scalars, a fixed 12 px Gaussian
-//! sigma at full blur strength, clamped bilinear dispersion and a frame-centred
-//! straight-RGB vignette. Both dialects use full-frame float processing.
+//! The prism authoring schema covers six controls. A separate direct radial
+//! operation has an independent hash, sampling contract and GPU path.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -13,14 +7,13 @@ use std::hash::Hasher;
 
 use crate::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_rgba_f32, build_effect_render_graph,
-    chromatic_aberration_uses_prism_dialect, compile_clip_effect_graph,
-    compiled_effect_graph_supports_rgba_f32, effect_definition, effect_library_types,
-    instantiate_effect_node, lower_effect_graph_to_gpu_plan, prism_blur_dialect,
+    compile_clip_effect_graph, compiled_effect_graph_supports_rgba_f32, effect_definition,
+    effect_library_types, instantiate_effect_node, lower_effect_graph_to_gpu_plan,
     prism_blur_frame_f32, prism_blur_grade_from_node, EffectColorDomain, EffectExecutionModes,
     EffectFloatFrameView, EffectFrameExtent, EffectGraphBuildError, EffectGraphNodeId,
     EffectGraphNodeKind, EffectNode, EffectNodeExt, EffectProcessingBackend, EffectRenderGraph,
     EffectRenderOp, EffectRenderPlan, EffectRoiPropagation, EffectType, EffectValueFormat,
-    EffectWorkingPrecision, PrismBlurDialect, PrismBlurError, PrismBlurGrade,
+    EffectWorkingPrecision, PrismBlurError, PrismBlurGrade,
 };
 use mondrian_core::{
     automation::Keyframe, ColorFrameAlpha, ImageSampling, ParameterUnit, PropertyValue,
@@ -59,15 +52,13 @@ fn fresh_node(params: &[(&str, PropertyValue)]) -> EffectNode {
     effect
 }
 
-fn legacy_node(params: &[(&str, PropertyValue)]) -> EffectNode {
-    let mut effect = EffectNode::with_defaults(EffectType::ChromaticAberration);
-    effect.properties = crate::effect::legacy_chromatic_aberration_properties();
-    for (p, v) in params {
-        effect
-            .set_static_value_by_parameter(&id(p), v.clone())
-            .expect("set legacy param");
-    }
-    effect
+fn amount_only() -> EffectNode {
+    let mut node = EffectNode::new(EffectType::ChromaticAberration);
+    node.properties.define(
+        mondrian_core::automation::PropertyDescriptor::new(path("amount"), "Amount", float(0.25))
+            .with_parameter_id(id("amount")),
+    );
+    node
 }
 
 fn remove(effect: &EffectNode, p: &str) -> EffectNode {
@@ -98,16 +89,12 @@ fn replace(effect: &EffectNode, p: &str, value: serde_json::Value) -> EffectNode
     serde_json::from_value(v).unwrap()
 }
 
-/// Adds an unexpected stored property under a bogus canonical-looking path. The
-/// descriptor itself is left unchanged so only the bag-key set is non-canonical.
 fn with_extra_key(effect: &EffectNode) -> EffectNode {
-    let mut v = serde_json::to_value(effect).unwrap();
-    let amount = v["properties"]["properties"][path("amount")].clone();
-    v["properties"]["properties"]
-        .as_object_mut()
-        .unwrap()
-        .insert(path("bogus"), amount);
-    serde_json::from_value(v).unwrap()
+    let mut node = effect.clone();
+    let old = amount_only();
+    node.properties
+        .upsert(old.properties.property(&path("amount")).unwrap().clone());
+    node
 }
 
 fn build(effect: &EffectNode) -> Result<EffectRenderGraph, EffectGraphBuildError> {
@@ -145,7 +132,7 @@ fn prism_op_count(graph: &EffectRenderGraph) -> usize {
         .count()
 }
 
-fn legacy_grade_op(graph: &EffectRenderGraph) -> Option<f32> {
+fn radial_amount(graph: &EffectRenderGraph) -> Option<f32> {
     graph.nodes.iter().find_map(|node| match &node.kind {
         EffectGraphNodeKind::UnaryEffect {
             op: EffectRenderOp::ChromaticAberration { amount },
@@ -245,7 +232,16 @@ fn run_frame(
 ) -> Vec<[f32; 4]> {
     let compiled = compile_clip_effect_graph(std::slice::from_ref(effect), &[], time, WS)
         .expect("compile run");
-    assert!(compiled_effect_graph_supports_rgba_f32(&compiled));
+    run_compiled(&compiled, pixels, width, height)
+}
+
+fn run_compiled(
+    compiled: &crate::CompiledEffectGraph,
+    pixels: &[[f32; 4]],
+    width: u32,
+    height: u32,
+) -> Vec<[f32; 4]> {
+    assert!(compiled_effect_graph_supports_rgba_f32(compiled));
     let view = EffectFloatFrameView::new(
         EffectFrameExtent::new(width, height),
         EffectValueFormat::new(
@@ -256,7 +252,7 @@ fn run_frame(
         ImageSampling::UNIT_SQUARE,
         pixels,
     );
-    apply_compiled_effect_graph_rgba_f32(view, &compiled, 0)
+    apply_compiled_effect_graph_rgba_f32(view, compiled, 0)
         .expect("execute")
         .pixels()
         .to_vec()
@@ -270,20 +266,7 @@ fn run_ops(
 ) -> Vec<[f32; 4]> {
     let compiled = crate::compile_reference_effect_graph(&EffectRenderPlan { ops })
         .expect("reference compiled graph");
-    let view = EffectFloatFrameView::new(
-        EffectFrameExtent::new(width, height),
-        EffectValueFormat::new(
-            EffectWorkingPrecision::Float32,
-            EffectColorDomain::SceneLinearRgb,
-            ColorFrameAlpha::StraightCoverage,
-        ),
-        ImageSampling::UNIT_SQUARE,
-        pixels,
-    );
-    apply_compiled_effect_graph_rgba_f32(view, &compiled, 0)
-        .expect("execute reference graph")
-        .pixels()
-        .to_vec()
+    run_compiled(&compiled, pixels, width, height)
 }
 
 fn test_frame(width: usize, height: usize) -> Vec<[f32; 4]> {
@@ -326,18 +309,13 @@ fn default_grouped_schema() -> Vec<(String, String, String)> {
 }
 
 #[test]
-fn fresh_prism_blur_schema_has_amount_plus_six_v2_rows_and_frozen_legacy() {
+fn prism_blur_schema_has_six_controls() {
     let fresh = EffectNode::with_defaults(EffectType::ChromaticAberration);
     let ordered = default_grouped_schema();
-    assert_eq!(ordered.len(), 7, "one legacy amount + six v2 properties");
+    assert_eq!(ordered.len(), 6);
     assert_eq!(
         ordered,
         vec![
-            (
-                "amount".to_owned(),
-                "色差强度".to_owned(),
-                "色差".to_owned()
-            ),
             (
                 "position".to_owned(),
                 "位置".to_owned(),
@@ -387,7 +365,7 @@ fn fresh_prism_blur_schema_has_amount_plus_six_v2_rows_and_frozen_legacy() {
     }
     assert_eq!(
         fresh.properties.iter().count(),
-        7,
+        6,
         "fresh bag must not store any extra centre"
     );
 
@@ -400,7 +378,7 @@ fn fresh_prism_blur_schema_has_amount_plus_six_v2_rows_and_frozen_legacy() {
             .schema
             .value_type
     };
-    assert_eq!(type_of("amount"), PropertyValueType::Float);
+
     assert_eq!(type_of("position"), PropertyValueType::Vec2);
     for scalar in [
         "blur_strength",
@@ -412,7 +390,6 @@ fn fresh_prism_blur_schema_has_amount_plus_six_v2_rows_and_frozen_legacy() {
         assert_eq!(type_of(scalar), PropertyValueType::Float);
     }
 
-    // Exact workbook defaults: f32 values, position Vec2(.5,.5), legacy amount 0.
     let default_of = |p: &str| {
         fresh
             .properties
@@ -423,7 +400,7 @@ fn fresh_prism_blur_schema_has_amount_plus_six_v2_rows_and_frozen_legacy() {
             .default_value
             .clone()
     };
-    assert_eq!(default_of("amount"), float(0.0));
+
     assert_eq!(default_of("position"), point(0.5, 0.5));
     for (p, expected) in [
         ("blur_strength", crate::PRISM_BLUR_DEFAULT_BLUR_STRENGTH),
@@ -459,7 +436,7 @@ fn fresh_prism_blur_schema_has_amount_plus_six_v2_rows_and_frozen_legacy() {
             .schema
             .unit
     };
-    assert_eq!(unit_of("amount"), ParameterUnit::Unitless);
+
     assert_eq!(unit_of("position"), ParameterUnit::Normalized);
     assert_eq!(unit_of("aberration_distance"), ParameterUnit::Normalized);
     for unitless in [
@@ -493,7 +470,7 @@ fn fresh_prism_blur_schema_has_amount_plus_six_v2_rows_and_frozen_legacy() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(contracts("amount"), vec![(0.0, 1.0, Some(0.01))]);
+
     assert_eq!(
         contracts("position"),
         vec![(0.0, 1.0, Some(0.001)), (0.0, 1.0, Some(0.001))]
@@ -515,7 +492,6 @@ fn fresh_prism_blur_schema_has_amount_plus_six_v2_rows_and_frozen_legacy() {
 
     // New FTL addresses follow the existing builtin parameter-message shape.
     for p in [
-        "amount",
         "position",
         "blur_strength",
         "aberration_distance",
@@ -535,30 +511,10 @@ fn fresh_prism_blur_schema_has_amount_plus_six_v2_rows_and_frozen_legacy() {
         );
     }
 
-    // Frozen legacy schema: exactly the old amount descriptor, identical to the
-    // amount row retained in the fresh bag; no v2 fields, never backfilled.
-    let legacy = crate::effect::legacy_chromatic_aberration_properties();
-    assert_eq!(legacy.iter().count(), 1);
-    let legacy_amount = legacy.property(&path("amount")).expect("legacy amount");
-    let fresh_amount = fresh.properties.property(&path("amount")).expect("fresh amount");
-    assert_eq!(legacy_amount.descriptor, fresh_amount.descriptor);
-    assert_eq!(legacy_amount.descriptor.display_name, "色差强度");
-    assert_eq!(
-        legacy_amount.descriptor.ui_metadata.group_name.as_deref(),
-        Some("色差")
-    );
-    for p in crate::PRISM_BLUR_V2_PARAMETER_IDS {
-        assert!(
-            legacy.property(&path(p)).is_none(),
-            "legacy must not carry {p}"
-        );
-    }
-
-    // `instantiate_effect_node` uses the same fresh schema (no contextual
-    // initializer): seven rows, the legacy amount left at 0.
+    assert!(fresh.properties.property(&path("amount")).is_none());
     let instantiated =
         instantiate_effect_node(EffectType::ChromaticAberration).expect("instantiate");
-    assert_eq!(instantiated.properties.iter().count(), 7);
+    assert_eq!(instantiated.properties.iter().count(), 6);
     assert_eq!(
         instantiated.properties.iter().count(),
         fresh.properties.iter().count()
@@ -566,21 +522,17 @@ fn fresh_prism_blur_schema_has_amount_plus_six_v2_rows_and_frozen_legacy() {
 }
 
 #[test]
-fn legacy_amount_only_bag_is_frozen_across_schema_serialization_op_hash_route_and_pixels() {
-    let legacy = legacy_node(&[("amount", float(0.25))]);
-    assert_eq!(legacy.properties.iter().count(), 1);
-    assert!(!chromatic_aberration_uses_prism_dialect(&legacy));
-    assert_eq!(prism_blur_dialect(&legacy), Ok(PrismBlurDialect::Legacy));
-    assert_eq!(prism_blur_grade_from_node(&legacy, tt(0)), Ok(None));
-
-    let graph = build(&legacy).expect("frozen legacy bag compiles");
-    assert_eq!(legacy_grade_op(&graph), Some(0.25));
+fn direct_radial_aberration_has_independent_hash_gpu_and_pixel_contracts() {
+    let mut builder = crate::EffectGraphBuilderState::new();
+    builder.append_unary(EffectRenderOp::ChromaticAberration { amount: 0.25 });
+    let graph = builder.finish();
+    assert_eq!(radial_amount(&graph), Some(0.25));
     assert_eq!(prism_op(&graph), None);
     assert_eq!(prism_op_count(&graph), 0);
-
+    let compiled = crate::compile_reference_render_graph(graph).unwrap();
     let op = EffectRenderOp::ChromaticAberration { amount: 0.25 };
-    assert_eq!(hash_tag(&op), 4, "legacy hash tag stays 4");
-    assert_eq!(shape_tag(&op), 5, "legacy shape tag stays 5");
+    assert_eq!(hash_tag(&op), 4, "radial hash tag stays 4");
+    assert_eq!(shape_tag(&op), 5, "radial shape tag stays 5");
     assert_eq!(op.estimated_cost(), 4);
     assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
     assert_eq!(
@@ -593,7 +545,7 @@ fn legacy_amount_only_bag_is_frozen_across_schema_serialization_op_hash_route_an
         EffectExecutionModes::CPU_U8
             .union(EffectExecutionModes::CPU_F32)
             .union(EffectExecutionModes::GPU_F32),
-        "legacy Chromatic Aberration keeps both CPU modes and gains Float32 GPU"
+        "radial Chromatic Aberration keeps both CPU modes and gains Float32 GPU"
     );
     assert_eq!(
         requirements.roi_from_effect_input,
@@ -612,29 +564,25 @@ fn legacy_amount_only_bag_is_frozen_across_schema_serialization_op_hash_route_an
         Some(crate::EffectGpuSpatialPass::ChromaticAberration { amount: 0.25 })
     );
 
-    // Legacy CPU Float pixels are exactly the frozen reference op.
     let pixels = test_frame(13, 11);
-    let actual = run_frame(&legacy, &pixels, 13, 11, tt(0));
+    let actual = run_compiled(&compiled, &pixels, 13, 11);
     let reference = run_ops(vec![op.clone()], &pixels, 13, 11);
-    assert_close(&actual, &reference, 1.0e-6, "legacy float pixels");
-
-    // The raw RGBA8 op arm still runs the untouched old kernel; the compiled
-    // legacy clip retains its Float32 definition contract.
-    let compiled = compile_clip_effect_graph(std::slice::from_ref(&legacy), &[], tt(0), WS)
-        .expect("legacy RGBA8 compile");
+    assert_ne!(actual, pixels);
+    assert_close(&actual, &reference, 1.0e-6, "radial float pixels");
     let mut u8_input = Vec::with_capacity(5 * 5 * 4);
     for index in 0..25u8 {
         u8_input.extend_from_slice(&[index * 10, 255 - index * 8, index * 3, 255]);
     }
     let mut raw_u8 = u8_input.clone();
-    crate::adjustment::apply_render_op(&mut raw_u8, 5, 5, &op, 0).expect("legacy raw u8");
+    crate::adjustment::apply_render_op(&mut raw_u8, 5, 5, &op, 0).expect("radial raw u8");
     assert_ne!(
         raw_u8, u8_input,
-        "legacy raw RGBA8 path still transforms pixels"
+        "radial raw RGBA8 path still transforms pixels"
     );
+    let prism = compile_clip_effect_graph(&[fresh_node(&[])], &[], tt(0), WS).unwrap();
     assert!(
-        apply_compiled_effect_graph(&u8_input, 5, 5, &compiled, 0).is_err(),
-        "legacy compiled Chromatic Aberration requires Float32"
+        apply_compiled_effect_graph(&u8_input, 5, 5, &prism, 0).is_err(),
+        "authored Prism Blur requires Float32"
     );
 
     assert_spatial_route(
@@ -642,77 +590,49 @@ fn legacy_amount_only_bag_is_frozen_across_schema_serialization_op_hash_route_an
         crate::EffectGpuSpatialPass::ChromaticAberration { amount: 0.25 },
     );
     assert!(lower_effect_graph_to_gpu_plan(&compiled).is_err());
-    let legacy_lower = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
-        .expect_err("legacy Chromatic Aberration is a spatial operation");
+    let radial_lower = crate::gpu_plan::lower_point_op(EffectGraphNodeId(0), &op)
+        .expect_err("radial Chromatic Aberration is a spatial operation");
     assert!(matches!(
-        legacy_lower,
+        radial_lower,
         crate::EffectGpuPlanBlocker::UnsupportedOperation { op: "chromatic_aberration", .. }
     ));
+}
 
-    // The legacy bag serializes only its one amount property and is never
-    // backfilled with v2 keys; reopening keeps the same old op and signature.
-    let json = serde_json::to_value(&legacy).expect("serialize legacy");
-    let bag = json["properties"]["properties"].as_object().expect("property map");
+#[test]
+fn amount_only_cannot_select_a_different_algorithm_on_reopen() {
+    let old = amount_only();
+    let json = serde_json::to_value(&old).unwrap();
+    let bag = json["properties"]["properties"].as_object().unwrap();
     assert_eq!(bag.len(), 1);
     assert!(bag.contains_key(&path("amount")));
-    for p in crate::PRISM_BLUR_V2_PARAMETER_IDS {
-        assert!(!bag.contains_key(&path(p)), "legacy JSON grew {p}");
+    let reopened: EffectNode = serde_json::from_value(json).unwrap();
+    for node in [old, reopened] {
+        assert_eq!(
+            prism_blur_grade_from_node(&node, tt(0)),
+            Err(PrismBlurError::MissingParameter { parameter: "position" })
+        );
+        let error = build(&node).unwrap_err();
+        invalid(&error, "position");
+        invalid(&error, "amount");
     }
-    let reopened: EffectNode = serde_json::from_value(json).expect("deserialize legacy");
-    assert_eq!(reopened.properties.iter().count(), 1);
-    for p in crate::PRISM_BLUR_V2_PARAMETER_IDS {
-        assert!(reopened.properties.property(&path(p)).is_none());
-    }
-    let reopened_graph = build(&reopened).expect("reopened legacy compiles");
-    assert_eq!(legacy_grade_op(&reopened_graph), Some(0.25));
-    assert_eq!(prism_op(&reopened_graph), None);
-    assert_eq!(signature(&legacy), signature(&reopened));
-
-    // All legacy amount bounds use the old op, and zero emits nothing.
-    assert!(
-        legacy_grade_op(&build(&legacy_node(&[("amount", float(0.0))])).expect("zero")).is_none()
-    );
-    assert_eq!(
-        legacy_grade_op(&build(&legacy_node(&[("amount", float(1.0))])).expect("one")),
-        Some(1.0)
-    );
-
-    // Frozen schema validation accepts legacy and fresh bags; a tampered legacy
-    // descriptor fails against the frozen contract, not the fresh v2 schema.
-    let definition = effect_definition(&EffectType::ChromaticAberration).expect("definition");
-    crate::prepared::validate_effect_schema_in_project(&legacy, &definition, None)
-        .expect("frozen legacy validates");
-    crate::prepared::validate_effect_schema_in_project(&fresh_node(&[]), &definition, None)
-        .expect("fresh v2 validates");
-
-    let mut tampered_legacy = serde_json::to_value(&legacy).unwrap();
-    tampered_legacy["properties"]["properties"][path("amount")]["descriptor"]["schema"]
-        ["default_value"] = serde_json::json!({"Float": 0.5});
-    let tampered_legacy: EffectNode = serde_json::from_value(tampered_legacy).unwrap();
-    let error =
-        crate::prepared::validate_effect_schema_in_project(&tampered_legacy, &definition, None)
-            .expect_err("tampered legacy schema must fail");
-    invalid(&error, "frozen contract");
-    invalid(&error, "amount");
 }
 
 #[test]
 fn fresh_default_node_emits_one_prism_blur_op_and_cpu_pixels_match_kernel() {
     let fresh = fresh_node(&[]);
-    assert!(chromatic_aberration_uses_prism_dialect(&fresh));
-    assert_eq!(prism_blur_dialect(&fresh), Ok(PrismBlurDialect::PrismBlur));
+
     assert_eq!(
         prism_blur_grade_from_node(&fresh, tt(0)),
-        Ok(Some(PrismBlurGrade::default()))
+        Ok(PrismBlurGrade::default())
     );
 
     let graph = build(&fresh).expect("default fresh node compiles");
     assert_eq!(prism_op(&graph), Some(PrismBlurGrade::default()));
     assert_eq!(prism_op_count(&graph), 1);
     assert_eq!(
-        legacy_grade_op(&graph),
+        radial_amount(&graph),
         None,
-        "fresh default must not emit the legacy op"
+        "fresh default must not emit the radial op"
     );
 
     // The default grade is non-identity and rendered through the CPU kernel.
@@ -741,38 +661,19 @@ fn fresh_default_node_emits_one_prism_blur_op_and_cpu_pixels_match_kernel() {
     assert_ne!(actual[0], pixels[0], "corner probe");
     assert!((actual[0][3] - 1.0).abs() < 2.0e-5);
 
-    // It is not silently the old amount op (both the op and pixels differ).
-    let legacy_default = legacy_node(&[]);
-    let legacy_graph = build(&legacy_default).expect("legacy default compiles");
-    assert_eq!(prism_op(&legacy_graph), None);
-    assert!(
-        !any_effect_op(&legacy_graph),
-        "legacy amount 0 is the old identity"
-    );
-    assert_ne!(signature(&fresh), signature(&legacy_default));
+    let neutral = fresh_node(&[
+        ("blur_strength", float(0.0)),
+        ("aberration_strength", float(0.0)),
+        ("vignette_size", float(0.0)),
+    ]);
+    assert!(!any_effect_op(&build(&neutral).unwrap()));
+    assert_ne!(signature(&fresh), signature(&neutral));
 }
 
 #[test]
-fn dialect_selection_is_structural_and_requires_complete_fresh_bag() {
+fn prism_blur_requires_complete_property_set() {
     let fresh = fresh_node(&[]);
-    let legacy = legacy_node(&[]);
-
-    // Legacy with a non-default amount stays legacy; any v2 key selects v2.
-    let legacy_strong = legacy_node(&[("amount", float(0.9))]);
-    assert!(!chromatic_aberration_uses_prism_dialect(&legacy_strong));
-    assert_eq!(
-        legacy_grade_op(&build(&legacy_strong).expect("legacy compiles")),
-        Some(0.9)
-    );
-    assert_eq!(
-        prism_op(&build(&legacy_strong).expect("legacy compiles")),
-        None
-    );
-
-    // All zero values are still the v2 dialect: identity emits no op, and the
-    // legacy amount mixed into the fresh bag is inert.
     let all_zero = fresh_node(&[
-        ("amount", float(0.9)),
         ("position", point(0.0, 0.0)),
         ("blur_strength", float(0.0)),
         ("aberration_distance", float(0.0)),
@@ -780,12 +681,7 @@ fn dialect_selection_is_structural_and_requires_complete_fresh_bag() {
         ("vignette_size", float(0.0)),
         ("vignette_sharpness", float(0.0)),
     ]);
-    assert!(chromatic_aberration_uses_prism_dialect(&all_zero));
-    assert_eq!(
-        prism_blur_dialect(&all_zero),
-        Ok(PrismBlurDialect::PrismBlur)
-    );
-    let zero_grade = prism_blur_grade_from_node(&all_zero, tt(0)).expect("grade").expect("v2");
+    let zero_grade = prism_blur_grade_from_node(&all_zero, tt(0)).unwrap();
     assert!(zero_grade.is_identity());
     let zero_graph = build(&all_zero).expect("all-zero v2 compiles");
     assert!(
@@ -793,91 +689,29 @@ fn dialect_selection_is_structural_and_requires_complete_fresh_bag() {
         "exact identity must append no op"
     );
     assert_eq!(prism_op(&zero_graph), None);
-    assert_eq!(legacy_grade_op(&zero_graph), None);
+    assert_eq!(radial_amount(&zero_graph), None);
 
-    // A partial v2 bag fails closed naming the first missing fresh field; no
-    // defaults, no legacy fallback, no silent migration.
-    let fresh_names = [
-        "amount",
-        "position",
-        "blur_strength",
-        "aberration_distance",
-        "aberration_strength",
-        "vignette_size",
-        "vignette_sharpness",
-    ];
-    for removed in fresh_names {
+    for removed in crate::PRISM_BLUR_PARAMETER_IDS {
         let partial = remove(&fresh, removed);
-        assert!(
-            chromatic_aberration_uses_prism_dialect(&partial),
-            "removing {removed} from a fresh bag must stay structurally v2"
-        );
         assert_eq!(
-            prism_blur_dialect(&partial),
-            Err(PrismBlurError::MissingParameter { parameter: removed }),
-            "{removed}"
+            prism_blur_grade_from_node(&partial, tt(0)),
+            Err(PrismBlurError::MissingParameter { parameter: removed })
         );
-        let error = build(&partial).expect_err("partial fresh bag must fail");
-        invalid(&error, removed);
-        invalid(&error, "prism blur");
+        invalid(&build(&partial).unwrap_err(), removed);
     }
-    // A malformed bag with only amount + one v2 key is still classified v2 by
-    // the presentation predicate and rejected by the grader.
-    let mut partial = fresh.clone();
-    for removed in [
-        "blur_strength",
-        "aberration_distance",
-        "aberration_strength",
-        "vignette_size",
-        "vignette_sharpness",
-    ] {
-        partial = remove(&partial, removed);
-    }
-    assert!(chromatic_aberration_uses_prism_dialect(&partial));
-    let error = build(&partial).expect_err("one-v2-key bag must fail");
-    invalid(&error, "missing parameter");
-    invalid(&error, "blur_strength");
-
-    // An extra stored key is a mixed bag and fails closed for both dialects.
-    let mixed = with_extra_key(&fresh);
-    assert!(chromatic_aberration_uses_prism_dialect(&mixed));
+    let extra = with_extra_key(&fresh);
     assert_eq!(
-        prism_blur_dialect(&mixed),
-        Err(PrismBlurError::MixedDialect)
+        prism_blur_grade_from_node(&extra, tt(0)),
+        Err(PrismBlurError::UnexpectedParameter)
     );
-    invalid(
-        &build(&mixed).expect_err("mixed fresh bag must fail"),
-        "prism blur",
-    );
-    let legacy_mixed = with_extra_key(&legacy);
-    assert!(!chromatic_aberration_uses_prism_dialect(&legacy_mixed));
+    invalid(&build(&extra).unwrap_err(), "amount");
+    let empty = remove(&amount_only(), "amount");
     assert_eq!(
-        prism_blur_dialect(&legacy_mixed),
-        Err(PrismBlurError::MixedDialect)
+        prism_blur_grade_from_node(&empty, tt(0)),
+        Err(PrismBlurError::MissingParameter { parameter: "position" })
     );
-    invalid(
-        &build(&legacy_mixed).expect_err("mixed legacy bag must fail"),
-        "prism blur",
-    );
-
-    // A legacy bag with no amount is incomplete under the frozen contract.
-    let empty_legacy = remove(&legacy, "amount");
-    assert_eq!(
-        prism_blur_dialect(&empty_legacy),
-        Err(PrismBlurError::MissingParameter { parameter: "amount" })
-    );
-    invalid(
-        &build(&empty_legacy).expect_err("empty legacy bag must fail"),
-        "amount",
-    );
-
-    // Wrong effect type is a typed error, never a silent legacy fallback.
+    invalid(&build(&empty).unwrap_err(), "position");
     let other = EffectNode::with_defaults(EffectType::GaussianBlur);
-    assert!(!chromatic_aberration_uses_prism_dialect(&other));
-    assert_eq!(
-        prism_blur_dialect(&other),
-        Err(PrismBlurError::WrongEffectType)
-    );
     assert_eq!(
         prism_blur_grade_from_node(&other, tt(0)),
         Err(PrismBlurError::WrongEffectType)
@@ -1076,8 +910,7 @@ fn v2_validation_names_failed_parameter_and_fails_closed() {
         ("vignette_size", float(0.0)),
         ("vignette_sharpness", float(0.0)),
     ]);
-    let min_grade =
-        prism_blur_grade_from_node(&minimum, tt(0)).expect("minimum grade").expect("v2");
+    let min_grade = prism_blur_grade_from_node(&minimum, tt(0)).expect("minimum grade");
     assert_eq!(min_grade.position(), [0.0, 0.0]);
     assert!(
         min_grade.is_identity(),
@@ -1113,7 +946,7 @@ fn v2_animation_evaluates_position_and_scalars_at_exact_time() {
     }
     assert_eq!(
         node.properties.iter().count(),
-        7,
+        6,
         "animation adds no scalar X/Y aliases"
     );
 
@@ -1172,10 +1005,7 @@ fn v2_animation_evaluates_position_and_scalars_at_exact_time() {
 }
 
 #[test]
-fn namespaced_clip_placement_keeps_prism_dialect_grade_and_legacy_ops() {
-    // Placing an effect on a clip namespaces every authoring path. Dialect
-    // selection, evaluation and hashing must follow the stable parameter
-    // identity, not the canonical unplaced path.
+fn namespaced_clip_placement_uses_stable_parameter_identities() {
     let mut fresh = fresh_node(&[]);
     fresh.instantiate_for_clip("棱镜模糊".to_owned());
     assert!(
@@ -1183,16 +1013,15 @@ fn namespaced_clip_placement_keeps_prism_dialect_grade_and_legacy_ops() {
             && !stored_path.starts_with("effect.chromatic_aberration.")),
         "clip placement must namespace authoring paths"
     );
-    assert!(chromatic_aberration_uses_prism_dialect(&fresh));
-    assert_eq!(prism_blur_dialect(&fresh), Ok(PrismBlurDialect::PrismBlur));
+
     assert_eq!(
         prism_blur_grade_from_node(&fresh, tt(0)),
-        Ok(Some(PrismBlurGrade::default()))
+        Ok(PrismBlurGrade::default())
     );
     let graph = build(&fresh).expect("placed fresh node compiles");
     assert_eq!(prism_op(&graph), Some(PrismBlurGrade::default()));
     assert_eq!(prism_op_count(&graph), 1);
-    assert_eq!(legacy_grade_op(&graph), None);
+    assert_eq!(radial_amount(&graph), None);
     let width = 19usize;
     let height = 13usize;
     let pixels = test_frame(width, height);
@@ -1206,39 +1035,25 @@ fn namespaced_clip_placement_keeps_prism_dialect_grade_and_legacy_ops() {
         "placed fresh graph vs kernel",
     );
 
-    // Editing the inert legacy amount through its stable identity on a placed
-    // fresh bag still changes neither grade, op hash nor pixels.
     let mut edited = fresh.clone();
-    edited
-        .set_static_value_by_parameter(&id("amount"), float(1.0))
-        .expect("set namespaced amount");
-    assert_eq!(
-        prism_op(&build(&edited).expect("edited compiles")),
-        Some(PrismBlurGrade::default())
-    );
-    assert_eq!(signature(&edited), signature(&fresh));
-    assert_eq!(
+    edited.set_static_value_by_parameter(&id("blur_strength"), float(1.0)).unwrap();
+    assert_eq!(node_grade(&edited).blur_strength(), 1.0);
+    assert_ne!(signature(&edited), signature(&fresh));
+    assert_ne!(
         run_frame(&edited, &pixels, width as u32, height as u32, tt(0)),
         run_frame(&fresh, &pixels, width as u32, height as u32, tt(0))
     );
-
-    // A placed legacy amount-only bag stays legacy and emits the old op.
-    let mut legacy = legacy_node(&[("amount", float(0.25))]);
-    legacy.instantiate_for_clip("色差".to_owned());
-    assert!(!chromatic_aberration_uses_prism_dialect(&legacy));
-    assert_eq!(prism_blur_dialect(&legacy), Ok(PrismBlurDialect::Legacy));
-    assert_eq!(prism_blur_grade_from_node(&legacy, tt(0)), Ok(None));
-    let graph = build(&legacy).expect("placed legacy compiles");
-    assert_eq!(legacy_grade_op(&graph), Some(0.25));
-    assert_eq!(prism_op(&graph), None);
-    assert!(legacy
+    let mut invalid_node = amount_only();
+    invalid_node.instantiate_for_clip("棱镜模糊".to_owned());
+    assert!(invalid_node
         .properties
         .iter()
         .all(|(_, property)| property.descriptor.parameter_id() == &id("amount")));
+    invalid(&build(&invalid_node).unwrap_err(), "amount");
 }
 
 #[test]
-fn hash_includes_seven_values_and_ignores_legacy_amount() {
+fn hash_includes_seven_optical_components() {
     let default = fresh_node(&[]);
     let default_grade = node_grade(&default);
     let default_signature = signature(&default);
@@ -1263,19 +1078,16 @@ fn hash_includes_seven_values_and_ignores_legacy_amount() {
         );
     }
 
-    // The legacy amount is inert in v2: editing it changes neither pixels nor
-    // the grade, op hash or cache signature.
-    let amount_one = fresh_node(&[("amount", float(1.0))]);
-    assert_eq!(
-        prism_op(&build(&amount_one).expect("compiles")),
-        Some(default_grade)
-    );
-    assert_eq!(signature(&amount_one), default_signature);
+    let reopened: EffectNode =
+        serde_json::from_value(serde_json::to_value(&default).unwrap()).unwrap();
+    assert_eq!(node_grade(&reopened), default_grade);
+    assert_eq!(signature(&reopened), default_signature);
     let pixels = test_frame(19, 13);
     assert_eq!(
         run_frame(&default, &pixels, 19, 13, tt(0)),
-        run_frame(&amount_one, &pixels, 19, 13, tt(0))
+        run_frame(&reopened, &pixels, 19, 13, tt(0))
     );
+    invalid(&build(&with_extra_key(&default)).unwrap_err(), "amount");
 
     // Hash byte layout: tag 195 followed by the seven canonical f32 bits.
     let default_op = EffectRenderOp::PrismBlur { grade: default_grade };
@@ -1381,7 +1193,7 @@ fn identity_emits_no_op_and_mechanism_neutrality_is_exact() {
     ];
     for params in neutral_cases {
         let effect = fresh_node(&params);
-        let grade = prism_blur_grade_from_node(&effect, tt(0)).expect("grade").expect("v2");
+        let grade = prism_blur_grade_from_node(&effect, tt(0)).expect("grade");
         assert!(grade.is_identity(), "{grade:?}");
         let graph = build(&effect).expect("neutral node compiles");
         assert!(!any_effect_op(&graph), "neutral grade must append no op");
@@ -1416,7 +1228,7 @@ fn identity_emits_no_op_and_mechanism_neutrality_is_exact() {
             }
         }
         let effect = fresh_node(&params);
-        let grade = prism_blur_grade_from_node(&effect, tt(0)).expect("grade").expect("v2");
+        let grade = prism_blur_grade_from_node(&effect, tt(0)).expect("grade");
         assert!(!grade.is_identity(), "tiny {field} is active");
         let graph = build(&effect).expect("tiny-positive node compiles");
         assert_eq!(
@@ -1502,17 +1314,17 @@ fn prism_blur_tags_cost_scratch_requirements_routes_and_gpu_admission() {
         );
     }
 
-    // Legacy tags/cost/scratch are untouched by the additive op.
-    let legacy_op = EffectRenderOp::ChromaticAberration { amount: 0.25 };
-    assert_eq!(hash_tag(&legacy_op), 4);
-    assert_eq!(shape_tag(&legacy_op), 5);
-    assert_eq!(legacy_op.estimated_cost(), 4);
+    // The radial shift retains its own tags, cost and scratch requirements.
+    let radial_op = EffectRenderOp::ChromaticAberration { amount: 0.25 };
+    assert_eq!(hash_tag(&radial_op), 4);
+    assert_eq!(shape_tag(&radial_op), 5);
+    assert_eq!(radial_op.estimated_cost(), 4);
     assert_eq!(
-        crate::adjustment::render_op_f32_scratch_frames(&legacy_op),
+        crate::adjustment::render_op_f32_scratch_frames(&radial_op),
         1
     );
-    assert_ne!(hash_tag(&op), hash_tag(&legacy_op));
-    assert_ne!(shape_tag(&op), shape_tag(&legacy_op));
+    assert_ne!(hash_tag(&op), hash_tag(&radial_op));
+    assert_ne!(shape_tag(&op), shape_tag(&radial_op));
     for consumed in [4u8, 5, 193, 194] {
         assert_ne!(hash_tag(&op), consumed);
         assert_ne!(shape_tag(&op), consumed);
@@ -1546,7 +1358,7 @@ fn prism_blur_tags_cost_scratch_requirements_routes_and_gpu_admission() {
     assert_eq!(crate::gpu_plan::operation_name(&op), "prism_blur");
     assert_eq!(crate::temporal_execution::render_op_name(&op), "prism_blur");
     assert_eq!(
-        crate::execution::effect_render_op_name(&legacy_op),
+        crate::execution::effect_render_op_name(&radial_op),
         "chromatic_aberration"
     );
 
@@ -1654,7 +1466,7 @@ fn compiled_graph_executes_full_frame_only_and_refuses_partial_region() {
     assert_close(&dispatched, &kernel_output, 1.0e-6, "dispatcher vs kernel");
 
     // A partial region is not accepted as a completed full-frame op: the
-    // dispatcher mirrors the legacy fallback (`Ok(false)`) and leaves the
+    // dispatcher mirrors the radial fallback (`Ok(false)`) and leaves the
     // retained buffer untouched. No dynamic ROI/tiling is claimed.
     let partial =
         crate::adjustment::EffectRasterRegion::new(width as u32, height as u32, 1, 1, 3, 2);
@@ -1673,32 +1485,34 @@ fn compiled_graph_executes_full_frame_only_and_refuses_partial_region() {
     assert!(!applied, "a partial region must not be reported as applied");
     assert_eq!(retained, original);
 
-    // A legacy bag keeps its FullFrame CPU route; a non-full call fails closed
+    // The direct radial op uses its FullFrame CPU route; a non-full call fails closed
     // for it too (unchanged old behaviour).
-    let legacy = EffectRenderOp::ChromaticAberration { amount: 0.25 };
+    let radial = EffectRenderOp::ChromaticAberration { amount: 0.25 };
     let mut retained = vec![[0.25_f32, 0.5, 0.75, 1.0]; 6];
     let mut checkpoint = || Ok::<(), Infallible>(());
     let applied = crate::adjustment::apply_render_op_f32_region_controlled(
         &mut retained,
         partial,
         ImageSampling::UNIT_SQUARE,
-        &legacy,
+        &radial,
         0,
         &mut checkpoint,
     )
-    .expect("legacy partial dispatch");
+    .expect("radial partial dispatch");
     assert!(!applied);
 }
 
 #[test]
-fn prepared_gate_freezes_legacy_and_fresh_schemas_and_rejects_tampering() {
+fn prepared_gate_rejects_partial_extra_and_tampered_schemas() {
     let definition = effect_definition(&EffectType::ChromaticAberration).expect("definition");
     let fresh = fresh_node(&[]);
-    let legacy = legacy_node(&[]);
+    let old = amount_only();
     crate::prepared::validate_effect_schema_in_project(&fresh, &definition, None)
         .expect("fresh validates");
-    crate::prepared::validate_effect_schema_in_project(&legacy, &definition, None)
-        .expect("legacy validates");
+    invalid(
+        &crate::prepared::validate_effect_schema_in_project(&old, &definition, None).unwrap_err(),
+        "amount",
+    );
 
     // Tampered fresh descriptor: an in-range but different default passes value
     // validation, so the bound-definition schema comparison is what fails closed.
@@ -1711,8 +1525,6 @@ fn prepared_gate_freezes_legacy_and_fresh_schemas_and_rejects_tampering() {
             .expect_err("tampered fresh schema must fail");
     invalid(&error, "differs from the bound definition");
 
-    // Partial and mixed bags fail at the schema gate too, with the parameter or
-    // dialect reason, never a silent default/legacy fallback.
     let partial = remove(&fresh, "blur_strength");
     let error = crate::prepared::validate_effect_schema_in_project(&partial, &definition, None)
         .expect_err("partial fresh schema must fail");
@@ -1723,7 +1535,7 @@ fn prepared_gate_freezes_legacy_and_fresh_schemas_and_rejects_tampering() {
     let extra = with_extra_key(&fresh);
     let error = crate::prepared::validate_effect_schema_in_project(&extra, &definition, None)
         .expect_err("extra-key bag must fail");
-    invalid(&error, "prism blur");
+    invalid(&error, "amount");
 
     // A tampered position component value fails closed with the component name.
     let bad_position = replace(&fresh, "position", serde_json::json!({"Vec2": [0.5, 1.5]}));
@@ -1735,16 +1547,12 @@ fn prepared_gate_freezes_legacy_and_fresh_schemas_and_rejects_tampering() {
         .expect_err("prepare must reject bad position");
     invalid(&error, "position.y");
 
-    // Tampered legacy descriptor must match the frozen contract, not the fresh
-    // schema; the frozen one-amount bag still validates.
-    let mut tampered_legacy = serde_json::to_value(&legacy).unwrap();
-    tampered_legacy["properties"]["properties"][path("amount")]["descriptor"]["schema"]
-        ["default_value"] = serde_json::json!({"Float": 1.0});
-    let tampered_legacy: EffectNode = serde_json::from_value(tampered_legacy).unwrap();
-    let error =
-        crate::prepared::validate_effect_schema_in_project(&tampered_legacy, &definition, None)
-            .expect_err("tampered legacy schema must fail");
-    invalid(&error, "frozen contract");
+    for name in crate::PRISM_BLUR_PARAMETER_IDS {
+        invalid(
+            &crate::PreparedEffectProgram::prepare(&[remove(&fresh, name)], &[], WS).unwrap_err(),
+            name,
+        );
+    }
 }
 
 #[test]
@@ -1777,9 +1585,7 @@ fn universe_counts_and_effect_key_round_trip_are_unchanged() {
         "effect.chromatic_aberration.position"
     );
 
-    // The public parameter list exposes exactly the legacy amount plus six v2
-    // keys (7 rows; position is one Vec2 serving x, y and the aggregate alias).
-    assert_eq!(crate::PRISM_BLUR_V2_PARAMETER_IDS.len(), 6);
+    assert_eq!(crate::PRISM_BLUR_PARAMETER_IDS.len(), 6);
     let fresh = EffectNode::with_defaults(EffectType::ChromaticAberration);
     let names: Vec<&str> = fresh
         .properties
@@ -1795,7 +1601,6 @@ fn universe_counts_and_effect_key_round_trip_are_unchanged() {
         [
             "aberration_distance",
             "aberration_strength",
-            "amount",
             "blur_strength",
             "position",
             "vignette_sharpness",
@@ -1803,5 +1608,5 @@ fn universe_counts_and_effect_key_round_trip_are_unchanged() {
         ]
     );
     let definitions: HashMap<&str, _> = names.iter().map(|name| (*name, id(name))).collect();
-    assert_eq!(definitions.len(), 7);
+    assert_eq!(definitions.len(), 6);
 }

@@ -2925,7 +2925,7 @@ mod tests {
 
         let authored = [
             (EffectType::GamutCompression, "amount", 0.72),
-            (EffectType::HighlightRecovery, "strength", 0.63),
+            (EffectType::HighlightRecovery, "highlight_amount", 63.0),
             (EffectType::HdrGrading, "global_exposure", 1.25),
         ];
         let mut clip = Clip::new(
