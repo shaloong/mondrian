@@ -751,6 +751,11 @@ pub enum EffectGpuSpatialPass {
         slots: Arc<[Option<u32>]>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Simulated field with optional live terrain.
+    WaveWorld {
+        grade: Arc<crate::wave_world::WaveWorldGrade>,
+        slots: Arc<[Option<u32>]>,
+    },
     /// Native depth and an optional, independently registered gradient.
     Fog3D {
         grade: crate::fog3d::Fog3DGrade,
@@ -867,6 +872,7 @@ impl EffectGpuSpatialPass {
             | Self::Shatter { slots, .. }
             | Self::Foam { slots, .. }
             | Self::TimeDisplacement { slots, .. }
+            | Self::WaveWorld { slots, .. }
             | Self::Fog3D { slots, .. } => Some(slots),
             _ => None,
         }
@@ -1023,6 +1029,7 @@ impl EffectGpuSpatialPass {
             Self::Shatter { .. } => "shatter",
             Self::Foam { .. } => "foam",
             Self::TimeDisplacement { .. } => "time_displacement",
+            Self::WaveWorld { .. } => "wave_world",
             Self::Fog3D { .. } => "fog_3d",
         }
     }
@@ -1208,6 +1215,7 @@ impl EffectGpuSpatialPass {
             | Self::Shatter { .. }
             | Self::Foam { .. }
             | Self::TimeDisplacement { .. }
+            | Self::WaveWorld { .. }
             | Self::Fog3D { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
             // the reach is bounded even though the tiled map wraps freely.
@@ -1383,6 +1391,7 @@ impl EffectGpuSpatialPass {
             | Self::Shatter { .. }
             | Self::Foam { .. }
             | Self::TimeDisplacement { .. }
+            | Self::WaveWorld { .. }
             | Self::Fog3D { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
             // The window resamples on both axes, so the stage always needs the

@@ -416,6 +416,8 @@ pub enum EffectType {
     Shatter,
     /// Advects shaded bubbles over an optional texture, environment and flow map.
     Foam,
+    /// Simulate a damped surface with two animated drivers.
+    WaveWorld,
 }
 
 mod catalog;

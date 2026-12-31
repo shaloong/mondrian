@@ -6541,6 +6541,7 @@ pub(crate) fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Shatter { .. }
             | crate::EffectRenderOp::Foam { .. }
             | crate::EffectRenderOp::TimeDisplacement { .. }
+            | crate::EffectRenderOp::WaveWorld { .. }
             | crate::EffectRenderOp::Fog3D { .. }
             | crate::EffectRenderOp::Custom { processor: None, .. } => {
                 Err(PreparedHeterogeneousEffectWorkError::UnsupportedCpuOperation { node: node.id })

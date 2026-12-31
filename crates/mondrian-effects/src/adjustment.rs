@@ -647,6 +647,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::Foam { .. }
         | EffectRenderOp::TimeDisplacement { .. }
+        | EffectRenderOp::WaveWorld { .. }
         | EffectRenderOp::Fog3D { .. }
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
@@ -2098,6 +2099,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::Foam { .. }
         | EffectRenderOp::TimeDisplacement { .. }
+        | EffectRenderOp::WaveWorld { .. }
         | EffectRenderOp::Fog3D { .. } => 0,
         // One intermediate per pass plus the final destination: the design
         // budgets four same-sized frames for the separable morphology chain.
@@ -3457,6 +3459,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::Foam { .. }
         | EffectRenderOp::TimeDisplacement { .. }
         | EffectRenderOp::VrConverter { .. }
+        | EffectRenderOp::WaveWorld { .. }
         | EffectRenderOp::Fog3D { .. } => Ok(false),
         EffectRenderOp::GrowBounds { grade } => Ok(grade.output_outset() == [0, 0]),
         EffectRenderOp::DetailPreservingUpscale { grade } => {

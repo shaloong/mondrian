@@ -85,7 +85,7 @@ mod scene_lighting;
 pub mod surface_map;
 
 #[cfg(test)]
-const EXPECTED_BUILTIN_COUNT: usize = 216;
+const EXPECTED_BUILTIN_COUNT: usize = 217;
 pub mod shadow_highlight;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, depth_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade,
@@ -300,6 +300,7 @@ pub mod vr_sphere_to_plane;
 pub mod warp;
 pub mod watercolor;
 pub mod wave_warp;
+pub mod wave_world;
 pub mod wire_removal;
 pub mod zoom_blur;
 pub use project_properties::{rebind_effect_project_geometry, EffectProjectPropertyInitializer};

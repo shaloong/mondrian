@@ -1569,6 +1569,8 @@ pub enum EffectTemporalExecutionError {
     TimeDisplacement(#[from] crate::time_displacement::DisplacementError),
     /// Fog depth or color layer is invalid.
     #[error(transparent)]
+    WaveWorld(#[from] crate::wave_world::WaveWorldError),
+    #[error(transparent)]
     Fog3D(#[from] crate::fog3d::Fog3DError),
     /// One definition stage does not admit CPU Float32.
     #[error("effect stage {stage_index} does not admit CPU Float32 temporal execution")]

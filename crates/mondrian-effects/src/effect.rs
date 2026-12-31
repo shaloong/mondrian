@@ -1881,6 +1881,10 @@ pub enum EffectRenderOp {
     TimeDisplacement {
         grade: crate::time_displacement::TimeDisplacementGrade,
     },
+    /// Height field prepared on the author grid.
+    WaveWorld {
+        grade: Arc<crate::wave_world::WaveWorldGrade>,
+    },
     /// Composite a color or an independent gradient through native depth.
     Fog3D {
         grade: crate::fog3d::Fog3DGrade,
@@ -2626,6 +2630,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::TimeDisplacement { grade } => {
                 formatter.debug_tuple("TimeDisplacement").field(grade).finish()
+            }
+            Self::WaveWorld { grade } => {
+                formatter.debug_struct("WaveWorld").field("grade", grade).finish()
             }
             Self::Fog3D { grade } => formatter.debug_struct("Fog3D").field("grade", grade).finish(),
             Self::ChannelExtract { grade } => {
@@ -3448,6 +3455,7 @@ impl EffectRenderOp {
             EffectRenderOp::ChannelExtract { grade } => grade.estimated_cost(),
             EffectRenderOp::AmbientOcclusion { grade } => grade.estimated_cost(),
             EffectRenderOp::TimeDisplacement { .. } => 1,
+            EffectRenderOp::WaveWorld { .. } => 22,
             EffectRenderOp::Fog3D { .. } => 16,
             EffectRenderOp::FieldDepth { grade } => grade.estimated_cost(),
             EffectRenderOp::CleanPlate { .. } => 1,
@@ -6792,6 +6800,13 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::CardDance, key) => card_dance::parameter_unit(key),
         (EffectType::Shatter, key) => shatter::parameter_unit(key),
         (EffectType::Foam, key) => foam::parameter_unit(key),
+        (
+            EffectType::WaveWorld,
+            "yaw" | "pitch" | "source_1_angle" | "source_2_angle" | "source_1_phase"
+            | "source_2_phase",
+        ) => ParameterUnit::Degrees,
+        (EffectType::WaveWorld, "preroll") => ParameterUnit::TimelineTime,
+        (EffectType::WaveWorld, "source_1_position" | "source_2_position") => ParameterUnit::Pixels,
         (EffectType::Fog3D, "opacity" | "scattering" | "layer_contribution") => {
             ParameterUnit::Percent
         }
@@ -7720,6 +7735,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::MultiIdMatte
         | EffectType::ChannelExtract
         | EffectType::AmbientOcclusion
+        | EffectType::WaveWorld
         | EffectType::Fog3D
         | EffectType::DepthBlur
         | EffectType::FieldDepth

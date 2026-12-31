@@ -33,6 +33,7 @@ mod time;
 mod time_displacement;
 mod transforms;
 mod vr_converter;
+mod wave_world;
 
 use super::*;
 static ENVIRONMENT_MAP: Builtin = Builtin {
@@ -200,6 +201,7 @@ fn lookup(kind: &EffectType) -> Option<&'static Builtin> {
         EffectType::ChannelExtract => &channel_extract::CHANNEL_EXTRACT,
         EffectType::AmbientOcclusion => &ambient_occlusion::AMBIENT_OCCLUSION,
         EffectType::TimeDisplacement => &time_displacement::TIME_DISPLACEMENT,
+        EffectType::WaveWorld => &wave_world::WAVE_WORLD,
         EffectType::Fog3D => &fog3d::FOG_3D,
         EffectType::FieldDepth => &mattes::FIELD_DEPTH,
         EffectType::CleanPlate => &mattes::CLEAN_PLATE,

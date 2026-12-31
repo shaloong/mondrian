@@ -856,6 +856,7 @@ fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
         EffectRenderOp::Lut3D { lut, .. } | EffectRenderOp::ColorProfileConverter { lut, .. } => {
             lut.retained_bytes_estimate()
         }
+        EffectRenderOp::WaveWorld { grade } => grade.retained_bytes(),
         EffectRenderOp::Caustics { grade } => std::mem::size_of_val(grade.as_ref()),
         EffectRenderOp::Foam { grade } => grade.retained_bytes(),
         EffectRenderOp::CardDance { grade } => std::mem::size_of_val(grade.as_ref()),
@@ -4527,6 +4528,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::CardDance { .. }
         | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::Foam { .. }
+        | EffectRenderOp::WaveWorld { .. }
         | EffectRenderOp::Fog3D { .. }
         | EffectRenderOp::Glass { .. }
         | EffectRenderOp::VectorBlur { .. }
@@ -5643,6 +5645,7 @@ fn auxiliary_slot_declarations(
                         | EffectRenderOp::Shatter { .. }
                         | EffectRenderOp::Foam { .. }
                         | EffectRenderOp::TimeDisplacement { .. }
+                        | EffectRenderOp::WaveWorld { .. }
                         | EffectRenderOp::Fog3D { .. }
                 ) =>
             {

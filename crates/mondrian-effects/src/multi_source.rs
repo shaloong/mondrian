@@ -26,6 +26,8 @@ pub enum MultiSourceEffect {
     Foam(Arc<crate::FoamGrade>),
     /// Required authored map followed by its complete stage result.
     TimeDisplacement(crate::time_displacement::TimeDisplacementGrade),
+    /// A simulated field with one optional animated ground.
+    WaveWorld(Arc<crate::wave_world::WaveWorldGrade>),
     /// Native depth followed by an optional color gradient.
     Fog3D(crate::fog3d::Fog3DGrade),
 }
@@ -65,6 +67,7 @@ impl MultiSourceEffect {
             Self::VideoCollage(grade) => EffectRenderOp::VideoCollage { grade: *grade },
             Self::Caustics(grade) => EffectRenderOp::Caustics { grade: Arc::clone(grade) },
             Self::TimeDisplacement(grade) => EffectRenderOp::TimeDisplacement { grade: *grade },
+            Self::WaveWorld(grade) => EffectRenderOp::WaveWorld { grade: Arc::clone(grade) },
             Self::Fog3D(grade) => EffectRenderOp::Fog3D { grade: *grade },
             Self::CardDance(grade) => EffectRenderOp::CardDance { grade: Arc::clone(grade) },
             Self::Shatter(grade) => EffectRenderOp::Shatter { grade: Arc::clone(grade) },
@@ -80,6 +83,7 @@ impl MultiSourceEffect {
             Self::Shatter(_) => "shatter",
             Self::Foam(_) => "foam",
             Self::TimeDisplacement(_) => "time_displacement",
+            Self::WaveWorld(_) => "wave_world",
             Self::Fog3D(_) => "fog_3d",
         }
     }
@@ -91,6 +95,7 @@ impl MultiSourceEffect {
             | Self::CardDance(_)
             | Self::Shatter(_)
             | Self::Foam(_)
+            | Self::WaveWorld(_)
             | Self::TimeDisplacement(_)
             | Self::Fog3D(_) => "multi_source_requires_primary_raster",
         }
@@ -103,6 +108,7 @@ impl MultiSourceEffect {
             | Self::CardDance(_)
             | Self::Shatter(_)
             | Self::Foam(_)
+            | Self::WaveWorld(_)
             | Self::TimeDisplacement(_)
             | Self::Fog3D(_) => "multi-source kernels require the full input grid",
         }
@@ -114,6 +120,7 @@ impl MultiSourceEffect {
         use crate::{card_dance::CardDanceSource, caustics::CausticsSource, AuxiliaryRole};
         use MultiSourcePort::{Native, Visual};
         let count = match self {
+            Self::WaveWorld(_) => 1,
             Self::TimeDisplacement(_) | Self::Fog3D(_) => 2,
             Self::VideoCollage(grade) => grade.tile_count(),
             Self::Caustics(_) => CausticsSource::ALL.len(),
@@ -126,6 +133,7 @@ impl MultiSourceEffect {
                 MultiSourcePort::RequiredVisual(AuxiliaryRole::Map, grade.sampling()),
                 MultiSourcePort::TimeResult,
             ][index],
+            Self::WaveWorld(_) => Visual(AuxiliaryRole::Map),
             Self::Fog3D(_) => [
                 Native(crate::data_plane::PlaneKind::FogDepth),
                 Visual(AuxiliaryRole::Layer),
@@ -181,7 +189,10 @@ impl MultiSourceEffect {
         sources: &[Option<EffectGraphNodeId>],
     ) -> Result<usize, E> {
         match self {
-            Self::VideoCollage(_) | Self::TimeDisplacement(_) | Self::Fog3D(_) => Ok(0),
+            Self::VideoCollage(_)
+            | Self::TimeDisplacement(_)
+            | Self::WaveWorld(_)
+            | Self::Fog3D(_) => Ok(0),
             Self::Caustics(grade) => {
                 // Validate the raster ceiling even for the flat-water path.
                 let bytes = grade.scratch_bytes(extent).ok_or(crate::CausticsError::Budget)?;
@@ -206,6 +217,7 @@ impl MultiSourceEffect {
             | Self::CardDance(_)
             | Self::Shatter(_)
             | Self::Foam(_)
+            | Self::WaveWorld(_)
             | Self::TimeDisplacement(_)
             | Self::Fog3D(_) => EffectGraphError::InvalidMultiSourceInputs { node },
         }
@@ -225,12 +237,16 @@ impl MultiSourceEffect {
             + From<crate::ShatterError>
             + From<crate::FoamError>
             + From<crate::time_displacement::DisplacementError>
+            + From<crate::wave_world::WaveWorldError>
             + From<crate::fog3d::Fog3DError>
             + From<EffectFloatFrameError>,
     {
         match self {
             Self::TimeDisplacement(grade) => {
                 crate::time_displacement::publish(primary, sources, *grade, checkpoint)
+            }
+            Self::WaveWorld(grade) => {
+                crate::wave_world::apply_controlled(primary, sources, grade, checkpoint)
             }
             Self::Fog3D(grade) => {
                 crate::fog3d::apply_controlled(primary, sources, *grade, checkpoint)
@@ -271,6 +287,9 @@ impl MultiSourceEffect {
         Ok(match self {
             Self::TimeDisplacement(_) => {
                 EffectGpuSpatialPass::TimeDisplacement { slots, sampling: None }
+            }
+            Self::WaveWorld(grade) => {
+                EffectGpuSpatialPass::WaveWorld { grade: Arc::clone(grade), slots }
             }
             Self::Fog3D(grade) => EffectGpuSpatialPass::Fog3D { grade: *grade, slots },
             Self::VideoCollage(grade) => {

@@ -368,6 +368,8 @@ pub enum EffectFloatExecutionError {
     Foam(crate::FoamError),
     /// A time-selected result is absent or on a different grid.
     TimeDisplacement(crate::time_displacement::DisplacementError),
+    /// Invalid live ground.
+    WaveWorld(crate::wave_world::WaveWorldError),
     /// Fog depth or color layer is invalid.
     Fog3D(crate::fog3d::Fog3DError),
     /// The graph contains a node shape or render op that cannot execute in float.
@@ -411,6 +413,11 @@ impl From<crate::time_displacement::DisplacementError> for EffectFloatExecutionE
     }
 }
 
+impl From<crate::wave_world::WaveWorldError> for EffectFloatExecutionError {
+    fn from(error: crate::wave_world::WaveWorldError) -> Self {
+        Self::WaveWorld(error)
+    }
+}
 impl From<crate::fog3d::Fog3DError> for EffectFloatExecutionError {
     fn from(error: crate::fog3d::Fog3DError) -> Self {
         Self::Fog3D(error)
@@ -4567,6 +4574,7 @@ fn effect_render_op_supports_rgba_f32(op: &EffectRenderOp) -> bool {
         | EffectRenderOp::Shatter { .. }
         | EffectRenderOp::Foam { .. }
         | EffectRenderOp::TimeDisplacement { .. }
+        | EffectRenderOp::WaveWorld { .. }
         | EffectRenderOp::Fog3D { .. } => false,
         _ => true,
     }
@@ -4737,6 +4745,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Shatter { .. } => "shatter",
         EffectRenderOp::Foam { .. } => "foam",
         EffectRenderOp::TimeDisplacement { .. } => "time_displacement",
+        EffectRenderOp::WaveWorld { .. } => "wave_world",
         EffectRenderOp::Fog3D { .. } => "fog_3d",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",

@@ -253,6 +253,7 @@ operation_tags! {
     EnvironmentMap => (223, 221),
     Shatter => (224, 222),
     Foam => (225, 223),
+    WaveWorld => (226, 224),
 }
 
 impl SignatureTag {
@@ -1436,6 +1437,7 @@ impl EffectRenderOp {
             EffectRenderOp::AmbientOcclusion { grade } => grade.hash(state),
             EffectRenderOp::TimeDisplacement { grade } => grade.hash(state),
             EffectRenderOp::VrConverter { grade } => grade.hash(state),
+            EffectRenderOp::WaveWorld { grade } => grade.hash(state),
             EffectRenderOp::Fog3D { grade } => grade.hash(state),
             EffectRenderOp::FieldDepth { grade } => grade.hash(state),
             EffectRenderOp::VideoCollage { grade } => {

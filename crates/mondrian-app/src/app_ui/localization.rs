@@ -1135,6 +1135,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "蒙版路径描边" => Some("parameter-group-mask-path-stroke"),
         "涂写" => Some("parameter-group-scribble"),
         "书写" => Some("parameter-group-write-on"),
+        "波形环境" => Some("parameter-group-wave-world"),
         "无线电波" => Some("parameter-group-radio-waves"),
         "描边" => Some("parameter-group-stroke"),
         "填充" => Some("parameter-group-fill"),
@@ -1339,7 +1340,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 6744;
+    const EXPECTED_MESSAGE_COUNT: usize = 6786;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -2535,7 +2536,7 @@ mod tests {
             .iter()
             .map(mondrian_effects::EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(registered.len(), 216);
+        assert_eq!(registered.len(), 217);
         assert!(registered.contains("builtin.vr_converter"));
         assert!(registered.contains("builtin.environment_map"));
         assert!(registered.contains("builtin.vector_motion"));

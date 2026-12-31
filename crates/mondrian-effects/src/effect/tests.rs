@@ -1487,6 +1487,7 @@ fn effect_library_exposes_only_builtins_with_executable_graphs() {
         EffectType::CardDance,
         EffectType::Shatter,
         EffectType::Foam,
+        EffectType::WaveWorld,
         EffectType::AdvancedLightning,
         EffectType::EnvironmentMap,
         EffectType::SurfaceMap,
