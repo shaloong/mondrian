@@ -94,6 +94,9 @@ pub(crate) fn plan(
             crate::time_displacement_gpu::result::plan(pass, extent)
         }
         EffectGpuSpatialPass::WaveWorld { .. } => crate::wave_world_gpu::plan(pass, extent),
+        EffectGpuSpatialPass::StabilizationReprojection { .. } => {
+            crate::stabilization_gpu::plan(pass, extent)
+        }
         EffectGpuSpatialPass::Fog3D { .. } => crate::fog3d_gpu::plan(pass, extent),
         EffectGpuSpatialPass::VideoCollage { .. } => crate::video_collage_gpu::plan(pass, extent),
         _ => Err(EffectSpatialGpuError::UnsupportedPass(pass.name())),
@@ -108,6 +111,7 @@ pub(crate) struct MultiSourceGpu {
     foam: OnceLock<crate::foam_gpu::FoamGpu>,
     time_displacement: OnceLock<crate::time_displacement_gpu::result::Publish>,
     wave_world: OnceLock<crate::wave_world_gpu::WaveWorldGpu>,
+    stabilization: OnceLock<crate::stabilization_gpu::Reproject>,
     fog: OnceLock<crate::fog3d_gpu::Fog3DGpu>,
     collage: OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
 }
@@ -149,6 +153,10 @@ impl MultiSourceGpu {
             EffectGpuSpatialPass::WaveWorld { .. } => self
                 .wave_world
                 .get_or_init(|| crate::wave_world_gpu::WaveWorldGpu::new(job.device))
+                .record(job),
+            EffectGpuSpatialPass::StabilizationReprojection { .. } => self
+                .stabilization
+                .get_or_init(|| crate::stabilization_gpu::Reproject::new(job.device))
                 .record(job),
             EffectGpuSpatialPass::Fog3D { .. } => {
                 self.fog.get_or_init(|| crate::fog3d_gpu::Fog3DGpu::new(job.device)).record(job)

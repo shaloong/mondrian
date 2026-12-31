@@ -63,6 +63,7 @@ mod shatter_gpu;
 pub mod spatial_driver;
 mod spatial_pass_gpu;
 pub mod stabilization;
+mod stabilization_gpu;
 mod storage_remap;
 mod video_collage_gpu;
 mod wave_world_gpu;

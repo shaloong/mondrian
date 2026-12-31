@@ -452,6 +452,7 @@ mod tests {
         eprintln!("decoded stabilization path offset at 3/10: {dx:.6} pixels");
         assert!((dx - 9.0).abs() < 0.15);
         assert!((last.source_offset[1] * f64::from(height)).abs() < 0.15);
+        verify_history(&clip, &reopened, &path, &mut decoder);
         drop(decoder);
         std::fs::write(&path, b"different media revision").unwrap();
         let stale = captured.analyze_media(
@@ -466,5 +467,139 @@ mod tests {
                 StabilizationError::StaleSource
             ))
         ));
+    }
+
+    // Exercise both program policies with an actual decoded image pair. The
+    // earlier read must terminate at the stabilizer's entering edge.
+    fn verify_history(
+        clip: &Clip,
+        record: &StabilizationRecord,
+        path: &Path,
+        decoder: &mut PreviewDecodeSessionContext,
+    ) {
+        use crate::PreparedVisualProgram;
+        use mondrian_core::{
+            timeline_data::{TimelineClipEndpointContext, TimelineClipExecutionRef},
+            PropertyValue, VisualSourceRetime,
+        };
+        use mondrian_effects::{
+            instantiate_effect_node, AuxiliaryFloatFrame, AuxiliaryFloatInput, AuxiliaryPolicy,
+            EffectExecutionSession, EffectProcessorControl, EffectType,
+        };
+        let mut sequence = mondrian_timeline::Sequence::new("stabilized history");
+        sequence.settings.frame_rate = Rational::FPS_10;
+        sequence.settings.color.working_color_space =
+            mondrian_core::WorkingColorSpace::LinearRec709;
+        let mut clip = clip.clone();
+        let id = clip.id;
+        let kind = EffectType::Stabilizer;
+        let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+        record.store_in_effect(&mut effect).unwrap();
+        for (name, value) in [
+            ("result", PropertyValue::Enum("lock".into())),
+            ("framing", PropertyValue::Enum("temporal_fill".into())),
+            ("fill_feather", PropertyValue::Float(0.)),
+        ] {
+            effect
+                .set_static_value_by_parameter(&kind.parameter_id(name).unwrap(), value)
+                .unwrap();
+        }
+        clip.add_effect_node(effect);
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let placement = TimelineClipExecutionRef {
+            sequence_id: sequence.id,
+            sequence_revision: sequence.revision,
+            clip_id: id,
+            clip_time: time(1, 10),
+            endpoint: TimelineClipEndpointContext::Ordinary,
+        };
+        let input = media(record.source());
+        let mut session = crate::RenderCpuColorExecutionSession::default();
+        let mut decode = |time, target| {
+            input
+                .decode_working(
+                    analysis_request(path, input.source, target, input.color, None),
+                    time,
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                    decoder,
+                    &mut session,
+                    &ExecutionCancellationToken::new(),
+                )
+                .unwrap()
+        };
+        let current = decode(
+            placement.clip_time,
+            SourceSampleTarget::covering(placement.clip_time),
+        );
+        let mut outputs = Vec::new();
+        for preview in [false, true] {
+            let program = if preview {
+                PreparedVisualProgram::prepare_for_auxiliary_preview(&sequence)
+            } else {
+                PreparedVisualProgram::prepare(&sequence)
+            }
+            .unwrap();
+            let graph = if preview {
+                program.evaluate_clip_effects_for_auxiliary_preview(id, placement.clip_time, &[])
+            } else {
+                program.evaluate_clip_effects(id, placement.clip_time)
+            }
+            .unwrap();
+            let (stage, binding) =
+                graph.input_history_binding(0).expect("measured preceding picture");
+            assert_eq!(binding.offset(), time(-1, 10));
+            let historical = program
+                .prepare_clip_effect_input_sample(
+                    placement,
+                    stage,
+                    VisualSourceRetime {
+                        time_offset: binding.offset(),
+                        ..Default::default()
+                    },
+                    sequence.time_base(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                historical.sample().placement().clip_time,
+                TimelineTime::ZERO
+            );
+            assert!(!historical.sample().time().out_of_range);
+            assert!(historical.graph().stabilization_sources().next().is_none());
+            let target = historical.sample().source().unwrap().source_sample;
+            assert_eq!(target, SourceSampleTarget::covering(TimelineTime::ZERO));
+            let old = decode(TimelineTime::ZERO, target);
+            let inputs = [AuxiliaryFloatInput {
+                slot: 0,
+                raster: AuxiliaryFloatFrame::new(
+                    crate::timeline_auxiliary_frame_view(&old),
+                    AuxiliaryPolicy::MATCH_PRIMARY,
+                ),
+            }];
+            let output = EffectExecutionSession::default()
+                .apply_compiled_rgba_f32_with_auxiliary(
+                    crate::timeline_auxiliary_frame_view(&current),
+                    &graph,
+                    0,
+                    &inputs,
+                    &mut EffectProcessorControl::uncancelled(),
+                )
+                .unwrap();
+            let w = old.rgba_f32().width as usize;
+            let edge = (w - 1..output.pixels().len()).step_by(w);
+            assert!(edge
+                .clone()
+                .any(|i| (old.rgba_f32().data[i][0] - current.rgba_f32().data[i][0]).abs() > 0.1));
+            for i in edge {
+                let expected = old.rgba_f32().data[i];
+                let actual = output.pixels()[i];
+                assert!(
+                    (0..4).all(|k| (expected[k] - actual[k]).abs() < 1e-4),
+                    "{i}: {actual:?} vs {expected:?}"
+                );
+            }
+            outputs.push(output.pixels().to_vec());
+        }
+        assert_eq!(outputs[0], outputs[1]);
     }
 }

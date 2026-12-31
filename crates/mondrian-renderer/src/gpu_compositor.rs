@@ -6513,6 +6513,7 @@ mod tests {
     mod sphere_grid;
     mod spherize;
     mod split;
+    mod stabilization_reprojection;
     mod surface_map;
     mod surface_scene;
     mod three_way_color;
