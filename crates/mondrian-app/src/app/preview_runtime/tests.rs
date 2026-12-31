@@ -4037,6 +4037,52 @@ fn clip_info_title_asset_rename_retires_the_same_frame_preview_generation() {
 }
 
 #[test]
+fn metadata_burn_in_preview_freezes_video_facts_without_a_frame_rate_line() {
+    use mondrian_core::{
+        PropertyHost, PropertyMutation, PropertyValue, TimelineTime, TITLE_METADATA_LINE_PATHS,
+    };
+    let (mut state, asset, _) = state_with_invalid_video_asset_for_cpu_rgb(false);
+    let mut sequence = state.active_sequence().unwrap().clone();
+    let title = Clip::new_metadata_burn_in_title(
+        mondrian_core::default_basic_title_font_family(),
+        TimelineTime::ZERO,
+        tt(50, sequence.time_base()),
+    )
+    .unwrap();
+    sequence.video_tracks[1].add_clip(title).unwrap();
+    state.test_set_sequence(Some(sequence));
+    let runtime = PreviewProductionRuntime::<()>::new_without_workers_for_test();
+    for (key, has_video) in [
+        ("video_codec", true),
+        ("file_name", false),
+        ("encoded_resolution", true),
+    ] {
+        state
+            .commit_active_sequence_edit("Select metadata", |sequence| {
+                sequence.video_tracks[1].clips[0].apply_property_mutation(
+                    PropertyMutation::SetStaticValue {
+                        path: TITLE_METADATA_LINE_PATHS[0].field.to_owned(),
+                        value: PropertyValue::Enum(key.into()),
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = state.preview_execution_snapshot(Instant::now());
+        runtime.synchronize_visual_program_authoring_session(&snapshot);
+        let frozen = runtime.title_assets.borrow().names().unwrap();
+        assert_eq!(
+            frozen[&asset].video_codec.as_deref(),
+            has_video.then_some("H.265")
+        );
+        assert_eq!(
+            frozen[&asset].encoded_resolution.as_deref(),
+            has_video.then_some("3840 x 2160")
+        );
+    }
+}
+
+#[test]
 fn metadata_burn_in_enabling_frame_rate_refreshes_an_unchanged_library_revision() {
     use mondrian_core::{
         PropertyHost, PropertyMutation, PropertyValue, TimelineTime, TITLE_METADATA_LINE_PATHS,

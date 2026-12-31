@@ -69,6 +69,22 @@ fn metadata_burn_in_export_reads_names_frame_rate_and_sound_timecode_from_the_qu
         (second.enabled, PropertyValue::Bool(true)),
         (second.field, PropertyValue::Enum("sound_timecode".into())),
         (second.track, PropertyValue::Text(audio_track.to_string())),
+        (
+            TITLE_METADATA_LINE_PATHS[2].enabled,
+            PropertyValue::Bool(true),
+        ),
+        (
+            TITLE_METADATA_LINE_PATHS[2].field,
+            PropertyValue::Enum("video_codec".into()),
+        ),
+        (
+            TITLE_METADATA_LINE_PATHS[3].enabled,
+            PropertyValue::Bool(true),
+        ),
+        (
+            TITLE_METADATA_LINE_PATHS[3].field,
+            PropertyValue::Enum("encoded_resolution".into()),
+        ),
     ] {
         metadata
             .apply_property_mutation(PropertyMutation::SetStaticValue { path: path.into(), value })
@@ -140,13 +156,16 @@ fn metadata_burn_in_export_reads_names_frame_rate_and_sound_timecode_from_the_qu
         })
         .collect::<Vec<_>>();
     let rate = format!("{} fps", video.frame_rate.reduce());
+    let encoded = format!("{} x {}", video.width, video.height);
     assert_eq!(
         labels,
         [
             "Library name at submission",
             "camera.mp4",
             &rate,
-            "01:00:00;01"
+            "01:00:00;01",
+            "H.264",
+            &encoded
         ]
     );
 }

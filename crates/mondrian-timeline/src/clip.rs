@@ -755,7 +755,9 @@ impl Clip {
                 .and_then(|source| source.reel_name()),
             TitleClipInfoField::AssetName
             | TitleClipInfoField::FileName
-            | TitleClipInfoField::MediaFrameRate => {
+            | TitleClipInfoField::MediaFrameRate
+            | TitleClipInfoField::VideoCodec
+            | TitleClipInfoField::EncodedResolution => {
                 let ClipContent::Media { asset_id, .. } = self.content else {
                     return None;
                 };
@@ -764,6 +766,8 @@ impl Clip {
                     TitleClipInfoField::AssetName => names.asset_name.as_deref(),
                     TitleClipInfoField::FileName => names.file_name.as_deref(),
                     TitleClipInfoField::MediaFrameRate => names.media_frame_rate.as_deref(),
+                    TitleClipInfoField::VideoCodec => names.video_codec.as_deref(),
+                    TitleClipInfoField::EncodedResolution => names.encoded_resolution.as_deref(),
                     TitleClipInfoField::ClipName | TitleClipInfoField::ReelName => unreachable!(),
                 }
             }

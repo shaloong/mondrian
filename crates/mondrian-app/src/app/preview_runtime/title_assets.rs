@@ -1,13 +1,13 @@
 //! Asset Library metadata used by generated Clip Info titles.
 
 use super::*;
-use mondrian_core::{TitleAssetMetadata, TitleClipInfoField, TitleMetadataField};
+use mondrian_core::{TitleAssetMetadata, TitleMetadataField};
 
 #[derive(Default)]
 pub(super) struct PreviewTitleAssets {
     author_generation: Option<u64>,
     needs_metadata: bool,
-    include_frame_rates: bool,
+    include_video_streams: bool,
     include_sound_timecodes: bool,
     library_revision: Option<u64>,
     names: Option<Arc<TitleAssetMetadata>>,
@@ -25,7 +25,7 @@ impl PreviewTitleAssets {
         if self.author_generation != Some(generation) {
             self.author_generation = Some(generation);
             let mut needs_metadata = false;
-            let mut include_frame_rates = false;
+            let mut include_video_streams = false;
             let mut include_sound_timecodes = false;
             for title in authoring
                 .sequences()
@@ -42,20 +42,19 @@ impl PreviewTitleAssets {
                 if let Ok(Some(lines)) = title.metadata_lines() {
                     for line in lines.into_iter().filter(|line| line.enabled) {
                         needs_metadata |= line.field.uses_asset_metadata();
-                        include_frame_rates |= line.field
-                            == TitleMetadataField::Clip(TitleClipInfoField::MediaFrameRate);
+                        include_video_streams |= matches!(line.field, TitleMetadataField::Clip(field) if field.uses_video_stream());
                         include_sound_timecodes |= line.field == TitleMetadataField::SoundTimecode;
                     }
                 }
-                if include_frame_rates && include_sound_timecodes {
+                if include_video_streams && include_sound_timecodes {
                     break;
                 }
             }
             self.needs_metadata = needs_metadata;
-            if self.include_frame_rates != include_frame_rates
+            if self.include_video_streams != include_video_streams
                 || self.include_sound_timecodes != include_sound_timecodes
             {
-                self.include_frame_rates = include_frame_rates;
+                self.include_video_streams = include_video_streams;
                 self.include_sound_timecodes = include_sound_timecodes;
                 self.library_revision = None;
             }
@@ -68,7 +67,7 @@ impl PreviewTitleAssets {
                 return false;
             }
             match library.capture_title_asset_metadata(
-                self.include_frame_rates,
+                self.include_video_streams,
                 self.include_sound_timecodes,
             ) {
                 Ok((revision, names)) => (Some(revision), Some(Arc::new(names))),

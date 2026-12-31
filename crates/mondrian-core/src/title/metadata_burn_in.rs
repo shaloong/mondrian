@@ -122,6 +122,8 @@ impl TitleMetadataLine {
             "asset_name" => TitleMetadataField::Clip(TitleClipInfoField::AssetName),
             "file_name" => TitleMetadataField::Clip(TitleClipInfoField::FileName),
             "media_frame_rate" => TitleMetadataField::Clip(TitleClipInfoField::MediaFrameRate),
+            "video_codec" => TitleMetadataField::Clip(TitleClipInfoField::VideoCodec),
+            "encoded_resolution" => TitleMetadataField::Clip(TitleClipInfoField::EncodedResolution),
             "sequence_timecode" => TitleMetadataField::SequenceTimecode,
             "source_timecode" => TitleMetadataField::SourceTimecode,
             "sound_timecode" => TitleMetadataField::SoundTimecode,
@@ -203,24 +205,9 @@ const FIELD_CHOICES: &[(&str, &str)] = &[
     ("source_timecode", "Source timecode"),
     ("media_frame_rate", "Media frame rate"),
     ("sound_timecode", "Sound timecode"),
+    ("video_codec", "Video codec"),
+    ("encoded_resolution", "Encoded resolution"),
 ];
-
-/// Old Projects and standalone queued exports both serialize these option lists.
-pub(super) fn upgrade_field_options(properties: &mut PropertyBag) {
-    let current = enum_options(FIELD_CHOICES);
-    for paths in TITLE_METADATA_LINE_PATHS {
-        if let Some(property) = properties.property(paths.field)
-            && [6, 7]
-                .into_iter()
-                .any(|count| property.descriptor.schema.enum_options == current[..count])
-            && property.validate().is_ok()
-        {
-            let mut property = property.clone();
-            property.descriptor.schema.enum_options.clone_from(&current);
-            properties.upsert(property);
-        }
-    }
-}
 
 pub(super) fn descriptors() -> impl Iterator<Item = PropertyDescriptor> {
     let field = |path: &'static str, name, value| {
@@ -298,20 +285,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metadata_burn_in_reads_legacy_export_titles_with_stable_line_addresses() {
-        let current = crate::BasicTitle::new_metadata_burn_in("Arial").unwrap();
-        for count in [6, 7] {
-            let mut legacy = serde_json::to_value(&current).unwrap();
-            for paths in TITLE_METADATA_LINE_PATHS {
-                legacy["properties"]["properties"][paths.field]["descriptor"]["schema"]
+    fn metadata_burn_in_requires_the_full_canonical_menu_even_on_disabled_lines() {
+        let title = crate::BasicTitle::new_metadata_burn_in("Arial").unwrap();
+        let value = serde_json::to_value(&title).unwrap();
+        for paths in TITLE_METADATA_LINE_PATHS {
+            let menu = &value["properties"]["properties"][paths.field]["descriptor"]["schema"]
+                ["enum_options"];
+            assert_eq!(menu.as_array().unwrap().len(), FIELD_CHOICES.len());
+            for count in 0..FIELD_CHOICES.len() {
+                let mut changed = value.clone();
+                changed["properties"]["properties"][paths.field]["descriptor"]["schema"]
                     ["enum_options"]
                     .as_array_mut()
                     .unwrap()
                     .truncate(count);
+                assert!(
+                    serde_json::from_value::<crate::BasicTitle>(changed).is_err(),
+                    "{} accepted {count} entries",
+                    paths.field
+                );
             }
-            let restored: crate::BasicTitle = serde_json::from_value(legacy).unwrap();
-            restored.validate_author_state().unwrap();
-            assert_eq!(restored, current);
+            let mut reordered = value.clone();
+            reordered["properties"]["properties"][paths.field]["descriptor"]["schema"]
+                ["enum_options"]
+                .as_array_mut()
+                .unwrap()
+                .swap(0, 1);
+            assert!(serde_json::from_value::<crate::BasicTitle>(reordered).is_err());
+            let mut changed = value.clone();
+            changed["properties"]["properties"][paths.field]["descriptor"]["schema"]
+                ["enum_options"][0]["key"] = serde_json::json!("changed");
+            assert!(serde_json::from_value::<crate::BasicTitle>(changed).is_err());
         }
     }
 

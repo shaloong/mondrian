@@ -3580,29 +3580,25 @@ mod tests {
             format!("{error:#}").contains("schema-39 Basic Title cannot contain Metadata Burn-in")
         );
 
-        for (version, options_count) in [(40, 6), (41, 7)] {
-            let mut legacy = serde_json::to_value(&document).unwrap();
-            legacy["schema_version"] = serde_json::json!(version);
-            visit_document_titles(&mut legacy, version, |title| {
-                for paths in TITLE_METADATA_LINE_PATHS {
-                    title["properties"]["properties"][paths.field]["descriptor"]["schema"]
-                        ["enum_options"]
-                        .as_array_mut()
-                        .unwrap()
-                        .truncate(options_count);
-                }
-                Ok(())
-            })
-            .unwrap();
-            let migrated: ProjectDocument =
-                serde_json::from_value(DOCUMENT_MIGRATIONS.migrate(legacy).unwrap()).unwrap();
-            assert_eq!(
-                serde_json::to_value(migrated).unwrap(),
-                serde_json::to_value(&document).unwrap()
+        let root = unique_temp_dir("metadata-burn-in-round-trip");
+        // Corrupt one line at a time. A disabled line still owns its
+        // descriptor and cannot silently acquire new menu entries on load.
+        for (index, paths) in TITLE_METADATA_LINE_PATHS.into_iter().enumerate() {
+            let mut invalid = serde_json::to_value(&document).unwrap();
+            let fields = invalid.pointer_mut(TTL01_MAIN_TITLE_FIELDS).unwrap();
+            let options = fields[paths.field]["descriptor"]["schema"]["enum_options"]
+                .as_array_mut()
+                .unwrap();
+            assert_eq!(options.len(), 10);
+            options.truncate(index + 5);
+            let archive = root.join(format!("missing-options-{index}.mdp"));
+            ttl01_write_title_archive(&archive, &invalid);
+            assert!(
+                read_project_document_from_archive(&archive).is_err(),
+                "line {index}"
             );
         }
 
-        let root = unique_temp_dir("metadata-burn-in-round-trip");
         let db = root.join("index.db");
         fs::write(&db, b"sqlite placeholder").unwrap();
         let archive = root.join("metadata.mdp");

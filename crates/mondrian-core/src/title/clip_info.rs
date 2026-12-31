@@ -29,14 +29,21 @@ pub enum TitleClipInfoField {
     AssetName,
     FileName,
     MediaFrameRate,
+    VideoCodec,
+    EncodedResolution,
 }
 
 impl TitleClipInfoField {
     /// Whether the field requires source asset metadata at evaluation time.
     pub const fn uses_asset_metadata(self) -> bool {
+        matches!(self, Self::AssetName | Self::FileName) || self.uses_video_stream()
+    }
+
+    /// Stream fields share one frozen probe snapshot, independently of rate evidence.
+    pub const fn uses_video_stream(self) -> bool {
         matches!(
             self,
-            Self::AssetName | Self::FileName | Self::MediaFrameRate
+            Self::MediaFrameRate | Self::VideoCodec | Self::EncodedResolution
         )
     }
 }
@@ -47,6 +54,8 @@ pub struct TitleAssetNames {
     pub asset_name: Option<String>,
     pub file_name: Option<String>,
     pub media_frame_rate: Option<String>,
+    pub video_codec: Option<String>,
+    pub encoded_resolution: Option<String>,
     pub sound_timecodes: HashMap<AudioSourceComponentId, AudioSourceTimecode>,
 }
 
@@ -57,8 +66,19 @@ impl TitleAssetNames {
             asset_name: asset_name.map(str::to_owned),
             file_name: path.file_name().and_then(|name| name.to_str()).map(str::to_owned),
             media_frame_rate: None,
+            video_codec: None,
+            encoded_resolution: None,
             sound_timecodes: HashMap::new(),
         }
+    }
+
+    /// Freeze the admitted original video stream. The encoded raster precedes
+    /// display orientation, pixel aspect correction and proxy sampling.
+    pub fn set_video_stream(&mut self, video: &crate::VideoStreamInfo) {
+        self.set_media_frame_rate(video);
+        self.video_codec = codec_label(&video.codec).map(str::to_owned);
+        self.encoded_resolution = (video.width > 0 && video.height > 0)
+            .then(|| format!("{} x {}", video.width, video.height));
     }
 
     /// Use a reduced, proven positive video rate. Clear the field if the rate is unknown.
@@ -67,6 +87,46 @@ impl TitleAssetNames {
         self.media_frame_rate = (video.frame_rate_proven && rate.num > 0 && rate.den > 0)
             .then(|| format!("{} fps", rate.reduce()));
     }
+}
+
+fn codec_label(codec: &crate::VideoCodec) -> Option<&str> {
+    use crate::{ProResVariant, VideoCodec};
+    Some(match codec {
+        VideoCodec::H264 => "H.264",
+        VideoCodec::H265 => "H.265",
+        VideoCodec::Av1 => "AV1",
+        VideoCodec::Vp9 => "VP9",
+        VideoCodec::ProRes(variant) => match variant {
+            ProResVariant::Proxy => "ProRes Proxy",
+            ProResVariant::Lt => "ProRes LT",
+            ProResVariant::Standard => "ProRes 422",
+            ProResVariant::Hq => "ProRes 422 HQ",
+            ProResVariant::R4444 => "ProRes 4444",
+            ProResVariant::R4444Xq => "ProRes 4444 XQ",
+        },
+        VideoCodec::DnxHd => "DNxHD",
+        VideoCodec::DnxHr => "DNxHR",
+        VideoCodec::Cineform => "CineForm",
+        VideoCodec::Raw => "RAW",
+        VideoCodec::OpenExr => "OpenEXR",
+        VideoCodec::Other(name) => {
+            // Extension probes may give a bounded technical identifier.
+            // Never turn an unknown sentinel or a malformed label into text.
+            if name.len() > 64 || !name.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ')
+            {
+                return None;
+            }
+            let name = name.trim();
+            if name.is_empty()
+                || ["none", "unknown", "unspecified"]
+                    .iter()
+                    .any(|item| name.eq_ignore_ascii_case(item))
+            {
+                return None;
+            }
+            name
+        }
+    })
 }
 
 /// Labels frozen from a host's Asset Library or an admitted export snapshot.

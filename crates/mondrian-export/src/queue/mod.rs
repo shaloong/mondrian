@@ -5235,7 +5235,7 @@ fn prepare_export_visual_frame_closure(
                     != Some(mondrian_timeline::PictureSourceExtent::Still)
                     && let Some(video) = &source.source_video_stream
                 {
-                    names.set_media_frame_rate(video);
+                    names.set_video_stream(video);
                 }
                 (id, names)
             })

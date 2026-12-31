@@ -1785,6 +1785,52 @@ fn inspector_title_font_catalog_preserves_unavailable_names_and_routes_exact_fam
 }
 
 #[test]
+fn inspector_metadata_burn_in_video_choices_resolve_in_both_catalogs_for_all_lines() {
+    use mondrian_core::{BasicTitle, TITLE_METADATA_LINE_PATHS};
+    let properties =
+        BasicTitle::new_metadata_burn_in(mondrian_core::default_basic_title_font_family())
+            .unwrap()
+            .property_bag();
+    for (locale, labels) in [
+        (
+            AppUiLocale::EnUs,
+            [
+                "Video codec",
+                "Encoded resolution",
+                "Media frame rate",
+                "Sound timecode",
+            ],
+        ),
+        (
+            AppUiLocale::ZhCn,
+            ["视频编码", "编码分辨率", "媒体帧率", "声音时码"],
+        ),
+    ] {
+        let localizer = Localizer::new(locale).unwrap();
+        for paths in TITLE_METADATA_LINE_PATHS {
+            let field = properties.property(paths.field).unwrap();
+            let model =
+                inspector_property_model(paths.field, field, TimelineTime::ZERO, &localizer);
+            for (key, label) in [
+                "video_codec",
+                "encoded_resolution",
+                "media_frame_rate",
+                "sound_timecode",
+            ]
+            .into_iter()
+            .zip(labels)
+            {
+                assert_eq!(model.enum_labels[key], label);
+                assert_eq!(
+                    localizer.parameter_text(&format!("mondrian.title.option.{key}"), "missing"),
+                    label
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn inspector_title_sections_group_visible_native_fields_and_keep_compact_typography() {
     use mondrian_core::{TitleTimecode, TITLE_METADATA_LINE_PATHS};
     let start = TimelineTime::ZERO;

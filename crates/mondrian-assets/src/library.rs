@@ -1198,7 +1198,7 @@ impl AssetLibrary {
     /// Retired members can still be referenced by timelines.
     pub fn capture_title_asset_metadata(
         &self,
-        include_frame_rates: bool,
+        include_video_streams: bool,
         include_sound_timecodes: bool,
     ) -> Result<(u64, mondrian_core::TitleAssetMetadata)> {
         let db = self.db.lock();
@@ -1225,7 +1225,7 @@ impl AssetLibrary {
             })?;
             let mut names: mondrian_core::TitleAssetMetadata =
                 rows.collect::<rusqlite::Result<_>>()?;
-            if include_frame_rates || include_sound_timecodes {
+            if include_video_streams || include_sound_timecodes {
                 let mut sources = db.prepare(
                     "SELECT id, name, asset_type, path, folder_id, metadata, created_at, updated_at
                      , interpretation, audio_components, source_fingerprint, retired_at
@@ -1233,11 +1233,11 @@ impl AssetLibrary {
                 )?;
                 for asset in sources.query_map([include_sound_timecodes], parse_asset_row)? {
                     let asset = asset?;
-                    if include_frame_rates
+                    if include_video_streams
                         && let Some(video) = asset.media_probe().and_then(MediaInfo::primary_video)
                         && let Some(labels) = names.get_mut(&asset.id)
                     {
-                        labels.set_media_frame_rate(video);
+                        labels.set_video_stream(video);
                     }
                     if include_sound_timecodes && let Some(path) = asset.file_path() {
                         for component in &asset.audio_components.components {
@@ -1976,6 +1976,53 @@ mod tests {
             frozen[&id].media_frame_rate.as_deref(),
             Some("30000/1001 fps")
         );
+    }
+
+    #[test]
+    fn metadata_burn_in_video_fields_freeze_the_primary_encoded_grid_independent_of_rate() {
+        let library = open_test_library();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moving.mov");
+        std::fs::write(&path, [0u8]).unwrap();
+        let mut info = lightweight_video_info(&path);
+        let mut alternate = info.video_streams[0].clone();
+        alternate.index = 1;
+        alternate.codec = VideoCodec::Av1;
+        info.video_streams.push(alternate);
+        info.video_streams[0].width = 1080;
+        info.video_streams[0].height = 1920;
+        info.video_streams[0].frame_rate_proven = false;
+        let id = commit_info(&library, &path, info.clone());
+        let (_, names_only) = library.capture_title_asset_metadata(false, false).unwrap();
+        assert_eq!(names_only[&id].video_codec, None);
+        assert_eq!(names_only[&id].encoded_resolution, None);
+        let (before, frozen) = library.capture_title_asset_metadata(true, false).unwrap();
+        assert_eq!(frozen[&id].media_frame_rate, None);
+        assert_eq!(frozen[&id].video_codec.as_deref(), Some("H.264"));
+        info.video_streams[0].codec = VideoCodec::H265;
+        info.video_streams[0].width = 1920;
+        info.video_streams[0].height = 1080;
+        assert_eq!(commit_info(&library, &path, info.clone()), id);
+        let (after, current) = library.capture_title_asset_metadata(true, false).unwrap();
+        assert!(after > before);
+        assert_eq!(current[&id].video_codec.as_deref(), Some("H.265"));
+        assert_eq!(
+            current[&id].encoded_resolution.as_deref(),
+            Some("1920 x 1080")
+        );
+        assert_eq!(
+            frozen[&id].encoded_resolution.as_deref(),
+            Some("1080 x 1920")
+        );
+
+        let mut cleared = current[&id].clone();
+        info.video_streams[0].height = 0;
+        for name in ["unknown", "None", "", "bad\ntitle", &"x".repeat(65)] {
+            info.video_streams[0].codec = VideoCodec::Other(name.to_owned());
+            cleared.set_video_stream(&info.video_streams[0]);
+            assert_eq!(cleared.video_codec, None);
+            assert_eq!(cleared.encoded_resolution, None);
+        }
     }
 
     #[test]
