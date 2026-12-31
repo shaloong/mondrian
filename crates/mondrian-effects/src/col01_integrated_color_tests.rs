@@ -1,9 +1,9 @@
 //! COL-01 Integrated Color Stage A+B+C integration tests.
 //!
-//! Covers the fresh 43-key schema and workbook order, the new `builtin.integrated_color`
+//! Covers the fresh 44-key schema and workbook order, the new `builtin.integrated_color`
 //! registry identity, hash/shape tag 204, cost 12, the reserved scratch ceiling,
 //! Float32 FullFrame admission, authored animation/placement, fail-closed
-//! validation, the five groups, rejection of incomplete 15- and 22-key
+//! validation, the five groups, rejection of incomplete 16- and 23-key
 //! layouts, every Stage B/C control and graph-vs-kernel parity.
 //! Kernel-level unit oracles live in `integrated_color.rs`; the oracle below is an
 //! independent f64 transcription of the disclosed Mondrian clean-room contract in
@@ -1378,6 +1378,7 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         ("whites", "白色"),
         ("blacks", "黑色"),
         ("hdr_specular", "HDR 高光"),
+        ("auto_balance", "自动色阶"),
         ("look", "Look"),
         ("look_intensity", "创意·强度"),
         ("faded_film", "淡化胶片"),
@@ -1408,13 +1409,13 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         ("vignette_feather", "羽化"),
     ];
     let expected_group = |index: usize| {
-        if index < 15 {
+        if index < 16 {
             INTEGRATED_COLOR_GROUP_BASIC
-        } else if index < 22 {
+        } else if index < 23 {
             INTEGRATED_COLOR_GROUP_CREATIVE
-        } else if index < 27 {
+        } else if index < 28 {
             "曲线"
-        } else if index < 39 {
+        } else if index < 40 {
             INTEGRATED_COLOR_GROUP_HSL
         } else {
             INTEGRATED_COLOR_GROUP_VIGNETTE
@@ -1433,17 +1434,17 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
                 )
             })
             .collect::<Vec<_>>(),
-        "exactly 43 rows: 15 基本校正, 7 创意, 5 曲线, 12 HSL 辅助, 4 晕影"
+        "exactly 44 rows: 16 基本校正, 7 创意, 5 曲线, 12 HSL 辅助, 4 晕影"
     );
-    assert_eq!(ordered.len(), 43);
-    assert_eq!(fresh.properties.iter().count(), 43);
+    assert_eq!(ordered.len(), 44);
+    assert_eq!(fresh.properties.iter().count(), 44);
     assert_eq!(
         instantiate_effect_node(EffectType::IntegratedColor)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        43
+        44
     );
     assert_eq!(
         labels.iter().map(|(parameter, _)| *parameter).collect::<Vec<_>>(),
@@ -1456,12 +1457,12 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         "the thirteen Stage A keys follow the input transform"
     );
     assert_eq!(
-        &INTEGRATED_COLOR_PARAMETER_IDS[15..22],
+        &INTEGRATED_COLOR_PARAMETER_IDS[16..23],
         &INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS[..],
         "the next seven keys are the frozen Stage B Creative prefix"
     );
     assert_eq!(
-        &INTEGRATED_COLOR_PARAMETER_IDS[27..],
+        &INTEGRATED_COLOR_PARAMETER_IDS[28..],
         &INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS[..],
         "the final sixteen keys are the Stage C HSL Secondary + Vignette controls"
     );
@@ -1866,7 +1867,7 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         );
     }
 
-    // The thirteen excluded rows never enter the fresh schema; there is no
+    // The twelve excluded rows never enter the fresh schema; there is no
     // brightness alias and no holder for a future stage.
     for absent in [
         "basic_intensity",
@@ -1881,7 +1882,6 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         "wheels_hdr_white",
         "speedgrade_custom_layer",
         "legacy_tone_and_saturation",
-        "auto_color_active",
         "brightness",
     ] {
         assert!(
@@ -1958,7 +1958,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
             .properties
             .iter()
             .count(),
-        43
+        44
     );
 
     let colors = crate::effect_category_tree();
@@ -2074,7 +2074,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
 }
 
 #[test]
-fn excluded_thirteen_never_enter_schema_and_stage_c_controls_are_present() {
+fn excluded_twelve_never_enter_schema_and_stage_c_controls_are_present() {
     let fresh = EffectNode::with_defaults(EffectType::IntegratedColor);
     let stage_b = INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS;
     let stage_c = INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS;
@@ -2093,15 +2093,14 @@ fn excluded_thirteen_never_enter_schema_and_stage_c_controls_are_present() {
         "wheels_hdr_white",
         "speedgrade_custom_layer",
         "legacy_tone_and_saturation",
-        "auto_color_active",
         "brightness",
     ];
     assert_eq!(stage_b.len(), 7);
     assert_eq!(stage_c.len(), 16);
     assert_eq!(
         excluded.len() - 1,
-        13,
-        "thirteen excluded rows plus the absent Brightness row"
+        12,
+        "twelve excluded rows plus the absent Brightness row"
     );
     for key in stage_b {
         let row = fresh
@@ -2138,7 +2137,7 @@ fn excluded_thirteen_never_enter_schema_and_stage_c_controls_are_present() {
     }
     assert_eq!(
         fresh.properties.iter().count(),
-        43,
+        44,
         "every implemented Stage C row is present and no excluded row is smuggled in"
     );
     assert!(
@@ -2164,8 +2163,8 @@ fn excluded_thirteen_never_enter_schema_and_stage_c_controls_are_present() {
         invalid(&error, key);
     }
     // A complete basic section mixed with a mask toggle is invalid.
-    let stage_a = retain_parameters(&fresh, &INTEGRATED_COLOR_PARAMETER_IDS[..15]);
-    assert_eq!(stage_a.properties.iter().count(), 15);
+    let stage_a = retain_parameters(&fresh, &INTEGRATED_COLOR_PARAMETER_IDS[..16]);
+    assert_eq!(stage_a.properties.iter().count(), 16);
     let mixed = with_canonical_key(&stage_a, "hsl_show_mask", PropertyValue::Bool(true));
     let error = validate_prepared(&mixed).expect_err("mixed Stage A+C bag must fail prepared");
     invalid(&error, "hsl_show_mask");
@@ -2176,15 +2175,15 @@ fn excluded_thirteen_never_enter_schema_and_stage_c_controls_are_present() {
     invalid(&error, "hsl_add_color");
 
     // Removing the curves and adding only one mask row cannot complete the grade.
-    let stage_b_bag = retain_parameters(&fresh, &INTEGRATED_COLOR_PARAMETER_IDS[..22]);
-    assert_eq!(stage_b_bag.properties.iter().count(), 22);
+    let stage_b_bag = retain_parameters(&fresh, &INTEGRATED_COLOR_PARAMETER_IDS[..23]);
+    assert_eq!(stage_b_bag.properties.iter().count(), 23);
     let partial = with_canonical_key(&stage_b_bag, "hsl_show_mask", PropertyValue::Bool(true));
-    let error = validate_prepared(&partial).expect_err("23-key partial bag must fail prepared");
+    let error = validate_prepared(&partial).expect_err("24-key partial bag must fail prepared");
     invalid(&error, "hsl_show_mask");
     invalid(&error, "hsl_add_color");
     invalid(&error, "vignette_feather");
     invalid(&error, "vignette_midpoint");
-    let error = build(&partial).expect_err("23-key partial bag must fail graph build");
+    let error = build(&partial).expect_err("24-key partial bag must fail graph build");
     invalid(&error, "hsl_show_mask");
     invalid(&error, "vignette_feather");
 }
@@ -4277,7 +4276,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     for parameter in INTEGRATED_COLOR_PARAMETER_IDS {
         let partial = remove(&base, parameter);
         let error = integrated_color_grade_from_node(&partial, tt(0), WS)
-            .expect_err("42-key partial bag must fail direct reading");
+            .expect_err("43-key partial bag must fail direct reading");
         match &error {
             IntegratedColorError::InvalidBag { reason } => {
                 assert!(
@@ -4286,11 +4285,11 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
                 );
                 assert!(reason.contains("missing:"), "{reason}");
             }
-            other => panic!("expected InvalidBag for 42-key partial, got {other:?}"),
+            other => panic!("expected InvalidBag for 43-key partial, got {other:?}"),
         }
-        let prepared = validate_prepared(&partial).expect_err("42-key partial must fail prepared");
+        let prepared = validate_prepared(&partial).expect_err("43-key partial must fail prepared");
         invalid(&prepared, parameter);
-        let built = build(&partial).expect_err("42-key partial must fail graph build");
+        let built = build(&partial).expect_err("43-key partial must fail graph build");
         invalid(&built, parameter);
     }
 
@@ -4319,13 +4318,13 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             }
         }
     }
-    let stage_b_bag = retain_parameters(&base, &INTEGRATED_COLOR_PARAMETER_IDS[..22]);
-    assert_eq!(stage_b_bag.properties.iter().count(), 22);
-    // A 22-key bag plus one Stage C control is 23 keys and fails closed.
+    let stage_b_bag = retain_parameters(&base, &INTEGRATED_COLOR_PARAMETER_IDS[..23]);
+    assert_eq!(stage_b_bag.properties.iter().count(), 23);
+    // A 23-key bag plus one Stage C control is 24 keys and fails closed.
     let stage_b_plus_one =
         with_canonical_key(&stage_b_bag, "hsl_show_mask", PropertyValue::Bool(true));
     let error = integrated_color_grade_from_node(&stage_b_plus_one, tt(0), WS)
-        .expect_err("23-key partial bag must fail direct reading");
+        .expect_err("24-key partial bag must fail direct reading");
     match &error {
         IntegratedColorError::InvalidBag { reason } => {
             assert!(reason.contains("hsl_show_mask"), "{reason}");
@@ -4333,13 +4332,13 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             assert!(reason.contains("vignette_feather"), "{reason}");
             assert!(reason.contains("hsl_invert_mask"), "{reason}");
         }
-        other => panic!("expected InvalidBag for 23-key partial, got {other:?}"),
+        other => panic!("expected InvalidBag for 24-key partial, got {other:?}"),
     }
-    let prepared = validate_prepared(&stage_b_plus_one).expect_err("23-key partial fails prepared");
+    let prepared = validate_prepared(&stage_b_plus_one).expect_err("24-key partial fails prepared");
     invalid(&prepared, "hsl_add_color");
     invalid(&prepared, "hsl_invert_mask");
     invalid(&prepared, "hsl_show_mask");
-    let built = build(&stage_b_plus_one).expect_err("23-key partial fails graph build");
+    let built = build(&stage_b_plus_one).expect_err("24-key partial fails graph build");
     invalid(&built, "vignette_feather");
 
     // A 13-key bag that swaps one Stage A key for one Stage B key is mixed and
@@ -5435,7 +5434,7 @@ fn full_color_layout_preserves_placement_pixels_and_rejects_truncated_snapshots(
             ));
         }
     }
-    // A full 43-key active bag is StageC and edits by definition-stable id reach
+    // A full 44-key active bag is StageC and edits by definition-stable id reach
     // each new control; its placement keeps the same grade and pixels.
     let mut full = active_b_source.clone();
     for (parameter, value) in [
@@ -7737,7 +7736,13 @@ fn integrated_color_secondary_curves_run_between_creative_and_selective_stages()
     let b = ("vignette_amount", float(-2.));
     let before = run_frame(&fresh_node(std::slice::from_ref(&a)), &pixels, 3, 1, t);
     let mut keys = std::collections::HashSet::new();
-    for &key in &INTEGRATED_COLOR_PARAMETER_IDS[22..27] {
+    for key in [
+        "hue_vs_saturation",
+        "hue_vs_hue",
+        "hue_vs_luma",
+        "luma_vs_saturation",
+        "saturation_vs_saturation",
+    ] {
         let curve = (
             key,
             PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.63).unwrap()),
@@ -7752,4 +7757,25 @@ fn integrated_color_secondary_curves_run_between_creative_and_selective_stages()
         assert_eq!(actual, expected, "{key}");
         assert_eq!(actual[1][3], pixels[1][3]);
     }
+}
+
+#[test]
+fn integrated_auto_balance_reuses_the_histogram_before_the_manual_grade() {
+    let mut effect = instantiate_effect_node(EffectType::IntegratedColor).unwrap();
+    effect.set_static_value_by_parameter(&id("exposure"), float(0.75)).unwrap();
+    let manual = signature(&effect);
+    effect
+        .set_static_value_by_parameter(&id("auto_balance"), PropertyValue::Bool(true))
+        .unwrap();
+    assert_ne!(signature(&effect), manual);
+    let pixels = mixed_frame(13, 9);
+    let actual = run_frame(&effect, &pixels, 13, 9, tt(0));
+    effect
+        .set_static_value_by_parameter(&id("auto_balance"), PropertyValue::Bool(false))
+        .unwrap();
+    let auto = instantiate_effect_node(EffectType::AutoCorrect).unwrap();
+    let measured = run_frame(&auto, &pixels, 13, 9, tt(0));
+    let expected = run_frame(&effect, &measured, 13, 9, tt(0));
+    assert_ne!(measured, pixels);
+    assert_eq!(actual, expected);
 }

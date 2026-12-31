@@ -1597,6 +1597,17 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
                 Some(step),
             );
         }
+        define_builtin_property(
+            properties,
+            effect_type,
+            "auto_balance",
+            GROUP,
+            "自动色阶",
+            PropertyValue::Bool(false),
+            None,
+            None,
+            None,
+        );
         const CREATIVE_GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_CREATIVE;
         define_builtin_enum_property(
             properties,
@@ -1882,15 +1893,33 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
     factory: Factory::Prepared(|kind| {
         let path_id = builtin_parameter_id(kind, "input_lut");
         let space_id = builtin_parameter_id(kind, "input_lut_space");
+        let balance_id = builtin_parameter_id(kind, "auto_balance");
         Arc::new(move |effect, _, resources| {
             let cube = match effect.evaluate_resource_parameter(&path_id, TimelineTime::ZERO) {
                 Some(ParameterResourceReference::Unbound) => None,
                 _ => Some(FrozenCube::prepare(effect, resources, &space_id, &path_id)?),
             };
             let input = cube.clone();
+            let balance = match effect.evaluate_parameter(&balance_id, TimelineTime::ZERO) {
+                Some(PropertyValue::Bool(active)) => active,
+                _ => {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: "expected static auto_balance control".into(),
+                    })
+                }
+            };
             let evaluator: EffectGraphBuilder = Arc::new(move |effect, context, graph| {
                 if let Some(cube) = &input {
                     cube.append(graph, 1.0, crate::Lut3DOptions::default());
+                }
+                // Measure after input normalization and before manual controls.
+                // AutoCorrect owns histogram bounds, scratch and transparent samples.
+                if balance {
+                    graph.append_unary(EffectRenderOp::AutoCorrect {
+                        grade: crate::AutoCorrectGrade::default(),
+                    });
                 }
                 let stages = crate::integrated_color::integrated_stages(
                     effect,

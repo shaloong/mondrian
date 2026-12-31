@@ -5452,7 +5452,7 @@ fn define_builtin_property(
     if matches!(effect_type, EffectType::IntegratedColor)
         && matches!(
             parameter,
-            "high_dynamic_range" | "hsl_show_mask" | "hsl_invert_mask"
+            "auto_balance" | "high_dynamic_range" | "hsl_show_mask" | "hsl_invert_mask"
         )
     {
         // COL-01: the HDR switch and the Stage C Show/Invert Mask switches are

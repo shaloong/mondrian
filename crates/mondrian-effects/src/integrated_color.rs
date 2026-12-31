@@ -6,7 +6,7 @@
 //! # Workbook scope (Stage A+B+C)
 //!
 //! The COL-01 reference lists 50 controls. Integrated Color
-//! exposes 43 controls. An optional input cube and processing space precede the thirteen
+//! exposes 44 controls. An optional input cube and processing space precede the thirteen
 //! Stage A Basic Correction rows under `基本校正` (Basic Correction), the seven
 //! Creative rows, five editable secondary curves, the twelve HSL Secondary rows
 //! under `HSL 辅助` (HSL Secondary) and the four Vignette rows under `晕影`
@@ -15,6 +15,7 @@
 //! | # | key | type | default | hard range | step | unit |
 //! |---:|---|---|---:|---|---:|---|
 //! | 2 | `input_lut` | Resource | unbound | cube | — | — |
+//! | 50 | `auto_balance` | Bool | false | per-frame levels | — | — |
 //! | — | `input_lut_space` | Enum | scene_linear | — | — | — |
 //! | 1 | `high_dynamic_range` | Bool | `false` | — | — | — |
 //! | 3 | `basic_hdr_white` | Float | `100` | `100..=1000` | `1` | Nits |
@@ -286,7 +287,7 @@ pub const INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
 ];
 
 /// The complete implemented parameter set: Stage A, Stage B and Stage C.
-pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 43] = [
+pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 44] = [
     "input_lut",
     "input_lut_space",
     "high_dynamic_range",
@@ -302,6 +303,7 @@ pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 43] = [
     "whites",
     "blacks",
     "hdr_specular",
+    "auto_balance",
     "look",
     "look_intensity",
     "faded_film",
@@ -3038,17 +3040,17 @@ mod tests {
         assert_eq!(INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS.len(), 13);
         assert_eq!(INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS.len(), 7);
         assert_eq!(INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.len(), 16);
-        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 43);
+        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 44);
         assert_eq!(
             &INTEGRATED_COLOR_PARAMETER_IDS[2..15],
             &INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS
         );
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[15..22],
+            &INTEGRATED_COLOR_PARAMETER_IDS[16..23],
             &INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS
         );
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[27..],
+            &INTEGRATED_COLOR_PARAMETER_IDS[28..],
             &INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS
         );
         assert_eq!(INTEGRATED_COLOR_DEFAULT_GRAY, 192.0 / 255.0);
