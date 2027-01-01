@@ -424,9 +424,19 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                             }
                         })?;
                         minimum_draw_passes = budget.draws;
-                        // Only acquisition and application cover the raster.
+                        // The detector works on its fitted grid, never a full-frame
+                        // pyramid. Charge one output vector per device invocation.
+                        let inference = grade.face_metering().map_or(0, |profile| {
+                            mondrian_effects::face_detection::FacePlan::new(profile, output)
+                                .steps()
+                                .iter()
+                                .map(|s| u64::from(s[1]) * u64::from(s[2]) * u64::from(s[3] / 4))
+                                .sum::<u64>()
+                                + 64
+                        });
                         exact_draw_pixels = Some(
                             2 * u64::from(output.width()) * u64::from(output.height())
+                                + inference
                                 + 768
                                 + if grade.neutral_midtones() > 0. {
                                     2 * 768

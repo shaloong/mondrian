@@ -1312,7 +1312,7 @@ fn pseudo_expression(expression: &mut fluent_syntax::ast::Expression<String>) {
 fn checked_catalog_ids<'a>(locale: &str, catalog: &'a str) -> std::collections::BTreeSet<&'a str> {
     use fluent_syntax::ast::Entry;
 
-    const EXPECTED_MESSAGE_COUNT: usize = 7017;
+    const EXPECTED_MESSAGE_COUNT: usize = 7020;
     assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
     assert!(
         !catalog.starts_with('\u{feff}'),
@@ -5692,7 +5692,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
         .expect("Integrated Color definition");
     assert_eq!(
         effect.properties.iter().count(),
-        61,
+        63,
         "fresh Integrated Color must expose all six sections"
     );
     assert_eq!(effect_type.key(), "builtin.integrated_color");
@@ -5824,7 +5824,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
         &str,
         mondrian_core::automation::PropertyValue,
         bool,
-    ); 61] = [
+    ); 63] = [
         (
             "basic_enabled",
             "启用基本校正",
@@ -5957,6 +5957,20 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             "Auto Levels Strength",
             mondrian_core::automation::PropertyValue::Float(50.0),
             true,
+        ),
+        (
+            "face_detection",
+            "人脸优先测光",
+            "Face Priority Metering",
+            mondrian_core::automation::PropertyValue::Bool(false),
+            false,
+        ),
+        (
+            "face_model",
+            "人脸检测模型",
+            "Face Detection Model",
+            mondrian_core::automation::PropertyValue::Enum("yunet_2023".to_owned()),
+            false,
         ),
         (
             "creative_enabled",
@@ -6275,7 +6289,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             true,
         ),
     ];
-    assert_eq!(labels.len(), 61);
+    assert_eq!(labels.len(), 63);
     assert_eq!(
         labels.iter().map(|(parameter, _, _, _, _)| *parameter).collect::<Vec<_>>(),
         mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS.to_vec()
@@ -6284,15 +6298,15 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
     for (index, (parameter, zh_label, en_label, default, animatable)) in
         labels.into_iter().enumerate()
     {
-        let expected_group = if index < 18 {
+        let expected_group = if index < 20 {
             "基本校正"
-        } else if index < 26 {
+        } else if index < 28 {
             "创意"
-        } else if index < 32 {
+        } else if index < 34 {
             "曲线"
-        } else if index < 43 {
+        } else if index < 45 {
             "HDR 色轮"
-        } else if index < 56 {
+        } else if index < 58 {
             "HSL 辅助"
         } else {
             "晕影"
@@ -6344,7 +6358,7 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
             "{parameter} animation flag"
         );
     }
-    assert_eq!(label_keys.len(), 61, "one label id per control");
+    assert_eq!(label_keys.len(), 63, "one label id per control");
 
     // The eight clean-room Look options: stable key order, message ids, FTL
     // copy and Pseudo coverage in both locales.
@@ -6435,6 +6449,28 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
     }
     assert_eq!(option_keys.len(), 8, "eight look option message ids");
 
+    let model_row = effect
+        .properties
+        .property(&effect_type.property_path("face_model"))
+        .expect("face metering model");
+    let [model] = model_row.descriptor.schema.enum_options.as_slice() else {
+        panic!("expected one bundled detector")
+    };
+    assert_eq!(model.key, "yunet_2023");
+    assert_eq!(
+        model.message_id,
+        "builtin.integrated_color.face_model.yunet_2023"
+    );
+    for locale in [&zh, &en] {
+        assert_eq!(
+            locale.parameter_text(&model.message_id, "missing"),
+            "YuNet 2023"
+        );
+    }
+    let model_key = "parameter-builtin-integrated-color-face-model-yunet-2023";
+    assert!(pseudo.requested.get_message(model_key).is_some());
+    option_keys.insert(model_key.to_owned());
+
     // No Stage C option menu copy, no short Integrated alias, no stale legacy
     // look-message family beyond the eight clean-room keys.
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
@@ -6489,8 +6525,8 @@ fn col01_integrated_color_localization_covers_title_groups_labels_and_look_optio
     }
     assert_eq!(
         new_keys.len(),
-        76,
-        "title + 6 groups + 61 labels + 8 Look options"
+        79,
+        "title + 6 groups + 63 labels + 8 Look options + 1 face model"
     );
     let mut catalog_key_sets = Vec::new();
     for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {

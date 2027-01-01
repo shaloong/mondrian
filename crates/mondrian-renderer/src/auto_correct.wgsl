@@ -6,6 +6,33 @@
 @group(0) @binding(3) var<storage,read_write> statistics:HistogramData;
 // Three anchors followed by three tables of 257 knots.
 @group(0) @binding(4) var<storage,read_write> transfer:array<f32>;
+@group(0) @binding(5) var<storage,read> regions:array<vec4u,8>;
+
+// One workgroup per image. The detector writes half-open source coordinates.
+// Face metering and temporal midtone tables are mutually exclusive.
+var<workgroup> face_samples:array<vec2u,64>;
+@compute @workgroup_size(64)
+fn meter_faces(@builtin(local_invocation_index) lane:u32) {
+    var samples=vec2u(0u);
+    let uv=vec2u(lane%8u,lane/8u)*2u+9u;
+    for(var i=0u;i<8u;i++) {
+        let bounds=regions[i];
+        if any(bounds.zw<=bounds.xy) {continue;}
+        let p=bounds.xy+uv*(bounds.zw-bounds.xy)/32u;
+        let color=textureLoad(source,vec2i(p),0);
+        if !hist_eligible(color){continue;}
+        let y=hist_active_luma(color,grade.xyz);
+        samples+=vec2u(u32(round32(min(1.,y)*4095.)+0.5),1u);
+    }
+    face_samples[lane]=samples;
+    workgroupBarrier();
+    if lane==0u {
+        var total=vec2u(0u);
+        for(var k=0u;k<64u;k++){total+=face_samples[k];}
+        let gain=clamp(0.30*4095.*f32(total.y)/f32(max(total.x,1u)),2./3.,1.5);
+        transfer[0]=select(1.,gain,total.y>0u);
+    }
+}
 
 var<workgroup> terms:array<vec4f,256>;
 
@@ -81,8 +108,7 @@ fn remap(channel:u32,original:f32,lower:f32,upper:f32)->f32{
         let b=transfer[offset+1u];
         mapped=round32(a+round32((b-a)*(u-f32(k))));
     }
-    if grade.y==0.{return mapped;}
-    return round32(round32((1.-grade.y)*mapped)+round32(grade.y*original));
+    return mapped;
 }
 
 @compute @workgroup_size(16,16)
@@ -96,6 +122,15 @@ fn correct(@builtin(global_invocation_id) id:vec3u) {
     let index=statistics.run.z;
     let lower=statistics.frames[index].lower;
     let upper=statistics.frames[index].upper;
-    textureStore(output_image,id.xy,vec4f(
-        remap(0u,v.r,lower[0],upper[0]),remap(1u,v.g,lower[1],upper[1]),remap(2u,v.b,lower[2],upper[2]),v.a));
+    var color=vec3f(remap(0u,v.r,lower[0],upper[0]),remap(1u,v.g,lower[1],upper[1]),remap(2u,v.b,lower[2],upper[2]));
+    if grade.z>0. && transfer[0]!=1. {
+        let peak=max(color.r,max(color.g,color.b));
+        color*=transfer[0]/(1.+peak*(transfer[0]-1.));
+    }
+    if grade.y!=0. {
+        for(var i=0u;i<3u;i++){
+            color[i]=round32(round32((1.-grade.y)*color[i])+round32(grade.y*v[i]));
+        }
+    }
+    textureStore(output_image,id.xy,vec4f(color,v.a));
 }

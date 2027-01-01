@@ -39,6 +39,7 @@ mod drop_shadow_gpu;
 mod dual_texture_pass;
 pub mod effect_sampling;
 mod equalize_gpu;
+mod face_detection_gpu;
 mod field_depth_gpu;
 mod film_damage_gpu;
 mod foam_gpu;

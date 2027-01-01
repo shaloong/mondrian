@@ -44,6 +44,85 @@ fn authored(grade: Grade) -> EffectNode {
 }
 
 #[test]
+fn spatial_chain_integrated_color_face_priority_meters_the_actual_stage_input() {
+    use mondrian_effects::{
+        EffectExecutionSession, EffectFloatFrameView, EffectFrameExtent, EffectProcessorControl,
+        EffectValueFormat, EffectWorkingPrecision,
+    };
+    let context = physical_context();
+    let compositor = GpuFrameCompositor::new(&context.device).unwrap();
+    let space = WorkingColorSpace::LinearRec709;
+    let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
+    let kind = EffectType::IntegratedColor;
+    let run = |pixels: &[[f32; 4]], width: u32, enabled: bool| {
+        let height = pixels.len() as u32 / width;
+        let mut node = EffectNode::with_defaults(kind.clone());
+        for (key, value) in [
+            ("auto_balance", PropertyValue::Bool(true)),
+            ("auto_balance_strength", PropertyValue::Float(80.)),
+            ("face_detection", PropertyValue::Bool(enabled)),
+        ] {
+            node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let graph = compile_clip_effect_graph(&[node], &[], TimelineTime::ZERO, space).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let budget = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, 4096, 2160).unwrap();
+        assert_eq!(budget.spatial_passes, if enabled { 47 } else { 3 });
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            color_space: space,
+            data: pixels.to_vec(),
+        });
+        let layer = spatial_test_layer(&frame);
+        let (device, diagnostics) = readback_spatial_test_using_compositor(
+            &context,
+            &compositor,
+            &[GpuCompositeSpatialLayer { layer, spatial_plan: Some(&pipeline) }],
+            width,
+            height,
+            space,
+        );
+        assert_eq!(diagnostics.cpu_fallback_composites, 0);
+        let input = EffectFloatFrameView::new(
+            EffectFrameExtent::new(width, height),
+            EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                EffectColorDomain::SceneLinearRgb,
+                ColorFrameAlpha::StraightCoverage,
+            ),
+            sampling,
+            pixels,
+        );
+        let cpu = EffectExecutionSession::default()
+            .apply_compiled_rgba_f32(input, &graph, 0, &mut EffectProcessorControl::uncancelled())
+            .unwrap();
+        assert_eq!(device.len(), pixels.len());
+        assert_eq!(cpu.pixels().len(), pixels.len());
+        let mut error = 0f32;
+        for (a, b) in device.iter().zip(cpu.pixels()) {
+            for c in 0..4 {
+                assert!((a[c] - b[c]).abs() <= 1e-4, "GPU {a:?} CPU {b:?}");
+                error = error.max((a[c] - b[c]).abs());
+            }
+        }
+        eprintln!("face priority {enabled}, {width}x{height}, max error {error:e}");
+        cpu.pixels().to_vec()
+    };
+    let portrait = crate::face_detection_gpu::tests::portrait();
+    let base = run(&portrait, 512, false);
+    let measured = run(&portrait, 512, true);
+    assert!(base.iter().zip(&measured).any(|(a, b)| (a[1] - b[1]).abs() > 0.01));
+    let ramp: Vec<_> =
+        (0..99 * 57).map(|i| [0.24 + 0.003 * (i % 99) as f32, 0.4, 0.14, 1.]).collect();
+    assert_eq!(run(&ramp, 99, true), run(&ramp, 99, false));
+    assert_eq!(measured, run(&portrait, 512, true));
+}
+
+#[test]
 fn spatial_chain_integrated_color_rejects_incomplete_grades_before_lowering() {
     for count in [15, 22] {
         let mut node = authored(Grade::Selective);

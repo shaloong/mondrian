@@ -5,7 +5,7 @@ use crate::{
     histogram_gpu::{self, Budget, HistogramGpu, HistogramSettings, Window},
     spatial_pass_gpu::EffectSpatialGpuError,
 };
-use mondrian_effects::{AutoCorrectGrade, EffectFrameExtent};
+use mondrian_effects::{face_detection::FacePlan, AutoCorrectGrade, EffectFrameExtent};
 use std::sync::OnceLock;
 use wgpu::util::DeviceExt;
 
@@ -33,24 +33,38 @@ pub(crate) fn budget(
     {
         return None;
     }
-    Some(Budget {
+    let mut result = Budget {
         bytes: histogram_gpu::scratch_bytes(len) + CONTROL_BYTES + table_bytes(grade),
         textures: 0,
         draws: histogram_gpu::dispatches(len) + 1 + 2 * u32::from(grade.neutral_midtones() > 0.),
-    })
+    };
+    if let Some(profile) = grade.face_metering() {
+        if len != 1 || grade.neutral_midtones() != 0. || limits.max_bindings_per_bind_group < 6 {
+            return None;
+        }
+        let detector = crate::face_detection_gpu::budget(&FacePlan::new(profile, extent), limits)?;
+        result.bytes += detector.bytes + CONTROL_BYTES;
+        result.draws += detector.draws + 1;
+    }
+    Some(result)
 }
 
 #[derive(Default)]
-pub(crate) struct AutoCorrectGpu(OnceLock<Pipelines>);
+pub(crate) struct AutoCorrectGpu {
+    levels: OnceLock<Pipelines>,
+    metered: OnceLock<Pipelines>,
+    detector: crate::face_detection_gpu::FaceDetectionGpu,
+}
 struct Pipelines {
     layout: wgpu::BindGroupLayout,
     anchors: wgpu::ComputePipeline,
     curves: wgpu::ComputePipeline,
     correct: wgpu::ComputePipeline,
+    meter: Option<wgpu::ComputePipeline>,
 }
 
 impl Pipelines {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, metered: bool) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             ty,
@@ -63,29 +77,34 @@ impl Pipelines {
             min_binding_size: wgpu::BufferSize::new(size),
         };
         let storage = wgpu::BufferBindingType::Storage { read_only: false };
+        let entries = [
+            entry(
+                0,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            ),
+            entry(
+                1,
+                wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba32Float,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+            ),
+            entry(2, buffer(wgpu::BufferBindingType::Uniform, CONTROL_BYTES)),
+            entry(3, buffer(storage, histogram_gpu::DATA_BYTES)),
+            entry(4, buffer(storage, 4)),
+            entry(
+                5,
+                buffer(wgpu::BufferBindingType::Storage { read_only: true }, 128),
+            ),
+        ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
-            entries: &[
-                entry(
-                    0,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                entry(
-                    1,
-                    wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                ),
-                entry(2, buffer(wgpu::BufferBindingType::Uniform, CONTROL_BYTES)),
-                entry(3, buffer(storage, histogram_gpu::DATA_BYTES)),
-                entry(4, buffer(storage, 4)),
-            ],
+            entries: &entries[..5 + usize::from(metered)],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(LABEL),
@@ -119,6 +138,7 @@ impl Pipelines {
             anchors: pipeline("anchors"),
             curves: pipeline("curves"),
             correct: pipeline("correct"),
+            meter: metered.then(|| pipeline("meter_faces")),
         }
     }
 }
@@ -136,7 +156,21 @@ impl AutoCorrectGpu {
         budget(&grade, extent, window.frames.len(), &device.limits()).ok_or(
             EffectSpatialGpuError::UnsupportedPass("auto_correct_limits"),
         )?;
-        let kernels = self.0.get_or_init(|| Pipelines::new(device));
+        let profile = grade.face_metering();
+        let cache = if profile.is_some() {
+            &self.metered
+        } else {
+            &self.levels
+        };
+        let kernels = cache.get_or_init(|| Pipelines::new(device, profile.is_some()));
+        let regions = profile.map(|p| {
+            self.detector.record(
+                device,
+                encoder,
+                &FacePlan::new(p, extent),
+                window.frames[window.current],
+            )
+        });
         let data = histogram.record(
             device,
             encoder,
@@ -154,7 +188,7 @@ impl AutoCorrectGpu {
             contents: bytemuck::bytes_of(&[
                 grade.neutral_midtones(),
                 grade.blend_with_original() / 100.,
-                0.,
+                f32::from(profile.is_some()),
                 0.,
             ]),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -167,18 +201,41 @@ impl AutoCorrectGpu {
         });
         let [src, dst] = [window.frames[window.current], window.output]
             .map(|image| image.create_view(&Default::default()));
-        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(LABEL),
-            layout: &kernels.layout,
-            entries: &[
+        let bind = |uniform: &wgpu::Buffer| {
+            let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+            let mut entries = vec![
                 entry(0, wgpu::BindingResource::TextureView(&src)),
                 entry(1, wgpu::BindingResource::TextureView(&dst)),
-                entry(2, controls.as_entire_binding()),
+                entry(2, uniform.as_entire_binding()),
                 entry(3, data.buffer.as_entire_binding()),
                 entry(4, table.as_entire_binding()),
-            ],
-        });
+            ];
+            if let Some(regions) = &regions {
+                entries.push(entry(5, regions.as_entire_binding()));
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(LABEL),
+                layout: &kernels.layout,
+                entries: &entries,
+            })
+        };
+        if let Some(p) = profile {
+            let [r, g, b] = p.space().luminance_coefficients();
+            let coefficients = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("face-metering.luma"),
+                contents: bytemuck::bytes_of(&[r, g, b, 0.]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let metering = bind(&coefficients);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("face-metering"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(kernels.meter.as_ref().expect("metered variant"));
+            pass.set_bind_group(0, &metering, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        let group = bind(&controls);
         let mut dispatch = |kernel: &wgpu::ComputePipeline, x, y| {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(LABEL),
