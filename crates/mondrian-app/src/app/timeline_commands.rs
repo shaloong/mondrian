@@ -410,14 +410,8 @@ impl AppState {
         &mut self,
         payload: super::product_action::SequenceUpdateSettingsPayload,
     ) -> mondrian_core::Result<()> {
-        let super::product_action::SequenceUpdateSettingsPayload {
-            sequence_id,
-            name,
-            settings,
-            scene_lights: lights,
-            scene_camera,
-        } = payload;
-        let name = name.trim();
+        let sequence_id = payload.sequence_id;
+        let name = payload.name.trim();
         if name.is_empty() {
             return Err(mondrian_core::MondrianError::WorkflowStepFailed {
                 step_id: "update_sequence_identity_and_settings".to_string(),
@@ -425,7 +419,7 @@ impl AppState {
             });
         }
         if let Some(current) = self.sequence_by_id(sequence_id)
-            && current.settings == settings
+            && !payload.changes_render_settings(current)
         {
             if current.name == name {
                 return Ok(());
@@ -436,7 +430,9 @@ impl AppState {
                 Ok(())
             });
         }
-        settings.validate_with_color_environment(self.project_color_environment())?;
+        payload
+            .settings
+            .validate_with_color_environment(self.project_color_environment())?;
         let name = name.to_owned();
         let active = self.active_sequence_id() == Some(sequence_id);
         if active {
@@ -444,13 +440,13 @@ impl AppState {
         }
         self.commit_sequence_edit(sequence_id, "修改序列设置", move |sequence| {
             sequence.name = name;
-            if let Some(camera) = scene_camera {
+            if let Some(camera) = payload.scene_camera {
                 sequence.scene_camera = camera;
             }
-            if let Some(lights) = lights {
+            if let Some(lights) = payload.scene_lights {
                 sequence.scene_lights = lights;
             }
-            apply_sequence_settings_with_effect_defaults(sequence, settings)
+            apply_sequence_settings_with_effect_defaults(sequence, payload.settings)
         })?;
         if active {
             self.settle_preview_access_source();

@@ -39,9 +39,19 @@ python scripts/cargo_test.py -p mondrian-ui-events
 python scripts/cargo_test.py -p mondrian-app app_ui
 ```
 
-Build the sibling worker before running App extension tests from a clean tree
-with `cargo build --locked -p mondrian-extension-runtime`. Use the same target
-directory and profile as the tests. Package checks launch the real binary.
+App extension tests launch the real extension worker. Native imports also
+launch the product executable as an isolated media probe. Before running
+these tests, build both executables from the same revision, with the same
+target directory and profile as the test harness.
+
+```bash
+cargo build --locked --profile test -p mondrian-extension-runtime
+cargo build --locked --profile test -p mondrian-app --bin mondrian
+```
+
+Repeat these builds after switching branches or changing the media probe
+payload. A library-only test build can leave a stale sibling executable
+that returns incomplete metadata, even when the file picker succeeds.
 
 Use the Python entry point (python3 on Unix) for local and CI regression runs.
 It forwards Cargo test arguments and gives the child processes a private

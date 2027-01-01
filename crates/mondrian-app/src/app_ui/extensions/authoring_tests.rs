@@ -1643,7 +1643,12 @@ fn public_media_import_uses_the_native_picker_and_existing_asset_job() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let assets = ui.host.app_state().asset_library().unwrap().list_assets().unwrap();
-    assert_eq!(assets.len(), 1);
+    assert_eq!(
+        assets.len(),
+        1,
+        "native picker import result: {:?}",
+        ui.host.app_state().status_hint()
+    );
     let AssetSource::File(imported) = &assets[0].source else {
         panic!("media asset was not file-backed");
     };

@@ -3622,6 +3622,36 @@ mod tests {
     }
 
     #[test]
+    fn sequence_rename_and_camera_change_share_one_undo_step() {
+        use mondrian_timeline::scene_camera::CameraPose;
+
+        let mut state = AppState::new();
+        let sequence = Sequence::new("Original");
+        state.test_set_active_sequence(sequence.id);
+        state.test_set_sequence(Some(sequence.clone()));
+        state.test_add_sequence(sequence.clone());
+        let mut camera = sequence.scene_camera.clone();
+        camera
+            .set_manual_pose(None, CameraPose { yaw: 32., ..Default::default() })
+            .unwrap();
+        let change = sequence_update_settings_action(SequenceUpdateSettingsPayload {
+            sequence_id: sequence.id,
+            name: "Renamed".into(),
+            settings: sequence.settings,
+            scene_lights: None,
+            scene_camera: Some(camera.clone()),
+        });
+        state.dispatch_action(change).unwrap();
+        let updated = state.active_sequence().unwrap();
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(updated.scene_camera, camera);
+        state.undo_timeline().unwrap();
+        let restored = state.active_sequence().unwrap();
+        assert_eq!(restored.name, "Original");
+        assert_eq!(restored.scene_camera, sequence.scene_camera);
+    }
+
+    #[test]
     fn sequence_lighting_edits_commit_and_undo_with_the_settings_draft() {
         use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
 

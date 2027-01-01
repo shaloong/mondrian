@@ -110,14 +110,17 @@ fn menu_structure(state: Option<&AppState>) -> Vec<(&'static str, Vec<MenuItem>)
             ],
         ),
         // ── View ────────────────────────────────────────────────────────
-        (
-            "视图",
-            vec![
-                command_menu_item("viewer.capture_gallery_still"),
-                MenuItem::separator(),
-                command_menu_item("view.toggle_fullscreen"),
-            ],
-        ),
+        ("视图", {
+            let capture = command_menu_item("viewer.capture_gallery_still");
+            let mut rows = Vec::new();
+            if state.is_none_or(|state| {
+                capture.action().is_some_and(|action| app_state_action_enabled(action, state))
+            }) {
+                rows.extend([capture, MenuItem::separator()]);
+            }
+            rows.push(command_menu_item("view.toggle_fullscreen"));
+            rows
+        }),
         // ── Graphics ────────────────────────────────────────────────────
         (
             "图形",
@@ -1168,6 +1171,19 @@ mod tests {
                 "{menu_label}/{item_label} should stay text-only"
             );
         }
+    }
+
+    #[test]
+    fn project_view_menu_keeps_gallery_capture_available() {
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(mondrian_timeline::Sequence::new("Edit")));
+        let menus = default_menu_items_for_app_state(&state);
+        let capture = menu_item(&menus, "视图", "捕获 Gallery Still");
+        assert!(capture.enabled);
+        assert_eq!(
+            capture.action(),
+            Some(&crate::app::ui_actions::app_shell_gallery_capture_current_action())
+        );
     }
 
     #[test]

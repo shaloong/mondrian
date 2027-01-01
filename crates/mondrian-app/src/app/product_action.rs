@@ -2985,6 +2985,16 @@ pub struct SequenceUpdateSettingsPayload {
     pub scene_camera: Option<mondrian_timeline::scene_camera::SceneCamera>,
 }
 
+impl SequenceUpdateSettingsPayload {
+    /// Only a name-only edit may bypass render settings validation and refresh.
+    /// A draft omitting scene data preserves the current authored values.
+    pub(super) fn changes_render_settings(&self, current: &mondrian_timeline::Sequence) -> bool {
+        self.settings != current.settings
+            || self.scene_lights.as_ref().is_some_and(|lights| lights != &current.scene_lights)
+            || self.scene_camera.as_ref().is_some_and(|camera| camera != &current.scene_camera)
+    }
+}
+
 /// Replace the complete constant reference owned by one stable Sequence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4109,16 +4119,7 @@ impl<'a> ProductActionAvailability<'a> {
                 document.sequences.sequence(payload.sequence_id).is_some_and(|sequence| {
                     let name = payload.name.trim();
                     !name.is_empty()
-                        && (sequence.name != name
-                            || sequence.settings != payload.settings
-                            || payload
-                                .scene_lights
-                                .as_ref()
-                                .is_some_and(|lights| lights != &sequence.scene_lights)
-                            || payload
-                                .scene_camera
-                                .as_ref()
-                                .is_some_and(|camera| camera != &sequence.scene_camera))
+                        && (sequence.name != name || payload.changes_render_settings(sequence))
                 })
             }
             SequenceProductAction::SetMusicalTimeReference(payload) => {
