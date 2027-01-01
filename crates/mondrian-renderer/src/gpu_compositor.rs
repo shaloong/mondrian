@@ -5578,15 +5578,17 @@ fn effect_uniforms_for_ops(
                 }
             }
             EffectGpuPointOp::ColorSpaceTransform { grade } => {
-                let (params, color, extra0, extra1, extra2, extra3) = grade.gpu_controls();
+                let controls = grade.gpu_controls();
+                let [input, output, modes] = controls.header;
+                let [params, color, extra0] = controls.rows;
                 GpuEffectUniform {
-                    header: [54, 0, 0, 0],
+                    header: [54, input, output, modes],
                     params,
                     color,
                     extra0,
-                    extra1,
-                    extra2,
-                    extra3,
+                    extra1: controls.luminance,
+                    extra2: controls.tone,
+                    extra3: controls.curve,
                 }
             }
             EffectGpuPointOp::AcesTransform { grade } => {
@@ -11367,15 +11369,14 @@ mod tests {
             ColorSpaceTransformToneMapping, EffectGraphBuilderState, EffectRenderOp,
         };
 
-        let Ok(context) = crate::GpuContext::new().await.map(PointParityContext::new) else {
-            eprintln!("skipping GPU colour space parity test: no GPU adapter available");
-            return;
-        };
+        let context = PointParityContext::new(
+            crate::GpuContext::new().await.expect("GPU colour space parity adapter"),
+        );
         const WIDTH: u32 = 12;
         const HEIGHT: u32 = 9;
         let defaults = ColorSpaceTransformParameters::default();
         use mondrian_effects::color_space_transform::{
-            PiecewiseTransfer, RgbPrimaries, RgbTransfer,
+            PiecewiseTransfer, RgbEncoding, RgbPrimaries, RgbTransfer,
         };
         let profile =
             ColorSpaceTransformParameters {
@@ -11389,7 +11390,69 @@ mod tests {
                 }),
                 ..defaults
             };
+        let pq = ColorSpaceTransformParameters {
+            input_color_space: ColorSpaceTransformSpace::Rec2020.into(),
+            output_color_space: ColorSpaceTransformSpace::Rec2020,
+            input_gamma: RgbTransfer::Preset(RgbEncoding::St2084),
+            ..defaults
+        };
+        let hdr = ColorSpaceTransformParameters { output_gamma: RgbEncoding::Rec2100Hlg, ..pq };
+        let mapped = ColorSpaceTransformParameters {
+            tone_mapping_method: ColorSpaceTransformToneMapping::Hable,
+            adaptation: 17.,
+            saturation_rolloff_start: 21.15,
+            saturation_rolloff_limit: 69.7,
+            gamut_mapping_method: ColorSpaceTransformGamutMapping::Desaturate,
+            saturation_knee: 0.42,
+            saturation_max: 0.61,
+            use_custom_max_input: 1.,
+            max_input_nits: 400.,
+            use_custom_max_output: 1.,
+            max_output_nits: 120.,
+            apply_forward_ootf: 1.,
+            ..defaults
+        };
         let cases = [
+            ("absolute PQ to relative linear", pq),
+            (
+                "linear to absolute PQ",
+                ColorSpaceTransformParameters { swap: 1., ..pq },
+            ),
+            ("absolute PQ to reference HLG", hdr),
+            (
+                "reference HLG to absolute PQ",
+                ColorSpaceTransformParameters { swap: 1., ..hdr },
+            ),
+            (
+                "HDR relative conversion",
+                ColorSpaceTransformParameters { use_hdr_standard_conversions: 0., ..hdr },
+            ),
+            (
+                "100 nit reference HLG",
+                ColorSpaceTransformParameters {
+                    input_gamma: RgbTransfer::Preset(RgbEncoding::Rec2100Hlg),
+                    use_hdr_diffuse_white: 0.,
+                    ..pq
+                },
+            ),
+            (
+                "custom piecewise transfer to PQ",
+                ColorSpaceTransformParameters { output_gamma: RgbEncoding::St2084, ..profile },
+            ),
+            ("advanced tone, rolloff, gamut and OOTF", mapped),
+            (
+                "automatic clip and no manual OOTF",
+                ColorSpaceTransformParameters { advanced: 0., ..mapped },
+            ),
+            (
+                "reversed peak overrides and hard step",
+                ColorSpaceTransformParameters {
+                    saturation_rolloff_start: 62.,
+                    saturation_rolloff_limit: 30.,
+                    swap: 1.,
+                    ..mapped
+                },
+            ),
             ("custom primaries and transfer to linear", profile),
             (
                 "custom profile with inverse OOTF",
@@ -11420,7 +11483,7 @@ mod tests {
                 ColorSpaceTransformParameters {
                     input_color_space: ColorSpaceTransformSpace::P3D65.into(),
                     input_gamma: ColorSpaceTransformGamma::Gamma22.into(),
-                    output_gamma: ColorSpaceTransformGamma::Gamma22,
+                    output_gamma: ColorSpaceTransformGamma::Gamma22.into(),
                     ..defaults
                 },
             ),
@@ -11430,7 +11493,7 @@ mod tests {
                     input_color_space: ColorSpaceTransformSpace::P3D65.into(),
                     output_color_space: ColorSpaceTransformSpace::Rec2020,
                     input_gamma: ColorSpaceTransformGamma::Rec709.into(),
-                    output_gamma: ColorSpaceTransformGamma::Srgb,
+                    output_gamma: ColorSpaceTransformGamma::Srgb.into(),
                     swap: 1.0,
                     ..defaults
                 },
@@ -11460,7 +11523,7 @@ mod tests {
                 ColorSpaceTransformParameters {
                     output_color_space: ColorSpaceTransformSpace::Rec2020,
                     input_gamma: ColorSpaceTransformGamma::Gamma24.into(),
-                    output_gamma: ColorSpaceTransformGamma::Gamma24,
+                    output_gamma: ColorSpaceTransformGamma::Gamma24.into(),
                     gamut_mapping_method: ColorSpaceTransformGamutMapping::Desaturate,
                     saturation_knee: 0.3,
                     saturation_max: 0.4,
@@ -11479,6 +11542,18 @@ mod tests {
         for (label, parameters) in cases {
             let grade = ColorSpaceTransformGrade::new(parameters).expect("valid transform grade");
             let mut data = color_space_transform_test_pixels(WIDTH, HEIGHT);
+            if parameters.tone_mapping_method == ColorSpaceTransformToneMapping::Hable {
+                data[3] = [0.013, 0.013, 0.013, 0.5];
+                data[4] = [1.4, 0.4, -0.3, 0.25];
+                data[5] = [4., 2., 1., 0.5];
+            }
+            if matches!(
+                parameters.input_gamma,
+                RgbTransfer::Preset(RgbEncoding::St2084 | RgbEncoding::Rec2100Hlg)
+            ) {
+                data[3] = [0.580_688_9, 0.749_877_4, 0.508_078_4, 0.5];
+                data[4] = [0., 1., 0.5, 1.];
+            }
             if let RgbTransfer::Custom(curve) = parameters.input_gamma {
                 let join = if parameters.swap >= 0.5 {
                     curve.limit
@@ -11542,6 +11617,18 @@ mod tests {
                 },
             )
             .expect("comparable frames");
+            let difference = expected
+                .pixels()
+                .iter()
+                .flatten()
+                .zip(actual.iter().flatten())
+                .map(|(cpu, gpu)| (*cpu - *gpu).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                difference <= 1e-4,
+                "{label} maximum channel error {difference}"
+            );
+            eprintln!("color_space_transform {label} maximum error {difference:e}");
             assert!(
                 report.within_budget,
                 "GPU colour space transform accuracy budget exceeded for {label}: {report:?}"

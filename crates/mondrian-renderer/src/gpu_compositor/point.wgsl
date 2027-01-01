@@ -2374,6 +2374,15 @@ fn mapping_hlg_excitation(v: f32) -> f32 {
     return (exp((v - HLG_CURVE.z) / HLG_CURVE.x) + HLG_CURVE.y) / 12.0;
 }
 
+fn mapping_decode_hlg(code: vec3<f32>) -> vec3<f32> {
+    let c = saturate(code);
+    let e = vec3<f32>(mapping_hlg_excitation(c.r), mapping_hlg_excitation(c.g),
+        mapping_hlg_excitation(c.b));
+    let y = dot(e, HLG_LUMA);
+    if (y <= 0.0) { return vec3<f32>(0.0); }
+    return e * pow(y, 0.2);
+}
+
 fn mapping_decode_channel(value: f32, gamma: u32) -> f32 {
     switch gamma {
         case 7u: { return color_space_transform_signed_pow(value, 2.5); }
@@ -2389,14 +2398,7 @@ fn mapping_decode(code: vec3<f32>, gamma: u32, effect: EffectUniform) -> vec3<f3
         let toe = (code - curve.y) / curve.x;
         return select(exp2(curve.z * code + curve.w) + cuts.x, toe, code <= vec3<f32>(cuts.y));
     }
-    if (gamma == 11u) {
-        let c = saturate(code);
-        let e = vec3<f32>(mapping_hlg_excitation(c.r), mapping_hlg_excitation(c.g),
-            mapping_hlg_excitation(c.b));
-        let y = dot(e, HLG_LUMA);
-        if (y <= 0.0) { return vec3<f32>(0.0); }
-        return e * pow(y, 0.2);
-    }
+    if (gamma == 11u) { return mapping_decode_hlg(code); }
     return vec3<f32>(mapping_decode_channel(code.r, gamma),
         mapping_decode_channel(code.g, gamma), mapping_decode_channel(code.b, gamma));
 }
@@ -2447,146 +2449,117 @@ fn gamut_mapping_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
     return vec4<f32>(encoded, pixel.a);
 }
 
-fn color_space_transform_hable(value: f32) -> f32 {
-    let numerator = value * (0.15 * value + 0.10) + 0.20 * 0.02;
-    let denominator = value * (0.15 * value + 0.50) + 0.20 * 0.30 - 0.02 / 0.30;
-    if (abs(denominator) <= 0.000001) {
-        return 0.0;
-    }
-    return numerator / denominator;
-}
-
 fn color_space_transform_tone(value: f32, tag: u32) -> f32 {
-    if (tag == 1u) {
-        if (value <= 0.0) {
-            return 0.0;
-        }
-        return value / (1.0 + value);
-    }
+    let x = max(0.0, value);
+    if (tag == 1u) { return x / (1.0 + x); }
     if (tag == 2u) {
-        let white = color_space_transform_hable(1.0);
-        if (abs(white) <= 0.000001) {
-            return value;
-        }
-        return color_space_transform_hable(max(value, 0.0)) / white;
+        return x * (0.14 * x + 1.0 / 60.0) / (x * (0.15 * x + 0.5) + 0.06);
     }
-    if (tag == 3u) {
-        let v = max(value, 0.0);
-        return clamp(
-            (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14),
-            0.0,
-            1.0,
-        );
-    }
-    return value;
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
 
-fn color_space_transform_gamut(
-    colour: vec3<f32>,
-    tag: u32,
-    knee: f32,
-    maximum: f32,
-) -> vec3<f32> {
-    if (tag == 1u) {
-        return clamp(colour, vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-    if (tag == 2u) {
-        let luma = 0.2126 * colour.r + 0.7152 * colour.g + 0.0722 * colour.b;
-        let high = max(max(colour.r, colour.g), colour.b);
-        let low = min(min(colour.r, colour.g), colour.b);
-        var saturation = 0.0;
-        if (abs(high) > 0.000001) {
-            saturation = (high - low) / high;
-        }
-        let k = clamp(knee, 0.0, 1.0);
-        let m = clamp(maximum, 0.0, 1.0);
-        var factor = 1.0;
-        if (saturation > k && abs(1.0 - k) > 0.000001) {
-            let over = (saturation - k) / (1.0 - k);
-            factor = 1.0 - over * (1.0 - m);
-        }
-        factor = max(factor, 0.0);
-        return clamp(
-            vec3<f32>(luma) + (colour - vec3<f32>(luma)) * factor,
-            vec3<f32>(0.0),
-            vec3<f32>(1.0),
-        );
-    }
-    return colour;
+fn profile_tone(colour: vec3<f32>, tag: u32, effect: EffectUniform) -> vec3<f32> {
+    let y = dot(effect.extra1.xyz, colour);
+    if (!gamut_mapping_valid_luma(y)) { return colour; }
+    let control = effect.extra2;
+    let mapped = color_space_transform_tone(y * control.x, tag) * control.y;
+    if (mapped >= max(control.z, control.w)) { return vec3<f32>(mapped); }
+    let scaled = colour * (mapped / y);
+    if (mapped <= control.z) { return scaled; }
+    let t = (mapped - control.z) / (control.w - control.z);
+    let keep = 1.0 - t * t * (3.0 - 2.0 * t);
+    return vec3<f32>(mapped) + (scaled - vec3<f32>(mapped)) * keep;
 }
 
-fn color_space_transform_ootf(colour: vec3<f32>, inverse: bool) -> vec3<f32> {
-    let luma = 0.2126 * colour.r + 0.7152 * colour.g + 0.0722 * colour.b;
-    if (luma <= 0.0) {
-        return colour;
+// The neutral-to-colour ray stays at constant destination CIE Y. Limit it
+// first by the encoding cube and then by the saturation knee.
+fn color_space_transform_gamut(colour: vec3<f32>, tag: u32, effect: EffectUniform) -> vec3<f32> {
+    let upper = 1.0 / effect.color.w;
+    if (tag == 1u) {
+        return clamp(colour, vec3<f32>(0.0), vec3<f32>(upper));
     }
-    return colour * pow(luma, select(0.2, -1.0 / 6.0, inverse));
+    let y = dot(effect.extra1.xyz, colour);
+    if (y <= 0.0 || y >= upper) { return vec3<f32>(clamp(y, 0.0, upper)); }
+    let high = max(max(colour.r, colour.g), colour.b);
+    let low = min(min(colour.r, colour.g), colour.b);
+    var factor = 1.0;
+    if (low < 0.0) { factor = y / (y - low); }
+    if (high > upper) { factor = min(factor, (upper - y) / (high - y)); }
+    let span = high - low;
+    let saturation = factor * span / (y + factor * (high - y));
+    let ceiling = effect.extra1.w;
+    let knee = min(effect.extra0.w, ceiling);
+    if (saturation > knee && ceiling < 1.0) {
+        let limited = knee + (saturation - knee) * (ceiling - knee) / (1.0 - knee);
+        factor = min(factor, y * limited / (span - limited * (high - y)));
+    }
+    if (factor >= 1.0) { return colour; }
+    return clamp(vec3<f32>(y) + (colour - vec3<f32>(y)) * factor,
+        vec3<f32>(0.0), vec3<f32>(upper));
 }
 
 // The CPU solves the continuous piecewise coefficient once per grade.
 // Keep negative and sub-toe values linear in both directions.
 fn profile_decode(x: f32, tag: u32, curve: vec4<f32>) -> f32 {
-    if tag != 6u { return color_space_transform_decode(x, tag); }
+    if tag != 6u { return mapping_decode_channel(x, tag); }
     if x <= curve.y * curve.z { return x / curve.y; }
     return pow(max((x + (curve.w - 1.0)) / curve.w, 0.0), curve.x);
 }
 
 fn profile_encode(x: f32, tag: u32, curve: vec4<f32>) -> f32 {
-    if tag != 6u { return color_space_transform_encode(x, tag); }
+    if tag != 6u { return mapping_encode_channel(x, tag); }
     if x <= curve.z { return x * curve.y; }
     return curve.w * pow(x, 1.0 / curve.x) - (curve.w - 1.0);
 }
 
 fn color_space_transform_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
-    let flags = u32(effect.extra2.z + 0.5);
-    if ((flags & 64u) == 0u || pixel.a <= 0.0) {
+    let modes = effect.header.w;
+    if ((modes & 64u) == 0u || !(pixel.a > 0.0) || !point_rgb_finite(pixel.rgb)) {
         return pixel;
     }
-    let input_tag = u32(effect.extra0.y + 0.5);
-    let output_tag = u32(effect.extra0.z + 0.5);
-    let tone_tag = u32(effect.extra0.w + 0.5);
-    let gamut_tag = u32(effect.extra1.x + 0.5);
-    // The row-major CPU matrix is transposed into WGSL's column-major cells.
-    let matrix = mat3x3<f32>(
-        vec3<f32>(effect.params.x, effect.params.w, effect.color.z),
-        vec3<f32>(effect.params.y, effect.color.x, effect.color.w),
-        vec3<f32>(effect.params.z, effect.color.y, effect.extra0.x),
-    );
+    let input_tag = effect.header.y;
+    let output_tag = effect.header.z;
+    let tone_tag = modes & 3u;
+    let gamut_tag = (modes >> 2u) & 3u;
+    var linear: vec3<f32>;
+    if (input_tag == 11u) {
+        linear = mapping_decode_hlg(pixel.rgb);
+    } else {
+        linear = vec3<f32>(
+            profile_decode(pixel.r, input_tag, effect.extra3),
+            profile_decode(pixel.g, input_tag, effect.extra3),
+            profile_decode(pixel.b, input_tag, effect.extra3),
+        );
+    }
     var colour = vec3<f32>(
-        profile_decode(pixel.r, input_tag, effect.extra3),
-        profile_decode(pixel.g, input_tag, effect.extra3),
-        profile_decode(pixel.b, input_tag, effect.extra3),
-    );
-    colour = matrix * colour;
-    if ((flags & 1u) != 0u && tone_tag != 0u) {
-        let diffuse_white = select(100.0, 203.0, (flags & 8u) != 0u);
-        let gain = diffuse_white / effect.extra1.y;
-        let output_gain = effect.extra1.z / diffuse_white;
-        colour = vec3<f32>(
-            color_space_transform_tone(colour.r * gain, tone_tag) * output_gain,
-            color_space_transform_tone(colour.g * gain, tone_tag) * output_gain,
-            color_space_transform_tone(colour.b * gain, tone_tag) * output_gain,
+        dot(effect.params.xyz, linear),
+        dot(effect.color.xyz, linear),
+        dot(effect.extra0.xyz, linear),
+    ) * effect.params.w;
+    if (tone_tag != 0u) {
+        colour = profile_tone(colour, tone_tag, effect);
+    }
+    if (gamut_tag != 0u) {
+        colour = color_space_transform_gamut(colour, gamut_tag, effect);
+    }
+    if ((modes & 48u) != 0u) {
+        let y = dot(effect.extra1.xyz, colour);
+        if (gamut_mapping_valid_luma(y)) {
+            colour *= pow(y, select(0.2, -1.0 / 6.0, (modes & 32u) != 0u));
+        }
+    }
+    let scaled = colour * effect.color.w;
+    var encoded: vec3<f32>;
+    if (output_tag == 11u) {
+        encoded = finish_hlg(scaled);
+    } else {
+        encoded = vec3<f32>(
+            profile_encode(scaled.r, output_tag, effect.extra3),
+            profile_encode(scaled.g, output_tag, effect.extra3),
+            profile_encode(scaled.b, output_tag, effect.extra3),
         );
     }
-    if ((flags & 2u) != 0u && gamut_tag != 0u) {
-        colour = color_space_transform_gamut(
-            colour,
-            gamut_tag,
-            effect.extra1.w,
-            effect.extra2.x,
-        );
-    }
-    if ((flags & 16u) != 0u) {
-        colour = color_space_transform_ootf(colour, false);
-    } else if ((flags & 32u) != 0u) {
-        colour = color_space_transform_ootf(colour, true);
-    }
-    return vec4<f32>(
-        profile_encode(colour.r, output_tag, effect.extra3),
-        profile_encode(colour.g, output_tag, effect.extra3),
-        profile_encode(colour.b, output_tag, effect.extra3),
-        pixel.a,
-    );
+    return select(pixel, vec4<f32>(encoded, pixel.a), point_rgb_finite(encoded));
 }
 
 fn aces_transform_signed_pow(value: f32, exponent: f32) -> f32 {
