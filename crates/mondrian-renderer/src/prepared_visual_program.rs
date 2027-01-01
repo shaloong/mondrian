@@ -3076,7 +3076,8 @@ pub struct PreparedVisualProgramCacheDiagnostics {
 /// Entry and conservative logical-byte grant for one visual-program owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreparedVisualProgramCacheConfig {
-    /// Maximum exact Sequence/definition revisions retained.
+    /// Maximum exact Sequence/definition revisions retained. The separate
+    /// negative cache is also bounded by this many small diagnostic records.
     pub max_entries: usize,
     /// Maximum aggregate conservative logical bytes retained.
     pub max_retained_bytes: usize,
@@ -3156,7 +3157,8 @@ pub struct PreparedVisualProgramCache {
     scope_rotations: u64,
     author_snapshot: Option<PreparedVisualAuthorSnapshotIdentity>,
     author_snapshot_bindings: HashMap<SequenceId, AuthorSnapshotProgramBinding>,
-    author_snapshot_failures: HashMap<SequenceId, AuthorSnapshotBindingFailure>,
+    // Most recent first. Failure traffic must not evict a usable program.
+    author_snapshot_failures: VecDeque<(SequenceId, AuthorSnapshotBindingFailure)>,
     author_snapshot_binding_hits: u64,
     author_snapshot_binding_misses: u64,
     author_snapshot_binding_rotations: u64,
@@ -3212,7 +3214,7 @@ impl PreparedVisualProgramCache {
             scope_rotations: 0,
             author_snapshot: None,
             author_snapshot_bindings: HashMap::new(),
-            author_snapshot_failures: HashMap::new(),
+            author_snapshot_failures: VecDeque::new(),
             author_snapshot_binding_hits: 0,
             author_snapshot_binding_misses: 0,
             author_snapshot_binding_rotations: 0,
@@ -3241,12 +3243,13 @@ impl PreparedVisualProgramCache {
         self.config = config;
         self.lut_cache.reconfigure(config.lut_cache);
         self.trim_to_config();
-        self.author_snapshot_failures.retain(|_, failure| {
+        self.author_snapshot_failures.retain(|(_, failure)| {
             !matches!(
                 &failure.error,
                 PreparedVisualProgramBindError::ResidencyRejected { .. }
             )
         });
+        self.author_snapshot_failures.truncate(config.max_entries);
     }
 
     /// Start a fresh Authoring/Open lifetime and retire every prior program.
@@ -3302,14 +3305,17 @@ impl PreparedVisualProgramCache {
             self.author_snapshot_bindings.remove(&sequence.id);
         }
 
-        if let Some(failure) = self.author_snapshot_failures.get(&sequence.id)
+        if let Some(index) =
+            self.author_snapshot_failures.iter().position(|(id, _)| *id == sequence.id)
+            && let Some((id, failure)) = self.author_snapshot_failures.remove(index)
             && failure.sequence_revision == sequence.revision
             && failure.effect_registry_revision == registry_revision
         {
             self.author_snapshot_failure_hits = self.author_snapshot_failure_hits.saturating_add(1);
-            return Err(failure.error.clone());
+            let error = failure.error.clone();
+            self.author_snapshot_failures.push_front((id, failure));
+            return Err(error);
         }
-        self.author_snapshot_failures.remove(&sequence.id);
         self.author_snapshot_binding_misses = self.author_snapshot_binding_misses.saturating_add(1);
 
         let program = match self.prepare(sequence) {
@@ -3461,7 +3467,7 @@ impl PreparedVisualProgramCache {
     /// Drop every revision for one Sequence.
     pub fn invalidate_sequence(&mut self, sequence_id: SequenceId) {
         self.author_snapshot_bindings.remove(&sequence_id);
-        self.author_snapshot_failures.remove(&sequence_id);
+        self.author_snapshot_failures.retain(|(id, _)| *id != sequence_id);
         let keys = self
             .entries
             .keys()
@@ -3524,10 +3530,14 @@ impl PreparedVisualProgramCache {
         effect_registry_revision: u64,
         error: PreparedVisualProgramBindError,
     ) {
-        self.author_snapshot_failures.insert(
+        if self.config.max_entries == 0 {
+            return;
+        }
+        self.author_snapshot_failures.truncate(self.config.max_entries - 1);
+        self.author_snapshot_failures.push_front((
             sequence_id,
             AuthorSnapshotBindingFailure { sequence_revision, effect_registry_revision, error },
-        );
+        ));
     }
 
     fn touch(&mut self, key: ScopedPreparedVisualProgramKey) {
@@ -5164,6 +5174,30 @@ pub(crate) mod tests {
         assert_eq!(diagnostics.author_fingerprint_evaluations, 1);
         assert_eq!(diagnostics.author_snapshot_failure_hits, 1);
         assert_eq!(diagnostics.rejected_residency, 1);
+    }
+
+    #[test]
+    fn long_author_snapshot_bounds_failure_residency_and_reuses_hot_failures() {
+        let hot = single_solid_sequence(None);
+        let snapshot = PreparedVisualAuthorSnapshotIdentity::new(11);
+        let mut cache =
+            PreparedVisualProgramCache::with_config(PreparedVisualProgramCacheConfig::new(4, 0));
+        for _ in 0..128 {
+            for sequence in [&hot, &single_solid_sequence(None)] {
+                assert!(matches!(
+                    cache.bind_author_snapshot(snapshot, sequence),
+                    Err(PreparedVisualProgramBindError::ResidencyRejected { .. })
+                ));
+            }
+            assert!(cache.author_snapshot_failures.len() <= 4);
+        }
+        assert_eq!(cache.author_snapshot_failures.len(), 4);
+        assert_eq!(cache.author_snapshot_failures[1].0, hot.id);
+        cache.invalidate_sequence(hot.id);
+        assert_eq!(cache.author_snapshot_failures.len(), 3);
+        cache.reconfigure(PreparedVisualProgramCacheConfig::new(0, 0));
+        assert!(cache.bind_author_snapshot(snapshot, &hot).is_err());
+        assert!(cache.author_snapshot_failures.is_empty());
     }
 
     #[test]
