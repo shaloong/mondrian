@@ -463,7 +463,7 @@ fn estimate_ns(
                 }
                 let passes = f64::from(*draw_passes);
                 gpu += *draw_pixels as f64 * gpu_ns_per_px(pass) + passes * GPU_PASS_OVERHEAD_NS;
-                if *scratch_textures > 0 {
+                if super::needs_spatial_pool(*scratch_textures) {
                     gpu += copy_out_ns(pixels);
                 }
                 // Selected kernels have per-dispatch rates, others include every pass.
@@ -1491,11 +1491,9 @@ mod tests {
         let expected_gpu = GPU_CHAIN_SETUP_NS
             + first_pixels * gpu_ns_per_px(&expansion)
             + GPU_PASS_OVERHEAD_NS
-            + copy_out_ns(first_pixels)
             + point_stage_ns(first_pixels, 1)
             + final_pixels * gpu_ns_per_px(&later_expansion)
             + GPU_PASS_OVERHEAD_NS
-            + copy_out_ns(final_pixels)
             + upload_ns(source_pixels);
         let expected_cpu = CPU_CHAIN_SETUP_NS
             + first_pixels * cpu_ns_per_px(&expansion)

@@ -2413,39 +2413,22 @@ impl GpuFrameCompositor {
                                 pass: spatial_failure_pass(&error),
                                 detail: error.to_string(),
                             })?;
-                    } else if *scratch_textures == 0 {
-                        // Dedicated encoders have already handled their own targets.
-                        // The remaining direct kernels use the destination as their
-                        // only plane, even if another stage reserves a scratch pool.
-                        if pass.auxiliary_slot().is_some() {
-                            return Err(GpuCompositeError::SpatialChainFailed {
-                                pass: pass.name(),
-                                detail: "auxiliary pass requires an explicit destination binding"
-                                    .into(),
-                            });
-                        }
-                        self.spatial
-                            .record(
-                                device,
-                                encoder,
-                                pass,
-                                &current_texture,
-                                std::slice::from_ref(&output.resource().texture),
-                                width,
-                                height,
-                            )
-                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
-                                pass: pass.name(),
-                                detail: error.to_string(),
-                            })?;
                     } else {
-                        // The pool holds `max(pass count) + 1` textures so no
-                        // stage's destination aliases its own source; the guard
-                        // here proves the kernel's declared pass count fits.
-                        let scratch = {
-                            let mut pool = self.spatial_scratch.lock();
-                            pool.acquire(device, width, height, chain.scratch_texture_request())
-                        };
+                        // Every stage owns a distinct output. Only rotating
+                        // multi-plane kernels need a pool and a copy-out.
+                        let pooled;
+                        let scratch =
+                            if !crate::spatial_driver::needs_spatial_pool(*scratch_textures) {
+                                std::slice::from_ref(&output.resource().texture)
+                            } else {
+                                pooled = self.spatial_scratch.lock().acquire(
+                                    device,
+                                    width,
+                                    height,
+                                    chain.scratch_texture_request(),
+                                );
+                                pooled.as_slice()
+                            };
                         if scratch.len() < usize::try_from(*scratch_textures).unwrap_or(usize::MAX)
                         {
                             return Err(GpuCompositeError::SpatialChainFailed {
@@ -2477,7 +2460,7 @@ impl GpuFrameCompositor {
                                 &current_texture,
                                 &resource.resource().texture,
                                 &scratch[0],
-                                &scratch,
+                                scratch,
                                 binding.transform,
                             )
                         } else {
@@ -2486,7 +2469,7 @@ impl GpuFrameCompositor {
                                 encoder,
                                 pass,
                                 &current_texture,
-                                &scratch,
+                                scratch,
                                 width,
                                 height,
                             )
@@ -2497,25 +2480,23 @@ impl GpuFrameCompositor {
                                 detail: error.to_string(),
                             }
                         })?;
-                        // `record` returns one of the rotating scratch textures,
-                        // whose identity depends on the kernel's pass table; copy
-                        // it out so every stage hands a table resource to the next
-                        // one and to the layer draw.
-                        encoder.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &produced,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &output.resource().texture,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                        );
+                        if produced != output.resource().texture {
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &produced,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &output.resource().texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                            );
+                        }
                     }
                     let handle = output.handle().clone();
                     table.insert(output).map_err(GpuCompositeError::ResourceTable)?;
@@ -19267,8 +19248,9 @@ mod tests {
         let dci_plan =
             gpu_spatial_chain_plan_with_auxiliary(&plan, 4096, 2160, &[0, 1, 2, 3]).unwrap();
         assert_eq!(dci_plan.spatial_passes, 4);
-        assert_eq!(dci_plan.scratch_textures, 2);
-        assert_eq!(dci_plan.scratch_bytes, 283_115_520);
+        assert_eq!(dci_plan.scratch_textures, 0);
+        assert_eq!(dci_plan.scratch_bytes, 0);
+        assert_eq!(dci_plan.stage_outputs.bytes, 4 * 4096 * 2160 * 16);
         let mut handles = Vec::new();
         let mut cpu_inputs = Vec::new();
         for (i, ((width, height, _), pixels)) in specs.into_iter().zip(&references).enumerate() {
@@ -23434,8 +23416,8 @@ colorspaces:
                 "{label}: no point stage"
             );
             assert_eq!(
-                diagnostics.spatial_scratch_textures_peak, 2,
-                "{label}: source plus one destination plane"
+                diagnostics.spatial_scratch_textures_peak, 0,
+                "{label}: writes directly to the table"
             );
             assert_eq!(
                 diagnostics.cpu_fallback_composites, 0,
@@ -23794,8 +23776,8 @@ colorspaces:
                 "{label}: the chain records one draw"
             );
             assert_eq!(
-                diagnostics.spatial_scratch_textures_peak, 2,
-                "{label}: source plus one destination plane"
+                diagnostics.spatial_scratch_textures_peak, 0,
+                "{label}: writes directly to the table"
             );
             assert_eq!(
                 diagnostics.cpu_fallback_composites, 0,
@@ -23976,8 +23958,8 @@ colorspaces:
                 "{label}: the chain records one draw"
             );
             assert_eq!(
-                diagnostics.spatial_scratch_textures_peak, 2,
-                "{label}: source plus one destination plane"
+                diagnostics.spatial_scratch_textures_peak, 0,
+                "{label}: writes directly to the table"
             );
             assert_eq!(
                 diagnostics.spatial_point_stages, 0,
@@ -24078,7 +24060,7 @@ colorspaces:
                     || (after[2] - before[2]).abs() > 1.0e-6));
             assert_eq!(diagnostics.spatial_effect_layers, 1);
             assert_eq!(diagnostics.spatial_effect_passes, 1);
-            assert_eq!(diagnostics.spatial_scratch_textures_peak, 2);
+            assert_eq!(diagnostics.spatial_scratch_textures_peak, 0);
             assert_eq!(diagnostics.spatial_point_stages, 0);
             assert_eq!(diagnostics.cpu_fallback_composites, 0);
             let max_error = max_spatial_float_error(&expected, &actual);
@@ -26524,7 +26506,7 @@ colorspaces:
                 )
                 .expect("record a compound blur pass");
             assert_eq!(record.diagnostics.spatial_effect_passes, 1);
-            assert_eq!(record.diagnostics.spatial_scratch_textures_peak, 2);
+            assert_eq!(record.diagnostics.spatial_scratch_textures_peak, 0);
             let actual = readback_composite_output(
                 &context,
                 encoder,
@@ -27133,7 +27115,7 @@ colorspaces:
             assert!(actual.iter().any(|pixel| pixel[3] > 0.0));
             assert_eq!(diagnostics.spatial_effect_layers, 1);
             assert_eq!(diagnostics.spatial_effect_passes, 1);
-            assert_eq!(diagnostics.spatial_scratch_textures_peak, 2);
+            assert_eq!(diagnostics.spatial_scratch_textures_peak, 0);
             assert_eq!(diagnostics.spatial_point_stages, 0);
             assert_eq!(diagnostics.cpu_fallback_composites, 0);
             let max_error = max_spatial_float_error(&expected, &actual);
@@ -27277,7 +27259,7 @@ colorspaces:
         assert_eq!(actual[(height / 2 * width + width / 2) as usize], [0.0; 4]);
         assert_eq!(diagnostics.spatial_effect_layers, 1);
         assert_eq!(diagnostics.spatial_effect_passes, 1);
-        assert_eq!(diagnostics.spatial_scratch_textures_peak, 2);
+        assert_eq!(diagnostics.spatial_scratch_textures_peak, 0);
         assert_eq!(diagnostics.spatial_point_stages, 0);
         assert_eq!(diagnostics.cpu_fallback_composites, 0);
         let max_error = max_spatial_float_error(&expected, &actual);
@@ -27495,7 +27477,10 @@ colorspaces:
             assert_eq!(actual[centre], pixels[centre]);
             assert_eq!(diagnostics.spatial_effect_layers, 1);
             assert_eq!(diagnostics.spatial_effect_passes, u64::from(passes));
-            assert_eq!(diagnostics.spatial_scratch_textures_peak, passes + 1);
+            assert_eq!(
+                diagnostics.spatial_scratch_textures_peak,
+                if passes == 1 { 0 } else { 3 }
+            );
             assert_eq!(diagnostics.spatial_point_stages, 0);
             assert_eq!(diagnostics.cpu_fallback_composites, 0);
             let max_error = max_spatial_float_error(&expected, &actual);
@@ -29381,19 +29366,78 @@ colorspaces:
     }
 
     #[tokio::test]
-    async fn spatial_chain_runs_point_spatial_point_stages_in_order() {
-        use mondrian_effects::{
-            compile_reference_render_graph, EffectFloatFrameView, EffectFrameExtent,
-            EffectGraphBuilderState, EffectRenderOp, EffectValueFormat, EffectWorkingPrecision,
-            InvertChannels, TwirlGrade,
-        };
+    async fn spatial_chain_pool_respects_retention_and_exact_request_size() {
+        let context = crate::GpuContext::new().await.expect("GPU scratch pool");
+        let device = &context.device;
+        let mut pool = GpuSpatialScratchPool::with_budget(2 * 64 * 64 * 16);
+        assert!(pool.acquire(device, 64, 64, 0).is_empty());
+        assert_eq!(pool.diagnostics().extents, 0);
+        let held = pool.acquire(device, 64, 64, 2);
+        assert_eq!(pool.acquire(device, 64, 64, 1), held[..1]);
+        drop(held);
+        assert_eq!(pool.acquire(device, 256, 256, 1).len(), 1);
+        assert_eq!(pool.diagnostics().retained_textures, 2);
+        assert_eq!(pool.acquire(device, 128, 32, 1).len(), 1);
+        let evidence = pool.diagnostics();
+        assert_eq!(evidence.retained_textures, 1);
+        assert_eq!(evidence.retained_bytes, 128 * 32 * 16);
+        assert_eq!(evidence.peak_bytes, 2 * 64 * 64 * 16);
+    }
 
+    #[tokio::test]
+    #[ignore = "physical UHD compositor and full-frame float reference"]
+    async fn physical_uhd_point_remap_point_residency() {
+        let context = crate::GpuContext::new().await.expect("physical GPU");
+        check_point_spatial_point(
+            &context,
+            3840,
+            2160,
+            mondrian_effects::EffectRenderOp::ChromaticAberrationRemoval {
+                grade: mondrian_effects::ChromaticAberrationRemovalGrade::new(
+                    5.,
+                    -5.,
+                    10.,
+                    [0.5, 0.5],
+                )
+                .unwrap(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn spatial_chain_runs_point_spatial_point_stages_in_order() {
         let Ok(context) = crate::GpuContext::new().await else {
             eprintln!("skipping point/spatial/point chain test: no GPU adapter available");
             return;
         };
-        let width = 11;
-        let height = 9;
+        let (width, height) = (11, 9);
+        check_point_spatial_point(
+            &context,
+            width,
+            height,
+            mondrian_effects::EffectRenderOp::Twirl {
+                grade: mondrian_effects::TwirlGrade::new(
+                    -35.0,
+                    70.0,
+                    [width as f32 * 0.4, height as f32 * 0.6],
+                )
+                .expect("valid twirl grade"),
+            },
+        );
+    }
+
+    fn check_point_spatial_point(
+        context: &crate::GpuContext,
+        width: u32,
+        height: u32,
+        op: mondrian_effects::EffectRenderOp,
+    ) {
+        use mondrian_effects::{
+            compile_reference_render_graph, EffectFloatFrameView, EffectFrameExtent,
+            EffectGraphBuilderState, EffectRenderOp, EffectValueFormat, EffectWorkingPrecision,
+            InvertChannels,
+        };
+
         let pixels = spatial_test_pixels(width, height);
         let frame = spatial_test_frame(&pixels, width, height);
         let mut builder = EffectGraphBuilderState::new();
@@ -29401,10 +29445,7 @@ colorspaces:
             grade: mondrian_effects::BrightnessContrastGrade::new(40.0, 20.0, false)
                 .expect("valid brightness contrast grade"),
         });
-        builder.append_unary(EffectRenderOp::Twirl {
-            grade: TwirlGrade::new(-35.0, 70.0, [width as f32 * 0.4, height as f32 * 0.6])
-                .expect("valid twirl grade"),
-        });
+        builder.append_unary(op);
         builder.append_unary(EffectRenderOp::Invert {
             channels: InvertChannels::Rgb,
             blend_with_original: 0.25,
@@ -29418,13 +29459,15 @@ colorspaces:
 
         let layer = spatial_test_layer(&frame);
         let entries = [GpuCompositeSpatialLayer { layer, spatial_plan: Some(&pipeline) }];
-        let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
-            &context,
+        let ((actual, diagnostics), compositor) = readback_spatial_test_composite_with_compositor(
+            context,
             &entries,
             width,
             height,
             WorkingColorSpace::LinearRec709,
         );
+        assert_eq!(compositor.spatial_scratch_diagnostics().peak_bytes, 0);
+        assert_eq!(diagnostics.cpu_fallback_composites, 0);
 
         let expected = mondrian_effects::apply_compiled_effect_graph_rgba_f32(
             EffectFloatFrameView::new(
@@ -29442,6 +29485,12 @@ colorspaces:
         )
         .expect("CPU float reference");
         assert_spatial_chain_matches(expected.pixels(), &actual);
+        assert!(max_spatial_float_error(&pixels, &actual) > 0.1);
+        eprintln!(
+            "point/spatial/point {width}x{height} max_abs_error={} workspace_bytes={}",
+            max_spatial_float_error(expected.pixels(), &actual),
+            diagnostics.spatial_scratch_bytes_peak
+        );
         assert_eq!(diagnostics.spatial_point_stages, 2);
         assert_eq!(diagnostics.spatial_effect_passes, 1);
         assert_eq!(diagnostics.spatial_effect_layers, 1);

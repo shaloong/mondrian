@@ -1898,19 +1898,24 @@ impl EffectSpatialGpu {
         pass: &EffectGpuSpatialPass,
     ) -> Result<u32, EffectSpatialGpuError> {
         match pass {
-            EffectGpuSpatialPass::ThreeWayColor { .. } | EffectGpuSpatialPass::ChromaticAberration { .. } => Ok(0),
-            EffectGpuSpatialPass::PrismBlur { grade } => Ok(PrismPlan::Prism(*grade).scratch_planes()),
+            EffectGpuSpatialPass::ThreeWayColor { .. }
+            | EffectGpuSpatialPass::ChromaticAberration { .. } => Ok(0),
+            EffectGpuSpatialPass::PrismBlur { grade } => {
+                Ok(PrismPlan::Prism(*grade).scratch_planes())
+            }
             EffectGpuSpatialPass::Sharpen { .. } => Ok(0),
             EffectGpuSpatialPass::EyedropperFill { .. } => Ok(0),
             EffectGpuSpatialPass::PointTrails { .. } => Ok(0),
             EffectGpuSpatialPass::MotionWarp { .. } => Ok(0),
-            EffectGpuSpatialPass::KeyMatte { .. } | EffectGpuSpatialPass::AutoCorrect {..}=> Ok(0),
-            EffectGpuSpatialPass::ShadowHighlight { .. } => Ok(0),
-            EffectGpuSpatialPass::UnsharpMask { gain, .. } => {
-                Ok(if *gain == 0.0 { 1 } else { 2 })
+            EffectGpuSpatialPass::KeyMatte { .. } | EffectGpuSpatialPass::AutoCorrect { .. } => {
+                Ok(0)
             }
-            EffectGpuSpatialPass::GaussianBlur { .. } | EffectGpuSpatialPass::BoxBlur { .. } => Ok(BoxBlurPlan::new(pass)?.planes()),
-            EffectGpuSpatialPass::DirectionalBlur{..}=>{
+            EffectGpuSpatialPass::ShadowHighlight { .. } => Ok(0),
+            EffectGpuSpatialPass::UnsharpMask { gain, .. } => Ok(if *gain == 0.0 { 1 } else { 2 }),
+            EffectGpuSpatialPass::GaussianBlur { .. } | EffectGpuSpatialPass::BoxBlur { .. } => {
+                Ok(BoxBlurPlan::new(pass)?.planes())
+            }
+            EffectGpuSpatialPass::DirectionalBlur { .. } => {
                 BoxBlurPlan::for_pass(pass)?;
                 Ok(0)
             }
@@ -1929,9 +1934,12 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::VrConverter { .. } | EffectGpuSpatialPass::Offset { .. } => Ok(0),
             EffectGpuSpatialPass::Convolution { .. } | EffectGpuSpatialPass::Flip { .. } => Ok(0),
             EffectGpuSpatialPass::Ripple { .. } => Ok(0),
-            EffectGpuSpatialPass::RadialBlur { .. } | EffectGpuSpatialPass::WaveWarp { .. } => Ok(0),
+            EffectGpuSpatialPass::RadialBlur { .. } | EffectGpuSpatialPass::WaveWarp { .. } => {
+                Ok(0)
+            }
             EffectGpuSpatialPass::Transform { .. } => Ok(1),
-            EffectGpuSpatialPass::StabilizationWarp { .. } | EffectGpuSpatialPass::CornerPin { .. } => Ok(1),
+            EffectGpuSpatialPass::StabilizationWarp { .. }
+            | EffectGpuSpatialPass::CornerPin { .. } => Ok(1),
             EffectGpuSpatialPass::TurbulentDisplace { .. } => Ok(1),
             EffectGpuSpatialPass::FractalNoise { .. } => Ok(1),
             // Two blur passes feed one composite pass.
@@ -2045,7 +2053,9 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Highlight { .. } => Ok(1),
             // Intermediate grids and coverage planes are budgeted by their plans.
             EffectGpuSpatialPass::Mosaic { .. } => Ok(0),
-            EffectGpuSpatialPass::SphereGrid { .. } | EffectGpuSpatialPass::PaintBucket { .. } | EffectGpuSpatialPass::Equalize { .. } => Ok(0),
+            EffectGpuSpatialPass::SphereGrid { .. }
+            | EffectGpuSpatialPass::PaintBucket { .. }
+            | EffectGpuSpatialPass::Equalize { .. } => Ok(0),
             EffectGpuSpatialPass::DropShadow { .. } => Ok(0),
             // The projection, the tap average and the composite all happen in
             // one full-screen draw over the source.
@@ -2060,27 +2070,45 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::CameraView { .. } => Ok(1),
             EffectGpuSpatialPass::GrowBounds { .. } => Ok(1),
             EffectGpuSpatialPass::Smear { .. } | EffectGpuSpatialPass::Reshape { .. } => Ok(1),
-            EffectGpuSpatialPass::ContourLightsPath { .. } | EffectGpuSpatialPass::MaskPathStroke { .. } | EffectGpuSpatialPass::ParticleSystem { .. } => Ok(0),
+            EffectGpuSpatialPass::ContourLightsPath { .. }
+            | EffectGpuSpatialPass::MaskPathStroke { .. }
+            | EffectGpuSpatialPass::ParticleSystem { .. } => Ok(0),
             EffectGpuSpatialPass::DetailPreservingUpscale { .. } => Ok(1),
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
-            EffectGpuSpatialPass::MultiIdMatte { .. } | EffectGpuSpatialPass::DataMatte { .. } | EffectGpuSpatialPass::AmbientOcclusion { .. } | EffectGpuSpatialPass::ChannelExtract { .. } | EffectGpuSpatialPass::FieldDepth { .. } => Ok(0),
+            EffectGpuSpatialPass::MultiIdMatte { .. }
+            | EffectGpuSpatialPass::DataMatte { .. }
+            | EffectGpuSpatialPass::AmbientOcclusion { .. }
+            | EffectGpuSpatialPass::ChannelExtract { .. }
+            | EffectGpuSpatialPass::FieldDepth { .. } => Ok(0),
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
             EffectGpuSpatialPass::CropZoom { .. } => Ok(0),
-            EffectGpuSpatialPass::EnvironmentMap { .. } | EffectGpuSpatialPass::SurfaceMap { .. } | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
+            EffectGpuSpatialPass::EnvironmentMap { .. }
+            | EffectGpuSpatialPass::SurfaceMap { .. }
+            | EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
             EffectGpuSpatialPass::PixelBurst { .. } => Ok(0),
             EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
-            EffectGpuSpatialPass::Liquify { .. } | EffectGpuSpatialPass::MotionTile { .. }
-            | EffectGpuSpatialPass::Kaleidoscope { .. } | EffectGpuSpatialPass::Bevel { .. }
-            | EffectGpuSpatialPass::Scatter { .. } | EffectGpuSpatialPass::BrushStrokes { .. } => Ok(0),
+            EffectGpuSpatialPass::Liquify { .. }
+            | EffectGpuSpatialPass::MotionTile { .. }
+            | EffectGpuSpatialPass::Kaleidoscope { .. }
+            | EffectGpuSpatialPass::Bevel { .. }
+            | EffectGpuSpatialPass::Scatter { .. }
+            | EffectGpuSpatialPass::BrushStrokes { .. } => Ok(0),
             EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
-                Err(EffectSpatialGpuError::UnsupportedPass("ocio_color_space_transform_requires_color_runtime"))
+                Err(EffectSpatialGpuError::UnsupportedPass(
+                    "ocio_color_space_transform_requires_color_runtime",
+                ))
             }
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
             EffectGpuSpatialPass::Caustics { .. } => Ok(0),
-            EffectGpuSpatialPass::Shatter { .. } | EffectGpuSpatialPass::Foam { .. } | EffectGpuSpatialPass::StabilizationReprojection { .. } | EffectGpuSpatialPass::WaveWorld { .. } | EffectGpuSpatialPass::CardField { .. } | EffectGpuSpatialPass::TimeDisplacement { .. }
+            EffectGpuSpatialPass::Shatter { .. }
+            | EffectGpuSpatialPass::Foam { .. }
+            | EffectGpuSpatialPass::StabilizationReprojection { .. }
+            | EffectGpuSpatialPass::WaveWorld { .. }
+            | EffectGpuSpatialPass::CardField { .. }
+            | EffectGpuSpatialPass::TimeDisplacement { .. }
             | EffectGpuSpatialPass::Fog3D { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
@@ -2110,17 +2138,11 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::ChannelCombinerLayer { .. }
             | EffectGpuSpatialPass::SetMatte { .. }
             | EffectGpuSpatialPass::DisplacementMap { .. }
-            // One draw folds the reference sample and the five grade branches
-            // into the written texel, so the pool is `pass_count + 1` = two
-            // textures. At UHD that is 2 x 132,710,400 = 265,420,800 B and at
-            // DCI 4K 2 x 141,557,760 = 283,115,520 B.
             | EffectGpuSpatialPass::Blend { .. }
             | EffectGpuSpatialPass::Calculations { .. }
             | EffectGpuSpatialPass::SetChannels { .. }
             | EffectGpuSpatialPass::AnaglyphStereo { .. } => Ok(1),
-            // One draw folds the auxiliary sample, the fifteen operators, the
-            // overflow rule and the channel mode into the written texel, so the
-            // pool is `pass_count + 1` = two textures (design §6). The `scale`
+            // One draw writes directly to the table. The `scale`
             // overflow rule is deliberately refused: it needs a whole-frame
             // low/high reduction, so the pass declines the layer and the driver
             // plans the CPU kernel instead of recording a partial GPU chain.
@@ -2133,22 +2155,8 @@ impl EffectSpatialGpu {
                     ))
                 }
             }
-            // One draw folds the blur-map sample and the 25 disc samples into
-            // the written texel, so the pool is `pass_count + 1` = two textures
-            // (design §6). At UHD that is 2 x 132,710,400 = 265,420,800 B and
-            // at DCI 4K 2 x 141,557,760 = 283,115,520 B.
             EffectGpuSpatialPass::CompoundBlur { .. } => Ok(1),
-            // One draw folds the four height samples, the central difference and
-            // the shade into the written texel, so the pool is
-            // `pass_count + 1` = two textures (design §5). At UHD that is
-            // 2 x 132,710,400 = 265,420,800 B and at DCI 4K
-            // 2 x 141,557,760 = 283,115,520 B.
             EffectGpuSpatialPass::Texturize { .. } => Ok(1),
-            // One draw folds the source resample, the window shape, the fill,
-            // the border ring and the analytic shadow into the written texel,
-            // so the pool is `pass_count + 1` = two textures (design §3). At UHD
-            // that is 2 x 132,710,400 = 265,420,800 B and at DCI 4K
-            // 2 x 141,557,760 = 283,115,520 B.
             EffectGpuSpatialPass::PictureInPicture { .. } => Ok(1),
         }
     }

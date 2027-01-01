@@ -42,6 +42,12 @@ pub const GPU_SPATIAL_MAX_RASTER_DIMENSION: u32 = 8192;
 /// Bytes per pixel of the fixed `Rgba32Float` spatial working format.
 const GPU_SPATIAL_BYTES_PER_PIXEL: u64 = 16;
 
+/// One destination can always be the frame-table output. Multiple rotating
+/// planes require an independent pool and a final copy to the table.
+pub(crate) const fn needs_spatial_pool(planes: u32) -> bool {
+    planes > 1
+}
+
 /// One resolved stage of a GPU spatial effect chain.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GpuSpatialStagePlan {
@@ -58,7 +64,7 @@ pub enum GpuSpatialStagePlan {
         input_bounds: EffectRasterBounds,
         /// Grid written by the stage.
         output_extent: EffectFrameExtent,
-        /// Texture passes the kernel's pass table needs from the scratch pool.
+        /// Plane count for the recording API. Zero and one write directly to the table.
         scratch_textures: u32,
         /// Render passes executed, including direct-output stages.
         draw_passes: u32,
@@ -248,6 +254,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     let mut spatial_passes = 0_u32;
     let mut point_stages = 0_u32;
     let mut largest_pass_count = 0_u32;
+    let mut single_plane_working_set = 0_u64;
     let mut direct_scratch_textures = 0_u64;
     let mut retain_planes = |count: u64| {
         direct_scratch_textures = direct_scratch_textures.saturating_add(count);
@@ -1087,11 +1094,25 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                 } else {
                     match EffectSpatialGpu::texture_pass_count(pass) {
                         Ok(passes) => {
-                            if passes > 0 {
-                                scratch_extents.insert(output);
-                                workspace.table_output(output);
-                            } else {
-                                workspace.direct(output, 0);
+                            match passes {
+                                0 => workspace.direct(output, 0),
+                                1 => {
+                                    // The input and output are distinct frame-table handles.
+                                    // Keep the per-kernel raster limit, without charging
+                                    // either handle again as a pooled texture.
+                                    single_plane_working_set = single_plane_working_set.max(
+                                        texture_bytes(input_extent.width(), input_extent.height())
+                                            .saturating_add(texture_bytes(
+                                                output.width(),
+                                                output.height(),
+                                            )),
+                                    );
+                                    workspace.table_output(output);
+                                }
+                                _ => {
+                                    scratch_extents.insert(output);
+                                    workspace.table_output(output);
+                                }
                             }
                             // The inner/outer key's draw count is authored (2 to
                             // 5) while the texture-pass count only sizes the
@@ -1154,7 +1175,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     }
 
     // A nonempty pool needs one extra plane to avoid aliasing.
-    let scratch_textures = if largest_pass_count == 0 {
+    let scratch_textures = if !needs_spatial_pool(largest_pass_count) {
         0
     } else {
         usize::try_from(largest_pass_count).unwrap_or(usize::MAX).saturating_add(1)
@@ -1166,7 +1187,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
         .unwrap_or(u64::MAX)
         .saturating_mul(pixels)
         .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
-    workspace.remaining(scratch_bytes)?;
+    workspace.remaining(scratch_bytes.max(single_plane_working_set))?;
 
     Ok(GpuSpatialChainPlan {
         stages,
@@ -1211,7 +1232,7 @@ struct GpuSpatialScratchExtent {
 ///
 /// Entries are keyed by raster extent and only ever grow, so a frame that asks
 /// for a chain it already ran allocates nothing. Extents are evicted least
-/// recently used first once the retained bytes exceed the budget.
+/// recently used first before growing the pool. Oversized requests bypass retention.
 pub struct GpuSpatialScratchPool {
     entries: HashMap<(u32, u32), GpuSpatialScratchExtent>,
     budget_bytes: u64,
@@ -1247,7 +1268,7 @@ impl GpuSpatialScratchPool {
 
     /// Acquire `count` scratch textures for one raster extent.
     ///
-    /// The entry grows to `count` and is never shrunk, so repeated frames reuse
+    /// A cacheable entry grows to `count` and is never shrunk, so repeated frames reuse
     /// the same backend textures. The returned textures are ordered and stable
     /// within an extent; a caller must not sample and render to the same index.
     pub fn acquire(
@@ -1257,27 +1278,36 @@ impl GpuSpatialScratchPool {
         height: u32,
         count: u32,
     ) -> Vec<wgpu::Texture> {
-        let key = (width, height);
-        let wanted = usize::try_from(count).unwrap_or(usize::MAX);
-        let held = self.entries.get(&key).map_or(0, |entry| entry.textures.len());
-        let missing = wanted.saturating_sub(held);
-        let mut created = Vec::with_capacity(missing);
-        for _ in 0..missing {
-            created.push(create_spatial_scratch(device, width, height));
+        if count == 0 {
+            return Vec::new();
         }
+        let key = (width, height);
+        let wanted = count as usize;
+        let bytes = texture_bytes(width, height);
+        if bytes.saturating_mul(u64::from(count)) > self.budget_bytes {
+            // An explicit retention grant may be smaller than a legal working
+            // set. Return transient handles without evicting unrelated hot entries.
+            return (0..count).map(|_| create_spatial_scratch(device, width, height)).collect();
+        }
+        let held = self.entries.get(&key).map_or(0, |entry| entry.textures.len());
+        let growth = bytes * wanted.saturating_sub(held) as u64;
+        // Release stale handles before allocating at the new resolution.
+        self.make_room(key, growth);
         let tick = self.next_tick();
         let entry = self
             .entries
             .entry(key)
             .or_insert_with(|| GpuSpatialScratchExtent { textures: Vec::new(), last_used: tick });
         entry.last_used = tick;
-        entry.textures.append(&mut created);
-        self.retained_bytes = self
-            .retained_bytes
-            .saturating_add(texture_bytes(width, height).saturating_mul(missing as u64));
-        self.trim_to_budget(key);
+        if wanted > held {
+            entry
+                .textures
+                .resize_with(wanted, || create_spatial_scratch(device, width, height));
+        }
+        let planes = entry.textures[..wanted].to_vec();
+        self.retained_bytes += growth;
         self.observe_peak();
-        self.entries.get(&key).map(|entry| entry.textures.clone()).unwrap_or_default()
+        planes
     }
 
     /// Current retained-texture evidence.
@@ -1310,8 +1340,8 @@ impl GpuSpatialScratchPool {
         self.peak_bytes = self.peak_bytes.max(self.retained_bytes);
     }
 
-    fn trim_to_budget(&mut self, keep: (u32, u32)) {
-        while self.retained_bytes > self.budget_bytes {
+    fn make_room(&mut self, keep: (u32, u32), growth: u64) {
+        while self.retained_bytes > self.budget_bytes - growth {
             let victim = self
                 .entries
                 .iter()
@@ -1393,10 +1423,10 @@ mod tests {
         let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
         let plan = gpu_spatial_chain_plan(&pipeline, 1280, 720).unwrap();
         // Grading uses one colour image and two masks. The optical pass
-        // needs one more colour image. Only the last stage uses the pool.
-        assert_eq!(plan.scratch_texture_request(), 2);
+        // needs one more colour image. The last stage writes to the table.
+        assert_eq!(plan.scratch_texture_request(), 0);
         assert_eq!(plan.direct_scratch_textures, 4);
-        assert_eq!(plan.scratch_texture_demand(), Some(6));
+        assert_eq!(plan.scratch_texture_demand(), Some(4));
     }
 
     #[test]
@@ -1414,8 +1444,9 @@ mod tests {
         let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
         let plan = gpu_spatial_chain_plan(&pipeline, 4096, 2160).unwrap();
         assert_eq!(plan.spatial_passes, 1);
-        assert_eq!(plan.scratch_textures, 2);
-        assert_eq!(plan.scratch_bytes, 283_115_520);
+        assert_eq!(plan.scratch_textures, 0);
+        assert_eq!(plan.scratch_bytes, 0);
+        assert_eq!(plan.stage_outputs.bytes * 2, 283_115_520);
         assert!(matches!(
             gpu_spatial_chain_plan(&pipeline, 8192, 2160),
             Err(GpuSpatialChainBlocker::ScratchBudgetExceeded { .. })
@@ -1426,8 +1457,9 @@ mod tests {
     fn spatial_chain_chromatic_aberration_removal_fits_dci_4k() {
         let plan =
             gpu_spatial_chain_plan(&chromatic_aberration_removal_pipeline(), 4096, 2160).unwrap();
-        assert_eq!(plan.scratch_bytes, 283_115_520);
-        assert_eq!(plan.scratch_textures, 2);
+        assert_eq!(plan.scratch_bytes, 0);
+        assert_eq!(plan.stage_outputs.bytes * 2, 283_115_520);
+        assert_eq!(plan.scratch_textures, 0);
         assert_eq!(plan.spatial_passes, 1);
         assert_eq!(plan.point_stages, 0);
         assert_eq!(plan.stages.len(), 1);
@@ -1451,7 +1483,8 @@ mod tests {
     fn spatial_chain_chromatic_aberration_removal_accepts_the_exact_budget_boundary() {
         let plan =
             gpu_spatial_chain_plan(&chromatic_aberration_removal_pipeline(), 8192, 2048).unwrap();
-        assert_eq!(plan.scratch_bytes, 536_870_912);
+        assert_eq!(plan.scratch_bytes, 0);
+        assert_eq!(plan.stage_outputs.bytes * 2, 536_870_912);
     }
 
     #[test]
@@ -1757,8 +1790,9 @@ mod tests {
         let graph = compile_reference_render_graph(graph.finish()).unwrap();
         let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
         let plan = gpu_spatial_chain_plan(&pipeline, 4096, 2160).unwrap();
-        assert_eq!(plan.scratch_bytes, 283_115_520);
-        assert_eq!(plan.scratch_textures, 2);
+        assert_eq!(plan.scratch_bytes, 0);
+        assert_eq!(plan.stage_outputs.bytes * 2, 283_115_520);
+        assert_eq!(plan.scratch_textures, 0);
         assert_eq!(plan.spatial_passes, 1);
         assert_eq!(plan.point_stages, 0);
         assert!(matches!(
@@ -1809,8 +1843,9 @@ mod tests {
         let graph = compile_reference_render_graph(graph.finish()).unwrap();
         let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
         let plan = gpu_spatial_chain_plan(&pipeline, 4096, 2160).unwrap();
-        assert_eq!(plan.scratch_bytes, 283_115_520);
-        assert_eq!(plan.scratch_textures, 2);
+        assert_eq!(plan.scratch_bytes, 0);
+        assert_eq!(plan.stage_outputs.bytes * 2, 283_115_520);
+        assert_eq!(plan.scratch_textures, 0);
         assert_eq!(plan.spatial_passes, 1);
         assert_eq!(plan.point_stages, 0);
         assert!(matches!(
@@ -1831,7 +1866,7 @@ mod tests {
 
         for (mode, passes, scratch_bytes) in [
             (BlankingFillMode::Stretch, 2_u32, 424_673_280),
-            (BlankingFillMode::Warp, 1, 283_115_520),
+            (BlankingFillMode::Warp, 1, 0),
         ] {
             let grade = BlankingFillGrade::new(BlankingFillParameters {
                 mode,
@@ -1844,7 +1879,7 @@ mod tests {
             let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
             let plan = gpu_spatial_chain_plan(&pipeline, 4096, 2160).unwrap();
             assert_eq!(plan.scratch_bytes, scratch_bytes);
-            assert_eq!(plan.scratch_textures, (passes + 1) as usize);
+            assert_eq!(plan.scratch_textures, if passes == 1 { 0 } else { 3 });
             assert_eq!(plan.spatial_passes, passes);
             assert_eq!(plan.point_stages, 0);
             assert!(matches!(
