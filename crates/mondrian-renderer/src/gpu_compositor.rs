@@ -6512,7 +6512,7 @@ mod tests {
     };
 
     #[tokio::test]
-    #[ignore = "requires an actual wgpu adapter; root runs OLD and GREEN explicitly"]
+    #[ignore = "requires a physical wgpu adapter"]
     async fn canonical_adjustment_default_opacity_preserves_coverage_on_actual_gpu() {
         use mondrian_core::automation::{PropertyHost, PropertyMutation, PropertyValue};
         use mondrian_core::{AssetId, FramePosition, Resolution, TimelineTime};

@@ -1,14 +1,8 @@
-//! COL-01 Integrated Color Stage A+B+C integration tests.
+//! Integrated color graph and authoring tests.
 //!
-//! Covers the fresh 63-key schema and workbook order, the new `builtin.integrated_color`
-//! registry identity, hash/shape tag 204, cost 12, the reserved scratch ceiling,
-//! Float32 FullFrame admission, authored animation/placement, fail-closed
-//! validation, the six groups, rejection of incomplete 20- and 28-key
-//! layouts, every Stage B/C control and graph-vs-kernel parity.
-//! Kernel-level unit oracles live in `integrated_color.rs`; the oracle below is an
-//! independent f64 transcription of the disclosed Mondrian clean-room contract in
-//! `.work/archive/designs/col01-design.md` §4, not an Adobe/Resolve parity
-//! reference.
+//! Checks schema order, registry identity, execution limits, animation,
+//! placement and rejection of incomplete layouts. The independent f64
+//! reference below checks the color math alongside graph-to-kernel parity.
 
 use std::collections::BTreeSet;
 use std::hash::Hasher;
