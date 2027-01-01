@@ -19462,9 +19462,9 @@ fn color_space_transform_defaults_match_the_dump() {
 
     let menus = [
         ("input_color_space", "rec709", 8),
-        ("input_gamma", "linear", 7),
+        ("input_gamma", "linear", 9),
         ("output_color_space", "rec709", 7),
-        ("output_gamma", "linear", 6),
+        ("output_gamma", "linear", 8),
         ("tone_mapping_method", "none", 4),
         ("gamut_mapping_method", "none", 3),
     ];
@@ -19614,7 +19614,7 @@ fn color_space_transform_parameters_round_trip() {
         input_color_space: crate::ColorSpaceTransformSpace::AcesAp1.into(),
         input_gamma: crate::ColorSpaceTransformGamma::Srgb.into(),
         output_color_space: crate::ColorSpaceTransformSpace::P3D65,
-        output_gamma: crate::ColorSpaceTransformGamma::Gamma22,
+        output_gamma: crate::ColorSpaceTransformGamma::Gamma22.into(),
         tone_mapping_method: crate::ColorSpaceTransformToneMapping::Hable,
         gamut_mapping_method: crate::ColorSpaceTransformGamutMapping::Clip,
         swap: 1.0,
@@ -19692,9 +19692,80 @@ fn color_space_transform_custom_profile_round_trips_as_one_fused_op() {
         assert_eq!(rgb.xy()[0], [0.66, 0.33]);
         assert_eq!(rgb.xy()[3], [0.32, 0.329_016]);
         assert_eq!(curve.slope, 7.2);
-        let (_, _, tags, _, _, controls) = grade.gpu_controls();
-        assert_eq!(tags[1..3], if swap == 0. { [6., 0.] } else { [0., 6.] });
-        assert_eq!(controls[..3], [2.4, 7.2, 0.003_130_8]);
+        let controls = grade.gpu_controls();
+        assert_eq!(
+            controls.header[..2],
+            if swap == 0. { [6, 0] } else { [0, 6] }
+        );
+        assert_eq!(controls.curve[..3], [2.4, 7.2, 0.003_130_8]);
+    }
+}
+
+#[test]
+fn color_space_transform_authored_hdr_reopens_and_swaps_the_complete_endpoints() {
+    for (swap, expected_tags, code, expected) in [
+        (0., [10, 11], 0.580_688_9, 0.749_877_4),
+        (1., [11, 10], 0.749_877_4, 0.580_688_9),
+    ] {
+        let effect = author_color_space_transform(&[
+            ("input_color_space", PropertyValue::Enum("rec2020".into())),
+            ("output_color_space", PropertyValue::Enum("rec2020".into())),
+            ("input_gamma", PropertyValue::Enum("st2084".into())),
+            ("output_gamma", PropertyValue::Enum("rec2100_hlg".into())),
+            ("swap", PropertyValue::Float(swap)),
+        ]);
+        let reopened = serde_json::from_value(serde_json::to_value(effect).unwrap()).unwrap();
+        let graph = build_effect_render_graph(&[reopened], tt(0), TEST_WORKING_SPACE).unwrap();
+        let grade = color_space_transform_op(&graph).unwrap();
+        assert_eq!(grade.gpu_controls().header[..2], expected_tags);
+        let mut frame = [[code, code, code, 0.5]];
+        assert!(crate::color_space_transform_frame_f32(
+            &mut frame, 1, 1, &grade
+        ));
+        for value in &frame[0][..3] {
+            assert!((*value - expected).abs() <= 2e-6);
+        }
+        let compiled = crate::compile_reference_render_graph(graph).unwrap();
+        let plan = crate::lower_effect_graph_to_gpu_plan(&compiled).unwrap();
+        assert!(
+            matches!(plan.operations(), [crate::EffectGpuPointOp::ColorSpaceTransform { grade: gpu }] if *gpu == grade)
+        );
+    }
+}
+
+#[test]
+fn color_space_transform_advanced_controls_reach_the_fused_grade() {
+    let settings = [
+        ("tone_mapping_method", PropertyValue::Enum("hable".into())),
+        (
+            "gamut_mapping_method",
+            PropertyValue::Enum("desaturate".into()),
+        ),
+        ("adaptation", PropertyValue::Float(19.)),
+        ("saturation_rolloff_start", PropertyValue::Float(12.25)),
+        ("saturation_rolloff_limit", PropertyValue::Float(12.5)),
+        ("saturation_knee", PropertyValue::Float(0.3)),
+        ("saturation_max", PropertyValue::Float(0.7)),
+        ("apply_forward_ootf", PropertyValue::Float(1.)),
+    ];
+    for advanced in [0., 1.] {
+        let mut values = settings.to_vec();
+        values.push(("advanced", PropertyValue::Float(advanced)));
+        let node = author_color_space_transform(&values);
+        let graph = build_effect_render_graph(&[node], tt(0), TEST_WORKING_SPACE).unwrap();
+        let controls = color_space_transform_op(&graph).unwrap().gpu_controls();
+        assert_eq!(controls.tone[0], 2.);
+        assert_eq!(&controls.tone[2..], &[0.1225, 0.125]);
+        assert_eq!(controls.rows[2][3], 0.3);
+        assert_eq!(controls.luminance[3], 0.7);
+        assert_eq!(
+            controls.header[2],
+            if advanced == 1. {
+                64 | 16 | 8 | 2
+            } else {
+                64 | 4 | 2
+            }
+        );
     }
 }
 

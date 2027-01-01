@@ -1089,7 +1089,9 @@ pub(super) static CHROMATIC_ADAPTATION: Builtin = Builtin {
 
 pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
     define: |properties, effect_type| {
-        use crate::color_space_transform::{PiecewiseTransfer, CUSTOM_INPUT_XY, PRIMARY_RANGE};
+        use crate::color_space_transform::{
+            PiecewiseTransfer, RgbEncoding, CUSTOM_INPUT_XY, PRIMARY_RANGE,
+        };
         // Custom primaries and transfer belong to the same source profile.
         // Swap reverses both along with their respective preset endpoints.
         define_builtin_enum_property(
@@ -1126,24 +1128,17 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
             "色彩空间转换",
             "输入伽马",
             "linear",
-            [
-                ("linear", "Linear"),
-                ("srgb", "sRGB"),
-                ("rec709", "Rec.709"),
-                ("gamma_2_2", "Gamma 2.2"),
-                ("gamma_2_4", "Gamma 2.4"),
-                ("gamma_2_6", "Gamma 2.6"),
-                ("custom", "自定义分段曲线"),
-            ]
-            .into_iter()
-            .map(|(key, caption)| {
-                ParameterEnumOption::new(
-                    key,
-                    caption,
-                    format!("builtin.color_space_transform.input_gamma.{key}"),
-                )
-            })
-            .collect(),
+            RgbEncoding::MENU
+                .into_iter()
+                .chain([("custom", "自定义分段曲线")])
+                .map(|(key, caption)| {
+                    ParameterEnumOption::new(
+                        key,
+                        caption,
+                        format!("builtin.color_space_transform.input_gamma.{key}"),
+                    )
+                })
+                .collect(),
         );
         define_builtin_enum_property(
             properties,
@@ -1178,23 +1173,16 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
             "色彩空间转换",
             "输出伽马",
             "linear",
-            [
-                ("linear", "Linear"),
-                ("srgb", "sRGB"),
-                ("rec709", "Rec.709"),
-                ("gamma_2_2", "Gamma 2.2"),
-                ("gamma_2_4", "Gamma 2.4"),
-                ("gamma_2_6", "Gamma 2.6"),
-            ]
-            .into_iter()
-            .map(|(key, caption)| {
-                ParameterEnumOption::new(
-                    key,
-                    caption,
-                    format!("builtin.color_space_transform.output_gamma.{key}"),
-                )
-            })
-            .collect(),
+            RgbEncoding::MENU
+                .into_iter()
+                .map(|(key, caption)| {
+                    ParameterEnumOption::new(
+                        key,
+                        caption,
+                        format!("builtin.color_space_transform.output_gamma.{key}"),
+                    )
+                })
+                .collect(),
         );
         define_builtin_enum_property(
             properties,
@@ -1336,9 +1324,9 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
             "色彩空间转换",
             "饱和度过渡开始（尼特）",
             PropertyValue::Float(100.0),
-            Some(1.0),
+            Some(0.0),
             Some(10000.0),
-            Some(1.0),
+            Some(0.1),
         );
         define_builtin_property(
             properties,
@@ -1347,9 +1335,9 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
             "色彩空间转换",
             "饱和度过渡限制（尼特）",
             PropertyValue::Float(10000.0),
-            Some(1.0),
+            Some(0.0),
             Some(10000.0),
-            Some(1.0),
+            Some(0.1),
         );
         define_builtin_property(
             properties,
@@ -1563,7 +1551,7 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
                 }
             }
             use crate::color_space_transform::{
-                PiecewiseTransfer, RgbPrimaries, RgbTransfer, CUSTOM_INPUT_XY,
+                PiecewiseTransfer, RgbEncoding, RgbPrimaries, RgbTransfer, CUSTOM_INPUT_XY,
             };
             let defaults = crate::ColorSpaceTransformParameters::default();
             let mut parameters = defaults;
@@ -1607,10 +1595,10 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
                 &invalid,
                 &input_gamma_id,
                 "输入伽马",
-                |key| SourceSelection::parse(key, crate::ColorSpaceTransformGamma::from_key),
+                |key| SourceSelection::parse(key, RgbEncoding::from_key),
             )? {
                 parameters.input_gamma = match value {
-                    SourceSelection::Preset(preset) => preset.into(),
+                    SourceSelection::Preset(preset) => RgbTransfer::Preset(preset),
                     SourceSelection::Custom => {
                         let curve = PiecewiseTransfer::default();
                         RgbTransfer::Custom(PiecewiseTransfer {
@@ -1637,7 +1625,7 @@ pub(super) static COLOR_SPACE_TRANSFORM: Builtin = Builtin {
                 &invalid,
                 &output_gamma_id,
                 "输出伽马",
-                crate::ColorSpaceTransformGamma::from_key,
+                RgbEncoding::from_key,
             )? {
                 parameters.output_gamma = value;
             }

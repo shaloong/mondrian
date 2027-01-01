@@ -105,7 +105,7 @@ impl ColorSpaceTransformGamma {
     /// The documented default transfer function.
     pub const DEFAULT: Self = Self::Linear;
 
-    /// Every transfer function, in menu order.
+    /// Every separable SDR transfer, in menu order.
     pub const ALL: [Self; 6] = [
         Self::Linear,
         Self::Srgb,
@@ -420,61 +420,114 @@ impl PiecewiseTransfer {
     }
 }
 
+/// Standard RGB transfers. HLG requires the complete RGB sample, so it
+/// cannot be a scalar gamma in `ColorSpaceTransformGamma`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RgbEncoding {
+    /// Linear, SDR broadcast, or a signed power.
+    Gamma(ColorSpaceTransformGamma),
+    /// SMPTE ST 2084, normalized to 10,000 cd/m².
+    St2084,
+    /// Rec.2100 HLG with the 1,000 cd/m² reference display OOTF.
+    Rec2100Hlg,
+}
+
+impl From<ColorSpaceTransformGamma> for RgbEncoding {
+    fn from(value: ColorSpaceTransformGamma) -> Self {
+        Self::Gamma(value)
+    }
+}
+
+impl RgbEncoding {
+    pub(crate) const MENU: [(&'static str, &'static str); 8] = [
+        ("linear", "Linear"),
+        ("srgb", "sRGB"),
+        ("rec709", "Rec.709"),
+        ("gamma_2_2", "Gamma 2.2"),
+        ("gamma_2_4", "Gamma 2.4"),
+        ("gamma_2_6", "Gamma 2.6"),
+        ("st2084", "SMPTE ST 2084 (PQ)"),
+        ("rec2100_hlg", "Rec.2100 HLG"),
+    ];
+
+    /// Resolve a preset from either authoring menu.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "st2084" => Some(Self::St2084),
+            "rec2100_hlg" => Some(Self::Rec2100Hlg),
+            _ => ColorSpaceTransformGamma::from_key(key).map(Self::Gamma),
+        }
+    }
+
+    fn resolve(self) -> crate::ResolvedGamutTransfer {
+        match self {
+            Self::Gamma(gamma) => crate::ResolvedGamutTransfer::Cmt02(gamma),
+            Self::St2084 => crate::ResolvedGamutTransfer::St2084,
+            Self::Rec2100Hlg => crate::ResolvedGamutTransfer::Rec2100Hlg,
+        }
+    }
+}
+
 /// The source transfer before direction reversal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RgbTransfer {
     /// A standard transfer function.
-    Preset(ColorSpaceTransformGamma),
+    Preset(RgbEncoding),
     /// An authored toe and power segment.
     Custom(PiecewiseTransfer),
 }
 
 impl From<ColorSpaceTransformGamma> for RgbTransfer {
     fn from(curve: ColorSpaceTransformGamma) -> Self {
-        Self::Preset(curve)
+        Self::Preset(curve.into())
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PreparedTransfer {
-    Preset(ColorSpaceTransformGamma),
+    Preset(RgbEncoding),
     Piecewise([f32; 4]),
 }
 
 impl PreparedTransfer {
     fn tag(self) -> u8 {
         match self {
-            Self::Preset(curve) => curve.as_u8(),
+            Self::Preset(RgbEncoding::Gamma(curve)) => curve.as_u8(),
             Self::Piecewise(_) => 6,
+            Self::Preset(RgbEncoding::St2084) => crate::GamutTransfer::St2084.as_u8(),
+            Self::Preset(RgbEncoding::Rec2100Hlg) => crate::GamutTransfer::Rec2100Hlg.as_u8(),
         }
     }
-    fn decode(self, x: f32) -> f32 {
+
+    fn decode(self, rgb: [f32; 3]) -> [f32; 3] {
         match self {
-            Self::Preset(curve) => decode_transfer(x, curve),
-            Self::Piecewise([gamma, slope, limit, a]) => {
+            Self::Preset(curve) => curve.resolve().decode_rgb(rgb),
+            Self::Piecewise([gamma, slope, limit, a]) => rgb.map(|x| {
                 if x <= slope * limit {
                     x / slope
                 } else {
                     ((x + (a - 1.)) / a).max(0.).powf(gamma)
                 }
-            }
+            }),
         }
     }
-    fn encode(self, x: f32) -> f32 {
+
+    fn encode(self, rgb: [f32; 3]) -> [f32; 3] {
         match self {
-            Self::Preset(curve) => encode_transfer(x, curve),
-            Self::Piecewise([gamma, slope, limit, a]) => {
+            Self::Preset(curve) => curve.resolve().encode_rgb(rgb),
+            Self::Piecewise([gamma, slope, limit, a]) => rgb.map(|x| {
                 if x <= limit {
                     x * slope
                 } else {
                     a * x.powf(1. / gamma) - (a - 1.)
                 }
-            }
+            }),
         }
     }
 }
 
-/// Authored parameters of the colour space transform effect.
+/// Authoring parameters in forward direction. Swap reverses both complete
+/// profiles including their peak overrides, but never inverts a tone curve.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorSpaceTransformParameters {
     /// Switches the whole transform on.
@@ -486,7 +539,7 @@ pub struct ColorSpaceTransformParameters {
     /// Primaries the frame is written in.
     pub output_color_space: ColorSpaceTransformSpace,
     /// Transfer function the frame is encoded into.
-    pub output_gamma: ColorSpaceTransformGamma,
+    pub output_gamma: RgbEncoding,
     /// Swaps the input and output pairs.
     pub swap: f32,
     /// Switches tone mapping on.
@@ -501,7 +554,7 @@ pub struct ColorSpaceTransformParameters {
     pub use_custom_max_output: f32,
     /// Maximum output, in nits.
     pub max_output_nits: f32,
-    /// Adaptation strength the host exposes.
+    /// Tone adaptation strength. Nine is the nominal exposure.
     pub adaptation: f32,
     /// Saturation rolloff start, in nits.
     pub saturation_rolloff_start: f32,
@@ -515,7 +568,7 @@ pub struct ColorSpaceTransformParameters {
     pub saturation_knee: f32,
     /// Saturation the desaturation compresses down to.
     pub saturation_max: f32,
-    /// Switches the advanced gamut controls on.
+    /// Enables manual HDR, OOTF, white adaptation and gamut compression.
     pub advanced: f32,
     /// Uses the standard HDR conversions.
     pub use_hdr_standard_conversions: f32,
@@ -536,7 +589,7 @@ impl Default for ColorSpaceTransformParameters {
             input_color_space: ColorSpaceTransformSpace::DEFAULT.into(),
             input_gamma: ColorSpaceTransformGamma::DEFAULT.into(),
             output_color_space: ColorSpaceTransformSpace::DEFAULT,
-            output_gamma: ColorSpaceTransformGamma::DEFAULT,
+            output_gamma: ColorSpaceTransformGamma::DEFAULT.into(),
             swap: 0.0,
             tone_mapping: 1.0,
             tone_mapping_method: ColorSpaceTransformToneMapping::DEFAULT,
@@ -575,8 +628,136 @@ impl ColorSpaceTransformError {
     }
 }
 
-/// The six uniform cells the fused point pass reads.
-pub type ColorSpaceTransformUniforms = ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]);
+/// Constants resolved once per endpoint. The nominal encoding range is
+/// separate from a creative override of the content peak.
+#[derive(Debug, Clone, Copy)]
+struct LightLevels {
+    reference: f32,
+    nominal: f32,
+    peak: f32,
+}
+
+impl LightLevels {
+    fn new(
+        transfer: PreparedTransfer,
+        p: &ColorSpaceTransformParameters,
+        peak: Option<f32>,
+    ) -> Self {
+        let advanced = p.advanced >= 0.5;
+        let absolute = !advanced || p.use_hdr_standard_conversions >= 0.5;
+        let nominal = match transfer {
+            PreparedTransfer::Preset(RgbEncoding::St2084) if absolute => 10_000.,
+            PreparedTransfer::Preset(RgbEncoding::Rec2100Hlg) if absolute => 1_000.,
+            _ => REFERENCE_NITS,
+        };
+        // BT.2408 HDR reference white. Relative transfers keep linear 1.0
+        // at the same reference irrespective of this preference.
+        let reference = if nominal > REFERENCE_NITS && (!advanced || p.use_hdr_diffuse_white >= 0.5)
+        {
+            DIFFUSE_WHITE_NITS
+        } else {
+            REFERENCE_NITS
+        };
+        Self { reference, nominal, peak: peak.unwrap_or(nominal) }
+    }
+}
+
+/// The two paths share this resolved light-domain description. The shader
+/// has no authored switches, nit conversions or curve normalization to infer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LightMapping {
+    input_gain: f32,
+    output_gain: f32,
+    tone: ColorSpaceTransformToneMapping,
+    tone_gain: f32,
+    tone_scale: f32,
+    rolloff: [f32; 2],
+    gamut: ColorSpaceTransformGamutMapping,
+    ootf_exponent: f32,
+    luminance: [f32; 3],
+}
+
+impl LightMapping {
+    fn new(
+        p: &ColorSpaceTransformParameters,
+        input: PreparedTransfer,
+        output: PreparedTransfer,
+        luminance: [f32; 3],
+    ) -> Self {
+        let mut source_peak = (p.use_custom_max_input >= 0.5).then_some(p.max_input_nits);
+        let mut destination_peak = (p.use_custom_max_output >= 0.5).then_some(p.max_output_nits);
+        if p.swap >= 0.5 {
+            std::mem::swap(&mut source_peak, &mut destination_peak);
+        }
+        let source = LightLevels::new(input, p, source_peak);
+        let destination = LightLevels::new(output, p, destination_peak);
+        let tone = if p.tone_mapping >= 0.5 {
+            p.tone_mapping_method
+        } else {
+            ColorSpaceTransformToneMapping::None
+        };
+        // The adaptation ratio pivots around the authored default. With
+        // F = selected curve, map input nits L to
+        // Pout * F(a * L / Pout) / F(a * Pin / Pout). Changing adaptation
+        // moves midtones while keeping black and the two peak anchors fixed.
+        let (tone_gain, tone_scale) = if tone == ColorSpaceTransformToneMapping::None {
+            (1., 1.)
+        } else {
+            let a = (1. + p.adaptation) / (1. + COLOR_SPACE_TRANSFORM_DEFAULT_ADAPTATION);
+            let gain = a * source.reference / destination.peak;
+            let peak = tone_map(a * source.peak / destination.peak, tone);
+            (gain, (destination.peak / destination.reference) / peak)
+        };
+        let advanced = p.advanced >= 0.5;
+        let gamut = if p.gamut_mapping < 0.5 {
+            ColorSpaceTransformGamutMapping::None
+        } else if !advanced && p.gamut_mapping_method == ColorSpaceTransformGamutMapping::Desaturate
+        {
+            ColorSpaceTransformGamutMapping::Clip
+        } else {
+            p.gamut_mapping_method
+        };
+        // Invert the 1.2 power of output luminance, not the original gain.
+        let ootf_exponent = match (
+            advanced && p.apply_forward_ootf >= 0.5,
+            advanced && p.apply_inverse_ootf >= 0.5,
+        ) {
+            (true, false) => 0.2,
+            (false, true) => -1. / 6.,
+            _ => 0.,
+        };
+        Self {
+            input_gain: source.nominal / source.reference,
+            output_gain: destination.reference / destination.nominal,
+            tone,
+            tone_gain,
+            tone_scale,
+            rolloff: [
+                p.saturation_rolloff_start / destination.reference,
+                p.saturation_rolloff_limit / destination.reference,
+            ],
+            gamut,
+            ootf_exponent,
+            luminance,
+        }
+    }
+}
+
+/// The point pass header and six full-precision uniform cells.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorSpaceTransformUniforms {
+    /// Input, output and resolved mode bits, in that order.
+    pub header: [u32; 3],
+    /// Each row stores three matrix coefficients and one scalar
+    /// (input gain, output gain, saturation knee).
+    pub rows: [[f32; 4]; 3],
+    /// Destination CIE Y coefficients and maximum saturation.
+    pub luminance: [f32; 4],
+    /// Tone gain, normalization and two unquantized rolloff endpoints.
+    pub tone: [f32; 4],
+    /// Single user-defined transfer shared across directions.
+    pub curve: [f32; 4],
+}
 
 /// A validated colour space transform.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -585,6 +766,7 @@ pub struct ColorSpaceTransformGrade {
     matrix: Matrix3,
     input_gamma: PreparedTransfer,
     output_gamma: PreparedTransfer,
+    mapping: LightMapping,
 }
 
 impl ColorSpaceTransformGrade {
@@ -696,7 +878,8 @@ impl ColorSpaceTransformGrade {
         }
         let (from_rgb, source) = input.basis()?;
         let (to_rgb, target) = output.basis()?;
-        let adjust_white = parameters.use_white_point_adaptation >= 0.5
+        let adjust_white = (parameters.advanced < 0.5
+            || parameters.use_white_point_adaptation >= 0.5)
             && ((source.0 - target.0).abs() > IDENTITY_TOLERANCE
                 || (source.1 - target.1).abs() > IDENTITY_TOLERANCE);
         let matrix = if input == output {
@@ -710,7 +893,14 @@ impl ColorSpaceTransformGrade {
             matrix3_mul(matrix3_inverse(to_rgb), from_rgb)
         };
 
-        Ok(Self { parameters, matrix, input_gamma, output_gamma })
+        let mapping = LightMapping::new(&parameters, input_gamma, output_gamma, to_rgb[1]);
+        Ok(Self {
+            parameters,
+            matrix,
+            input_gamma,
+            output_gamma,
+            mapping,
+        })
     }
 
     /// The documented defaults.
@@ -746,37 +936,14 @@ impl ColorSpaceTransformGrade {
         &self.matrix
     }
 
-    // The forward operation raises luminance to 1.2. Undo it against
-    // output luminance with gain exponent 1/1.2 - 1, not -0.2.
-    fn ootf_exponent(&self) -> f32 {
-        match (
-            self.parameters.apply_forward_ootf >= 0.5,
-            self.parameters.apply_inverse_ootf >= 0.5,
-        ) {
-            (true, false) => 0.2,
-            (false, true) => -1. / 6.,
-            _ => 0.,
-        }
-    }
-
-    fn maps_tone(&self) -> bool {
-        self.parameters.tone_mapping >= 0.5
-            && self.parameters.tone_mapping_method != ColorSpaceTransformToneMapping::None
-    }
-
-    fn maps_gamut(&self) -> bool {
-        self.parameters.gamut_mapping >= 0.5
-            && self.parameters.gamut_mapping_method != ColorSpaceTransformGamutMapping::None
-    }
-
     /// Whether the authored configuration leaves every pixel untouched.
     pub fn is_identity(&self) -> bool {
         self.parameters.color_space_transform < 0.5
             || (self.input_space() == self.output_space()
                 && self.input_gamma == self.output_gamma
-                && !self.maps_tone()
-                && !self.maps_gamut()
-                && self.ootf_exponent() == 0.)
+                && self.mapping.tone == ColorSpaceTransformToneMapping::None
+                && self.mapping.gamut == ColorSpaceTransformGamutMapping::None
+                && self.mapping.ootf_exponent == 0.)
     }
 
     /// Relative cost of the fused point operation.
@@ -784,52 +951,40 @@ impl ColorSpaceTransformGrade {
         4
     }
 
-    /// Packs the six uniform cells the fused point pass reads.
+    /// Resolve operation tags in the integer header. No two continuous
+    /// parameters share a float, even for a custom curve and a narrow ramp.
     pub fn gpu_controls(&self) -> ColorSpaceTransformUniforms {
         let p = &self.parameters;
-        let flags = f32::from(p.tone_mapping >= 0.5)
-            + 2.0 * f32::from(p.gamut_mapping >= 0.5)
-            + 4.0 * f32::from(p.advanced >= 0.5)
-            + 8.0 * f32::from(p.use_hdr_diffuse_white >= 0.5)
-            + 16.0 * f32::from(self.ootf_exponent() > 0.)
-            + 32.0 * f32::from(self.ootf_exponent() < 0.)
-            + 64.0 * f32::from(p.color_space_transform >= 0.5);
-        let rolloff = (p.saturation_rolloff_limit / 10000.0)
-            .clamp(0.0, 1.0)
-            .mul_add(1024.0, 0.0)
-            .round()
-            + (p.saturation_rolloff_start / 10000.0).clamp(0.0, 1.0).round() * 1024.0;
-        let matrix = self.matrix;
-        (
-            [matrix[0][0], matrix[0][1], matrix[0][2], matrix[1][0]],
-            [matrix[1][1], matrix[1][2], matrix[2][0], matrix[2][1]],
-            [
-                matrix[2][2],
-                f32::from(self.input_gamma.tag()),
-                f32::from(self.output_gamma.tag()),
-                f32::from(p.tone_mapping_method.as_u8()),
+        let m = &self.mapping;
+        let mode = u32::from(m.tone.as_u8())
+            | (u32::from(m.gamut.as_u8()) << 2)
+            | (u32::from(m.ootf_exponent > 0.) << 4)
+            | (u32::from(m.ootf_exponent < 0.) << 5)
+            | (u32::from(!self.is_identity()) << 6);
+        let row = |i: usize, last| {
+            let [x, y, z] = self.matrix[i];
+            [x, y, z, last]
+        };
+        let [r, g, b] = m.luminance;
+        ColorSpaceTransformUniforms {
+            header: [
+                self.input_gamma.tag().into(),
+                self.output_gamma.tag().into(),
+                mode,
             ],
-            [
-                f32::from(p.gamut_mapping_method.as_u8()),
-                if p.use_custom_max_input >= 0.5 {
-                    p.max_input_nits
-                } else {
-                    REFERENCE_NITS
-                },
-                if p.use_custom_max_output >= 0.5 {
-                    p.max_output_nits
-                } else {
-                    REFERENCE_NITS
-                },
-                p.saturation_knee,
+            rows: [
+                row(0, m.input_gain),
+                row(1, m.output_gain),
+                row(2, p.saturation_knee),
             ],
-            [p.saturation_max, rolloff, flags, p.adaptation],
-            match (self.input_gamma, self.output_gamma) {
+            luminance: [r, g, b, p.saturation_max],
+            tone: [m.tone_gain, m.tone_scale, m.rolloff[0], m.rolloff[1]],
+            curve: match (self.input_gamma, self.output_gamma) {
                 (PreparedTransfer::Piecewise(controls), _)
                 | (_, PreparedTransfer::Piecewise(controls)) => controls,
                 _ => [0.; 4],
             },
-        )
+        }
     }
 
     /// Hashes the authored configuration into the render op.
@@ -873,7 +1028,7 @@ impl ColorSpaceTransformGrade {
             self.parameters.apply_inverse_ootf,
             self.parameters.use_white_point_adaptation,
         ] {
-            value.to_bits().hash(state);
+            (if value == 0. { 0 } else { value.to_bits() }).hash(state);
         }
     }
 }
@@ -1074,99 +1229,102 @@ pub(crate) fn signed_pow(value: f32, exponent: f32) -> f32 {
     }
 }
 
-/// The Hable filmic curve, normalised so that one maps to one.
-fn hable_curve(value: f32) -> f32 {
-    const A: f32 = 0.15;
-    const B: f32 = 0.50;
-    const C: f32 = 0.10;
-    const D: f32 = 0.20;
-    const E: f32 = 0.02;
-    const F: f32 = 0.30;
-    let numerator = value * (A * value + C) + D * E;
-    let denominator = value * (A * value + B) + D * F - E / F;
-    if denominator.abs() <= 1.0e-6 {
-        0.0
-    } else {
-        numerator / denominator
-    }
-}
-
-/// Applies the tone mapping curve to one normalised value.
+/// LightMapping normalizes the chosen curve at the source peak. Keeping
+/// the Hable black offset outside the denominator is essential. Factoring
+/// out x avoids cancellation at low levels and makes black exact.
 fn tone_map(value: f32, method: ColorSpaceTransformToneMapping) -> f32 {
+    let x = value.max(0.);
     match method {
         ColorSpaceTransformToneMapping::None => value,
-        ColorSpaceTransformToneMapping::Reinhard => {
-            if value <= 0.0 {
-                0.0
-            } else {
-                value / (1.0 + value)
-            }
-        }
+        ColorSpaceTransformToneMapping::Reinhard => x / (1. + x),
         ColorSpaceTransformToneMapping::Hable => {
-            let white = hable_curve(1.0);
-            if white.abs() <= 1.0e-6 {
-                value
-            } else {
-                hable_curve(value.max(0.0)) / white
-            }
+            x * (0.14 * x + 1. / 60.) / (x * (0.15 * x + 0.5) + 0.06)
         }
         ColorSpaceTransformToneMapping::Aces => {
-            let value = value.max(0.0);
-            ((value * (2.51 * value + 0.03)) / (value * (2.43 * value + 0.59) + 0.14))
-                .clamp(0.0, 1.0)
+            ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0., 1.)
         }
     }
 }
 
-/// Pulls a colour back into gamut.
-fn gamut_map(
-    rgb: [f32; 3],
-    method: ColorSpaceTransformGamutMapping,
-    knee: f32,
-    maximum: f32,
-) -> [f32; 3] {
-    match method {
-        ColorSpaceTransformGamutMapping::None => rgb,
-        ColorSpaceTransformGamutMapping::Clip => [
-            rgb[0].clamp(0.0, 1.0),
-            rgb[1].clamp(0.0, 1.0),
-            rgb[2].clamp(0.0, 1.0),
-        ],
-        ColorSpaceTransformGamutMapping::Desaturate => {
-            let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-            let high = rgb[0].max(rgb[1]).max(rgb[2]);
-            let low = rgb[0].min(rgb[1]).min(rgb[2]);
-            let saturation = if high.abs() <= 1.0e-6 {
-                0.0
-            } else {
-                (high - low) / high
-            };
-            let knee = knee.clamp(0.0, 1.0);
-            let maximum = maximum.clamp(0.0, 1.0);
-            let factor = if saturation <= knee || (1.0 - knee).abs() <= IDENTITY_TOLERANCE {
-                1.0
-            } else {
-                let over = (saturation - knee) / (1.0 - knee);
-                1.0 - over * (1.0 - maximum)
-            };
-            let factor = factor.max(0.0);
-            [
-                (luma + (rgb[0] - luma) * factor).clamp(0.0, 1.0),
-                (luma + (rgb[1] - luma) * factor).clamp(0.0, 1.0),
-                (luma + (rgb[2] - luma) * factor).clamp(0.0, 1.0),
-            ]
-        }
+impl LightMapping {
+    #[inline]
+    fn y(&self, rgb: [f32; 3]) -> f32 {
+        let [r, g, b] = self.luminance;
+        r * rgb[0] + g * rgb[1] + b * rgb[2]
     }
-}
 
-/// Applies the forward or inverse OOTF to one colour.
-fn apply_ootf(rgb: [f32; 3], exponent: f32) -> [f32; 3] {
-    let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-    if luma <= 0.0 {
-        return rgb;
+    /// Retain chromaticity until the mapped luminance reaches the rolloff
+    /// interval. Crossed and coincident endpoints give a step at the start.
+    fn map_tone(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let y = self.y(rgb);
+        if !(y > 0. && y.is_finite()) {
+            return rgb;
+        }
+        let mapped = tone_map(y * self.tone_gain, self.tone) * self.tone_scale;
+        let [start, limit] = self.rolloff;
+        if mapped >= limit.max(start) {
+            return [mapped; 3];
+        }
+        let gain = mapped / y;
+        if mapped <= start {
+            return rgb.map(|channel| channel * gain);
+        }
+        let t = (mapped - start) / (limit - start);
+        let keep = 1. - t * t * (3. - 2. * t);
+        rgb.map(|channel| mapped + (channel * gain - mapped) * keep)
     }
-    let gain = luma.powf(exponent);
-    rgb.map(|channel| channel * gain)
+
+    /// Intersect the neutral-to-colour ray with the destination RGB cube.
+    /// Then apply the authored knee to HSV saturation, still on that ray.
+    fn map_gamut(&self, rgb: [f32; 3], p: &ColorSpaceTransformParameters) -> [f32; 3] {
+        let upper = 1. / self.output_gain;
+        if self.gamut == ColorSpaceTransformGamutMapping::Clip {
+            return rgb.map(|v| v.clamp(0., upper));
+        }
+        let y = self.y(rgb);
+        if y <= 0. || y >= upper {
+            return [y.clamp(0., upper); 3];
+        }
+        let high = rgb[0].max(rgb[1]).max(rgb[2]);
+        let low = rgb[0].min(rgb[1]).min(rgb[2]);
+        let mut factor = 1.0_f32;
+        if low < 0. {
+            factor = y / (y - low);
+        }
+        if high > upper {
+            factor = factor.min((upper - y) / (high - y));
+        }
+        let range = high - low;
+        let saturation = factor * range / (y + factor * (high - y));
+        // An authored maximum below the knee is a hard ceiling.
+        let knee = p.saturation_knee.min(p.saturation_max);
+        if saturation > knee && p.saturation_max < 1. {
+            let limited = knee + (saturation - knee) * (p.saturation_max - knee) / (1. - knee);
+            // S = f * (high - low) / (Y + f * (high - Y)).
+            factor = factor.min(y * limited / (range - limited * (high - y)));
+        }
+        if factor >= 1. {
+            return rgb;
+        }
+        rgb.map(|channel| (y + (channel - y) * factor).clamp(0., upper))
+    }
+
+    fn apply(&self, mut rgb: [f32; 3], p: &ColorSpaceTransformParameters) -> [f32; 3] {
+        if self.tone != ColorSpaceTransformToneMapping::None {
+            rgb = self.map_tone(rgb);
+        }
+        if self.gamut != ColorSpaceTransformGamutMapping::None {
+            rgb = self.map_gamut(rgb, p);
+        }
+        if self.ootf_exponent != 0. {
+            let y = self.y(rgb);
+            if y > 0. && y.is_finite() {
+                let gain = y.powf(self.ootf_exponent);
+                rgb = rgb.map(|channel| channel * gain);
+            }
+        }
+        rgb.map(|channel| channel * self.output_gain)
+    }
 }
 
 /// Transforms a whole frame in place.
@@ -1199,65 +1357,24 @@ pub(crate) fn apply_color_space_transform_f32_controlled<E>(
     }
     checkpoint()?;
 
-    let parameters = &grade.parameters;
     let matrix = grade.matrix;
-    let tone_mapping = grade.maps_tone();
-    let gamut_mapping = grade.maps_gamut();
-    let diffuse_white = if parameters.use_hdr_diffuse_white >= 0.5 {
-        DIFFUSE_WHITE_NITS
-    } else {
-        REFERENCE_NITS
-    };
-    let exposure = if parameters.use_custom_max_input >= 0.5 {
-        parameters.max_input_nits
-    } else {
-        REFERENCE_NITS
-    };
-    let output_scale = if parameters.use_custom_max_output >= 0.5 {
-        parameters.max_output_nits
-    } else {
-        REFERENCE_NITS
-    };
-    let gain = diffuse_white / exposure;
-    let output_gain = output_scale / diffuse_white;
-    let ootf = grade.ootf_exponent();
-
     for chunk in working[..pixel_count].chunks_mut(4_096) {
         checkpoint()?;
         for pixel in chunk {
-            if pixel[3] <= 0.0 {
+            let [r, g, b, alpha] = *pixel;
+            if !(alpha > 0. && r.is_finite() && g.is_finite() && b.is_finite()) {
                 continue;
             }
-            let mut colour = [
-                grade.input_gamma.decode(pixel[0]),
-                grade.input_gamma.decode(pixel[1]),
-                grade.input_gamma.decode(pixel[2]),
-            ];
-            colour = [
-                matrix[0][0] * colour[0] + matrix[0][1] * colour[1] + matrix[0][2] * colour[2],
-                matrix[1][0] * colour[0] + matrix[1][1] * colour[1] + matrix[1][2] * colour[2],
-                matrix[2][0] * colour[0] + matrix[2][1] * colour[1] + matrix[2][2] * colour[2],
-            ];
-            if tone_mapping {
-                for channel in &mut colour {
-                    let scaled = tone_map(*channel * gain, parameters.tone_mapping_method);
-                    *channel = scaled * output_gain;
-                }
+            let linear = grade.input_gamma.decode([r, g, b]);
+            let colour = matrix.map(|row| {
+                (row[0] * linear[0] + row[1] * linear[1] + row[2] * linear[2])
+                    * grade.mapping.input_gain
+            });
+            let mapped = grade.mapping.apply(colour, &grade.parameters);
+            let encoded = grade.output_gamma.encode(mapped);
+            if encoded.iter().all(|v| v.is_finite()) {
+                pixel[..3].copy_from_slice(&encoded);
             }
-            if gamut_mapping {
-                colour = gamut_map(
-                    colour,
-                    parameters.gamut_mapping_method,
-                    parameters.saturation_knee,
-                    parameters.saturation_max,
-                );
-            }
-            if ootf != 0. {
-                colour = apply_ootf(colour, ootf);
-            }
-            pixel[0] = grade.output_gamma.encode(colour[0]);
-            pixel[1] = grade.output_gamma.encode(colour[1]);
-            pixel[2] = grade.output_gamma.encode(colour[2]);
         }
     }
     checkpoint()?;
@@ -1275,6 +1392,15 @@ mod tests {
 
     fn flat(width: usize, height: usize, colour: [f32; 4]) -> Vec<[f32; 4]> {
         vec![colour; width * height]
+    }
+
+    fn transform(rgb: [f32; 3], p: ColorSpaceTransformParameters) -> [f32; 3] {
+        let [r, g, b] = rgb;
+        let mut frame = [[r, g, b, 0.25]];
+        assert!(color_space_transform_frame_f32(&mut frame, 1, 1, &grade(p)));
+        let [[red, green, blue, a]] = frame;
+        assert_eq!(a, 0.25);
+        [red, green, blue]
     }
 
     #[test]
@@ -1315,15 +1441,15 @@ mod tests {
         let defaults = PiecewiseTransfer::default();
         let curve = PreparedTransfer::Piecewise(defaults.controls().unwrap());
         let join = defaults.slope * defaults.limit;
-        assert_eq!(curve.encode(defaults.limit), join);
-        assert!((curve.encode(defaults.limit + 1e-8) - join).abs() < 3e-7);
-        assert!((curve.decode(join + 1e-7) - defaults.limit).abs() < 1e-7);
-        assert_eq!(curve.encode(-0.5), -0.5 * defaults.slope);
+        let encode = |x| curve.encode([x; 3])[0];
+        let decode = |x| curve.decode([x; 3])[0];
+        assert_eq!(encode(defaults.limit), join);
+        assert!((encode(defaults.limit + 1e-8) - join).abs() < 3e-7);
+        assert!((decode(join + 1e-7) - defaults.limit).abs() < 1e-7);
+        assert_eq!(encode(-0.5), -0.5 * defaults.slope);
         for x in [-0.25, 0., 0.001, defaults.limit, 0.18, 1., 1.5, 4.] {
-            assert!((curve.decode(curve.encode(x)) - x).abs() < 2e-6);
-            assert!(
-                (curve.encode(x) - encode_transfer(x, ColorSpaceTransformGamma::Srgb)).abs() < 1e-6
-            );
+            assert!((decode(encode(x)) - x).abs() < 2e-6);
+            assert!((encode(x) - encode_transfer(x, ColorSpaceTransformGamma::Srgb)).abs() < 1e-6);
         }
         for invalid in [
             PiecewiseTransfer { gamma: 0., ..defaults },
@@ -1444,7 +1570,7 @@ mod tests {
         let grade = ColorSpaceTransformGrade::documented_defaults();
         let p = grade.parameters();
         assert_eq!(p.input_color_space, ColorSpaceTransformSpace::Rec709.into());
-        assert_eq!(p.output_gamma, ColorSpaceTransformGamma::Linear);
+        assert_eq!(p.output_gamma, ColorSpaceTransformGamma::Linear.into());
         assert_eq!(p.max_input_nits, 100.0);
         assert_eq!(p.max_output_nits, 100.0);
         assert_eq!(p.adaptation, 9.0);
@@ -1487,29 +1613,32 @@ mod tests {
             input_color_space: ColorSpaceTransformSpace::Rec709.into(),
             output_color_space: ColorSpaceTransformSpace::P3D65,
             input_gamma: ColorSpaceTransformGamma::Srgb.into(),
-            output_gamma: ColorSpaceTransformGamma::Gamma22,
+            output_gamma: ColorSpaceTransformGamma::Gamma22.into(),
             tone_mapping_method: ColorSpaceTransformToneMapping::Reinhard,
             gamut_mapping_method: ColorSpaceTransformGamutMapping::Clip,
             ..ColorSpaceTransformParameters::default()
         });
-        let (params, color, extra0, extra1, extra2, extra3) = grade.gpu_controls();
-        let matrix = grade.matrix();
-        assert!((params[0] - matrix[0][0]).abs() <= 1.0e-6);
-        assert!((params[3] - matrix[1][0]).abs() <= 1.0e-6);
-        assert!((color[0] - matrix[1][1]).abs() <= 1.0e-6);
-        assert!((color[3] - matrix[2][1]).abs() <= 1.0e-6);
-        assert!((extra0[0] - matrix[2][2]).abs() <= 1.0e-6);
-        assert_eq!(extra0[1], 1.0, "input gamma tag is sRGB");
-        assert_eq!(extra0[2], 3.0, "output gamma tag is 2.2");
-        assert_eq!(extra0[3], 1.0, "tone mapping tag is Reinhard");
-        assert_eq!(extra1[0], 1.0, "gamut mapping tag is clip");
-        assert_eq!(extra1[1], 100.0);
-        assert_eq!(extra1[2], 100.0);
-        assert!((extra1[3] - 0.9).abs() <= 1.0e-6);
-        assert_eq!(extra2[0], 1.0);
-        // tone + gamut + advanced + diffuse white + the master switch are on.
-        assert_eq!(extra2[2], 1.0 + 2.0 + 4.0 + 8.0 + 64.0);
-        assert_eq!(extra3, [0.0; 4]);
+        let packed = grade.gpu_controls();
+        for (row, expected) in packed.rows.iter().zip(grade.matrix()) {
+            assert_eq!(&row[..3], expected);
+        }
+        assert_eq!(packed.header[0], 1, "input gamma tag is sRGB");
+        assert_eq!(packed.header[1], 3, "output gamma tag is 2.2");
+        assert_eq!(
+            packed.header[2],
+            1 | (1 << 2) | 64,
+            "Reinhard, Clip and enabled"
+        );
+        assert_eq!(packed.rows[0][3], 1.);
+        assert_eq!(packed.rows[1][3], 1.);
+        assert_eq!(packed.rows[2][3], 0.9);
+        assert_eq!(
+            &packed.luminance[..3],
+            &space_rgb_to_xyz(ColorSpaceTransformSpace::P3D65)[1]
+        );
+        assert_eq!(packed.luminance[3], 1.);
+        assert_eq!(packed.tone, [1., 2., 1., 100.]);
+        assert_eq!(packed.curve, [0.; 4]);
     }
 
     #[test]
@@ -1609,6 +1738,213 @@ mod tests {
     }
 
     #[test]
+    fn hdr_white_uses_complete_rgb_transfers_and_relative_mode_is_explicit() {
+        // Reference-display codes at 203 and 100 cd/m², respectively.
+        for (encoding, reference, sdr, peak) in [
+            (RgbEncoding::St2084, 0.580_688_9, 0.508_078_4, 10_000.),
+            (RgbEncoding::Rec2100Hlg, 0.749_877_4, 0.629_620_3, 1_000.),
+        ] {
+            let absolute = ColorSpaceTransformParameters {
+                input_gamma: RgbTransfer::Preset(encoding),
+                ..Default::default()
+            };
+            let decode = |code, parameters| transform([code; 3], parameters)[1];
+            let encode = |parameters| {
+                transform(
+                    [1.; 3],
+                    ColorSpaceTransformParameters { swap: 1., ..parameters },
+                )[1]
+            };
+            assert!((decode(reference, absolute) - 1.).abs() < 2e-6);
+            assert!((encode(absolute) - reference).abs() < 2e-6);
+            let base = ColorSpaceTransformParameters { use_hdr_diffuse_white: 0., ..absolute };
+            assert!((decode(reference, base) - 2.03).abs() < 3e-6);
+            assert!((encode(base) - sdr).abs() < 2e-6);
+            let relative =
+                ColorSpaceTransformParameters { use_hdr_standard_conversions: 0., ..base };
+            assert!((decode(reference, relative) - 203. / peak).abs() < 2e-6);
+            assert!((encode(relative) - 1.).abs() < 2e-6);
+            let automatic = ColorSpaceTransformParameters { advanced: 0., ..relative };
+            assert_eq!(decode(reference, automatic), decode(reference, absolute));
+        }
+    }
+
+    #[test]
+    fn manual_ootf_and_white_override_are_gated_but_the_automatic_cat_is_retained() {
+        let manual = ColorSpaceTransformParameters {
+            output_color_space: ColorSpaceTransformSpace::P3Dci,
+            use_white_point_adaptation: 0.,
+            ..Default::default()
+        };
+        let gray = [0.5; 3];
+        let raw = transform(gray, manual);
+        assert!((raw[0] - raw[1]).abs() > 0.01);
+        let automatic =
+            ColorSpaceTransformParameters { advanced: 0., apply_inverse_ootf: 1., ..manual };
+        for channel in transform(gray, automatic) {
+            assert!((channel - 0.5).abs() < 2e-6);
+        }
+        let p = ColorSpaceTransformParameters {
+            advanced: 0.,
+            apply_forward_ootf: 1.,
+            ..Default::default()
+        };
+        assert!(grade(p).is_identity());
+        let p = ColorSpaceTransformParameters {
+            input_color_space: ColorSpaceTransformSpace::Rec2020.into(),
+            output_color_space: ColorSpaceTransformSpace::Rec2020,
+            advanced: 1.,
+            ..p
+        };
+        let red = transform([1., 0., 0.], p);
+        assert!((red[0] - 0.262_700_2_f32.powf(0.2)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn peak_anchored_tone_adjusts_midtones_and_exchanges_peak_overrides() {
+        let p = ColorSpaceTransformParameters {
+            tone_mapping_method: ColorSpaceTransformToneMapping::Reinhard,
+            ..Default::default()
+        };
+        let mid = |controls| transform([0.25; 3], controls)[0];
+        // F(0.25) / F(1), then F(0.5) / F(2)
+        assert!((mid(p) - 0.4).abs() < 1e-6);
+        assert!((mid(ColorSpaceTransformParameters { adaptation: 19., ..p }) - 0.5).abs() < 1e-6);
+        for curve in [
+            ColorSpaceTransformToneMapping::Reinhard,
+            ColorSpaceTransformToneMapping::Hable,
+            ColorSpaceTransformToneMapping::Aces,
+        ] {
+            for adaptation in [0., 9., 100.] {
+                let p = ColorSpaceTransformParameters {
+                    tone_mapping_method: curve,
+                    adaptation,
+                    use_custom_max_input: 1.,
+                    max_input_nits: 400.,
+                    use_custom_max_output: 1.,
+                    max_output_nits: 200.,
+                    ..p
+                };
+                assert!((transform([4.; 3], p)[1] - 2.).abs() < 2e-6);
+                let reverse = ColorSpaceTransformParameters { swap: 1., ..p };
+                assert!((transform([2.; 3], reverse)[1] - 4.).abs() < 3e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn hable_is_monotone_through_black_and_matches_the_rational_curve() {
+        let hable = |v| tone_map(v, ColorSpaceTransformToneMapping::Hable);
+        assert_eq!(hable(0.), 0.);
+        let mut last = 0.;
+        for i in 1..=1500 {
+            let x = i as f64 * 0.0001;
+            let reference = (x * (0.15 * x + 0.10 * 0.50) + 0.20 * 0.02)
+                / (x * (0.15 * x + 0.50) + 0.20 * 0.30)
+                - 0.02 / 0.30;
+            let result = hable(x as f32);
+            assert!((result - reference as f32).abs() < 1e-7);
+            assert!(result > last);
+            last = result;
+        }
+        for peak in [1., 10_000.] {
+            let p = ColorSpaceTransformParameters {
+                use_custom_max_input: 1.,
+                max_input_nits: peak,
+                use_custom_max_output: 1.,
+                max_output_nits: 10_000.,
+                tone_mapping_method: ColorSpaceTransformToneMapping::Hable,
+                adaptation: 0.,
+                ..Default::default()
+            };
+            assert!((transform([peak / 100.; 3], p)[0] - 100.).abs() < 2e-5);
+        }
+    }
+
+    #[test]
+    fn rolloff_uses_output_nits_and_preserves_luminance_even_on_a_reversed_step() {
+        let source = [0.75, 0.125, 0.2];
+        let p = ColorSpaceTransformParameters {
+            tone_mapping_method: ColorSpaceTransformToneMapping::Reinhard,
+            ..Default::default()
+        };
+        let base = transform(source, p);
+        let y = grade(p).mapping.y(base);
+        let middle = y * 100.;
+        let fade = |start, limit| {
+            transform(
+                source,
+                ColorSpaceTransformParameters {
+                    saturation_rolloff_start: start,
+                    saturation_rolloff_limit: limit,
+                    ..p
+                },
+            )
+        };
+        assert_eq!(fade(middle + 0.5, middle + 1.), base);
+        let half = fade(middle - 0.5, middle + 0.5);
+        for (actual, channel) in half.into_iter().zip(base) {
+            assert!((actual - (channel + y) * 0.5).abs() < 2e-5);
+        }
+        let gray = fade(middle - 0.5, 0.);
+        assert_eq!(gray, fade(middle - 0.5, middle - 0.5));
+        for value in gray {
+            assert!((value - y).abs() < 1e-6);
+        }
+        assert_eq!(
+            transform(
+                source,
+                ColorSpaceTransformParameters {
+                    tone_mapping: 0.,
+                    saturation_rolloff_start: 0.,
+                    saturation_rolloff_limit: 0.,
+                    ..p
+                }
+            ),
+            source
+        );
+    }
+
+    #[test]
+    fn gamut_knee_preserves_destination_luminance_and_honours_the_maximum() {
+        let p = ColorSpaceTransformParameters {
+            gamut_mapping_method: ColorSpaceTransformGamutMapping::Desaturate,
+            saturation_knee: 0.4,
+            saturation_max: 0.7,
+            ..Default::default()
+        };
+        let map = grade(p).mapping;
+        for (rgb, expected_saturation) in [
+            ([0.8, 0.7, 0.6], 0.25),
+            ([0.8, 0.4, 0.2], 0.575),
+            ([0.8, 0.4, 0.0], 0.7),
+            ([1.1, 0.4, -0.5], 0.7),
+            // Red reaches 1 first. The neutral ray then has saturation
+            // 1.7 * (1 - Y) / (1.4 - Y) = 0.888443, so S' = 0.644222.
+            ([1.4, 0.4, -0.3], 0.644_221_54),
+        ] {
+            let out = transform(rgb, p);
+            assert!((map.y(rgb) - map.y(out)).abs() < 1e-6);
+            assert!(out.iter().all(|x| (0.0..=1.0).contains(x)));
+            assert!((1. - out[2] / out[0] - expected_saturation).abs() < 1e-6);
+        }
+        let ceiling = transform(
+            [1., 0., 0.],
+            ColorSpaceTransformParameters { saturation_knee: 1., ..p },
+        );
+        assert!((ceiling[1] / ceiling[0] - 0.3).abs() < 1e-6);
+        let basic = ColorSpaceTransformParameters { advanced: 0., ..p };
+        assert_eq!(transform([1.4, 0.4, -0.3], basic), [1., 0.4, 0.]);
+        assert_eq!(
+            transform(
+                [1.4, 0.4, -0.3],
+                ColorSpaceTransformParameters { gamut_mapping: 0., ..basic }
+            ),
+            [1.4, 0.4, -0.3]
+        );
+    }
+
+    #[test]
     fn tone_mapping_compresses_highlights() {
         let grade = grade(ColorSpaceTransformParameters {
             input_color_space: ColorSpaceTransformSpace::Rec709.into(),
@@ -1638,11 +1974,14 @@ mod tests {
 
     #[test]
     fn gamut_desaturation_pulls_saturated_colour_towards_grey() {
-        let mapped = gamut_map(
-            [1.0, 0.0, 0.0],
-            ColorSpaceTransformGamutMapping::Desaturate,
-            0.5,
-            0.5,
+        let mapped = transform(
+            [1., 0., 0.],
+            ColorSpaceTransformParameters {
+                gamut_mapping_method: ColorSpaceTransformGamutMapping::Desaturate,
+                saturation_knee: 0.5,
+                saturation_max: 0.5,
+                ..Default::default()
+            },
         );
         assert!(
             mapped[1] > 0.0,
@@ -1652,11 +1991,12 @@ mod tests {
 
     #[test]
     fn gamut_clipping_bounds_every_channel() {
-        let mapped = gamut_map(
+        let mapped = transform(
             [1.4, -0.2, 0.5],
-            ColorSpaceTransformGamutMapping::Clip,
-            0.9,
-            1.0,
+            ColorSpaceTransformParameters {
+                gamut_mapping_method: ColorSpaceTransformGamutMapping::Clip,
+                ..Default::default()
+            },
         );
         assert_eq!(mapped, [1.0, 0.0, 0.5]);
     }
@@ -1693,8 +2033,7 @@ mod tests {
             ..ColorSpaceTransformParameters::default()
         });
         assert!(grade.is_identity());
-        let (_, _, _, _, options, _) = grade.gpu_controls();
-        assert_eq!(options[2] as u32 & (16 | 32), 0);
+        assert_eq!(grade.gpu_controls().header[2] & (16 | 32), 0);
         let mut frame = flat(1, 1, [0.3, 0.4, 0.5, 1.0]);
         assert!(color_space_transform_frame_f32(&mut frame, 1, 1, &grade));
         assert!((frame[0][0] - 0.3).abs() <= 2.0e-4, "{:?}", frame[0]);
@@ -1741,7 +2080,7 @@ mod tests {
             input_color_space: ColorSpaceTransformSpace::Srgb.into(),
             output_color_space: ColorSpaceTransformSpace::Rec2020,
             input_gamma: ColorSpaceTransformGamma::Srgb.into(),
-            output_gamma: ColorSpaceTransformGamma::Gamma24,
+            output_gamma: ColorSpaceTransformGamma::Gamma24.into(),
             ..ColorSpaceTransformParameters::default()
         });
         let mut first = flat(3, 2, [0.2, 0.4, 0.6, 0.8]);
