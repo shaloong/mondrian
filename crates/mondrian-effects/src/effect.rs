@@ -5444,6 +5444,10 @@ fn define_builtin_property(
         ) | (EffectType::IdMatte, "use_coverage")
             | (EffectType::MultiIdMatte, "id_list")
             | (EffectType::DepthBlur, "source_z_part" | "source_z_channel")
+            | (
+                EffectType::IntegratedColor,
+                "auto_balance" | "face_detection"
+            )
     ) {
         descriptor = descriptor
             .with_animatable(false)
@@ -5458,7 +5462,6 @@ fn define_builtin_property(
                 | "wheels_enabled"
                 | "hsl_enabled"
                 | "vignette_enabled"
-                | "auto_balance"
                 | "high_dynamic_range"
                 | "hsl_show_mask"
                 | "hsl_invert_mask"
@@ -5541,6 +5544,7 @@ fn define_builtin_enum_property(
             | (EffectType::RadioWaves, "shape")
             | (EffectType::IdMatte | EffectType::ChannelExtract, "channel")
             | (EffectType::OcioColorSpaceTransform, "mode")
+            | (EffectType::IntegratedColor, "face_model")
     ) {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
     }

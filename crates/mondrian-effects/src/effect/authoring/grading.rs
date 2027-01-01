@@ -1630,6 +1630,35 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
             Some(100.0),
             Some(0.1),
         );
+        define_builtin_property(
+            properties,
+            effect_type,
+            "face_detection",
+            GROUP,
+            "人脸优先测光",
+            PropertyValue::Bool(false),
+            None,
+            None,
+            None,
+        );
+        define_builtin_enum_property(
+            properties,
+            effect_type,
+            "face_model",
+            GROUP,
+            "人脸检测模型",
+            crate::face_detection::FaceModel::YuNet2023.key(),
+            crate::face_detection::FaceModel::ALL
+                .into_iter()
+                .map(|model| {
+                    ParameterEnumOption::new(
+                        model.key(),
+                        model.label(),
+                        format!("builtin.integrated_color.face_model.{}", model.key()),
+                    )
+                })
+                .collect(),
+        );
         const CREATIVE_GROUP: &str = crate::integrated_color::INTEGRATED_COLOR_GROUP_CREATIVE;
         define_builtin_property(
             properties,
@@ -2032,6 +2061,8 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
         let basic_id = builtin_parameter_id(kind, "basic_enabled");
         let balance_id = builtin_parameter_id(kind, "auto_balance");
         let strength_id = builtin_parameter_id(kind, "auto_balance_strength");
+        let detect_id = builtin_parameter_id(kind, "face_detection");
+        let model_id = builtin_parameter_id(kind, "face_model");
         Arc::new(move |effect, _, resources| {
             let toggle = |id: &mondrian_core::ParameterId| match effect
                 .evaluate_parameter(id, TimelineTime::ZERO)
@@ -2045,6 +2076,16 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
             };
             let basic = toggle(&basic_id)?;
             let balance = toggle(&balance_id)? && basic;
+            let detect = toggle(&detect_id)?;
+            let model = match effect.evaluate_parameter(&model_id, TimelineTime::ZERO) {
+                Some(PropertyValue::Enum(key)) => crate::face_detection::FaceModel::from_key(&key),
+                _ => None,
+            }
+            .ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: "expected a supported face_model".into(),
+            })?;
             let cube = match effect.evaluate_resource_parameter(&path_id, TimelineTime::ZERO) {
                 Some(ParameterResourceReference::Unbound) => None,
                 _ if !basic => None,
@@ -2072,6 +2113,14 @@ pub(super) static INTEGRATED_COLOR: Builtin = Builtin {
                     let grade = crate::AutoCorrectGrade::with_strength_percent(strength)
                         .map_err(|error| invalid(error.to_string()))?;
                     if !grade.is_identity() {
+                        let grade = if detect {
+                            grade.with_face_metering(crate::face_detection::FaceProfile::new(
+                                model,
+                                context.working_color_space,
+                            ))
+                        } else {
+                            grade
+                        };
                         graph.append_unary(EffectRenderOp::AutoCorrect { grade });
                     }
                 }

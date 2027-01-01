@@ -986,7 +986,12 @@ fn static_current_only(current: &[[f32; 4]], grade: &AutoCorrectGrade) -> Vec<[f
         grade.blend_with_original(),
     )
     .expect("static equivalent grade");
-    crate::auto_correct_frame_f32(&mut pixels, &static_grade).expect("static kernel");
+    crate::auto_correct_frame_f32(
+        crate::EffectFrameExtent::new(pixels.len() as u32, 1),
+        &mut pixels,
+        &static_grade,
+    )
+    .expect("static kernel");
     pixels
 }
 

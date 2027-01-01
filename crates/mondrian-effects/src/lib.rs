@@ -157,6 +157,7 @@ pub use float_working_set::estimate_compiled_float_raster_working_bytes;
 pub mod auto_correct;
 pub mod basic_3d;
 pub mod bilateral_blur;
+pub mod face_detection;
 pub mod paint_bucket;
 pub mod pixel_burst;
 pub mod sphere_grid;

@@ -1741,6 +1741,13 @@ pub(crate) fn apply_render_op_f32(
 /// Scratch bytes owned by a CPU kernel in addition to its full raster slots.
 pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, height: u32) -> usize {
     match op {
+        EffectRenderOp::AutoCorrect { grade } => grade.face_metering().map_or(0, |profile| {
+            crate::face_detection::FacePlan::new(
+                profile,
+                crate::EffectFrameExtent::new(width, height),
+            )
+            .scratch_bytes()
+        }),
         EffectRenderOp::AmbientOcclusion { grade } => grade.scratch_bytes() as usize,
         EffectRenderOp::MultiIdMatte { grade, .. } => grade.scratch_bytes(width, height),
         EffectRenderOp::DataMatte { grade } => {
@@ -2623,6 +2630,7 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 return Ok(false);
             }
             crate::auto_correct::apply_auto_correct_f32_controlled(
+                crate::EffectFrameExtent::new(region.width, region.height),
                 working.as_mut_slice(),
                 grade,
                 checkpoint,

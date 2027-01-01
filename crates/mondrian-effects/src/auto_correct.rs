@@ -89,6 +89,9 @@ const CHECKPOINT_STRIDE: usize = 16_384;
 /// Why an [`AutoCorrectGrade`] or its execution was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AutoCorrectError {
+    /// The complete input and its declared grid must agree.
+    #[error("auto correct input does not match its raster")]
+    InvalidRaster,
     /// A named authored field is not finite.
     #[error("auto correct {0} must be finite")]
     NonFinite(&'static str),
@@ -104,6 +107,7 @@ pub enum AutoCorrectError {
 /// Authorable parameters of one `builtin.auto_correct` node.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoCorrectGrade {
+    metering: Option<crate::face_detection::FaceProfile>,
     temporal_smoothing_seconds: f32,
     scene_detection: f32,
     trim_black: f32,
@@ -128,6 +132,7 @@ impl AutoCorrectGrade {
         blend_with_original: f32,
     ) -> Result<Self, AutoCorrectError> {
         Ok(Self {
+            metering: None,
             temporal_smoothing_seconds: validate_field(
                 temporal_smoothing_seconds,
                 "temporal_smoothing",
@@ -175,6 +180,21 @@ impl AutoCorrectGrade {
             blend_with_original: 100.0 - strength,
             ..Self::default()
         })
+    }
+
+    /// Face priority is a metering policy of Integrated Color's static
+    /// auto-levels stage. Standalone and temporal corrections do not set it.
+    pub(crate) fn with_face_metering(
+        mut self,
+        profile: crate::face_detection::FaceProfile,
+    ) -> Self {
+        self.metering = Some(profile);
+        self
+    }
+
+    /// The selected detector, or no inference at all for ordinary levels.
+    pub const fn face_metering(&self) -> Option<crate::face_detection::FaceProfile> {
+        self.metering
     }
 
     /// The authored temporal smoothing in seconds.
@@ -244,12 +264,16 @@ impl AutoCorrectGrade {
         self.trim_white.to_bits().hash(state);
         self.neutral_midtones.to_bits().hash(state);
         self.blend_with_original.to_bits().hash(state);
+        if let Some(profile) = self.metering {
+            profile.hash(state);
+        }
     }
 }
 
 impl Default for AutoCorrectGrade {
     fn default() -> Self {
         Self {
+            metering: None,
             temporal_smoothing_seconds: AUTO_CORRECT_DEFAULT_TEMPORAL_SMOOTHING,
             scene_detection: AUTO_CORRECT_DEFAULT_SCENE_DETECTION,
             trim_black: AUTO_CORRECT_DEFAULT_TRIM_BLACK,
@@ -813,22 +837,48 @@ pub(crate) enum AutoCorrectControlledError<E> {
 /// The caller must pass the complete raster: both histograms and mapping are global.
 /// On error the working raster may be partially mutated; callers must not publish it.
 pub(crate) fn apply_auto_correct_f32_controlled<E>(
+    extent: crate::EffectFrameExtent,
     pixels: &mut [[f32; 4]],
     grade: &AutoCorrectGrade,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, AutoCorrectControlledError<E>> {
     grade.execution_admission().map_err(AutoCorrectControlledError::AutoCorrect)?;
+    if (extent.width() as usize).checked_mul(extent.height() as usize) != Some(pixels.len()) {
+        return Err(AutoCorrectControlledError::AutoCorrect(
+            AutoCorrectError::InvalidRaster,
+        ));
+    }
     if grade.is_identity() {
         return Ok(false);
     }
 
     let histogram =
         scan_eligible(pixels, checkpoint).map_err(AutoCorrectControlledError::Checkpoint)?;
+    let gain = if let Some(profile) = grade.metering.filter(|_| histogram.eligible != 0) {
+        use crate::face_detection::{detect_controlled, FacePlan, InferenceError};
+        let plan = FacePlan::new(profile, extent);
+        let regions =
+            detect_controlled(&plan, pixels, checkpoint).map_err(|error| match error {
+                InferenceError::InvalidRaster => {
+                    AutoCorrectControlledError::AutoCorrect(AutoCorrectError::InvalidRaster)
+                }
+                InferenceError::Interrupted(e) => AutoCorrectControlledError::Checkpoint(e),
+            })?;
+        face_gain(
+            pixels,
+            extent.width() as usize,
+            regions,
+            profile.space().luminance_coefficients(),
+        )
+    } else {
+        1.
+    };
     map_histogram(
         pixels,
         &histogram.rgb,
         histogram.eligible,
         grade,
+        gain,
         checkpoint,
     )
     .map_err(AutoCorrectControlledError::Checkpoint)
@@ -858,11 +908,48 @@ fn scan_eligible<E>(
     Ok(FrameHistogram { rgb: histograms, eligible: eligible_count })
 }
 
+// Equal-area central samples give each detection the same voting power
+// regardless of its size. Meter before the stretch, in scene-linear light.
+// At most 512 votes of 12 bits keep the reduction exact on both backends.
+fn face_gain(
+    pixels: &[[f32; 4]],
+    width: usize,
+    regions: crate::face_detection::FaceRegions,
+    luma: [f32; 3],
+) -> f32 {
+    let mut votes = 0u32;
+    let mut total = 0u32;
+    for [left, top, right, bottom] in regions {
+        if left >= right || top >= bottom {
+            continue;
+        }
+        let sample = |a: u32, b: u32, i: usize| a as usize + ((9 + 2 * i) * (b - a) as usize) / 32;
+        for y in 0..8 {
+            let row = sample(top, bottom, y) * width;
+            for x in 0..8 {
+                let pixel = &pixels[row + sample(left, right, x)];
+                if !is_eligible(pixel) {
+                    continue;
+                }
+                let value = pixel[0] * luma[0] + pixel[1] * luma[1] + pixel[2] * luma[2];
+                total += (value.clamp(0., 1.) * 4095. + 0.5) as u32;
+                votes += 1;
+            }
+        }
+    }
+    if votes == 0 {
+        1.
+    } else {
+        (0.30 * 4095. * votes as f32 / total.max(1) as f32).clamp(2. / 3., 1.5)
+    }
+}
+
 fn map_histogram<E>(
     pixels: &mut [[f32; 4]],
     histograms: &[[u64; 256]; 3],
     count: u64,
     grade: &AutoCorrectGrade,
+    gain: f32,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
     if count == 0 {
@@ -886,6 +973,17 @@ fn map_histogram<E>(
                     Some(curve) => evaluate_gamma_curve(curve, t),
                     None => t,
                 };
+                corrected[channel] = y;
+            }
+            // Scale all channels together and pin the peak at one. Bypass
+            // entirely on a miss to preserve ordinary levels bit for bit.
+            if gain != 1. {
+                let peak = corrected[0].max(corrected[1]).max(corrected[2]);
+                let scale = gain / (1. + peak * (gain - 1.));
+                corrected = corrected.map(|v| v * scale);
+            }
+            for channel in 0..3 {
+                let y = corrected[channel];
                 let z = if blend == 0.0 {
                     y
                 } else if blend == 1.0 {
@@ -911,11 +1009,12 @@ fn map_histogram<E>(
 /// temporal or scene state is present. Otherwise the returned flag is true iff
 /// at least one output RGB bit changed.
 pub fn auto_correct_frame_f32(
+    extent: crate::EffectFrameExtent,
     pixels: &mut [[f32; 4]],
     grade: &AutoCorrectGrade,
 ) -> Result<bool, AutoCorrectError> {
     let mut checkpoint = || Ok::<(), std::convert::Infallible>(());
-    match apply_auto_correct_f32_controlled(pixels, grade, &mut checkpoint) {
+    match apply_auto_correct_f32_controlled(extent, pixels, grade, &mut checkpoint) {
         Ok(changed) => Ok(changed),
         Err(AutoCorrectControlledError::AutoCorrect(error)) => Err(error),
         Err(AutoCorrectControlledError::Checkpoint(never)) => match never {},
@@ -1164,7 +1263,7 @@ pub(crate) fn apply_auto_correct_temporal_f32_controlled<E>(
     }
     let (start, end) = contributing_run(&histograms, len, current_index, grade.scene_detection());
     let (pooled, count) = pool_frame_histograms(&histograms, start, end)?;
-    map_histogram(current, &pooled, count, grade, checkpoint)
+    map_histogram(current, &pooled, count, grade, 1., checkpoint)
         .map_err(AutoCorrectTemporalControlledError::Checkpoint)
 }
 
@@ -1172,6 +1271,59 @@ pub(crate) fn apply_auto_correct_temporal_f32_controlled<E>(
 mod tests {
     use super::*;
     use std::collections::hash_map::DefaultHasher;
+
+    #[test]
+    fn face_metering_never_publishes_on_interruption_or_invalid_grid() {
+        use crate::face_detection::{FaceModel, FaceProfile};
+        let grade = AutoCorrectGrade::default().with_face_metering(FaceProfile::new(
+            FaceModel::YuNet2023,
+            mondrian_core::WorkingColorSpace::LinearRec709,
+        ));
+        let original = vec![[0.25, 0.19, 0.17, 0.5]; 64 * 64];
+        let mut pixels = original.clone();
+        assert_eq!(
+            auto_correct_frame_f32(crate::EffectFrameExtent::new(63, 64), &mut pixels, &grade),
+            Err(AutoCorrectError::InvalidRaster)
+        );
+        let mut polls = 0;
+        let result = apply_auto_correct_f32_controlled(
+            crate::EffectFrameExtent::new(64, 64),
+            &mut pixels,
+            &grade,
+            &mut || {
+                polls += 1;
+                if polls == 12 {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(AutoCorrectControlledError::Checkpoint(()))
+        ));
+        assert_eq!(pixels, original);
+    }
+
+    #[test]
+    fn face_exposure_is_bounded_and_balances_detections_independent_of_size() {
+        let mut regions = [[0; 4]; crate::face_detection::MAX_FACES];
+        let mut pixels = vec![[0.0, 0.0, 0.0, 1.]; 1024];
+        let meter = |p: &[[f32; 4]], r| face_gain(p, 32, r, [1., 0., 0.]);
+        assert_eq!(meter(&pixels, regions), 1.);
+        regions[0] = [0, 0, 16, 16];
+        assert_eq!(meter(&pixels, regions), 1.5);
+        for row in pixels.chunks_exact_mut(32) {
+            row[16..].fill([0.6, 0., 0., 1.]);
+        }
+        regions[1] = [16, 0, 24, 8];
+        assert!((meter(&pixels, regions) - 1.).abs() < 1e-5);
+        for row in pixels.chunks_exact_mut(32) {
+            row[..16].fill([0., 0., 0., 0.]);
+        }
+        assert_eq!(meter(&pixels, regions), 2. / 3.);
+    }
 
     fn grade(values: [f32; 6]) -> AutoCorrectGrade {
         AutoCorrectGrade::new(
@@ -1200,7 +1352,12 @@ mod tests {
 
     fn apply(pixels: &[[f32; 4]], grade: &AutoCorrectGrade) -> (Vec<[f32; 4]>, bool) {
         let mut out = pixels.to_vec();
-        let changed = auto_correct_frame_f32(&mut out, grade).expect("supported grade");
+        let changed = auto_correct_frame_f32(
+            crate::EffectFrameExtent::new(out.len() as u32, 1),
+            &mut out,
+            grade,
+        )
+        .expect("supported grade");
         (out, changed)
     }
 
@@ -1407,7 +1564,14 @@ mod tests {
         for blend in [0.0_f32, 50.0, 100.0] {
             let active = grade([0.0, 0.0, 10.0, 10.0, 1.0, blend]);
             let mut out = frame.clone();
-            assert_eq!(auto_correct_frame_f32(&mut out, &active), Ok(false));
+            assert_eq!(
+                auto_correct_frame_f32(
+                    crate::EffectFrameExtent::new(out.len() as u32, 1),
+                    &mut out,
+                    &active
+                ),
+                Ok(false)
+            );
             for (actual, expected) in out.iter().zip(&frame) {
                 assert_eq!(bits(*actual), bits(*expected));
             }
@@ -1893,7 +2057,11 @@ mod tests {
         let identity_grade = grade([0.0, 0.0, 10.0, 10.0, 0.4, 100.0]);
         let mut identity_out = frame.clone();
         assert_eq!(
-            auto_correct_frame_f32(&mut identity_out, &identity_grade),
+            auto_correct_frame_f32(
+                crate::EffectFrameExtent::new(identity_out.len() as u32, 1),
+                &mut identity_out,
+                &identity_grade
+            ),
             Ok(false)
         );
         for (actual, original) in identity_out.iter().zip(&frame) {
@@ -1931,7 +2099,14 @@ mod tests {
         let (first, changed) = apply(&frame, &active);
         assert!(changed);
         let mut twice = frame.clone();
-        assert_eq!(auto_correct_frame_f32(&mut twice, &active), Ok(true));
+        assert_eq!(
+            auto_correct_frame_f32(
+                crate::EffectFrameExtent::new(twice.len() as u32, 1),
+                &mut twice,
+                &active
+            ),
+            Ok(true)
+        );
         assert_eq!(bits_of_slice(&twice), bits_of_slice(&first));
 
         let mut permuted = vec![[0.0_f32; 4]; frame.len()];
@@ -2041,30 +2216,52 @@ mod tests {
         let frame = vec![[0.2, 0.4, 0.8, 1.0]; 8];
         let mut unchanged = frame.clone();
         let smoothing_only = grade([0.01, 0.0, 0.0, 0.0, 0.0, 100.0]);
-        let error = auto_correct_frame_f32(&mut unchanged, &smoothing_only)
-            .expect_err("nonzero smoothing needs the bounded temporal window executor");
+        let error = auto_correct_frame_f32(
+            crate::EffectFrameExtent::new(unchanged.len() as u32, 1),
+            &mut unchanged,
+            &smoothing_only,
+        )
+        .expect_err("nonzero smoothing needs the bounded temporal window executor");
         assert_eq!(error, AutoCorrectError::TemporalWindowRequired);
         assert_eq!(bits_of_slice(&unchanged), bits_of_slice(&frame));
 
         // Scene detection is only a modifier of a smoothing window. Without a
         // window it is accepted as inert state and the static kernel runs.
         let scene_only = grade([0.0, 0.1, 0.0, 0.0, 0.0, 100.0]);
-        assert!(!auto_correct_frame_f32(&mut unchanged, &scene_only)
-            .expect("scene-only identity is inert"));
+        assert!(!auto_correct_frame_f32(
+            crate::EffectFrameExtent::new(unchanged.len() as u32, 1),
+            &mut unchanged,
+            &scene_only
+        )
+        .expect("scene-only identity is inert"));
         assert_eq!(bits_of_slice(&unchanged), bits_of_slice(&frame));
         let with_scene = grade([0.0, 0.75, 0.2, 0.15, 0.2, 35.0]);
         let without_scene = grade([0.0, 0.0, 0.2, 0.15, 0.2, 35.0]);
         let mut scene_pixels = frame.clone();
         let mut plain_pixels = frame.clone();
         assert_eq!(
-            auto_correct_frame_f32(&mut scene_pixels, &with_scene).expect("scene-only static"),
-            auto_correct_frame_f32(&mut plain_pixels, &without_scene).expect("static kernel")
+            auto_correct_frame_f32(
+                crate::EffectFrameExtent::new(scene_pixels.len() as u32, 1),
+                &mut scene_pixels,
+                &with_scene
+            )
+            .expect("scene-only static"),
+            auto_correct_frame_f32(
+                crate::EffectFrameExtent::new(plain_pixels.len() as u32, 1),
+                &mut plain_pixels,
+                &without_scene
+            )
+            .expect("static kernel")
         );
         assert_eq!(bits_of_slice(&scene_pixels), bits_of_slice(&plain_pixels));
 
         let both = grade([0.01, 0.1, 0.0, 0.0, 0.0, 100.0]);
-        let error =
-            auto_correct_frame_f32(&mut unchanged, &both).expect_err("nonzero smoothing fails");
+        let error = auto_correct_frame_f32(
+            crate::EffectFrameExtent::new(unchanged.len() as u32, 1),
+            &mut unchanged,
+            &both,
+        )
+        .expect_err("nonzero smoothing fails");
         assert_eq!(error, AutoCorrectError::TemporalWindowRequired);
         assert_eq!(bits_of_slice(&unchanged), bits_of_slice(&frame));
 
@@ -2073,14 +2270,19 @@ mod tests {
 
         let mut first_attempt = large.clone();
         let mut calls = 0_usize;
-        let error = apply_auto_correct_f32_controlled(&mut first_attempt, &active, &mut || {
-            calls += 1;
-            if calls == 1 {
-                Err(2_usize)
-            } else {
-                Ok(())
-            }
-        })
+        let error = apply_auto_correct_f32_controlled(
+            crate::EffectFrameExtent::new(first_attempt.len() as u32, 1),
+            &mut first_attempt,
+            &active,
+            &mut || {
+                calls += 1;
+                if calls == 1 {
+                    Err(2_usize)
+                } else {
+                    Ok(())
+                }
+            },
+        )
         .expect_err("first checkpoint must cancel");
         assert!(matches!(error, AutoCorrectControlledError::Checkpoint(2)));
         assert_eq!(calls, 1);
@@ -2088,14 +2290,19 @@ mod tests {
 
         let mut third_attempt = large.clone();
         let mut calls = 0_usize;
-        let error = apply_auto_correct_f32_controlled(&mut third_attempt, &active, &mut || {
-            calls += 1;
-            if calls == 3 {
-                Err(3_usize)
-            } else {
-                Ok(())
-            }
-        })
+        let error = apply_auto_correct_f32_controlled(
+            crate::EffectFrameExtent::new(third_attempt.len() as u32, 1),
+            &mut third_attempt,
+            &active,
+            &mut || {
+                calls += 1;
+                if calls == 3 {
+                    Err(3_usize)
+                } else {
+                    Ok(())
+                }
+            },
+        )
         .expect_err("pass two first checkpoint must cancel");
         assert!(matches!(error, AutoCorrectControlledError::Checkpoint(3)));
         assert_eq!(calls, 3);
@@ -2103,10 +2310,15 @@ mod tests {
 
         let mut success = large.clone();
         let mut calls = 0_usize;
-        let changed = apply_auto_correct_f32_controlled(&mut success, &active, &mut || {
-            calls += 1;
-            Ok::<(), usize>(())
-        })
+        let changed = apply_auto_correct_f32_controlled(
+            crate::EffectFrameExtent::new(success.len() as u32, 1),
+            &mut success,
+            &active,
+            &mut || {
+                calls += 1;
+                Ok::<(), usize>(())
+            },
+        )
         .expect("supported frame succeeds");
         assert!(changed);
         assert_eq!(calls, 4);
@@ -2622,8 +2834,12 @@ mod tests {
             [0.33, 0.33, 0.33, 0.05],
         ];
         let mut expected = original.clone();
-        let expected_changed =
-            auto_correct_frame_f32(&mut expected, &active).expect("supported public kernel");
+        let expected_changed = auto_correct_frame_f32(
+            crate::EffectFrameExtent::new(expected.len() as u32, 1),
+            &mut expected,
+            &active,
+        )
+        .expect("supported public kernel");
         let mut actual = original.clone();
         let changed = crate::adjustment::apply_render_op_f32_region_controlled(
             &mut actual,
@@ -2705,9 +2921,12 @@ mod tests {
         );
         let output = apply_compiled_effect_graph_rgba_f32(frame, &compiled, 0).expect("render");
         let mut expected = pixels.clone();
-        let expected_changed =
-            auto_correct_frame_f32(&mut expected, &grade([0.0, 0.0, 0.2, 0.15, 0.2, 35.0]))
-                .expect("supported grade");
+        let expected_changed = auto_correct_frame_f32(
+            crate::EffectFrameExtent::new(expected.len() as u32, 1),
+            &mut expected,
+            &grade([0.0, 0.0, 0.2, 0.15, 0.2, 35.0]),
+        )
+        .expect("supported grade");
         assert!(expected_changed);
         assert_eq!(bits_of_slice(output.pixels()), bits_of_slice(&expected));
 
@@ -3581,8 +3800,12 @@ mod tests {
         ];
         for grade in grades {
             let mut expected = current.clone();
-            let expected_changed =
-                auto_correct_frame_f32(&mut expected, &grade).expect("static kernel");
+            let expected_changed = auto_correct_frame_f32(
+                crate::EffectFrameExtent::new(expected.len() as u32, 1),
+                &mut expected,
+                &grade,
+            )
+            .expect("static kernel");
             let mut actual = current.clone();
             let changed = temporal_apply(&mut actual, &[], 0, &grade).expect("single sample");
             assert_eq!(bits_of_slice(&actual), bits_of_slice(&expected));
@@ -3624,7 +3847,12 @@ mod tests {
         );
         assert_eq!(bits_of_slice(&pooled), bits_of_slice(&current));
         let mut solo = current.clone();
-        assert!(auto_correct_frame_f32(&mut solo, &flatten).expect("static kernel"));
+        assert!(auto_correct_frame_f32(
+            crate::EffectFrameExtent::new(solo.len() as u32, 1),
+            &mut solo,
+            &flatten
+        )
+        .expect("static kernel"));
         assert_ne!(
             bits_of_slice(&solo),
             bits_of_slice(&current),

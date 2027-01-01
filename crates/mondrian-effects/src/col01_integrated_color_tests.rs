@@ -1,9 +1,9 @@
 //! COL-01 Integrated Color Stage A+B+C integration tests.
 //!
-//! Covers the fresh 61-key schema and workbook order, the new `builtin.integrated_color`
+//! Covers the fresh 63-key schema and workbook order, the new `builtin.integrated_color`
 //! registry identity, hash/shape tag 204, cost 12, the reserved scratch ceiling,
 //! Float32 FullFrame admission, authored animation/placement, fail-closed
-//! validation, the six groups, rejection of incomplete 18- and 26-key
+//! validation, the six groups, rejection of incomplete 20- and 28-key
 //! layouts, every Stage B/C control and graph-vs-kernel parity.
 //! Kernel-level unit oracles live in `integrated_color.rs`; the oracle below is an
 //! independent f64 transcription of the disclosed Mondrian clean-room contract in
@@ -1389,6 +1389,8 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         ("hdr_specular", "HDR 高光"),
         ("auto_balance", "自动色阶"),
         ("auto_balance_strength", "自动色阶强度"),
+        ("face_detection", "人脸优先测光"),
+        ("face_model", "人脸检测模型"),
         ("creative_enabled", "启用创意调色"),
         ("look", "Look"),
         ("look_intensity", "创意·强度"),
@@ -1434,15 +1436,15 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         ("vignette_feather", "羽化"),
     ];
     let expected_group = |index: usize| {
-        if index < 18 {
+        if index < 20 {
             INTEGRATED_COLOR_GROUP_BASIC
-        } else if index < 26 {
+        } else if index < 28 {
             INTEGRATED_COLOR_GROUP_CREATIVE
-        } else if index < 32 {
+        } else if index < 34 {
             "曲线"
-        } else if index < 43 {
+        } else if index < 45 {
             "HDR 色轮"
-        } else if index < 56 {
+        } else if index < 58 {
             INTEGRATED_COLOR_GROUP_HSL
         } else {
             INTEGRATED_COLOR_GROUP_VIGNETTE
@@ -1461,17 +1463,17 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
                 )
             })
             .collect::<Vec<_>>(),
-        "exactly 61 rows including 11 HDR wheel controls"
+        "exactly 63 rows including 11 HDR wheel controls"
     );
-    assert_eq!(ordered.len(), 61);
-    assert_eq!(fresh.properties.iter().count(), 61);
+    assert_eq!(ordered.len(), 63);
+    assert_eq!(fresh.properties.iter().count(), 63);
     assert_eq!(
         instantiate_effect_node(EffectType::IntegratedColor)
             .expect("instantiate")
             .properties
             .iter()
             .count(),
-        61
+        63
     );
     assert_eq!(
         labels.iter().map(|(parameter, _)| *parameter).collect::<Vec<_>>(),
@@ -1484,14 +1486,14 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         "the thirteen Stage A keys follow the input transform"
     );
     assert_eq!(
-        &INTEGRATED_COLOR_PARAMETER_IDS[19..26],
+        &INTEGRATED_COLOR_PARAMETER_IDS[21..28],
         &INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS[..],
         "the next seven keys are the frozen Stage B Creative prefix"
     );
     assert_eq!(
         [
-            &INTEGRATED_COLOR_PARAMETER_IDS[44..56],
-            &INTEGRATED_COLOR_PARAMETER_IDS[57..]
+            &INTEGRATED_COLOR_PARAMETER_IDS[46..58],
+            &INTEGRATED_COLOR_PARAMETER_IDS[59..]
         ]
         .concat()
         .as_slice(),
@@ -1758,6 +1760,7 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
 
     // Static HDR and mask toggles.
     for (parameter, label, group, default) in [
+        ("face_detection", "人脸优先测光", "基本校正", false),
         ("wheels_enabled", "启用 HDR 色轮", "HDR 色轮", true),
         ("high_dynamic_range", "高动态范围", "基本校正", false),
         ("hsl_show_mask", "显示蒙版", "HSL 辅助", false),
@@ -1785,6 +1788,19 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         assert!(row.descriptor.schema.numeric.is_none());
         assert!(row.descriptor.schema.enum_options.is_empty());
     }
+
+    let detector = &fresh.properties.property(&path("face_model")).unwrap().descriptor.schema;
+    assert_eq!(detector.value_type, PropertyValueType::Enum);
+    assert!(!detector.is_animatable);
+    assert_eq!(
+        detector.default_value,
+        PropertyValue::Enum("yunet_2023".into())
+    );
+    let [option] = detector.enum_options.as_slice() else {
+        panic!("expected one bundled face model");
+    };
+    assert_eq!(option.key, "yunet_2023");
+    assert_eq!(option.display_name, "YuNet 2023");
 
     // Eight animatable Color rows including the four independent wheels.
     for (parameter, label, group, default) in [
@@ -1962,7 +1978,6 @@ fn fresh_schema_has_exactly_the_integrated_color_controls_in_order() {
         "hue_luminance_selector",
         "luminance_saturation_selector",
         "saturation_saturation_selector",
-        "face_detection",
         "speedgrade_custom_layer",
         "legacy_tone_and_saturation",
         "brightness",
@@ -2042,7 +2057,7 @@ fn registration_counts_identity_category_and_reserved_pair_are_exact() {
             .properties
             .iter()
             .count(),
-        61
+        63
     );
 
     let colors = crate::effect_category_tree();
@@ -2172,7 +2187,6 @@ fn excluded_controls_never_enter_schema_and_stage_c_controls_are_present() {
         "hue_luminance_selector",
         "luminance_saturation_selector",
         "saturation_saturation_selector",
-        "face_detection",
         "speedgrade_custom_layer",
         "legacy_tone_and_saturation",
         "brightness",
@@ -2181,8 +2195,8 @@ fn excluded_controls_never_enter_schema_and_stage_c_controls_are_present() {
     assert_eq!(stage_c.len(), 16);
     assert_eq!(
         excluded.len() - 1,
-        10,
-        "ten excluded keys plus the absent Brightness row"
+        9,
+        "nine excluded keys plus the absent Brightness row"
     );
     for key in stage_b {
         let row = fresh
@@ -2218,7 +2232,7 @@ fn excluded_controls_never_enter_schema_and_stage_c_controls_are_present() {
     }
     assert_eq!(
         fresh.properties.iter().count(),
-        61,
+        63,
         "every implemented Stage C row is present and no excluded row is smuggled in"
     );
     assert!(
@@ -2244,8 +2258,8 @@ fn excluded_controls_never_enter_schema_and_stage_c_controls_are_present() {
         invalid(&error, key);
     }
     // A complete basic section mixed with a mask toggle is invalid.
-    let stage_a = retain_parameters(&fresh, &INTEGRATED_COLOR_PARAMETER_IDS[..18]);
-    assert_eq!(stage_a.properties.iter().count(), 18);
+    let stage_a = retain_parameters(&fresh, &INTEGRATED_COLOR_PARAMETER_IDS[..20]);
+    assert_eq!(stage_a.properties.iter().count(), 20);
     let mixed = with_canonical_key(&stage_a, "hsl_show_mask", PropertyValue::Bool(true));
     let error = validate_prepared(&mixed).expect_err("mixed Stage A+C bag must fail prepared");
     invalid(&error, "hsl_show_mask");
@@ -2256,15 +2270,15 @@ fn excluded_controls_never_enter_schema_and_stage_c_controls_are_present() {
     invalid(&error, "hsl_add_color");
 
     // Removing the curves and adding only one mask row cannot complete the grade.
-    let stage_b_bag = retain_parameters(&fresh, &INTEGRATED_COLOR_PARAMETER_IDS[..26]);
-    assert_eq!(stage_b_bag.properties.iter().count(), 26);
+    let stage_b_bag = retain_parameters(&fresh, &INTEGRATED_COLOR_PARAMETER_IDS[..28]);
+    assert_eq!(stage_b_bag.properties.iter().count(), 28);
     let partial = with_canonical_key(&stage_b_bag, "hsl_show_mask", PropertyValue::Bool(true));
-    let error = validate_prepared(&partial).expect_err("27-key partial bag must fail prepared");
+    let error = validate_prepared(&partial).expect_err("29-key partial bag must fail prepared");
     invalid(&error, "hsl_show_mask");
     invalid(&error, "hsl_add_color");
     invalid(&error, "vignette_feather");
     invalid(&error, "vignette_midpoint");
-    let error = build(&partial).expect_err("27-key partial bag must fail graph build");
+    let error = build(&partial).expect_err("29-key partial bag must fail graph build");
     invalid(&error, "hsl_show_mask");
     invalid(&error, "vignette_feather");
 }
@@ -4349,7 +4363,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     validate_prepared(&base).expect("base validates");
     assert!(integrated_op(&build(&base).expect("base build")).is_some());
 
-    // A 60-key bag (one key missing from the complete schema) is
+    // A 62-key bag (one key missing from the complete schema) is
     // not a legal prefix: the direct reader, prepared schema gate and graph
     // build all fail closed naming the missing key. Nothing is defaulted or
     // backfilled. A removed Stage B key names the Stage B tail, a removed
@@ -4357,7 +4371,7 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
     for parameter in INTEGRATED_COLOR_PARAMETER_IDS {
         let partial = remove(&base, parameter);
         let error = integrated_color_grade_from_node(&partial, tt(0), WS)
-            .expect_err("60-key partial bag must fail direct reading");
+            .expect_err("62-key partial bag must fail direct reading");
         match &error {
             IntegratedColorError::InvalidBag { reason } => {
                 assert!(
@@ -4368,9 +4382,9 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             }
             other => panic!("expected InvalidBag for 60-key partial, got {other:?}"),
         }
-        let prepared = validate_prepared(&partial).expect_err("60-key partial must fail prepared");
+        let prepared = validate_prepared(&partial).expect_err("62-key partial must fail prepared");
         invalid(&prepared, parameter);
-        let built = build(&partial).expect_err("60-key partial must fail graph build");
+        let built = build(&partial).expect_err("62-key partial must fail graph build");
         invalid(&built, parameter);
     }
 
@@ -4399,13 +4413,13 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             }
         }
     }
-    let stage_b_bag = retain_parameters(&base, &INTEGRATED_COLOR_PARAMETER_IDS[..26]);
-    assert_eq!(stage_b_bag.properties.iter().count(), 26);
-    // A 26-key bag plus one Stage C control is 27 keys and fails closed.
+    let stage_b_bag = retain_parameters(&base, &INTEGRATED_COLOR_PARAMETER_IDS[..28]);
+    assert_eq!(stage_b_bag.properties.iter().count(), 28);
+    // A 28-key bag plus one Stage C control is 29 keys and fails closed.
     let stage_b_plus_one =
         with_canonical_key(&stage_b_bag, "hsl_show_mask", PropertyValue::Bool(true));
     let error = integrated_color_grade_from_node(&stage_b_plus_one, tt(0), WS)
-        .expect_err("27-key partial bag must fail direct reading");
+        .expect_err("29-key partial bag must fail direct reading");
     match &error {
         IntegratedColorError::InvalidBag { reason } => {
             assert!(reason.contains("hsl_show_mask"), "{reason}");
@@ -4413,13 +4427,13 @@ fn malformed_bags_fail_closed_at_grade_build_and_prepared_with_parameter_names()
             assert!(reason.contains("vignette_feather"), "{reason}");
             assert!(reason.contains("hsl_invert_mask"), "{reason}");
         }
-        other => panic!("expected InvalidBag for 27-key partial, got {other:?}"),
+        other => panic!("expected InvalidBag for 29-key partial, got {other:?}"),
     }
-    let prepared = validate_prepared(&stage_b_plus_one).expect_err("27-key partial fails prepared");
+    let prepared = validate_prepared(&stage_b_plus_one).expect_err("29-key partial fails prepared");
     invalid(&prepared, "hsl_add_color");
     invalid(&prepared, "hsl_invert_mask");
     invalid(&prepared, "hsl_show_mask");
-    let built = build(&stage_b_plus_one).expect_err("27-key partial fails graph build");
+    let built = build(&stage_b_plus_one).expect_err("29-key partial fails graph build");
     invalid(&built, "vignette_feather");
 
     // A 13-key bag that swaps one Stage A key for one Stage B key is mixed and
@@ -5515,7 +5529,7 @@ fn full_color_layout_preserves_placement_pixels_and_rejects_truncated_snapshots(
             ));
         }
     }
-    // A full 61-key bag is valid and edits by definition-stable id reach
+    // A full 63-key bag is valid and edits by definition-stable id reach
     // each new control; its placement keeps the same grade and pixels.
     let mut full = active_b_source.clone();
     for (parameter, value) in [
@@ -7837,6 +7851,77 @@ fn integrated_color_secondary_curves_run_between_creative_and_selective_stages()
         let actual = run_frame(&effect, &pixels, 3, 1, t);
         assert_eq!(actual, expected, "{key}");
         assert_eq!(actual[1][3], pixels[1][3]);
+    }
+}
+
+#[test]
+fn face_priority_metering_freezes_the_selected_model_in_the_working_space() {
+    use crate::face_detection::{FaceModel, FaceProfile};
+    let unmetered = fresh_node(&[("auto_balance", PropertyValue::Bool(true))]);
+    let mut metered = unmetered.clone();
+    metered
+        .set_static_value_by_parameter(&id("face_detection"), PropertyValue::Bool(true))
+        .unwrap();
+    for parameter in ["face_detection", "face_model"] {
+        let row = metered.properties.property(&path(parameter)).unwrap();
+        assert!(!row.descriptor.schema.is_animatable);
+        assert_eq!(
+            row.descriptor.schema.cache_impact,
+            mondrian_core::automation::ParameterCacheImpact::Topology
+        );
+    }
+    let mut signatures = BTreeSet::new();
+    for space in WORKING_SPACES {
+        let compiled = compile_clip_effect_graph(std::slice::from_ref(&metered), &[], tt(0), space)
+            .expect("compile face-aware levels");
+        let mut measured = compiled.graph().nodes.iter().filter_map(|node| match &node.kind {
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::AutoCorrect { grade }, ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::AutoCorrect { grade }, ..
+            } => Some(grade),
+            _ => None,
+        });
+        assert_eq!(
+            measured.next().unwrap().face_metering(),
+            Some(FaceProfile::new(FaceModel::YuNet2023, space))
+        );
+        assert!(measured.next().is_none());
+        assert_ne!(
+            compiled.signature_hash(),
+            signature_in(&unmetered, tt(0), space)
+        );
+        assert!(signatures.insert(compiled.signature_hash()));
+    }
+
+    let reopened: EffectNode =
+        serde_json::from_slice(&serde_json::to_vec(&metered).unwrap()).unwrap();
+    assert_eq!(signature(&reopened), signature(&metered));
+    for (key, value) in [
+        ("auto_balance", PropertyValue::Bool(false)),
+        ("basic_enabled", PropertyValue::Bool(false)),
+        ("auto_balance_strength", float(0.)),
+    ] {
+        let mut bypass = metered.clone();
+        bypass.set_static_value_by_parameter(&id(key), value).unwrap();
+        assert_eq!(signature(&bypass), signature(&fresh_node(&[])), "{key}");
+    }
+}
+
+#[test]
+fn face_metering_rejects_corrupt_fields_even_when_auto_levels_are_off() {
+    let disabled = fresh_node(&[]);
+    for (key, value) in [
+        ("face_detection", serde_json::json!({"Float": 1.0})),
+        (
+            "face_model",
+            serde_json::json!({"Enum": "unknown_detector"}),
+        ),
+    ] {
+        let malformed = replace(&disabled, key, value);
+        invalid(&validate_prepared(&malformed).unwrap_err(), key);
+        invalid(&build(&malformed).unwrap_err(), key);
     }
 }
 

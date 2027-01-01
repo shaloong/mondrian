@@ -10,6 +10,8 @@
 //! | 2 | `input_lut` | Resource | unbound | cube | — | — |
 //! | 4 | `auto_balance_strength` | Float | 50 | 0..=100 | 0.1 | % |
 //! | 50 | `auto_balance` | Bool | false | per-frame levels | — | — |
+//! | — | `face_detection` | Bool | false | face-priority auto levels | — | — |
+//! | — | `face_model` | Enum | yunet_2023 | offline model | — | — |
 //! | — | `input_lut_space` | Enum | scene_linear | — | — | — |
 //! | 1 | `high_dynamic_range` | Bool | `false` | — | — | — |
 //! | 3 | `basic_hdr_white` | Float | `100` | `100..=1000` | `1` | Nits |
@@ -62,6 +64,8 @@
 //! Neutral curves and wheels keep both processing halves in the same grade.
 //! Active curves precede the wheels in a single fusible point stage.
 //! The input LUT runs before basic correction in its own processing space.
+//! Face metering runs on the normalized image only when Auto Levels has
+//! nonzero strength. It shares the frame histogram with ordinary metering.
 //!
 //! # Clean-room contract
 //!
@@ -286,7 +290,7 @@ pub const INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS: [&str; 16] = [
 ];
 
 /// All authoring controls in Inspector and processing order.
-pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 61] = [
+pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 63] = [
     "basic_enabled",
     "input_lut",
     "input_lut_space",
@@ -305,6 +309,8 @@ pub const INTEGRATED_COLOR_PARAMETER_IDS: [&str; 61] = [
     "hdr_specular",
     "auto_balance",
     "auto_balance_strength",
+    "face_detection",
+    "face_model",
     "creative_enabled",
     "look",
     "look_intensity",
@@ -3133,26 +3139,26 @@ mod tests {
         assert_eq!(INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS.len(), 13);
         assert_eq!(INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS.len(), 7);
         assert_eq!(INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.len(), 16);
-        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 61);
+        assert_eq!(INTEGRATED_COLOR_PARAMETER_IDS.len(), 63);
         assert_eq!(
             &INTEGRATED_COLOR_PARAMETER_IDS[3..16],
             &INTEGRATED_COLOR_STAGE_A_PARAMETER_IDS
         );
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[19..26],
+            &INTEGRATED_COLOR_PARAMETER_IDS[21..28],
             &INTEGRATED_COLOR_STAGE_B_PARAMETER_IDS
         );
         assert_eq!(
             [
-                &INTEGRATED_COLOR_PARAMETER_IDS[44..56],
-                &INTEGRATED_COLOR_PARAMETER_IDS[57..]
+                &INTEGRATED_COLOR_PARAMETER_IDS[46..58],
+                &INTEGRATED_COLOR_PARAMETER_IDS[59..]
             ]
             .concat()
             .as_slice(),
             &INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS
         );
         assert_eq!(
-            &INTEGRATED_COLOR_PARAMETER_IDS[32..43],
+            &INTEGRATED_COLOR_PARAMETER_IDS[34..45],
             &[
                 "wheels_enabled",
                 "wheels_hdr_white",
