@@ -436,8 +436,15 @@ impl Widget for DockPanel {
 
     fn layout(&mut self, bounds: Rect) {
         self.bounds = bounds;
-        let header =
-            self.tab_bar.measure(LayoutConstraint::LOOSE).height.min(bounds.height.max(0.0));
+        // In shallow docks preserve space for content while keeping the same
+        // tab bounds for drawing, dragging and hit testing.
+        let spacing = &mondrian_ui_theme::current_theme().spacing;
+        let header = self
+            .tab_bar
+            .measure(LayoutConstraint::LOOSE)
+            .height
+            .min((bounds.height / 6.0).max(spacing.inspector_field_height).round())
+            .min(bounds.height.max(0.0));
         self.tab_bar.layout(Rect::new(bounds.x, bounds.y, bounds.width, header));
         let content = self.content_bounds();
         self.content.layout(content);
@@ -785,12 +792,18 @@ mod tests {
                 ))
             })
             .with_compact_header(compact);
-            for height in [120.0, 12.0] {
+            for (height, target) in [
+                (440.0, expected),
+                (216.0, 36.0),
+                (120.0, theme.spacing.inspector_field_height),
+                (12.0, 12.0),
+                (440.0, expected),
+            ] {
                 let bounds = Rect::new(10.0, 20.0, 200.0, height);
                 panel.layout(bounds);
                 let header = panel.tab_bar.bounds();
                 let content = panel.content_bounds();
-                assert_eq!(header.height, expected.min(height));
+                assert_eq!(header.height, target);
                 assert_eq!(content.y, header.y + header.height);
                 assert_eq!(header.height + content.height, bounds.height);
                 assert!(content.height >= 0.0);

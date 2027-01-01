@@ -133,20 +133,27 @@ impl ContextMenu {
         )
     }
 
-    fn item_rect(&self, idx: usize) -> Rect {
+    fn row_rects(&self) -> impl Iterator<Item = Rect> + '_ {
         let bounds = self.bounds_rect();
         let visual = self.visual.get();
-        Rect::new(
-            bounds.x + visual.outer_padding * 0.5,
-            bounds.y + visual.content_padding_y() + idx as f32 * self.item_height()
-                - self.scroll_offset.get(),
-            self.menu_width(),
-            self.item_height(),
-        )
+        let width = self.menu_width();
+        let y = bounds.y + visual.content_padding_y() - self.scroll_offset.get();
+        crate::menu::row_spans(&self.items, self.item_height()).map(move |(top, height)| {
+            Rect::new(
+                bounds.x + visual.outer_padding * 0.5,
+                y + top,
+                width,
+                height,
+            )
+        })
+    }
+
+    fn item_rect(&self, idx: usize) -> Rect {
+        self.row_rects().nth(idx).unwrap_or(Rect::ZERO)
     }
 
     fn content_height(&self) -> f32 {
-        self.items.len() as f32 * self.item_height()
+        crate::menu::content_height(&self.items, self.item_height())
     }
 
     fn visible_content_height(&self) -> f32 {
@@ -204,17 +211,7 @@ impl ContextMenu {
         if !bounds.contains(position) {
             return None;
         }
-        let relative_y = position.y - (bounds.y + self.visual.get().content_padding_y())
-            + self.scroll_offset.get();
-        if relative_y < 0.0 {
-            return None;
-        }
-        let index = (relative_y / self.item_height()).floor() as usize;
-        if index < self.items.len() && self.item_rect(index).contains(position) {
-            Some(index)
-        } else {
-            None
-        }
+        self.row_rects().position(|row| row.contains(position))
     }
 
     // ── Submenu navigation ──────────────────────────────────────────────────────
@@ -255,7 +252,8 @@ impl ContextMenu {
             let item = current_items.get(idx)?;
             match &item.kind {
                 MenuItemKind::Submenu { children: new_children } => {
-                    let parent_rect = geometry_item_rect(bg, idx, self.item_height(), scroll);
+                    let parent_rect =
+                        geometry_item_rect(bg, current_items, idx, self.item_height(), scroll);
                     let sub = submenu_rect(
                         parent_rect,
                         new_children,
@@ -287,7 +285,7 @@ impl ContextMenu {
     fn item_at_depth(&self, position: Point, depth: usize) -> Option<usize> {
         let menu_rect = self.menu_rect_at_depth(depth)?;
         let children = self.children_at(&self.submenu_chain[..depth])?;
-        geometry_item_at(menu_rect, children.len(), self.item_height(), 0.0, position)
+        geometry_item_at(menu_rect, children, self.item_height(), 0.0, position)
             .filter(|i| children[*i].is_activatable())
     }
 
@@ -307,7 +305,10 @@ impl ContextMenu {
         let parent_rect = if depth == 1 {
             self.item_rect(parent_idx)
         } else {
-            geometry_item_rect(menu_bg, parent_idx, self.item_height(), 0.0)
+            let Some(parents) = self.children_at(&self.submenu_chain[..depth - 1]) else {
+                return false;
+            };
+            geometry_item_rect(menu_bg, parents, parent_idx, self.item_height(), 0.0)
         };
         let Some(sub_rect) = self.menu_rect_at_depth(depth) else {
             return false;
@@ -355,19 +356,13 @@ impl ContextMenu {
     }
 
     fn ensure_hover_visible(&self) {
-        let Some(index) = self.hovered_index() else {
-            return;
-        };
-        let row_top = index as f32 * self.item_height();
-        let row_bottom = row_top + self.item_height();
-        let view_top = self.scroll_offset.get();
-        let view_bottom = view_top + self.visible_content_height();
-        if row_top < view_top {
-            self.scroll_offset.set(row_top);
-        } else if row_bottom > view_bottom {
-            self.scroll_offset.set(row_bottom - self.visible_content_height());
-        }
-        self.clamp_scroll_offset();
+        self.scroll_offset.set(crate::menu::scroll_to_visible(
+            self.hovered_index(),
+            self.scroll_offset.get(),
+            self.visible_content_height(),
+            &self.items,
+            self.item_height(),
+        ));
     }
 
     fn close(&mut self) {
@@ -385,7 +380,7 @@ impl Widget for ContextMenu {
     fn measure(&self, _c: LayoutConstraint) -> Size {
         if self.visible {
             let visual = self.visual.get();
-            let h = visual.outer_padding + self.items.len() as f32 * self.item_height();
+            let h = visual.outer_padding + self.content_height();
             Size::new(self.menu_width() + visual.outer_padding, h)
         } else {
             Size::ZERO
@@ -565,8 +560,7 @@ impl Widget for ContextMenu {
         let reserve_icon_lane = self.icon_lane_width() > 0.0;
         ctx.push_clip(bg.inset(1.0, 1.0));
 
-        for (i, item) in self.items.iter().enumerate() {
-            let r = self.item_rect(i);
+        for (i, (item, r)) in self.items.iter().zip(self.row_rects()).enumerate() {
             if !r.intersects(&bg) {
                 continue;
             }
@@ -625,7 +619,13 @@ impl Widget for ContextMenu {
             let parent_rect = if depth == 0 {
                 self.item_rect(sub_idx)
             } else {
-                geometry_item_rect(current_bg, sub_idx, self.item_height(), current_scroll)
+                geometry_item_rect(
+                    current_bg,
+                    current_items,
+                    sub_idx,
+                    self.item_height(),
+                    current_scroll,
+                )
             };
             let sub_bg = submenu_rect(
                 parent_rect,
@@ -638,7 +638,7 @@ impl Widget for ContextMenu {
             paint_menu_popup_chrome(ctx, sub_bg);
             ctx.push_clip(sub_bg.inset(1.0, 1.0));
             for (ci, child) in children.iter().enumerate() {
-                let cir = geometry_item_rect(sub_bg, ci, self.item_height(), 0.0);
+                let cir = geometry_item_rect(sub_bg, children, ci, self.item_height(), 0.0);
                 if child.is_separator() {
                     paint_menu_separator(ctx, cir);
                     continue;
@@ -1241,7 +1241,14 @@ mod tests {
         menu.layout(Rect::ZERO);
         menu.submenu_chain.push(0);
         let submenu = menu.submenu_rect_at(&[0]).expect("first submenu should resolve");
-        let target = geometry_item_rect(submenu, 1, menu.item_height(), 0.0).center();
+        let target = geometry_item_rect(
+            submenu,
+            menu.children_at(&[0]).unwrap(),
+            1,
+            menu.item_height(),
+            0.0,
+        )
+        .center();
 
         let mut f = DummyFocus;
         let mut s = DummyShortcut;

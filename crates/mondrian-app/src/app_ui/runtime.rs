@@ -64,9 +64,16 @@ impl UiWindowCoordinates {
     }
 
     pub fn scroll_delta(self, delta: MouseScrollDelta) -> f32 {
+        self.scroll_axes(delta).1
+    }
+
+    pub(super) fn scroll_axes(self, delta: MouseScrollDelta) -> (f32, f32) {
         match delta {
-            MouseScrollDelta::LineDelta(_, y) => -y * 20.0,
-            MouseScrollDelta::PixelDelta(position) => -(position.y as f32) / self.pixels_per_point,
+            MouseScrollDelta::LineDelta(x, y) => (-x * 20.0, -y * 20.0),
+            MouseScrollDelta::PixelDelta(position) => (
+                -(position.x as f32) / self.pixels_per_point,
+                -(position.y as f32) / self.pixels_per_point,
+            ),
         }
     }
 
@@ -1184,6 +1191,16 @@ mod tests {
                 winit::dpi::PhysicalPosition::new(0.0, 12.5)
             )),
             -6.25
+        );
+        assert_eq!(
+            coordinates.scroll_axes(MouseScrollDelta::LineDelta(-1.0, 2.0)),
+            (20.0, -40.0)
+        );
+        assert_eq!(
+            UiWindowCoordinates::new(2.0).scroll_axes(MouseScrollDelta::PixelDelta(
+                winit::dpi::PhysicalPosition::new(3.5, -0.25)
+            )),
+            (-1.75, 0.125)
         );
     }
 

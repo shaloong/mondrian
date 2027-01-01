@@ -455,7 +455,7 @@ impl Widget for DockTabBar {
                 let text_color = if is_active || is_hovered {
                     tokens.foreground
                 } else {
-                    tokens.text_tertiary
+                    tokens.text_secondary
                 };
                 ctx.encoder.draw_text(&tab.label, font_size, pos, text_color);
                 ctx.pop_clip();
@@ -492,7 +492,7 @@ impl Widget for DockTabBar {
                 label,
                 style.font_size,
                 mondrian_ui_core::types::snap_point(Point::new(tx, ty)),
-                tokens.foreground,
+                tokens.text_secondary,
             );
             ctx.pop_clip();
         }

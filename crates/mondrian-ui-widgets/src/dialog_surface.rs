@@ -120,8 +120,14 @@ impl DialogSurface {
         let y = actions_top - spacing.md;
         if y > card.y && y < card.y + card.height {
             ctx.encoder.draw_line(
-                mondrian_ui_core::Point::new(card.x, y),
-                mondrian_ui_core::Point::new(card.x + card.width, y),
+                mondrian_ui_core::Point::new(
+                    card.x + self.content_padding.min(card.width * 0.5),
+                    y,
+                ),
+                mondrian_ui_core::Point::new(
+                    card.x + card.width - self.content_padding.min(card.width * 0.5),
+                    y,
+                ),
                 spacing.border_standard,
                 ctx.theme.colors.border,
             );

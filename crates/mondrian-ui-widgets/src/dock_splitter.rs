@@ -22,6 +22,7 @@ pub struct DockSplitter {
     direction: SplitDirection,
     /// 第一个子节点占的比例 [0.1, 0.9]
     ratio: f32,
+    preferred_second: Option<(f32, f32)>,
     children: Vec<Box<dyn Widget>>,
     bounds: Rect,
     /// 拖拽热区（大于视觉线条，让用户容易抓住）
@@ -95,6 +96,7 @@ impl DockSplitter {
             id: WidgetId::new(),
             direction,
             ratio: ratio.clamp(0.1, 0.9),
+            preferred_second: None,
             children: vec![child_a, child_b],
             bounds: Rect::ZERO,
             grab_rect: Rect::ZERO,
@@ -113,6 +115,28 @@ impl DockSplitter {
     /// Current first-child ratio, clamped to the splitter's usable range.
     pub fn ratio(&self) -> f32 {
         self.ratio
+    }
+
+    /// Give the second pane extra space on small screens at the preset ratio.
+    /// The preference never takes more than half the split or changes saved ratios.
+    pub fn with_preferred_second_extent(mut self, extent: f32) -> Self {
+        self.preferred_second = Some((self.ratio, extent.max(0.0)));
+        self
+    }
+
+    fn layout_ratio(&self) -> f32 {
+        let Some((preset, preferred)) = self.preferred_second else {
+            return self.ratio;
+        };
+        if self.ratio != preset {
+            return self.ratio;
+        }
+        let extent = match self.direction {
+            SplitDirection::Horizontal => self.bounds.width,
+            SplitDirection::Vertical => self.bounds.height,
+        };
+        let usable = (extent - self.handle_size).max(1.0);
+        self.ratio.min((1.0 - preferred / usable).max(0.5))
     }
 
     /// Split direction used by this splitter.
@@ -182,8 +206,9 @@ impl DockSplitter {
     }
 
     fn compute_grab_rect(&self) -> Rect {
-        let cx = self.bounds.x + self.bounds.width * self.ratio;
-        let cy = self.bounds.y + self.bounds.height * self.ratio;
+        let ratio = self.layout_ratio();
+        let cx = self.bounds.x + self.bounds.width * ratio;
+        let cy = self.bounds.y + self.bounds.height * ratio;
         let hw = self.grab_zone * 0.5;
         match self.direction {
             SplitDirection::Horizontal => {
@@ -208,7 +233,8 @@ impl DockSplitter {
             }
             UiEvent::MouseMove { position, .. } => {
                 if self.dragging {
-                    let old_ratio = self.ratio;
+                    let old_ratio = self.layout_ratio();
+                    self.preferred_second = None;
                     match self.direction {
                         SplitDirection::Horizontal => {
                             let rel = (position.x - self.bounds.x - self.handle_size * 0.5)
@@ -286,7 +312,7 @@ impl Widget for DockSplitter {
 
         let (a_rect, b_rect) = match self.direction {
             SplitDirection::Horizontal => {
-                let a_w = (bounds.width - self.handle_size) * self.ratio;
+                let a_w = (bounds.width - self.handle_size) * self.layout_ratio();
                 let b_x = bounds.x + a_w + self.handle_size;
                 (
                     Rect::new(bounds.x, bounds.y, a_w, bounds.height),
@@ -299,7 +325,7 @@ impl Widget for DockSplitter {
                 )
             }
             SplitDirection::Vertical => {
-                let a_h = (bounds.height - self.handle_size) * self.ratio;
+                let a_h = (bounds.height - self.handle_size) * self.layout_ratio();
                 let b_y = bounds.y + a_h + self.handle_size;
                 (
                     Rect::new(bounds.x, bounds.y, bounds.width, a_h),
@@ -445,6 +471,10 @@ impl Widget for DockSplitter {
         }
     }
 
+    fn touch_drag(&self, _position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        mondrian_ui_core::widget::TouchDrag::Direct
+    }
+
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point)
     }
@@ -478,7 +508,7 @@ impl Widget for DockSplitter {
                     ..AccessibilityState::default()
                 })
                 .with_value(AccessibilityValue::Number {
-                    value: f64::from(self.ratio),
+                    value: f64::from(self.layout_ratio()),
                     min: f64::from(0.1_f32),
                     max: f64::from(0.9_f32),
                 }),
@@ -617,6 +647,28 @@ mod tests {
             splitter.grab_rect.width,
             DockSplitterVisualTokens::default().min_grab_zone
         );
+    }
+
+    #[test]
+    fn preferred_second_extent_is_reversible_and_yields_to_user_layouts() {
+        let mut split = DockSplitter::new(
+            SplitDirection::Vertical,
+            0.66,
+            Box::new(EmptyWidget::new()),
+            Box::new(EmptyWidget::new()),
+        )
+        .with_preferred_second_extent(240.0);
+        let preset = split.layout_snapshot();
+        let small = Rect::new(0.0, 0.0, 960.0, 540.0);
+        split.layout(small);
+        assert!((split.grab_rect.center().y - 300.0).abs() < 1.0);
+        assert_eq!(split.layout_snapshot().ratio, preset.ratio);
+        split.layout(Rect::new(0.0, 0.0, 1600.0, 1000.0));
+        assert_eq!(split.layout_ratio(), preset.ratio);
+        split.restore_layout(&DockSplitterLayout { ratio: 0.75, ..preset });
+        split.layout(small);
+        assert_eq!(split.layout_ratio(), 0.75);
+        assert_eq!(split.grab_rect.center().y, 405.0);
     }
 
     #[test]

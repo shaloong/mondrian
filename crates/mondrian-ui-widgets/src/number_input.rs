@@ -51,7 +51,7 @@ impl<T: NumberInputValue> NumberInput<T> {
             model,
             focused: false,
             focus_visible: false,
-            width: 200.0,
+            width: mondrian_ui_theme::current_theme().spacing.inspector_field_height * 5.0,
             preferred_height: None,
             on_change: None,
             on_edit: None,
@@ -278,7 +278,17 @@ impl<T: NumberInputValue> Widget for NumberInput<T> {
         ))
     }
 
-    fn layout(&mut self, bounds: Rect) {
+    fn max_layout_width(&self) -> f32 {
+        self.width
+            .max(mondrian_ui_theme::current_theme().spacing.inspector_field_height * 5.0)
+    }
+
+    fn touch_drag(&self, _position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        mondrian_ui_core::widget::TouchDrag::Horizontal
+    }
+
+    fn layout(&mut self, mut bounds: Rect) {
+        bounds.width = bounds.width.min(self.max_layout_width());
         self.input.layout(bounds);
     }
 
@@ -526,6 +536,23 @@ mod tests {
             },
             ctx,
         );
+    }
+
+    #[test]
+    fn short_values_limit_paint_hit_and_accessible_width_together() {
+        let mut field = NumberInput::new(12_i64, 0, 100).with_width(72.0);
+        let cap = field.max_layout_width();
+        assert!((72.0..=200.0).contains(&cap));
+        for width in [94.0, 316.0, 2048.0] {
+            field.layout(Rect::new(4.0, 8.0, width, 32.0));
+            let actual = width.min(cap);
+            assert_eq!(
+                field.accessibility_bounds().expect("laid out").width,
+                actual
+            );
+            assert!(field.hit_test(Point::new(4.0 + actual - 2.0, 15.0)));
+            assert!(!field.hit_test(Point::new(4.0 + actual + 2.0, 15.0)));
+        }
     }
 
     #[test]

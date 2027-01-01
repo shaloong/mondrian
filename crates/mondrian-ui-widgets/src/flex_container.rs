@@ -36,6 +36,7 @@ pub struct FlexContainer {
     bounds: Rect,
     muted_surface: bool,
     stack_below: Option<f32>,
+    max_width: f32,
 }
 
 impl FlexContainer {
@@ -49,6 +50,7 @@ impl FlexContainer {
             bounds: Rect::ZERO,
             muted_surface: false,
             stack_below: None,
+            max_width: f32::INFINITY,
         }
     }
 
@@ -60,6 +62,12 @@ impl FlexContainer {
     /// Create a horizontal flex container.
     pub fn row(children: Vec<FlexChild>) -> Self {
         Self::new(FlexLayout::row(), children)
+    }
+
+    /// Keep related controls together when their parent has surplus horizontal space.
+    pub fn with_max_width(mut self, width: f32) -> Self {
+        self.max_width = width.max(0.0);
+        self
     }
 
     /// Switch a compact row to natural-height, full-width fields in narrow panels.
@@ -123,12 +131,18 @@ impl Widget for FlexContainer {
         self.id
     }
 
-    fn measure(&self, constraint: LayoutConstraint) -> Size {
+    fn max_layout_width(&self) -> f32 {
+        self.max_width
+    }
+
+    fn measure(&self, mut constraint: LayoutConstraint) -> Size {
+        constraint.max.width = constraint.max.width.min(self.max_width).max(constraint.min.width);
         let (layout, grows) = self.flow(constraint.max.width);
         layout.measure_with_flex(constraint, &self.child_refs(), &grows)
     }
 
-    fn layout(&mut self, bounds: Rect) {
+    fn layout(&mut self, mut bounds: Rect) {
+        bounds.width = bounds.width.min(self.max_width);
         self.bounds = bounds;
         let refs = self.child_refs();
         let (layout, grows) = self.flow(bounds.width);
@@ -144,7 +158,8 @@ impl Widget for FlexContainer {
         }
     }
 
-    fn layout_after_scroll(&mut self, bounds: Rect) {
+    fn layout_after_scroll(&mut self, mut bounds: Rect) {
+        bounds.width = bounds.width.min(self.max_width);
         if self.bounds.width != bounds.width
             || self.bounds.height != bounds.height
             || self.local_rects.len() != self.children.len()

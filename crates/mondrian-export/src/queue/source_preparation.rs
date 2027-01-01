@@ -81,7 +81,7 @@ pub(super) fn decode_export_picture(
     let native_import_support = if route == ExportDecodedSourceRoute::GpuInput {
         visual_session
             .gpu_output
-            .native_import_support(&mut visual_session.decode_context)?
+            .native_import_support(&mut visual_session.decode_context, &request)?
     } else {
         None
     };

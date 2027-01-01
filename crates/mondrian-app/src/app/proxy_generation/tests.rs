@@ -817,6 +817,16 @@ fn queued_user_promotion_wakes_dispatch_while_automatic_work_is_paused() {
     ));
     std::thread::sleep(Duration::from_millis(20));
     assert!(backend.started().is_empty());
+    assert_eq!(
+        service.presentation(
+            asset_id,
+            &path,
+            MediaFileFingerprint::capture(&path),
+            &config(),
+            color()
+        ),
+        ProxyGenerationPresentation::WaitingForResources { can_prioritize: true }
+    );
 
     assert_eq!(
         service.request(
@@ -1051,7 +1061,7 @@ fn proxy_presentation_tracks_only_current_exact_attempt_and_failure() {
     ));
     assert_eq!(
         observe(&service, source.fingerprint),
-        ProxyGenerationPresentation::Queued
+        ProxyGenerationPresentation::WaitingForResources { can_prioritize: false }
     );
     assert_eq!(
         observe(&service, MediaFileFingerprint::default()),

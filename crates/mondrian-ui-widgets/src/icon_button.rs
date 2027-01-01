@@ -142,6 +142,10 @@ impl IconButton {
     }
 
     fn activate(&self, ctx: &mut EventContext) {
+        // The action can remove this button before it receives a leave event.
+        if self.tooltip.is_some() {
+            ctx.tooltip.hide();
+        }
         if let Some(action) = &self.on_click {
             (ctx.dispatch)(action.clone());
         }
@@ -291,20 +295,12 @@ impl Widget for IconButton {
         self.visual.set(IconButtonVisualTokens::from_theme(ctx.theme));
         let visual = self.visual.get();
         let tokens = &ctx.theme.colors;
-        let bg = if !self.enabled {
-            tokens.muted
-        } else {
-            match self.state {
-                ButtonState::Normal => tokens.card,
-                ButtonState::Hovered => tokens.accent,
-                ButtonState::Pressed => tokens.muted,
-            }
-        };
-        let icon_color = if self.enabled {
-            tokens.foreground
-        } else {
-            tokens.muted_foreground
-        };
+        let (bg, icon_color) = crate::paint::tool_colors(
+            tokens,
+            self.enabled,
+            self.state == ButtonState::Hovered,
+            self.state == ButtonState::Pressed,
+        );
 
         ctx.encoder.draw_rect(self.bounds, bg, visual.radius);
         if self.focus_visible {
@@ -853,6 +849,28 @@ mod tests {
         );
         assert!(ctx.tooltip.current().is_none());
         assert!(ctx.requests.repaint);
+    }
+
+    #[test]
+    fn activating_an_icon_retires_its_tooltip_without_another_pointer_move() {
+        let mut button = IconButton::new(test_icon()).with_tooltip("Close").on_click(Action::Play);
+        button.layout(Rect::new(10.0, 20.0, 28.0, 28.0));
+        let dispatch = |_| {};
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = TooltipRecorder::default();
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+        let position = Point::new(18.0, 28.0);
+        let modifiers = Modifiers::none();
+        button.event(&UiEvent::MouseMove { position, modifiers }, &mut ctx);
+        assert!(ctx.tooltip.current().is_some());
+        for event in [
+            UiEvent::MouseDown { position, button: MouseButton::Left, modifiers },
+            UiEvent::MouseUp { position, button: MouseButton::Left, modifiers },
+        ] {
+            assert_eq!(button.event(&event, &mut ctx), EventResult::Handled);
+        }
+        assert!(ctx.tooltip.current().is_none());
     }
 
     #[test]

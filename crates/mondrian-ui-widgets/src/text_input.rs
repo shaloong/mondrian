@@ -173,6 +173,7 @@ pub struct TextInput {
     edit: TextEditState,
     undo_stack: TextUndoStack<TextEditState>,
     placeholder: String,
+    search_icon: Option<crate::vector_icon::VectorIcon>,
     prefix: String,
     suffix: String,
     bounds: Rect,
@@ -198,6 +199,7 @@ impl TextInput {
             edit: TextEditState::default(),
             undo_stack: TextUndoStack::new(),
             placeholder: placeholder.into(),
+            search_icon: None,
             prefix: String::new(),
             suffix: String::new(),
             bounds: Rect::ZERO,
@@ -238,7 +240,22 @@ impl TextInput {
         self
     }
 
+    /// Reserve an inset for a search glyph, including during text selection and editing.
+    pub fn with_search_icon(mut self, icon: Option<crate::vector_icon::VectorIcon>) -> Self {
+        self.search_icon = icon;
+        self
+    }
+
     fn with_affix_metrics(&self, mut metrics: TextInputMetrics) -> TextInputMetrics {
+        // Keep hit testing, IME, selection and paint on one text origin.
+        // The decoration yields first when a dock becomes very narrow.
+        if self.search_icon.is_some() {
+            let reserved = metrics.font_size + metrics.padding_x;
+            if self.bounds.width >= reserved + 2.0 * metrics.padding_x + metrics.font_size * 4.0 {
+                metrics.leading_reserved = reserved;
+            }
+            return metrics;
+        }
         if self.prefix.is_empty() && self.suffix.is_empty() {
             return metrics;
         }
@@ -249,13 +266,30 @@ impl TextInput {
                 measure_text_width(label, metrics.font_size).ceil()
             }
         };
-        let leading = width(&self.prefix);
+        // Single-letter axes share a lane even when the glyph advances differ.
+        // X and Y must drop their units at the same width during a dock resize.
+        let mut leading = width(&self.prefix);
+        if self.prefix.len() == 1 && self.prefix.as_bytes()[0].is_ascii_uppercase() {
+            leading = leading.max((metrics.font_size * 0.75).ceil());
+        }
         let trailing = width(&self.suffix);
         // Compress whitespace before dropping a decoration. A partial unit
         // or axis label is ambiguous, particularly at fractional DPI.
         let value = 2.0 * metrics.font_size;
         let space = (self.bounds.width - leading - trailing - value).max(0.0);
-        metrics.padding_x = (space / 3.0).clamp(metrics.padding_x * 0.5, metrics.padding_x);
+        let min_padding = if leading > 0.0 && trailing > 0.0 {
+            metrics.padding_x * 0.375
+        } else {
+            metrics.padding_x * 0.5
+        };
+        metrics.padding_x = (space / 3.0).clamp(min_padding, metrics.padding_x);
+        // Decide the pair once, before subtracting fractional padding. Successive
+        // rounded subtractions could otherwise drop a unit at wider sizes.
+        if leading > 0.0 && trailing > 0.0 && space >= min_padding * 3.0 {
+            metrics.leading_reserved = leading + metrics.padding_x * 0.5;
+            metrics.trailing_reserved = trailing + metrics.padding_x * 0.5;
+            return metrics;
+        }
         let available = self.bounds.width - 2.0 * metrics.padding_x - value;
         let reserve = |width: f32, budget: f32| {
             if width > 0.0 && width + metrics.padding_x * 0.5 <= budget {
@@ -1245,6 +1279,16 @@ impl Widget for TextInput {
         } else {
             ctx.theme.colors.text_tertiary
         };
+        if let Some(icon) = &self.search_icon
+            && prefix.width > 0.0
+        {
+            let size = metrics.font_size.min(prefix.height);
+            icon.paint(
+                ctx,
+                Rect::new(prefix.x, prefix.center().y - size * 0.5, size, size),
+                color,
+            );
+        }
         for (label, rect, trailing) in [(&self.prefix, prefix, false), (&self.suffix, suffix, true)]
         {
             if rect.width <= 0.0 || label.is_empty() {
@@ -1264,6 +1308,10 @@ impl Widget for TextInput {
             );
             ctx.pop_clip();
         }
+    }
+
+    fn touch_drag(&self, _position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        mondrian_ui_core::widget::TouchDrag::Horizontal
     }
 
     fn hit_test(&self, point: Point) -> bool {
@@ -2959,6 +3007,43 @@ mod tests {
         let expected_scroll =
             (measure_text_width(text, metrics.font_size) - ti.visible_width()).max(0.0);
         assert!((ti.scroll_x.get() - expected_scroll).abs() <= 0.1);
+    }
+
+    #[test]
+    fn axis_units_appear_together_and_stay_visible_at_fractional_widths() {
+        let mut x = TextInput::new("").with_text("100").with_affixes("X", "%");
+        let mut y = TextInput::new("").with_text("100").with_affixes("Y", "%");
+        let mut visible = false;
+        for i in 0..=160 {
+            let bounds = Rect::new(0.0, 0.0, 44.0 + i as f32 * 0.25, 32.0);
+            x.layout(bounds);
+            y.layout(bounds);
+            let a = x.with_affix_metrics(TextInputMetrics::current());
+            let b = y.with_affix_metrics(TextInputMetrics::current());
+            assert_eq!(a.trailing_reserved, b.trailing_reserved);
+            assert!(!visible || a.trailing_reserved > 0.0);
+            visible = a.trailing_reserved > 0.0;
+        }
+        assert!(visible);
+    }
+
+    #[test]
+    fn search_icon_yields_to_the_caret_in_narrow_panels() {
+        let icon = crate::vector_icon::VectorIcon::from_svg_str(
+            r#"<svg viewBox="0 0 24 24"><path d="M6 12L18 12" fill="none" stroke="black"/></svg>"#,
+        )
+        .expect("search icon");
+        let mut search = TextInput::new("").with_search_icon(Some(icon));
+        let mut plain = TextInput::new("");
+        for width in [200.0, 46.0, 200.0] {
+            let rect = Rect::new(0.0, 0.0, width, 32.0);
+            search.layout(rect);
+            plain.layout(rect);
+            let metrics = TextInputMetrics::current();
+            assert_eq!(search.content_left() > plain.content_left(), width > 100.0);
+            assert!(search.cursor_area(metrics).x >= search.content_left());
+            assert_eq!(search.content_right(), plain.content_right());
+        }
     }
 
     #[test]

@@ -3,8 +3,6 @@
 //! Native window effects stay behind app-shell actions. This widget only owns
 //! layout, hit testing, and drawing for the custom title/menu row.
 
-use std::sync::OnceLock;
-
 use super::localization::{AppUiLocale, Localizer};
 use super::workspace_catalog::NamedWorkspaceCatalog;
 use super::workspace_dialog::{self, workspace_action};
@@ -13,7 +11,7 @@ use mondrian_editor_state::Action;
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, UiEvent, Widget};
-use mondrian_ui_widgets::{elide_text_to_width, Dropdown, MenuItem, RasterImage};
+use mondrian_ui_widgets::{elide_text_to_width, Dropdown, MenuItem};
 
 use crate::app::ui_actions::app_shell_window_drag_action;
 use crate::app_ui::menu_bar::{MenuBar, MENU_BAR_HEIGHT};
@@ -25,9 +23,6 @@ use crate::app_ui::workspace_layout::AppUiWorkspaceLayout;
 /// Height reserved for the app UI menu/title chrome.
 pub const TITLE_BAR_HEIGHT: f32 = 44.0;
 
-const BRAND_ICON_SIZE: f32 = 16.0;
-const BRAND_MENU_GAP: f32 = 18.0;
-const BRAND_WIDTH: f32 = BRAND_ICON_SIZE + BRAND_MENU_GAP;
 const MENU_WIDTH: f32 = 500.0;
 const WORKSPACE_GAP: f32 = 8.0;
 const WORKSPACE_MIN_WIDTH: f32 = 64.0;
@@ -223,7 +218,7 @@ impl Widget for TitleBar {
         self.bounds = Rect::new(bounds.x, bounds.y, bounds.width, TITLE_BAR_HEIGHT);
         self.window_controls.layout(self.bounds);
         let controls_width = self.window_controls.total_width().min(self.bounds.width);
-        let content_left = match self.window_controls.edge() {
+        let workspace_x = match self.window_controls.edge() {
             WindowControlEdge::Leading => self.bounds.x + controls_width + 8.0,
             WindowControlEdge::Trailing => self.bounds.x + 12.0,
         };
@@ -232,7 +227,6 @@ impl Widget for TitleBar {
             WindowControlEdge::Trailing => self.window_controls.bounds().x,
         };
 
-        let workspace_x = content_left + BRAND_WIDTH;
         let mut menu_x = workspace_x;
         if let Some(selector) = &mut self.workspace {
             let preferred = selector.dropdown.measure(LayoutConstraint::LOOSE);
@@ -245,7 +239,7 @@ impl Widget for TitleBar {
                 selector.dropdown.set_enabled(visible);
             }
             let workspace_width = if visible {
-                (preferred.width.ceil() + 8.0).max(WORKSPACE_MIN_WIDTH).min(available)
+                preferred.width.ceil().max(WORKSPACE_MIN_WIDTH).min(available)
             } else {
                 0.0
             };
@@ -349,17 +343,6 @@ impl Widget for TitleBar {
             colors.border,
         );
 
-        if let Some(image) = title_bar_favicon_image() {
-            ctx.encoder.draw_raster_image(
-                &image.key,
-                self.brand_icon_rect(),
-                image.width,
-                image.height,
-                image.color_space,
-                image.rgba.clone(),
-                mondrian_core::Color::WHITE,
-            );
-        }
         self.menu_bar.paint(ctx);
 
         let previous_clip = ctx.clip_rect;
@@ -432,40 +415,6 @@ impl Widget for TitleBar {
             _ => None,
         }
     }
-}
-
-impl TitleBar {
-    fn brand_x(&self) -> f32 {
-        match self.window_controls.edge() {
-            WindowControlEdge::Leading => {
-                self.window_controls.bounds().x + self.window_controls.bounds().width + 8.0
-            }
-            WindowControlEdge::Trailing => self.bounds.x + 12.0,
-        }
-    }
-
-    fn brand_icon_rect(&self) -> Rect {
-        Rect::new(
-            self.brand_x(),
-            self.bounds.y + (TITLE_BAR_HEIGHT - BRAND_ICON_SIZE) * 0.5,
-            BRAND_ICON_SIZE,
-            BRAND_ICON_SIZE,
-        )
-    }
-}
-
-fn title_bar_favicon_image() -> Option<&'static RasterImage> {
-    static IMAGE: OnceLock<Option<RasterImage>> = OnceLock::new();
-    IMAGE
-        .get_or_init(|| {
-            crate::product_assets::rasterize_svg_asset(
-                "titlebar.favicon",
-                include_str!("../../assets/favicon.svg"),
-                64,
-                64,
-            )
-        })
-        .as_ref()
 }
 
 #[cfg(test)]
@@ -636,8 +585,7 @@ mod tests {
             bar.menu_bar().bounds().y,
             (TITLE_BAR_HEIGHT - MENU_BAR_HEIGHT) * 0.5
         );
-        let icon_bounds = bar.brand_icon_rect();
-        assert!(bar.menu_bar().bounds().x > icon_bounds.x + icon_bounds.width);
+        assert!(bar.menu_bar().bounds().x >= 12.0);
         assert_eq!(
             bar.control_bounds(WindowControl::Close).width,
             PlatformWindowControlStyle::current().button_width()
@@ -801,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn title_bar_paints_favicon_before_menu_bar() {
+    fn title_bar_leaves_the_leading_edge_for_navigation() {
         let bar = title_bar();
         let mut recorder = Recorder::default();
         let theme = ThemePreset::Dark.build();
@@ -814,22 +762,6 @@ mod tests {
 
         bar.paint(&mut ctx);
 
-        let (_, icon_bounds, width, height) = recorder
-            .raster_images
-            .iter()
-            .find(|(key, _, _, _)| key == "titlebar.favicon")
-            .expect("title bar should paint the product favicon");
-        assert_eq!((*width, *height), (64, 64));
-        assert_eq!(*icon_bounds, bar.brand_icon_rect());
-        assert!(icon_bounds.x < bar.menu_bar().bounds().x);
-    }
-
-    #[test]
-    fn title_bar_favicon_asset_rasterizes() {
-        let image = title_bar_favicon_image().expect("favicon.svg should rasterize");
-
-        assert_eq!(image.key, "titlebar.favicon");
-        assert_eq!((image.width, image.height), (64, 64));
-        assert_eq!(image.rgba.len(), 64 * 64 * 4);
+        assert!(recorder.raster_images.iter().all(|(key, ..)| key != "titlebar.favicon"));
     }
 }

@@ -1,5 +1,6 @@
 //! GPU-backed Program Output video scopes surface.
 
+use crate::{Dropdown, MenuItem};
 use mondrian_core::{
     Color, ColorSpace, ProgramScopeScale, ProgramScopesTap, ProgramSignalColorimetry,
     SignalMonitoringSettings, WaveformMode,
@@ -11,15 +12,9 @@ use mondrian_ui_core::{EventResult, UiEvent, Widget};
 use serde::{Deserialize, Serialize};
 
 const TOOLBAR_HEIGHT: f32 = 28.0;
-const SCOPE_CONTROLS: [ScopeControl; 9] = [
+const SCOPE_CONTROLS: [ScopeControl; 3] = [
     ScopeControl::Waveform,
     ScopeControl::Scale,
-    ScopeControl::Tap,
-    ScopeControl::Skin,
-    ScopeControl::Targets,
-    ScopeControl::FalseColor,
-    ScopeControl::Zebra,
-    ScopeControl::Gamut,
     ScopeControl::Layout,
 ];
 
@@ -144,13 +139,17 @@ pub struct VideoScopesSurface {
     settings: VideoScopesSettings,
     signal_color_space: ColorSpace,
     on_settings_changed: Option<Box<dyn Fn(VideoScopesSettings) -> Action>>,
+    options: Dropdown,
+    labels: std::collections::BTreeMap<&'static str, String>,
+    controls: Vec<(ScopeControl, Rect)>,
+    hovered_control: Option<ScopeControl>,
     pressed_control: Option<ScopeControl>,
 }
 
 impl VideoScopesSurface {
     /// Create an empty surface that shows a waiting state until GPU textures arrive.
     pub fn new() -> Self {
-        Self {
+        let mut surface = Self {
             id: WidgetId::new(),
             bounds: Rect::ZERO,
             textures: None,
@@ -158,8 +157,14 @@ impl VideoScopesSurface {
             settings: VideoScopesSettings::default(),
             signal_color_space: ColorSpace::Rec709,
             on_settings_changed: None,
+            options: Dropdown::new("More", Vec::new()).with_compact_trigger(),
+            labels: Default::default(),
+            controls: Vec::new(),
+            hovered_control: None,
             pressed_control: None,
-        }
+        };
+        surface.rebuild_options();
+        surface
     }
 
     /// Set the localized empty state shown until a scope frame is available.
@@ -185,23 +190,78 @@ impl VideoScopesSurface {
         settings: VideoScopesSettings,
         signal_color_space: ColorSpace,
     ) -> Self {
-        self.settings = settings;
-        self.signal_color_space = signal_color_space;
+        self.set_settings(settings, signal_color_space);
         self
     }
 
     /// Replace settings during the narrow shell refresh path.
     pub fn set_settings(&mut self, settings: VideoScopesSettings, signal_color_space: ColorSpace) {
+        if self.settings == settings && self.signal_color_space == signal_color_space {
+            return;
+        }
         self.settings = settings;
         self.signal_color_space = signal_color_space;
+        self.rebuild_options();
+        self.layout(self.bounds);
     }
 
-    /// Map toolbar changes into an app-owned action.
+    /// Supply translations once for the scope toolbar and its secondary menu.
+    pub fn with_tool_labels(mut self, translate: impl Fn(&str) -> String) -> Self {
+        for id in [
+            "scopes-more",
+            "scopes-luma",
+            "scopes-overview",
+            "scopes-grid",
+            "scopes-waveform",
+            "scopes-histogram",
+            "scopes-vector",
+            "scopes-monitor",
+            "scopes-skin",
+            "scopes-targets",
+            "scopes-false-color",
+            "scopes-zebra",
+            "scopes-gamut",
+        ] {
+            self.labels.insert(id, translate(id));
+        }
+        self.rebuild_options();
+        self
+    }
+
+    fn label(&self, id: &str, fallback: &'static str) -> &str {
+        self.labels.get(id).map_or(fallback, String::as_str)
+    }
+
+    fn rebuild_options(&mut self) {
+        let toggle = |control, checked| {
+            let action =
+                self.on_settings_changed.as_ref().map(|map| map(self.changed_settings(control)));
+            MenuItem::new(self.control_label(control), action).checked(checked)
+        };
+        let settings = self.settings;
+        let items = vec![
+            toggle(
+                ScopeControl::Tap,
+                settings.tap == ProgramScopesTap::MonitorOutput,
+            ),
+            MenuItem::separator(),
+            toggle(ScopeControl::Skin, settings.show_skin_tone_line),
+            toggle(ScopeControl::Targets, settings.show_color_targets),
+            MenuItem::separator(),
+            toggle(ScopeControl::FalseColor, settings.monitoring.false_color),
+            toggle(ScopeControl::Zebra, settings.monitoring.zebra),
+            toggle(ScopeControl::Gamut, settings.monitoring.gamut_alarm),
+        ];
+        self.options.set_model(self.label("scopes-more", "More").to_owned(), items);
+    }
+
+    /// Build app-owned actions for the scope controls. The mapper must be side-effect free.
     pub fn on_settings_changed(
         mut self,
         mapper: impl Fn(VideoScopesSettings) -> Action + 'static,
     ) -> Self {
         self.on_settings_changed = Some(Box::new(mapper));
+        self.rebuild_options();
         self
     }
 
@@ -214,11 +274,21 @@ impl VideoScopesSurface {
         Rect::new(self.bounds.x, self.bounds.y, self.bounds.width, height)
     }
 
-    fn toolbar_controls(&self) -> Vec<(ScopeControl, Rect)> {
+    fn toolbar_controls(&self) -> &[(ScopeControl, Rect)] {
+        &self.controls
+    }
+
+    fn layout_toolbar(&self) -> Vec<(ScopeControl, Rect)> {
         if self.bounds.width <= 0.0 {
             return Vec::new();
         }
-        let font_size = mondrian_ui_theme::current_theme().typography.small.font_size;
+        let theme = mondrian_ui_theme::current_theme();
+        let font_size = theme.typography.small.font_size;
+        let padding = theme.spacing.sm;
+        let available = (self.bounds.width
+            - self.options.measure(LayoutConstraint::LOOSE).width
+            - 2.0 * theme.spacing.sm)
+            .max(0.0);
         let mut controls = Vec::with_capacity(SCOPE_CONTROLS.len());
         let mut x = 0.0;
         let mut y = 0.0;
@@ -226,18 +296,26 @@ impl VideoScopesSurface {
         for control in SCOPE_CONTROLS {
             let label = self.control_label(control);
             let (label_width, _) = crate::text_metrics::measure_single_line(label, font_size);
-            let width = (label_width.ceil() + 8.0).min(self.bounds.width);
-            let (_, label_height) =
-                crate::text_metrics::measure_text_box(label, font_size, (width - 8.0).max(1.0));
+            let width = (label_width.ceil() + padding * 2.0).min(available);
+            let (_, label_height) = crate::text_metrics::measure_text_box(
+                label,
+                font_size,
+                (width - padding * 2.0).max(1.0),
+            );
             let height = TOOLBAR_HEIGHT.max(label_height.ceil() + 12.0);
-            if x > 0.0 && x + width > self.bounds.width {
+            if x > 0.0 && x + width > available {
                 x = 0.0;
                 y += row_height;
                 row_height = 0.0;
             }
             controls.push((
                 control,
-                Rect::new(self.bounds.x + x, self.bounds.y + y, width, height),
+                Rect::new(
+                    self.bounds.x + theme.spacing.sm + x,
+                    self.bounds.y + y,
+                    width,
+                    height,
+                ),
             ));
             x += width;
             row_height = row_height.max(height);
@@ -250,7 +328,8 @@ impl VideoScopesSurface {
             return None;
         }
         self.toolbar_controls()
-            .into_iter()
+            .iter()
+            .copied()
             .find_map(|(control, rect)| rect.contains(point).then_some(control))
     }
 
@@ -378,10 +457,10 @@ impl VideoScopesSurface {
         ]
     }
 
-    fn control_label(&self, control: ScopeControl) -> &'static str {
+    fn control_label(&self, control: ScopeControl) -> &str {
         match control {
             ScopeControl::Waveform => match self.settings.waveform_mode {
-                WaveformMode::Luma => "Luma",
+                WaveformMode::Luma => self.label("scopes-luma", "Luma"),
                 WaveformMode::RgbParade => "RGB Parade",
             },
             ScopeControl::Scale => match self.settings.scale {
@@ -391,58 +470,28 @@ impl VideoScopesSurface {
                 ProgramScopeScale::Nits4000 => "4K nits",
                 ProgramScopeScale::Nits10000 => "10K nits",
             },
-            ScopeControl::Tap => match self.settings.tap {
-                ProgramScopesTap::ProgramOutput => "Program",
-                ProgramScopesTap::MonitorOutput => "Monitor",
-            },
-            ScopeControl::Skin => {
-                if self.settings.show_skin_tone_line {
-                    "Skin ✓"
-                } else {
-                    "Skin"
-                }
-            }
-            ScopeControl::Targets => {
-                if self.settings.show_color_targets {
-                    "Targets ✓"
-                } else {
-                    "Targets"
-                }
-            }
-            ScopeControl::FalseColor => {
-                if self.settings.monitoring.false_color {
-                    "False ✓"
-                } else {
-                    "False"
-                }
-            }
+            ScopeControl::Tap => self.label("scopes-monitor", "Monitor output"),
+            ScopeControl::Skin => self.label("scopes-skin", "Skin tone line"),
+            ScopeControl::Targets => self.label("scopes-targets", "Color targets"),
+            ScopeControl::FalseColor => self.label("scopes-false-color", "False color"),
+            ScopeControl::Gamut => self.label("scopes-gamut", "Gamut warning"),
             ScopeControl::Zebra => {
-                if !self.settings.monitoring.zebra {
-                    "Zebra"
-                } else {
-                    match (
-                        self.settings.monitoring.zebra_lower_per_mille,
-                        self.settings.monitoring.zebra_upper_per_mille,
-                    ) {
-                        (700, 800) => "Z 70–80",
-                        (800, 900) => "Z 80–90",
-                        _ => "Z 90–100",
+                if self.settings.monitoring.zebra {
+                    match self.settings.monitoring.zebra_lower_per_mille {
+                        700 => "Zebra 70–80%",
+                        800 => "Zebra 80–90%",
+                        _ => "Zebra 90–100%",
                     }
-                }
-            }
-            ScopeControl::Gamut => {
-                if self.settings.monitoring.gamut_alarm {
-                    "Gamut ✓"
                 } else {
-                    "Gamut"
+                    self.label("scopes-zebra", "Zebra")
                 }
             }
             ScopeControl::Layout => match self.settings.layout {
-                VideoScopesLayout::Overview => "Overview",
-                VideoScopesLayout::Grid => "Grid",
-                VideoScopesLayout::Waveform => "Waveform",
-                VideoScopesLayout::Histogram => "Histogram",
-                VideoScopesLayout::Vectorscope => "Vector",
+                VideoScopesLayout::Overview => self.label("scopes-overview", "Overview"),
+                VideoScopesLayout::Grid => self.label("scopes-grid", "Grid"),
+                VideoScopesLayout::Waveform => self.label("scopes-waveform", "Waveform"),
+                VideoScopesLayout::Histogram => self.label("scopes-histogram", "Histogram"),
+                VideoScopesLayout::Vectorscope => self.label("scopes-vector", "Vector"),
             },
         }
     }
@@ -532,10 +581,34 @@ impl Widget for VideoScopesSurface {
 
     fn layout(&mut self, bounds: Rect) {
         self.bounds = bounds;
+        self.controls = self.layout_toolbar();
+        let gap = mondrian_ui_theme::current_theme().spacing.sm;
+        let width = self
+            .options
+            .measure(LayoutConstraint::LOOSE)
+            .width
+            .min((bounds.width - gap * 2.0).max(0.0));
+        self.options.layout(Rect::new(
+            bounds.x + bounds.width - gap - width,
+            bounds.y,
+            width,
+            TOOLBAR_HEIGHT.min(bounds.height),
+        ));
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext<'_>) -> EventResult {
+        if self.options.event(event, ctx) == EventResult::Handled {
+            return EventResult::Handled;
+        }
         match event {
+            UiEvent::MouseMove { position, .. } => {
+                let hovered = self.control_at(*position);
+                if hovered != self.hovered_control {
+                    self.hovered_control = hovered;
+                    ctx.request_repaint();
+                }
+                EventResult::Ignored
+            }
             UiEvent::MouseDown { position, button: MouseButton::Left, .. } => {
                 self.pressed_control = self.control_at(*position);
                 if self.pressed_control.is_some() {
@@ -563,7 +636,7 @@ impl Widget for VideoScopesSurface {
             }
             UiEvent::FocusLost => {
                 let handled = self.pressed_control.take().is_some();
-                if handled {
+                if self.hovered_control.take().is_some() || handled {
                     ctx.request_repaint();
                     EventResult::Handled
                 } else {
@@ -577,30 +650,48 @@ impl Widget for VideoScopesSurface {
     fn paint(&self, ctx: &mut PaintContext<'_>) {
         let gap = ctx.theme.spacing.sm;
         ctx.encoder.draw_rect(self.bounds, ctx.theme.colors.card, 0.0);
-        for (control, rect) in self.toolbar_controls() {
-            if self.pressed_control == Some(control) {
-                ctx.encoder.draw_rect(
-                    rect,
-                    ctx.theme.colors.surface_2,
-                    ctx.theme.spacing.radius_sm,
-                );
+        let colors = &ctx.theme.colors;
+        let padding = gap;
+        ctx.push_clip(self.bounds);
+        for &(control, rect) in self.toolbar_controls() {
+            if rect.y >= self.bounds.y + self.bounds.height {
+                break;
             }
+            let (mut fill, text) = crate::paint::tool_colors(
+                colors,
+                true,
+                self.hovered_control == Some(control),
+                false,
+            );
+            if self.pressed_control == Some(control) {
+                fill = colors.border_strong;
+            } else if self.hovered_control != Some(control) {
+                fill = colors.card;
+            }
+            ctx.encoder.draw_rect(
+                rect.inset(
+                    ctx.theme.spacing.border_emphasis,
+                    ctx.theme.spacing.border_emphasis,
+                ),
+                fill,
+                ctx.theme.spacing.radius_sm,
+            );
             ctx.encoder.draw_text_box(
                 self.control_label(control),
                 ctx.theme.typography.small.font_size,
-                Point::new(rect.x + 4.0, rect.y + 6.0),
-                (rect.width - 8.0).max(1.0),
-                ctx.theme.colors.text_secondary,
+                Point::new(rect.x + padding, rect.y + gap),
+                (rect.width - padding * 2.0).max(1.0),
+                text,
             );
         }
+        self.options.paint(ctx);
+        ctx.pop_clip();
         let rects = self.scope_rects(gap);
-        for (_, rect) in &rects {
-            ctx.encoder
-                .draw_rect(*rect, ctx.theme.colors.canvas, ctx.theme.spacing.radius_sm);
-        }
         if let Some(textures) = &self.textures {
             let uv = Rect::new(0.0, 0.0, 1.0, 1.0);
             for (kind, rect) in &rects {
+                ctx.encoder
+                    .draw_rect(*rect, ctx.theme.colors.canvas, ctx.theme.spacing.radius_sm);
                 let key = match kind {
                     ScopeKind::Waveform => &textures.waveform,
                     ScopeKind::Histogram => &textures.histogram,
@@ -609,9 +700,16 @@ impl Widget for VideoScopesSurface {
                 ctx.encoder.draw_external_texture(key, *rect, uv, Color::WHITE);
             }
         } else {
-            let Some((_, first)) = rects.first() else {
+            if rects.is_empty() {
                 return;
-            };
+            }
+            let top = self.toolbar_rect().height + gap;
+            let first = Rect::new(
+                self.bounds.x + gap,
+                self.bounds.y + top,
+                self.bounds.width - 2.0 * gap,
+                self.bounds.height - top - gap,
+            );
             let style = &ctx.theme.typography.small;
             let (w, h) =
                 crate::text_metrics::measure_single_line(&self.waiting_label, style.font_size);
@@ -636,6 +734,18 @@ impl Widget for VideoScopesSurface {
 
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point)
+    }
+
+    fn child_count(&self) -> usize {
+        1
+    }
+
+    fn child(&self, index: usize) -> Option<&dyn Widget> {
+        (index == 0).then_some(&self.options as &dyn Widget)
+    }
+
+    fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
+        (index == 0).then_some(&mut self.options as &mut dyn Widget)
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -754,7 +864,7 @@ mod tests {
         let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
         let scale_rect = surface
             .toolbar_controls()
-            .into_iter()
+            .iter()
             .find(|(control, _)| *control == ScopeControl::Scale)
             .expect("scale control")
             .1;
@@ -807,12 +917,12 @@ mod tests {
         });
         let labels: Vec<_> =
             encoder.texts.iter().filter(|text| text.position.y < TOOLBAR_HEIGHT).collect();
+        assert_eq!(labels.len(), SCOPE_CONTROLS.len() + 1);
         assert_eq!(
-            labels.len(),
-            9,
-            "all nine controls must have visible labels"
+            surface.options.items().iter().filter(|item| !item.is_separator()).count(),
+            6
         );
-        for label in labels {
+        for label in labels.into_iter().take(SCOPE_CONTROLS.len()) {
             let control = surface.control_at(label.position).expect("toolbar click target");
             assert_eq!(label.text, surface.control_label(control));
         }
@@ -886,9 +996,21 @@ mod tests {
             *callback_observed.borrow_mut() = Some(settings);
             Action::Play
         });
-        surface.layout(Rect::new(10.0, 20.0, 320.0, 300.0));
+        // Native font metrics differ. Size the first row to the first two
+        // real controls so the last one has to wrap on every platform.
+        surface.layout(Rect::new(10.0, 20.0, 1024.0, 300.0));
+        let width = surface
+            .toolbar_controls()
+            .iter()
+            .take(2)
+            .map(|(_, rect)| rect.width)
+            .sum::<f32>()
+            + surface.options.measure(LayoutConstraint::LOOSE).width
+            + 2.0 * mondrian_ui_theme::current_theme().spacing.sm;
+        surface.layout(Rect::new(10.0, 20.0, width, 300.0));
         let (_, rect) = surface.toolbar_controls().last().copied().expect("layout control");
         assert!(rect.y >= surface.bounds.y + TOOLBAR_HEIGHT);
+        assert!(rect.y + rect.height <= surface.bounds.y + surface.bounds.height);
         let position = Point::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
         let mut focus = DummyFocus;
         let mut shortcut = DummyShortcut;
@@ -939,9 +1061,22 @@ mod tests {
                 theme: &theme,
                 clip_rect: surface.bounds,
             });
-            assert_eq!(encoder.texts.len(), SCOPE_CONTROLS.len());
-            assert_eq!(encoder.rects.as_slice(), &[surface.bounds]);
-            assert!(encoder.lines.is_empty());
+            let visible: Vec<_> = surface
+                .toolbar_controls()
+                .iter()
+                .filter(|(_, rect)| rect.y < surface.bounds.y + surface.bounds.height)
+                .collect();
+            assert!(!visible.is_empty());
+            assert_eq!(encoder.texts.len(), visible.len() + 1);
+            assert!(encoder.rects.len() > visible.len());
+            assert_eq!(encoder.rects[0], surface.bounds);
+            for (index, &(control, target)) in visible.into_iter().enumerate() {
+                assert_eq!(encoder.texts[index].text, surface.control_label(control));
+                let button = encoder.rects[index + 1];
+                assert_eq!(button.intersection(&target), button);
+                assert_eq!(button.intersection(&surface.bounds), button);
+            }
+            assert!(encoder.texts.iter().all(|label| label.text != surface.waiting_label));
         }
     }
 

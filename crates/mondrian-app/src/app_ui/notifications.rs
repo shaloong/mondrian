@@ -60,6 +60,13 @@ impl NotificationOverlay {
         }
         let retained = feed.iter().map(|entry| entry.id).collect::<HashSet<_>>();
         for notification in feed.iter() {
+            // These failures have persistent, actionable controls in the status bar.
+            if matches!(
+                notification.message.id,
+                "notification-save-failed" | "notification-autosave-failed"
+            ) {
+                continue;
+            }
             if self.seen.contains(&notification.id) {
                 continue;
             }
@@ -307,7 +314,7 @@ mod tests {
         );
         assert!(overlay.sync(&feed, AppUiLocale::ZhCn, now));
         assert_eq!(overlay.visible.len(), 1);
-        assert_eq!(overlay.visible[0].text, "项目已耐久保存");
+        assert_eq!(overlay.visible[0].text, "项目已保存");
         assert!(overlay.sync(&feed, AppUiLocale::EnUs, now));
         assert_eq!(overlay.visible[0].text, "Project saved");
 

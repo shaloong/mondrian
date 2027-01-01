@@ -1,13 +1,12 @@
-//! Viewer surface paint: checkerboard, icons, safe guides, status badge.
+//! Viewer surface paint: checkerboard, icons and safe guides.
 
 use mondrian_core::Color;
 use mondrian_ui_core::types::{Point, Rect};
 use mondrian_ui_core::widget::PaintContext;
 
-use crate::paint::{color_with_alpha, horizontal_stroke_rect, mix_color, vertical_stroke_rect};
+use crate::paint::{horizontal_stroke_rect, vertical_stroke_rect};
 
 use super::model as viewer_model;
-use super::ViewerStatusTone;
 
 // ── Constants ────────────────────────────────────────────────────────────────────
 
@@ -117,33 +116,4 @@ fn draw_rect_outline(ctx: &mut PaintContext, rect: Rect, color: Color) {
         color,
         0.0,
     );
-}
-
-// ── Status badge ─────────────────────────────────────────────────────────────────
-
-pub(super) fn status_badge_colors(
-    enabled: bool,
-    status_tone: ViewerStatusTone,
-    ctx: &PaintContext,
-) -> (Color, Color) {
-    let colors = &ctx.theme.colors;
-    if !enabled {
-        return (
-            mix_color(colors.popover, colors.muted, 0.28),
-            colors.muted_foreground,
-        );
-    }
-    match status_tone {
-        ViewerStatusTone::Neutral => (
-            mix_color(colors.popover, colors.foreground, 0.045),
-            colors.popover_foreground,
-        ),
-        ViewerStatusTone::Accent | ViewerStatusTone::Progress => (
-            mix_color(colors.popover, colors.primary, 0.18),
-            colors.primary,
-        ),
-        ViewerStatusTone::Success => (color_with_alpha(colors.success, 0.20), colors.success),
-        ViewerStatusTone::Warning => (color_with_alpha(colors.warning, 0.20), colors.warning),
-        ViewerStatusTone::Error => (color_with_alpha(colors.error, 0.20), colors.error),
-    }
 }

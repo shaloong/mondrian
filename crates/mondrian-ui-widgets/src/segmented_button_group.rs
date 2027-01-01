@@ -306,20 +306,16 @@ impl Widget for SegmentedButtonGroup {
             .draw_rect(self.bounds, color_with_alpha(colors.border, 0.50), radius);
         ctx.encoder.draw_rect(
             self.bounds.inset(visual.border_width, visual.border_width),
-            color_with_alpha(colors.popover, 0.94),
+            colors.muted,
             (radius - visual.border_width).max(0.0),
         );
 
         if !self.items.is_empty() {
             let selected = self.segment_rect(self.selected_index).inset(2.0, 2.0);
-            ctx.encoder.draw_rect(
-                selected,
-                color_with_alpha(colors.primary, 0.86),
-                radius - 2.0,
-            );
+            ctx.encoder.draw_rect(selected, colors.border, radius - 2.0);
             ctx.encoder.draw_rect(
                 selected.inset(visual.border_width, visual.border_width),
-                color_with_alpha(colors.primary, 0.72),
+                colors.surface_2,
                 (radius - 2.0 - visual.border_width).max(0.0),
             );
         }
@@ -329,12 +325,15 @@ impl Widget for SegmentedButtonGroup {
         {
             ctx.encoder.draw_rect(
                 self.segment_rect(hovered).inset(2.0, 2.0),
-                color_with_alpha(colors.foreground, 0.06),
+                colors.accent,
                 radius - 2.0,
             );
         }
 
         for index in 1..self.items.len() {
+            if index == self.selected_index || index == self.selected_index + 1 {
+                continue;
+            }
             let x = self.segment_rect(index).x;
             ctx.encoder.draw_line(
                 Point::new(x, self.bounds.y + 6.0),
@@ -348,7 +347,7 @@ impl Widget for SegmentedButtonGroup {
             let rect = self.segment_rect(index).inset(visual.padding_x, 0.0);
             let text_color = if self.enabled {
                 if index == self.selected_index {
-                    colors.primary_foreground
+                    colors.foreground
                 } else {
                     colors.text_secondary
                 }

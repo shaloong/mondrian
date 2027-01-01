@@ -13,15 +13,16 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::product_action::AssetRelinkDecision;
 use mondrian_assets::{AssetLibrary, AssetMediaProbeCandidate};
 use mondrian_core::events::AppEvent;
 use mondrian_core::types::{AssetId, AudioSourceComponentId, ProjectId};
-#[cfg(test)]
-use mondrian_core::MediaFileFingerprint;
+use mondrian_core::{types::Rational, MediaFileFingerprint, MediaInfo};
 use mondrian_core::{
     ExecutionCancellationToken, ExecutionDeadlineStatus, ExecutionPriority,
     ExecutionTerminalDisposition, ExecutionTerminalEvidence, MondrianError, Result,
 };
+use mondrian_media::info::ChannelLayout;
 use parking_lot::{Condvar, Mutex};
 
 use super::endurance_shutdown::{join_workers_until, EnduranceWorkerShutdownEvidence};
@@ -138,6 +139,88 @@ struct PreparedMediaAssetMutation {
     candidate: AssetMediaProbeCandidate,
 }
 
+/// Only the media characteristics that matter to an existing edit.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RelinkFacts {
+    pub duration: Duration,
+    pub size: u64,
+    pub video: Vec<(u32, u32, Rational)>,
+    pub audio: Vec<(u32, ChannelLayout)>,
+}
+
+impl From<&MediaInfo> for RelinkFacts {
+    fn from(info: &MediaInfo) -> Self {
+        Self {
+            duration: info.duration,
+            size: info.file_size,
+            video: info.video_streams.iter().map(|v| (v.width, v.height, v.frame_rate)).collect(),
+            audio: info
+                .audio_streams
+                .iter()
+                .map(|a| (a.sample_rate, a.channel_layout.clone()))
+                .collect(),
+        }
+    }
+}
+
+/// Immutable before/after data. The candidate itself stays inside the bounded execution queue.
+#[derive(Clone, Debug)]
+pub(crate) struct RelinkReview {
+    pub decision: AssetRelinkDecision,
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub previous: Option<RelinkFacts>,
+    pub replacement: RelinkFacts,
+    fingerprint: Option<MediaFileFingerprint>,
+}
+
+impl RelinkReview {
+    fn compare(
+        library: &AssetLibrary,
+        prepared: &PreparedMediaAssetMutation,
+    ) -> Result<Option<Self>> {
+        let request = &prepared.request;
+        let asset =
+            library
+                .get_asset(request.asset_id)?
+                .ok_or_else(|| MondrianError::AssetNotFound {
+                    asset_id: request.asset_id.to_string(),
+                })?;
+        // Incompatible kinds always fail the owner's commit gate and cannot be overridden.
+        if asset.kind != prepared.candidate.kind()? {
+            return Ok(None);
+        }
+        let from = asset
+            .file_path()
+            .ok_or_else(|| workflow_error(request.kind, "素材已无文件来源"))?;
+        let to = prepared.candidate.path();
+        let previous = asset.media_probe().map(RelinkFacts::from);
+        let replacement = RelinkFacts::from(prepared.candidate.media_info());
+        if from.file_name() == to.file_name() && previous.as_ref() == Some(&replacement) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            decision: AssetRelinkDecision {
+                asset_id: request.asset_id,
+                generation: request.generation,
+                operation_id: request.operation_id,
+                accept: false,
+            },
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+            previous,
+            replacement,
+            fingerprint: asset.source_fingerprint(),
+        }))
+    }
+}
+
+struct PendingRelink {
+    review: RelinkReview,
+    prepared: Box<PreparedMediaAssetMutation>,
+    elapsed: Duration,
+}
+
 #[derive(Debug)]
 enum MediaAssetMutationWorkerOutcome {
     Prepared(Box<PreparedMediaAssetMutation>),
@@ -187,6 +270,7 @@ struct MediaAssetMutationState {
     dispatch_enabled: bool,
     queue: VecDeque<MediaAssetMutationRequest>,
     active: HashMap<u64, ActiveMediaAssetMutation>,
+    reviews: VecDeque<PendingRelink>,
     transport_occupied: usize,
     running_operation_id: Option<u64>,
     retired_worker_operations: VecDeque<u64>,
@@ -215,6 +299,7 @@ impl Default for MediaAssetMutationState {
             dispatch_enabled: true,
             queue: VecDeque::new(),
             active: HashMap::new(),
+            reviews: VecDeque::new(),
             transport_occupied: 0,
             running_operation_id: None,
             retired_worker_operations: VecDeque::new(),
@@ -237,6 +322,8 @@ pub(crate) struct MediaAssetMutationExecution {
     results: Mutex<mpsc::Receiver<MediaAssetMutationWorkerResult>>,
     worker: Option<JoinHandle<()>>,
     observed_operation_revision: AtomicU64,
+    /// Identity of the last committed physical replacement, independent of timeline edits.
+    pub(super) last_committed_relink: Option<u64>,
 }
 
 impl MediaAssetMutationExecution {
@@ -267,6 +354,7 @@ impl MediaAssetMutationExecution {
             results: Mutex::new(result_rx),
             worker,
             observed_operation_revision: AtomicU64::new(0),
+            last_committed_relink: None,
         }
     }
 
@@ -320,6 +408,7 @@ impl MediaAssetMutationExecution {
         state.transport_occupied = state.transport_occupied.saturating_sub(state.queue.len());
         state.queue.clear();
         state.active.clear();
+        state.reviews.clear();
         mark_operation_changed(&mut state);
         drop(state);
         let results = self.results.lock();
@@ -435,9 +524,6 @@ impl MediaAssetMutationExecution {
                 state.retired_worker_operations.remove(position);
                 continue;
             }
-            if current {
-                state.active.remove(&request.operation_id);
-            }
 
             let (disposition, publication_result, detail) = if !current {
                 (
@@ -447,27 +533,33 @@ impl MediaAssetMutationExecution {
                 )
             } else {
                 match result.outcome {
-                    MediaAssetMutationWorkerOutcome::Prepared(prepared) => match library {
-                        Some(library) => match commit_prepared_mutation(library, *prepared) {
-                            Ok(()) => (ExecutionTerminalDisposition::Completed, Ok(()), None),
-                            Err(error) => {
-                                let reason = error.to_string();
-                                (
-                                    ExecutionTerminalDisposition::Failed,
-                                    Err(reason.clone()),
-                                    Some(reason),
-                                )
+                    MediaAssetMutationWorkerOutcome::Prepared(prepared) => {
+                        let commit = if let Some(library) = library {
+                            let comparison =
+                                if prepared.request.kind == MediaAssetMutationKind::Relink {
+                                    RelinkReview::compare(library, &prepared)
+                                } else {
+                                    Ok(None)
+                                };
+                            match comparison {
+                                Ok(Some(review)) => {
+                                    // Keep the asset reserved, but release the worker and transport slot.
+                                    state.reviews.push_back(PendingRelink {
+                                        review,
+                                        prepared,
+                                        elapsed: result.elapsed,
+                                    });
+                                    mark_operation_changed(&mut state);
+                                    continue;
+                                }
+                                Ok(None) => commit_prepared_mutation(library, *prepared),
+                                Err(error) => Err(error),
                             }
-                        },
-                        None => {
-                            let reason = "素材库在提交前已断开".to_owned();
-                            (
-                                ExecutionTerminalDisposition::Failed,
-                                Err(reason.clone()),
-                                Some(reason),
-                            )
-                        }
-                    },
+                        } else {
+                            Err(workflow_error(request.kind, "素材库在提交前已断开"))
+                        };
+                        commit_outcome(commit)
+                    }
                     MediaAssetMutationWorkerOutcome::Failed { reason, .. } => (
                         ExecutionTerminalDisposition::Failed,
                         Err(reason.clone()),
@@ -480,33 +572,92 @@ impl MediaAssetMutationExecution {
                     ),
                 }
             };
-            let evidence = ExecutionTerminalEvidence {
-                generation: request.generation,
-                priority: ExecutionPriority::UserInitiated,
-                disposition,
-                deadline: ExecutionDeadlineStatus::NotApplicable,
-            };
-            push_terminal(
+            if current {
+                state.active.remove(&request.operation_id);
+            }
+            publications.push(finish_mutation(
                 &mut state,
-                MediaAssetMutationTerminalRecord {
-                    operation_id: request.operation_id,
-                    asset_id: request.asset_id,
-                    kind: request.kind,
-                    evidence,
-                    elapsed: result.elapsed,
-                    detail,
-                },
-            );
-            mark_operation_changed(&mut state);
-            publications.push(MediaAssetMutationPublication {
                 request,
-                evidence,
-                elapsed: result.elapsed,
-                result: publication_result,
-            });
+                result.elapsed,
+                disposition,
+                publication_result,
+                detail,
+            ));
         }
         drop(results);
         publications
+    }
+
+    fn decide_relink(
+        &self,
+        library: &AssetLibrary,
+        decision: AssetRelinkDecision,
+    ) -> Result<MediaAssetMutationPublication> {
+        let mut state = self.inner.state.lock();
+        let stale = || workflow_error(MediaAssetMutationKind::Relink, "重连请求已失效");
+        if state.generation != decision.generation
+            || state.reviews.front().is_none_or(|r| {
+                r.review.decision != AssetRelinkDecision { accept: false, ..decision }
+            })
+            || state
+                .active
+                .get(&decision.operation_id)
+                .is_none_or(|active| active.cancellation.is_canceled())
+        {
+            return Err(stale());
+        }
+        let PendingRelink { review, prepared, elapsed } =
+            state.reviews.pop_front().ok_or_else(stale)?;
+        let request = prepared.request.clone();
+        state.active.remove(&request.operation_id);
+        let (disposition, result, detail) = if decision.accept {
+            let commit = library.get_asset(decision.asset_id).and_then(|asset| {
+                let current = asset.ok_or_else(stale)?;
+                if current.file_path() != Some(review.from.as_path())
+                    || current.source_fingerprint() != review.fingerprint
+                    || current.media_probe().map(RelinkFacts::from) != review.previous
+                {
+                    return Err(stale());
+                }
+                commit_prepared_mutation(library, *prepared)
+            });
+            commit_outcome(commit)
+        } else {
+            (ExecutionTerminalDisposition::Canceled, Ok(()), None)
+        };
+        Ok(finish_mutation(
+            &mut state,
+            request,
+            elapsed,
+            disposition,
+            result,
+            detail,
+        ))
+    }
+
+    fn relink_progress(&self) -> Option<&'static str> {
+        let state = self.inner.state.lock();
+        // Reviewed replacements reserve their Assets but are no longer probing.
+        let probes = state
+            .active
+            .values()
+            .filter(|op| op.kind == MediaAssetMutationKind::Relink)
+            .count();
+        if probes <= state.reviews.len() {
+            return None;
+        }
+        let held = !state.dispatch_enabled
+            && state
+                .queue
+                .iter()
+                .filter(|op| op.kind == MediaAssetMutationKind::Relink)
+                .count()
+                == probes - state.reviews.len();
+        Some(if held {
+            "status-relink-waiting"
+        } else {
+            "status-relink-analyzing"
+        })
     }
 
     pub(crate) fn poll_changed(&self) -> bool {
@@ -546,6 +697,18 @@ impl MediaAssetMutationExecution {
         }
         state.transport_occupied = state.transport_occupied.saturating_sub(state.queue.len());
         state.queue.clear();
+        while let Some(pending) = state.reviews.pop_front() {
+            let request = pending.prepared.request;
+            state.active.remove(&request.operation_id);
+            finish_mutation(
+                &mut state,
+                request,
+                pending.elapsed,
+                ExecutionTerminalDisposition::Canceled,
+                Ok(()),
+                None,
+            );
+        }
         drop(state);
         self.inner.available.notify_all();
     }
@@ -763,6 +926,60 @@ fn commit_prepared_mutation(
     }
 }
 
+fn commit_outcome(
+    result: Result<()>,
+) -> (
+    ExecutionTerminalDisposition,
+    std::result::Result<(), String>,
+    Option<String>,
+) {
+    match result {
+        Ok(()) => (ExecutionTerminalDisposition::Completed, Ok(()), None),
+        Err(error) => {
+            let reason = error.to_string();
+            (
+                ExecutionTerminalDisposition::Failed,
+                Err(reason.clone()),
+                Some(reason),
+            )
+        }
+    }
+}
+
+fn finish_mutation(
+    state: &mut MediaAssetMutationState,
+    request: MediaAssetMutationRequest,
+    elapsed: Duration,
+    disposition: ExecutionTerminalDisposition,
+    publication_result: std::result::Result<(), String>,
+    detail: Option<String>,
+) -> MediaAssetMutationPublication {
+    let evidence = ExecutionTerminalEvidence {
+        generation: request.generation,
+        priority: ExecutionPriority::UserInitiated,
+        disposition,
+        deadline: ExecutionDeadlineStatus::NotApplicable,
+    };
+    push_terminal(
+        state,
+        MediaAssetMutationTerminalRecord {
+            operation_id: request.operation_id,
+            asset_id: request.asset_id,
+            kind: request.kind,
+            evidence,
+            elapsed,
+            detail,
+        },
+    );
+    mark_operation_changed(state);
+    MediaAssetMutationPublication {
+        request,
+        evidence,
+        elapsed,
+        result: publication_result,
+    }
+}
+
 fn push_terminal(state: &mut MediaAssetMutationState, terminal: MediaAssetMutationTerminalRecord) {
     match terminal.evidence.disposition {
         ExecutionTerminalDisposition::Completed => {
@@ -849,6 +1066,11 @@ impl AppState {
         let operation_id =
             self.media_asset_mutations.admit(asset_id, asset.name, source_path, kind)?;
         let _ = self.refresh_internal_execution_resource_decision();
+        if kind == MediaAssetMutationKind::Relink
+            && let Some(progress) = self.media_asset_mutations.relink_progress()
+        {
+            self.set_status_hint(AppMessage::new(progress), false);
+        }
         Ok(operation_id)
     }
 
@@ -867,7 +1089,56 @@ impl AppState {
         if changed {
             let _ = self.refresh_internal_execution_resource_decision();
         }
+        // A policy change can hold or release queued probes independently
+        // of operation completion. Never replace a newer unrelated notice.
+        if let Some((message, _)) = self.status_hint()
+            && matches!(
+                message.id,
+                "status-relink-analyzing" | "status-relink-waiting"
+            )
+        {
+            let progress = self.media_asset_mutations.relink_progress();
+            if progress != Some(message.id) {
+                match progress {
+                    Some(id) => self.set_status_hint(AppMessage::new(id), false),
+                    None => self.clear_status_hint(),
+                }
+                changed = true;
+            }
+        }
         changed
+    }
+
+    pub(crate) fn pending_relink_decision(&self) -> Option<AssetRelinkDecision> {
+        self.media_asset_mutations
+            .inner
+            .state
+            .lock()
+            .reviews
+            .front()
+            .map(|r| r.review.decision)
+    }
+
+    pub(crate) fn pending_relink_review(&self) -> Option<RelinkReview> {
+        self.media_asset_mutations
+            .inner
+            .state
+            .lock()
+            .reviews
+            .front()
+            .map(|r| r.review.clone())
+    }
+
+    pub(super) fn decide_relink(&mut self, decision: AssetRelinkDecision) -> Result<()> {
+        let library = self
+            .asset_library_handle()
+            .ok_or_else(|| workflow_error(MediaAssetMutationKind::Relink, "素材库未连接"))?;
+        let publication = self.media_asset_mutations.decide_relink(&library, decision)?;
+        if publication.evidence.disposition != ExecutionTerminalDisposition::Canceled {
+            self.apply_media_asset_mutation(publication);
+        }
+        let _ = self.refresh_internal_execution_resource_decision();
+        Ok(())
     }
 
     /// Snapshot bounded existing-Asset mutation execution and terminal evidence.
@@ -890,6 +1161,15 @@ impl AppState {
                 self.invalidate_source_monitor_for_asset(request.asset_id);
                 match request.kind {
                     MediaAssetMutationKind::Relink => {
+                        self.media_asset_mutations.last_committed_relink =
+                            Some(request.operation_id);
+                        // The old picture may already have consumed its ticket.
+                        // Replace pending stills too, so an in-flight completion
+                        // cannot publish the old binding after this commit.
+                        if let Err(error) = self.renew_still_frame_demand_after_output_retirement()
+                        {
+                            tracing::warn!(%error, "could not renew the relinked still picture");
+                        }
                         self.reconcile_audio_after_committed_authoring_change("media_asset_relink");
                         self.set_status_hint(
                             AppMessage::new("status-relinked")

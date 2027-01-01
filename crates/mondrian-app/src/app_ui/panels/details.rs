@@ -13,19 +13,22 @@ pub(in crate::app_ui) const OPEN_DETAILS: &str = "panel.details";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(in crate::app_ui) enum DetailPage {
     Overview,
+    Queue,
     Format,
     Color,
     Delivery,
     Job(JobId),
+    Diagnostics(JobId),
     Mixer(SequenceId, AudioChannelStripOwner),
 }
 
 impl DetailPage {
     fn dismiss(self) -> Action {
-        if self == Self::Overview {
-            app_shell_close_modal_action()
-        } else {
-            Self::Overview.action()
+        match self {
+            Self::Overview | Self::Queue => app_shell_close_modal_action(),
+            Self::Job(_) => Self::Queue.action(),
+            Self::Diagnostics(id) => Self::Job(id).action(),
+            _ => Self::Overview.action(),
         }
     }
 
@@ -63,6 +66,8 @@ pub struct DetailDialog {
     header: FlexContainer,
     tabs: Option<FlexContainer>,
     body: ScrollView,
+    ready_for_output: bool,
+    secondary: Option<Button>,
     done: Button,
 }
 
@@ -70,9 +75,31 @@ impl DetailDialog {
     fn surface(page: DetailPage, model: &ExportPanelModel) -> DialogSurface {
         let spacing = &current_theme().spacing;
         let rows = match page {
-            DetailPage::Job(_) => 11.0,
-            DetailPage::Overview if model.jobs.is_empty() => 12.0,
-            DetailPage::Overview => 16.0,
+            DetailPage::Job(id) => {
+                if model
+                    .jobs
+                    .iter()
+                    .any(|job| job.id == id && (job.can_retry || job.broadcast_qc.is_some()))
+                {
+                    8.0
+                } else {
+                    6.5
+                }
+            }
+            DetailPage::Diagnostics(id) => {
+                let lines = model
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == id)
+                    .and_then(|job| job.color_diagnostics.as_deref())
+                    .map_or(0, |text| text.lines().count());
+                7.0 + lines.saturating_sub(3) as f32
+            }
+            DetailPage::Queue => (4.25 + model.jobs.len() as f32).min(14.0),
+            DetailPage::Overview => {
+                8.0 + u8::from(model.preset_customized) as f32
+                    + u8::from(model.can_replace_output || model.form_error()) as f32
+            }
             _ => 18.0,
         };
         DialogSurface::new(
@@ -90,13 +117,25 @@ impl DetailDialog {
         model: &ExportPanelModel,
         localizer: &Localizer,
     ) -> Option<PropertyPanel> {
-        Some(match page {
-            DetailPage::Overview => export_form(model, localizer),
-            DetailPage::Format | DetailPage::Color => export_settings(model, localizer, page),
-            DetailPage::Delivery => export_delivery_settings(model, localizer),
-            DetailPage::Job(id) => export_job_details(model.jobs.iter().find(|job| job.id == id)?),
-            DetailPage::Mixer(..) => return None,
-        })
+        Some(
+            match page {
+                DetailPage::Overview => export_form(model, localizer),
+                DetailPage::Queue if model.jobs.is_empty() => return None,
+                DetailPage::Queue => export_queue(model, localizer),
+                DetailPage::Format | DetailPage::Color => export_settings(model, localizer, page),
+                DetailPage::Delivery => export_delivery_settings(model, localizer),
+                DetailPage::Job(id) | DetailPage::Diagnostics(id) => {
+                    let job = model.jobs.iter().find(|job| job.id == id)?;
+                    let technical = matches!(page, DetailPage::Diagnostics(_));
+                    if technical && job.color_diagnostics.is_none() {
+                        return None;
+                    }
+                    export_job_details(job, technical, localizer)
+                }
+                DetailPage::Mixer(..) => return None,
+            }
+            .on_dialog_surface(),
+        )
     }
 
     pub(in crate::app_ui) fn new(
@@ -107,14 +146,12 @@ impl DetailDialog {
         let content = Self::content(page, model, localizer)?;
         let theme = current_theme();
         let spacing = &theme.spacing;
-        let job = matches!(page, DetailPage::Job(_));
-        let overview = page == DetailPage::Overview;
-        let title = Label::new(localizer.text(if overview {
-            "panel-export"
-        } else if job {
-            "export-job-details"
-        } else {
-            "export-settings-title"
+        let title = Label::new(localizer.text(match page {
+            DetailPage::Overview => "panel-export",
+            DetailPage::Queue => "export-queue-title",
+            DetailPage::Job(_) => "export-job-details",
+            DetailPage::Diagnostics(_) => "export-technical",
+            _ => "export-settings-title",
         }))
         .with_padding(0.0, 0.0)
         .with_font_size(theme.typography.large.font_size)
@@ -129,7 +166,11 @@ impl DetailDialog {
             FlexChild::fixed(close),
         ])
         .with_align_items(AlignItems::Center);
-        let tabs = (!job && !overview).then(|| {
+        let tabs = matches!(
+            page,
+            DetailPage::Format | DetailPage::Color | DetailPage::Delivery
+        )
+        .then(|| {
             let buttons = [
                 (DetailPage::Format, "export-av"),
                 (DetailPage::Color, "export-color-output"),
@@ -161,12 +202,137 @@ impl DetailDialog {
             header,
             tabs,
             body: ScrollView::new(Some(Box::new(content))),
-            done: if overview {
-                export_submit(model, localizer)
-            } else {
-                Button::new(localizer.text("details-done")).primary().on_click(page.dismiss())
+            ready_for_output: model.ready_for_output(),
+            secondary: Self::secondary(page, model, localizer),
+            done: match page {
+                DetailPage::Overview => export_submit(model, localizer),
+                DetailPage::Queue => Button::new(localizer.text("export-new-job"))
+                    .secondary()
+                    .on_click(DetailPage::Overview.action()),
+                _ => Button::new(localizer.text("details-done")).primary().on_click(page.dismiss()),
             },
         })
+    }
+
+    fn queue_label(model: &ExportPanelModel, localizer: &Localizer) -> String {
+        if let Some(job) =
+            model.jobs.iter().find(|job| matches!(job.state, JobStatus::Running { .. }))
+        {
+            localizer.format_text(
+                "export-queue-progress",
+                "percent",
+                &job.progress_percent.to_string(),
+            )
+        } else {
+            localizer.format_text(
+                "export-queue-heading",
+                "count",
+                &model.queue_count.to_string(),
+            )
+        }
+    }
+
+    fn secondary(
+        page: DetailPage,
+        model: &ExportPanelModel,
+        localizer: &Localizer,
+    ) -> Option<Button> {
+        let (label, action) = match page {
+            DetailPage::Overview if !model.jobs.is_empty() => (
+                Self::queue_label(model, localizer),
+                DetailPage::Queue.action(),
+            ),
+            DetailPage::Queue if model.can_clear_terminal_history => (
+                localizer.text("export-clear-finished"),
+                export_clear_terminal_history_action(),
+            ),
+            DetailPage::Job(id)
+                if model.jobs.iter().any(|job| job.id == id && job.color_diagnostics.is_some()) =>
+            {
+                (
+                    localizer.text("export-technical"),
+                    DetailPage::Diagnostics(id).action(),
+                )
+            }
+            _ => return None,
+        };
+        Some(Button::new(label).minimal().on_click(action))
+    }
+
+    fn navigate(
+        &mut self,
+        page: DetailPage,
+        model: &ExportPanelModel,
+        localizer: &Localizer,
+    ) -> bool {
+        let Some(dialog) = Self::new(page, model, localizer) else {
+            return false;
+        };
+        *self = dialog;
+        true
+    }
+
+    pub(in crate::app_ui) fn refresh_queue(
+        &mut self,
+        previous: &[ExportJobModel],
+        model: &ExportPanelModel,
+        localizer: &Localizer,
+    ) -> bool {
+        let jobs = &model.jobs;
+        match self.page {
+            DetailPage::Overview => {
+                // Keep the text editor, its IME session and open menus alive.
+                if !jobs.is_empty()
+                    && let Some(link) = self.secondary.as_mut()
+                {
+                    link.set_label(Self::queue_label(model, localizer));
+                } else {
+                    self.secondary = Self::secondary(self.page, model, localizer);
+                }
+                self.done.set_label(localizer.text(export_submit_label(model)));
+                return true;
+            }
+            DetailPage::Queue if jobs.is_empty() => {
+                return self.navigate(DetailPage::Overview, model, localizer);
+            }
+            DetailPage::Queue => {
+                // Progress alone can't replace a pressed Cancel button or move
+                // keyboard focus. Rebuild rows only for structural changes.
+                if previous.len() == jobs.len()
+                    && previous.iter().zip(jobs).all(|(a, b)| {
+                        a.id == b.id
+                            && a.state == b.state
+                            && a.can_cancel == b.can_cancel
+                            && a.can_retry == b.can_retry
+                            && a.title == b.title
+                    })
+                {
+                    JobProgress::sync(&mut self.body, jobs);
+                    return true;
+                }
+            }
+            DetailPage::Job(id) | DetailPage::Diagnostics(id) => {
+                let current = jobs.iter().find(|job| job.id == id);
+                if current.is_none() {
+                    return false;
+                }
+                if previous.iter().find(|job| job.id == id) == current {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+        self.secondary = Self::secondary(self.page, model, localizer);
+        self.rebuild_body(model, localizer)
+    }
+
+    fn rebuild_body(&mut self, model: &ExportPanelModel, localizer: &Localizer) -> bool {
+        let Some(content) = Self::content(self.page, model, localizer) else {
+            return false;
+        };
+        self.surface = Self::surface(self.page, model);
+        self.body.replace_child(Box::new(content));
+        true
     }
 
     pub(in crate::app_ui) fn refresh(
@@ -175,20 +341,35 @@ impl DetailDialog {
         model: &ExportPanelModel,
         localizer: &Localizer,
     ) -> bool {
-        // Playback and queue notifications also refresh the dock snapshot.
-        // Don't discard the focused text editor or an open menu for those.
+        if matches!(self.page, DetailPage::Overview | DetailPage::Job(_))
+            && model.jobs.iter().any(|job| !previous.jobs.iter().any(|old| old.id == job.id))
+        {
+            return self.navigate(DetailPage::Queue, model, localizer);
+        }
         if previous.locale != model.locale {
-            let Some(fresh) = Self::new(self.page, model, localizer) else {
-                return false;
-            };
-            *self = fresh;
-            return true;
+            return self.navigate(self.page, model, localizer);
         }
         let unchanged = match self.page {
-            DetailPage::Overview => previous == model,
-            DetailPage::Job(id) => {
-                previous.jobs.iter().find(|job| job.id == id)
-                    == model.jobs.iter().find(|job| job.id == id)
+            DetailPage::Overview => {
+                self.refresh_queue(&previous.jobs, model, localizer);
+                self.ready_for_output = model.ready_for_output();
+                previous.sequences == model.sequences
+                    && previous.selected_sequence_id == model.selected_sequence_id
+                    && previous.range == model.range
+                    && previous.presets == model.presets
+                    && previous.selected_preset_idx == model.selected_preset_idx
+                    && previous.preset == model.preset
+                    && previous.preset_customized == model.preset_customized
+                    && previous.output_path == model.output_path
+                    && previous.output_policy == model.output_policy
+                    && previous.can_replace_output == model.can_replace_output
+                    && previous.ancillary_error == model.ancillary_error
+                    && previous.delivery_error == model.delivery_error
+                    && (previous.status == model.status
+                        || (!previous.form_error() && !model.form_error()))
+            }
+            DetailPage::Queue | DetailPage::Job(_) | DetailPage::Diagnostics(_) => {
+                return self.refresh_queue(&previous.jobs, model, localizer);
             }
             DetailPage::Delivery => {
                 previous.preset == model.preset
@@ -200,50 +381,28 @@ impl DetailDialog {
             DetailPage::Format | DetailPage::Color => previous.preset == model.preset,
             DetailPage::Mixer(..) => return false,
         };
-        if unchanged {
-            return true;
-        }
-        if self.page == DetailPage::Overview {
-            if previous.jobs.is_empty() != model.jobs.is_empty() {
-                self.surface = Self::surface(self.page, model);
-            }
-            // Queue ticks must not destroy a path draft, selection or open preset menu.
-            if previous.sequences == model.sequences
-                && previous.selected_sequence_id == model.selected_sequence_id
-                && previous.range == model.range
-                && previous.presets == model.presets
-                && previous.selected_preset_idx == model.selected_preset_idx
-                && previous.preset == model.preset
-                && previous.preset_customized == model.preset_customized
-                && previous.output_path == model.output_path
-                && previous.output_policy == model.output_policy
-                && previous.can_replace_output == model.can_replace_output
-                && previous.ancillary_error == model.ancillary_error
-                && previous.delivery_error == model.delivery_error
-                && previous.status == model.status
-                && let Some(panel) = self
-                    .body
-                    .child_mut(0)
-                    .and_then(Widget::as_any_mut)
-                    .and_then(|widget| widget.downcast_mut::<PropertyPanel>())
-            {
-                if !previous.jobs.is_empty() {
-                    panel.pop_section();
-                }
-                if !model.jobs.is_empty() {
-                    panel.push_section(export_queue(model, localizer));
-                }
-                return true;
-            }
-        }
-        let Some(content) = Self::content(self.page, model, localizer) else {
+        if !unchanged && !self.rebuild_body(model, localizer) {
             return false;
-        };
-        if self.page == DetailPage::Overview {
-            self.done = export_submit(model, localizer);
         }
-        self.body.replace_child(Box::new(content));
+        self.sync_output_button();
         true
+    }
+
+    // The destination is the only text editor on the overview. Observe its
+    // local value without publishing a draft edit on every keystroke.
+    fn output_field(widget: &dyn Widget) -> Option<&TextInput> {
+        if let Some(input) = widget.as_any().and_then(|w| w.downcast_ref::<TextInput>()) {
+            return Some(input);
+        }
+        (0..widget.child_count()).find_map(|i| Self::output_field(widget.child(i)?))
+    }
+
+    fn sync_output_button(&mut self) {
+        if self.page == DetailPage::Overview
+            && let Some(input) = Self::output_field(&self.body)
+        {
+            self.done.set_enabled(self.ready_for_output && !input.text().trim().is_empty());
+        }
     }
 }
 
@@ -269,11 +428,16 @@ impl Widget for DetailDialog {
         let bottom = area.y + area.height - h;
         let w = self.done.measure(LayoutConstraint::LOOSE).width.max(h * 3.0).min(area.width);
         self.done.layout(Rect::new(area.x + area.width - w, bottom, w, h));
+        if let Some(button) = self.secondary.as_mut() {
+            let spare = (area.width - w - spacing.sm).max(0.0);
+            let width = button.measure(LayoutConstraint::LOOSE).width.min(spare);
+            button.layout(Rect::new(area.x, bottom, width, h));
+        }
         self.body.layout(Rect::new(
             area.x,
             y,
             area.width,
-            (bottom - spacing.md - y).max(0.0),
+            (bottom - spacing.md - spacing.sm - y).max(0.0),
         ));
     }
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
@@ -300,20 +464,19 @@ impl Widget for DetailDialog {
         }
         EventResult::Ignored
     }
+    fn after_child_event(&mut self, event: &UiEvent, _: &mut EventContext) -> EventResult {
+        if !matches!(
+            event,
+            UiEvent::MouseMove { .. } | UiEvent::MouseWheel { .. }
+        ) {
+            self.sync_output_button();
+        }
+        EventResult::Ignored
+    }
     fn paint(&self, ctx: &mut PaintContext) {
         self.surface.paint(self.bounds, self.card, ctx);
-        let spacing = &ctx.theme.spacing;
-        let bottom = self.card.y + self.card.height
-            - spacing.inspector_content_margin
-            - spacing.inspector_field_height
-            - spacing.md * 0.5;
-        if bottom > self.card.y {
-            ctx.encoder.draw_line(
-                Point::new(self.card.x, bottom),
-                Point::new(self.card.x + self.card.width, bottom),
-                spacing.border_standard,
-                ctx.theme.colors.border,
-            );
+        if let Some(actions) = self.done.accessibility_bounds() {
+            self.surface.paint_action_divider(self.card, actions.y, ctx);
         }
         for i in 0..self.child_count() {
             if let Some(child) = self.child(i) {
@@ -325,12 +488,15 @@ impl Widget for DetailDialog {
         self.bounds.contains(point)
     }
     fn child_count(&self) -> usize {
-        3 + usize::from(self.tabs.is_some())
+        3 + usize::from(self.secondary.is_some()) + usize::from(self.tabs.is_some())
     }
     fn child(&self, index: usize) -> Option<&dyn Widget> {
         match index {
             0 => Some(&self.header),
             1 if self.tabs.is_some() => self.tabs.as_ref().map(|tabs| tabs as &dyn Widget),
+            1 if self.secondary.is_some() => {
+                self.secondary.as_ref().map(|button| button as &dyn Widget)
+            }
             i if i + 2 == self.child_count() => Some(&self.body),
             i if i + 1 == self.child_count() => Some(&self.done),
             _ => None,
@@ -341,9 +507,116 @@ impl Widget for DetailDialog {
         match index {
             0 => Some(&mut self.header),
             1 if self.tabs.is_some() => self.tabs.as_mut().map(|tabs| tabs as &mut dyn Widget),
+            1 if self.secondary.is_some() => {
+                self.secondary.as_mut().map(|button| button as &mut dyn Widget)
+            }
             i if i + 2 == count => Some(&mut self.body),
             i if i + 1 == count => Some(&mut self.done),
             _ => None,
         }
+    }
+}
+
+// A single determinate indicator for work in progress. Pending and terminal
+// jobs have no bar and never present a misleading percentage.
+pub(super) struct JobProgress {
+    id: WidgetId,
+    job: JobId,
+    percent: u8,
+    label: Label,
+    track: Rect,
+}
+
+impl JobProgress {
+    pub(super) fn new(job: &ExportJobModel) -> Self {
+        Self {
+            id: WidgetId::new(),
+            job: job.id,
+            percent: job.progress_percent,
+            label: Label::new(format!("{}%", job.progress_percent))
+                .with_font_size(current_theme().typography.small.font_size)
+                .with_padding(0.0, 0.0),
+            track: Rect::ZERO,
+        }
+    }
+
+    fn sync(root: &mut dyn Widget, jobs: &[ExportJobModel]) {
+        if let Some(bar) = root.as_any_mut().and_then(|w| w.downcast_mut::<Self>()) {
+            if let Some(job) = jobs.iter().find(|job| job.id == bar.job)
+                && job.progress_percent != bar.percent
+            {
+                bar.percent = job.progress_percent;
+                bar.label.set_text(format!("{}%", bar.percent));
+            }
+            return;
+        }
+        for index in 0..root.child_count() {
+            if let Some(child) = root.child_mut(index) {
+                Self::sync(child, jobs);
+            }
+        }
+    }
+}
+
+impl Widget for JobProgress {
+    fn id(&self) -> WidgetId {
+        self.id
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn measure(&self, constraint: LayoutConstraint) -> Size {
+        self.label.measure(constraint)
+    }
+
+    fn layout(&mut self, bounds: Rect) {
+        let spacing = &current_theme().spacing;
+        let width = self.label.measure(LayoutConstraint::LOOSE).width.min(bounds.width);
+        self.label.layout(Rect::new(
+            bounds.x + bounds.width - width,
+            bounds.y,
+            width,
+            bounds.height,
+        ));
+        let height = spacing.xs.min(bounds.height);
+        self.track = Rect::new(
+            bounds.x,
+            bounds.y + (bounds.height - height) * 0.5,
+            (bounds.width - width - spacing.md).max(0.0),
+            height,
+        );
+    }
+
+    fn event(&mut self, _: &UiEvent, _: &mut EventContext) -> EventResult {
+        EventResult::Ignored
+    }
+
+    fn paint(&self, ctx: &mut PaintContext) {
+        let radius = self.track.height * 0.5;
+        ctx.encoder.draw_rect(self.track, ctx.theme.colors.border, radius);
+        if self.percent > 0 {
+            let width = self.track.width * f32::from(self.percent) / 100.0;
+            ctx.encoder.draw_rect(
+                Rect { width, ..self.track },
+                ctx.theme.colors.primary,
+                radius.min(width * 0.5),
+            );
+        }
+        self.label.paint(ctx);
+    }
+
+    fn hit_test(&self, _: Point) -> bool {
+        false
+    }
+    fn child_count(&self) -> usize {
+        1
+    }
+    fn child(&self, index: usize) -> Option<&dyn Widget> {
+        (index == 0).then_some(&self.label)
+    }
+    fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
+        (index == 0).then_some(&mut self.label)
     }
 }

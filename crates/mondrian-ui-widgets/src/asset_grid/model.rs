@@ -35,6 +35,13 @@ impl AssetGridMetrics {
             footer_height: spacing.asset_grid_footer_height,
         }
     }
+
+    fn height_for_width(self, width: f32) -> f32 {
+        // Only the preview shrinks. Keep the same space for the footer and row gap.
+        let preview =
+            |w: f32| (w - 2.0 * self.preview_padding).max(0.0) / self.preview_aspect_ratio;
+        self.card_height - preview(self.card_width) + preview(width)
+    }
 }
 
 impl Default for AssetGridMetrics {
@@ -51,12 +58,9 @@ pub(super) struct GridLayout {
 }
 
 pub(super) fn grid_columns_for_width(width: f32, metrics: AssetGridMetrics) -> usize {
-    if width <= metrics.card_width {
-        return 1;
-    }
-    let columns =
-        ((width + metrics.card_gap) / (metrics.card_width + metrics.card_gap)).floor() as usize;
-    columns.max(1)
+    // Account for the scroll gutter and split resizing before dropping a whole column.
+    let min_width = metrics.card_width - 2.0 * (metrics.content_padding + metrics.preview_padding);
+    (((width + metrics.card_gap) / (min_width + metrics.card_gap)).floor() as usize).max(1)
 }
 
 pub(super) fn content_height_for_width(
@@ -64,16 +68,9 @@ pub(super) fn content_height_for_width(
     item_count: usize,
     metrics: AssetGridMetrics,
 ) -> f32 {
-    let viewport_width = (width - metrics.content_padding * 2.0).max(0.0);
-    let columns = grid_columns_for_width(viewport_width, metrics);
-    content_height(item_count, columns, metrics)
-}
-
-pub(super) fn content_height(item_count: usize, columns: usize, metrics: AssetGridMetrics) -> f32 {
-    let rows = item_count.div_ceil(columns.max(1));
-    metrics.content_padding * 2.0
-        + rows as f32 * metrics.card_height
-        + rows.saturating_sub(1) as f32 * metrics.card_gap
+    layout_for_bounds(Rect::new(0.0, 0.0, width, 0.0), 0.0, item_count, metrics)
+        .viewport
+        .height
 }
 
 pub(super) fn layout_for_bounds(
@@ -84,13 +81,19 @@ pub(super) fn layout_for_bounds(
 ) -> GridLayout {
     let viewport_width = (bounds.width - metrics.content_padding * 2.0).max(0.0);
     let columns = grid_columns_for_width(viewport_width, metrics);
+    let gaps = columns.saturating_sub(1) as f32 * metrics.card_gap;
+    let card_width = ((viewport_width - gaps).max(0.0) / columns as f32).min(metrics.card_width);
+    let rows = item_count.div_ceil(columns);
+    let content_height = metrics.content_padding * 2.0
+        + rows as f32 * metrics.height_for_width(card_width)
+        + rows.saturating_sub(1) as f32 * metrics.card_gap;
     let viewport = Rect::new(
         bounds.x,
         bounds.y + header_height,
         bounds.width.max(0.0),
-        content_height(item_count, columns, metrics).max((bounds.height - header_height).max(0.0)),
+        content_height.max((bounds.height - header_height).max(0.0)),
     );
-    GridLayout { columns, card_width: metrics.card_width, viewport }
+    GridLayout { columns, card_width, viewport }
 }
 
 pub(super) fn card_rect_at_visible_position_with_metrics(
@@ -103,13 +106,12 @@ pub(super) fn card_rect_at_visible_position_with_metrics(
     let columns = columns.max(1);
     let col = visible_position % columns;
     let row = visible_position / columns;
+    let height = metrics.height_for_width(card_width);
     Rect::new(
         viewport.x + metrics.content_padding + col as f32 * (card_width + metrics.card_gap),
-        viewport.y
-            + metrics.content_padding
-            + row as f32 * (metrics.card_height + metrics.card_gap),
+        viewport.y + metrics.content_padding + row as f32 * (height + metrics.card_gap),
         card_width,
-        metrics.card_height,
+        height,
     )
 }
 
@@ -289,9 +291,47 @@ mod tests {
         assert_eq!(grid_columns_for_width(171.0, metrics), 1);
         assert_eq!(grid_columns_for_width(352.0, metrics), 2);
         assert_eq!(
-            content_height(5, 2, metrics),
+            content_height_for_width(380.0, 5, metrics),
             metrics.content_padding * 2.0 + 3.0 * metrics.card_height + 2.0 * metrics.card_gap
         );
+    }
+
+    #[test]
+    fn media_grid_uses_two_columns_in_the_default_editor_and_keeps_hit_bounds_inside() {
+        let metrics = AssetGridMetrics::default();
+        for width in [320.0, 332.0, 340.0, 344.0, 352.0] {
+            let layout = layout_for_bounds(Rect::new(0.0, 0.0, width, 120.0), 42.0, 6, metrics);
+            assert_eq!(layout.columns, 2);
+            assert!(layout.card_width < metrics.card_width);
+            let last = card_rect_at_visible_position_with_metrics(
+                layout.viewport,
+                layout.columns,
+                layout.card_width,
+                5,
+                metrics,
+            );
+            assert_eq!(last.x + last.width + metrics.content_padding, width);
+            assert_eq!(
+                last.y + last.height + metrics.content_padding,
+                layout.viewport.y + layout.viewport.height
+            );
+            let footer = footer_rect_for_card(last, metrics);
+            assert!(footer.y + footer.height <= last.y + last.height);
+            assert_eq!(
+                index_at(
+                    &[0, 1, 2, 3, 4, 5],
+                    layout.viewport,
+                    layout.columns,
+                    layout.card_width,
+                    Point::new(footer.x, footer.y),
+                    metrics
+                ),
+                Some(5)
+            );
+        }
+        let narrow = layout_for_bounds(Rect::new(0.0, 0.0, 144.0, 400.0), 42.0, 6, metrics);
+        assert_eq!(narrow.columns, 1);
+        assert_eq!(narrow.card_width + 2.0 * metrics.content_padding, 144.0);
     }
 
     #[test]

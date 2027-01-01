@@ -5,6 +5,7 @@
 //! state so each preference can be migrated into a clean, typed boundary.
 
 use super::cache_preferences::{CachePreferencesModel, CachePreferencesPane};
+use super::icons::AppIcon;
 use super::workspace_catalog::WorkspaceLabel;
 use mondrian_core::display_contract::DisplayOutputSnapshot;
 use mondrian_core::{
@@ -19,8 +20,9 @@ use mondrian_ui_core::widget::{EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, Widget};
 use mondrian_ui_theme::{ThemePreference, ThemePreset};
 use mondrian_ui_widgets::{
-    Button, ContextMenu, DialogSurface, Dropdown, Label, MenuItem, SegmentedButtonGroup,
-    SegmentedButtonItem, TextInput, VectorIcon, ViewerCanvasBackground, WaveformDisplay,
+    Button, ContextMenu, DialogSurface, Dropdown, FlexChild, FlexContainer, IconButton, Label,
+    MenuItem, ScrollView, SegmentedButtonGroup, SegmentedButtonItem, TextInput, VectorIcon,
+    ViewerCanvasBackground, WaveformDisplay,
 };
 use std::path::Path;
 
@@ -50,37 +52,32 @@ use crate::app_ui::shortcuts::{
 };
 
 const CARD_MIN_WIDTH: f32 = 680.0;
-const CARD_WIDTH: f32 = 860.0;
+const CARD_WIDTH: f32 = 780.0;
 const CARD_MIN_HEIGHT: f32 = 360.0;
-const CARD_HEIGHT: f32 = 560.0;
-const CONTENT_PADDING: f32 = 22.0;
+const CARD_HEIGHT: f32 = 496.0;
+const CONTENT_PADDING: f32 = 24.0;
 const BODY_FONT_SIZE: f32 = 13.0;
-const NAV_WIDTH: f32 = 144.0;
+const NAV_WIDTH: f32 = 132.0;
 const NAV_BUTTON_HEIGHT: f32 = 32.0;
 const NAV_BUTTON_GAP: f32 = 4.0;
-const SIDEBAR_WIDTH: f32 = 172.0;
+const SIDEBAR_WIDTH: f32 = 160.0;
 const SIDEBAR_PADDING: f32 = 14.0;
-const CONTENT_GAP: f32 = 16.0;
-const ROW_HEIGHT: f32 = 36.0;
-const BUTTON_WIDTH: f32 = 84.0;
-const BUTTON_HEIGHT: f32 = 32.0;
-const BUTTON_BOTTOM_INSET: f32 = 20.0;
-const SEGMENTED_GROUP_HEIGHT: f32 = 30.0;
+const CONTENT_GAP: f32 = CONTENT_PADDING;
 const SHORTCUT_SEARCH_HEIGHT: f32 = 32.0;
 const SHORTCUT_SECTION_HEIGHT: f32 = 30.0;
 const SHORTCUT_ROW_HEIGHT: f32 = 38.0;
 const SHORTCUT_ACTION_MENU_WIDTH: f32 = 116.0;
 const SHORTCUT_SCROLLBAR_GAP: f32 = 10.0;
 const SHORTCUT_KEYCAP_HEIGHT: f32 = 24.0;
-const SHORTCUT_KEYCAP_GAP: f32 = 5.0;
+const SHORTCUT_KEYCAP_SEPARATOR: f32 = 16.0;
 const SHORTCUT_KEYCAP_PADDING_X: f32 = 8.0;
 const SHORTCUT_KEYCAP_MIN_WIDTH: f32 = 24.0;
-const SHORTCUT_KEYCAP_ACTION_GAP: f32 = 14.0;
+const SHORTCUT_KEYCAP_ACTION_GAP: f32 = 6.0;
 const SHORTCUT_CHEVRON_SIZE: f32 = 12.0;
-const PREFERENCES_INTERACTIVE_CHILD_COUNT: usize = PreferencesDialogTab::ALL.len() + 13;
+const PREFERENCES_INTERACTIVE_CHILD_COUNT: usize = PreferencesDialogTab::ALL.len() + 15;
 
-const CHEVRON_RIGHT_SVG: &str = r#"<svg viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-const CHEVRON_DOWN_SVG: &str = r#"<svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
+pub(super) const CHEVRON_RIGHT_SVG: &str = r#"<svg viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
+pub(super) const CHEVRON_DOWN_SVG: &str = r#"<svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 
 /// Read-only settings/status snapshot shown by the app UI preferences UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,16 +327,19 @@ pub enum PreferencesDialogTab {
     Cache,
     Display,
     Shortcuts,
+    /// Installed extensions, permissions and host plug-in installation.
+    Extensions,
     Developer,
 }
 
 impl PreferencesDialogTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Media,
         Self::Cache,
         Self::Display,
         Self::Shortcuts,
+        Self::Extensions,
         Self::Developer,
     ];
 
@@ -350,19 +350,21 @@ impl PreferencesDialogTab {
             Self::Cache => pref_text(locale, "preferences-tab-cache"),
             Self::Display => pref_text(locale, "preferences-tab-display"),
             Self::Shortcuts => pref_text(locale, "preferences-tab-shortcuts"),
+            Self::Extensions => pref_text(locale, "preferences-category-extensions"),
             Self::Developer => pref_text(locale, "preferences-tab-developer"),
         }
     }
 
-    fn payload(self) -> PreferencesTabPayload {
-        match self {
+    fn action(self) -> mondrian_editor_state::Action {
+        app_shell_preferences_tab_changed_action(match self {
+            Self::Extensions => return super::extensions::manager_action(),
             Self::General => PreferencesTabPayload::General,
             Self::Media => PreferencesTabPayload::Media,
             Self::Cache => PreferencesTabPayload::Cache,
             Self::Display => PreferencesTabPayload::Display,
             Self::Shortcuts => PreferencesTabPayload::Shortcuts,
             Self::Developer => PreferencesTabPayload::Developer,
-        }
+        })
     }
 }
 
@@ -383,6 +385,7 @@ impl From<PreferencesTabPayload> for PreferencesDialogTab {
 pub struct PreferencesDialog {
     id: WidgetId,
     active_tab: PreferencesDialogTab,
+    pub(super) extensions: Option<Box<super::extensions::Manager>>,
     model: AppUiPreferencesModel,
     localizer: Option<Localizer>,
     surface: DialogSurface,
@@ -412,7 +415,9 @@ pub struct PreferencesDialog {
     select_icc_profile_button: Button,
     content_labels: Vec<Label>,
     cache_pane: CachePreferencesPane,
-    close_button: Button,
+    page_title: Label,
+    diagnostics: ScrollView,
+    close_button: IconButton,
 }
 
 #[derive(Debug, Clone)]
@@ -475,7 +480,7 @@ impl PreferencesDialog {
                     .minimal()
                     .text_left()
                     .active(tab == active_tab)
-                    .on_click(app_shell_preferences_tab_changed_action(tab.payload()))
+                    .on_click(tab.action())
             })
             .collect();
         let theme_selected = ThemePreference::ALL
@@ -546,6 +551,7 @@ impl PreferencesDialog {
         let mut dialog = Self {
             id: WidgetId::new(),
             active_tab,
+            extensions: None,
             localizer: Localizer::new(locale).ok(),
             model,
             surface: DialogSurface::new(
@@ -557,7 +563,8 @@ impl PreferencesDialog {
             card: Rect::ZERO,
             shortcut_viewport: Rect::ZERO,
             shortcut_scroll_offset: 0.0,
-            shortcut_search: TextInput::new(""),
+            shortcut_search: TextInput::new(pref_text(locale, "preferences-search"))
+                .with_search_icon(AppIcon::Search.vector_icon().ok()),
             shortcut_search_query: String::new(),
             shortcut_sections: default_shortcut_sections(),
             shortcut_layout_rows: Vec::new(),
@@ -580,8 +587,12 @@ impl PreferencesDialog {
                 .on_click(app_shell_preferences_select_display_icc_profile_action()),
             content_labels: Vec::new(),
             cache_pane,
-            close_button: Button::new(pref_text(locale, "preferences-close"))
-                .primary()
+            page_title: Label::new(""),
+            diagnostics: ScrollView::new(None),
+            close_button: AppIcon::Close
+                .icon_button()
+                .expect("bundled close icon")
+                .with_tooltip(pref_text(locale, "preferences-close"))
                 .on_click(app_shell_close_modal_action()),
         };
         dialog.rebuild_content();
@@ -618,6 +629,8 @@ impl PreferencesDialog {
             self.hdr_policy_group = translated.hdr_policy_group;
             self.select_icc_profile_button = translated.select_icc_profile_button;
             self.close_button = translated.close_button;
+            self.shortcut_search
+                .set_placeholder(pref_text(self.model.locale, "preferences-search"));
         }
         let theme_selected = ThemePreference::ALL
             .iter()
@@ -703,12 +716,21 @@ impl PreferencesDialog {
         }
     }
 
+    pub(super) fn show_extensions(&mut self, manager: Box<super::extensions::Manager>) {
+        self.extensions = Some(manager);
+        self.set_active_tab(PreferencesDialogTab::Extensions);
+    }
+
     /// Select one preferences section and rebuild its view model.
     pub fn set_active_tab(&mut self, tab: PreferencesDialogTab) {
         if self.active_tab == tab {
             return;
         }
         self.active_tab = tab;
+        if tab != PreferencesDialogTab::Extensions {
+            // Leaving the page also retires pending package reviews and their tokens.
+            self.extensions = None;
+        }
         for (i, button) in self.nav_buttons.iter_mut().enumerate() {
             button.set_active(PreferencesDialogTab::ALL[i] == tab);
         }
@@ -725,22 +747,43 @@ impl PreferencesDialog {
     }
 
     fn rebuild_content(&mut self) {
-        self.content_labels = content_rows_for_tab(self.active_tab, &self.model)
-            .into_iter()
-            .map(|row| {
-                if row.heading {
-                    Label::new(row.text)
-                        .popover_foreground()
-                        .with_font_size(BODY_FONT_SIZE)
-                        .with_padding(0.0, 0.0)
-                } else {
-                    Label::new(row.text)
-                        .muted()
-                        .with_font_size(BODY_FONT_SIZE)
-                        .with_padding(0.0, 0.0)
-                }
-            })
-            .collect();
+        let locale = self.model.locale;
+        let title = match self.active_tab {
+            PreferencesDialogTab::General => pref_text(locale, "preferences-appearance"),
+            PreferencesDialogTab::Media => pref_text(locale, "preferences-audio"),
+            PreferencesDialogTab::Display => pref_text(locale, "preferences-monitor-output"),
+            tab => tab.label(locale),
+        };
+        let theme = mondrian_ui_theme::current_theme();
+        self.page_title = Label::new(title)
+            .popover_foreground()
+            .with_font_size(theme.typography.heading_h3.font_size)
+            .with_padding(0.0, 0.0);
+        let label = |row: ContentRow| {
+            let text = Label::new(row.text).with_font_size(BODY_FONT_SIZE).with_padding(0.0, 0.0);
+            if row.heading {
+                text.popover_foreground()
+            } else {
+                text.muted()
+            }
+        };
+        let rows = content_rows_for_tab(self.active_tab, &self.model);
+        if self.active_tab == PreferencesDialogTab::Developer {
+            self.content_labels.clear();
+            let controls = rows
+                .into_iter()
+                .map(|row| {
+                    FlexChild::fixed(Box::new(
+                        label(row).wrapped().with_padding(0.0, theme.spacing.xs),
+                    ))
+                })
+                .collect();
+            self.diagnostics = ScrollView::new(Some(Box::new(
+                FlexContainer::column(controls).with_gap(theme.spacing.xs),
+            )));
+        } else {
+            self.content_labels = rows.into_iter().map(label).collect();
+        }
         self.rebuild_shortcut_layout_rows();
     }
 
@@ -778,7 +821,9 @@ impl PreferencesDialog {
                 .filter(|row| {
                     query.is_empty()
                         || row.search_text.contains(&query)
-                        || shortcut_title(self.model.locale, row).to_lowercase().contains(&query)
+                        || localized_shortcut_title(self.localizer.as_ref(), row)
+                            .to_lowercase()
+                            .contains(&query)
                 })
                 .collect();
             if rows.is_empty() {
@@ -832,9 +877,8 @@ impl PreferencesDialog {
     }
 
     fn row_keycap_rect(&self, rect: Rect, label: &str, disabled: bool) -> Rect {
-        let action = self.row_action_rect(rect);
-        let right = action.x - SHORTCUT_KEYCAP_ACTION_GAP;
-        let min_left = rect.x + 240.0;
+        let right = rect.x + rect.width - SHORTCUT_KEYCAP_ACTION_GAP;
+        let min_left = rect.x + (rect.width * 0.4).min(180.0);
         let width = if disabled {
             keycap_part_width(&localized_text(
                 self.localizer.as_ref(),
@@ -852,18 +896,29 @@ impl PreferencesDialog {
         )
     }
 
-    fn row_action_rect(&self, rect: Rect) -> Rect {
-        Rect::new(rect.x + rect.width - 42.0, rect.y + 7.0, 28.0, 24.0)
+    fn row_action_rect(keycap: Rect) -> Rect {
+        let size = 30.0;
+        Rect::new(
+            keycap.x - SHORTCUT_KEYCAP_ACTION_GAP - size,
+            keycap.center().y - size * 0.5,
+            size,
+            size,
+        )
     }
 
     fn action_menu_anchor_for(&self, id: &str) -> Option<Point> {
         let row = self.shortcut_layout_rows.iter().find(|row| {
             matches!(&row.kind, ShortcutLayoutRowKind::Command { id: row_id } if row_id == id)
         })?;
-        let action = self.row_action_rect(row.rect);
+        let command = self.find_shortcut_row(id)?;
+        let action = Self::row_action_rect(self.row_keycap_rect(
+            row.rect,
+            &command.binding_label,
+            command.disabled,
+        ));
         Some(Point::new(
-            action.x + action.width - SHORTCUT_ACTION_MENU_WIDTH,
-            action.y,
+            (action.x + action.width - SHORTCUT_ACTION_MENU_WIDTH).max(self.shortcut_viewport.x),
+            action.y + action.height,
         ))
     }
 
@@ -896,6 +951,9 @@ impl PreferencesDialog {
     }
 
     fn shortcut_row_at(&self, position: Point) -> Option<&ShortcutLayoutRow> {
+        if !self.shortcut_viewport.contains(position) {
+            return None;
+        }
         self.shortcut_layout_rows.iter().find(|row| row.rect.contains(position))
     }
 
@@ -943,11 +1001,29 @@ impl PreferencesDialog {
         EventResult::Handled
     }
 
+    fn layout_shortcut_rows(&mut self) {
+        let mut y = self.shortcut_viewport.y - self.shortcut_scroll_offset;
+        for row in &mut self.shortcut_layout_rows {
+            let height = match row.kind {
+                ShortcutLayoutRowKind::Section { .. } => SHORTCUT_SECTION_HEIGHT,
+                ShortcutLayoutRowKind::Command { .. } => SHORTCUT_ROW_HEIGHT,
+            };
+            row.rect = Rect::new(
+                self.shortcut_viewport.x,
+                y,
+                (self.shortcut_viewport.width - SHORTCUT_SCROLLBAR_GAP).max(0.0),
+                height,
+            );
+            y += height;
+        }
+    }
+
     fn set_shortcut_scroll(&mut self, offset: f32, ctx: &mut EventContext) -> EventResult {
         let old = self.shortcut_scroll_offset;
         self.shortcut_scroll_offset = offset.clamp(0.0, self.max_shortcut_scroll());
         if (self.shortcut_scroll_offset - old).abs() > 0.01 {
-            self.layout(self.bounds);
+            self.hovered_shortcut_id = None;
+            self.layout_shortcut_rows();
             ctx.request_repaint();
             EventResult::Handled
         } else {
@@ -1009,11 +1085,27 @@ impl Widget for PreferencesDialog {
         self.card = self.surface.card_rect(bounds);
         let content = self.surface.content_rect(self.card);
 
-        let body_top = content.y;
+        let theme = mondrian_ui_theme::current_theme();
+        let spacing = &theme.spacing;
         let nav_x = self.card.x + SIDEBAR_PADDING;
         let content_x = self.card.x + SIDEBAR_WIDTH + CONTENT_GAP;
-        let list_bottom =
-            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT - 18.0;
+        let content_width = (content.x + content.width - content_x).max(0.0);
+        let body_top = content.y + spacing.xl;
+        let list_bottom = content.y + content.height;
+        let close_size = spacing.viewer_transport_button_size;
+        self.close_button.layout(Rect::new(
+            content_x + content_width - close_size,
+            content.y + (NAV_BUTTON_HEIGHT - close_size) * 0.5,
+            close_size,
+            close_size,
+        ));
+        let h = self.page_title.measure(LayoutConstraint::LOOSE).height;
+        self.page_title.layout(Rect::new(
+            content_x,
+            content.y + (NAV_BUTTON_HEIGHT - h) * 0.5,
+            (content_width - close_size - spacing.md).max(0.0),
+            h,
+        ));
         self.shortcut_viewport = if self.active_tab == PreferencesDialogTab::Shortcuts {
             Rect::new(
                 content_x,
@@ -1028,107 +1120,53 @@ impl Widget for PreferencesDialog {
         for (index, button) in self.nav_buttons.iter_mut().enumerate() {
             button.layout(Rect::new(
                 nav_x,
-                body_top + index as f32 * (NAV_BUTTON_HEIGHT + NAV_BUTTON_GAP),
+                content.y
+                    + index as f32 * (NAV_BUTTON_HEIGHT + NAV_BUTTON_GAP)
+                    + if index >= 5 { spacing.md } else { 0.0 },
                 NAV_WIDTH,
                 NAV_BUTTON_HEIGHT,
             ));
         }
-        let control_width = (content.x + content.width - content_x - 126.0).max(0.0);
-        if self.active_tab == PreferencesDialogTab::General {
-            self.theme_group.layout(Rect::new(
-                content_x + 126.0,
-                body_top + ROW_HEIGHT + (ROW_HEIGHT - SEGMENTED_GROUP_HEIGHT) * 0.5,
-                238.0_f32.min(control_width),
-                SEGMENTED_GROUP_HEIGHT,
-            ));
-            self.locale_dropdown.layout(Rect::new(
-                content_x + 126.0,
-                body_top + 2.0 * ROW_HEIGHT,
-                238.0_f32.min(control_width),
-                ROW_HEIGHT,
-            ));
-            self.waveform_group.layout(Rect::new(
-                content_x + 126.0,
-                body_top + 3.0 * ROW_HEIGHT + (ROW_HEIGHT - SEGMENTED_GROUP_HEIGHT) * 0.5,
-                160.0_f32.min(control_width),
-                SEGMENTED_GROUP_HEIGHT,
-            ));
-            self.viewer_background_group.layout(Rect::new(
-                content_x + 126.0,
-                body_top + 4.0 * ROW_HEIGHT + (ROW_HEIGHT - SEGMENTED_GROUP_HEIGHT) * 0.5,
-                160.0_f32.min(control_width),
-                SEGMENTED_GROUP_HEIGHT,
-            ));
-            self.audio_output_device_dropdown.layout(Rect::ZERO);
-            self.monitor_output_dropdown.layout(Rect::ZERO);
-            self.calibration_dropdown.layout(Rect::ZERO);
-            self.icc_rendering_intent_group.layout(Rect::ZERO);
-            self.hdr_policy_group.layout(Rect::ZERO);
-            self.select_icc_profile_button.layout(Rect::ZERO);
-        } else if self.active_tab == PreferencesDialogTab::Media {
-            self.theme_group.layout(Rect::ZERO);
-            self.locale_dropdown.layout(Rect::ZERO);
-            self.waveform_group.layout(Rect::ZERO);
-            self.viewer_background_group.layout(Rect::ZERO);
-            self.audio_output_device_dropdown.layout(Rect::new(
-                content_x + 126.0,
-                body_top + 3.0 * ROW_HEIGHT + (ROW_HEIGHT - SEGMENTED_GROUP_HEIGHT) * 0.5,
-                320.0_f32.min(control_width),
-                SEGMENTED_GROUP_HEIGHT,
-            ));
-            self.monitor_output_dropdown.layout(Rect::ZERO);
-            self.calibration_dropdown.layout(Rect::ZERO);
-            self.icc_rendering_intent_group.layout(Rect::ZERO);
-            self.hdr_policy_group.layout(Rect::ZERO);
-            self.select_icc_profile_button.layout(Rect::ZERO);
-        } else if self.active_tab == PreferencesDialogTab::Display {
-            self.theme_group.layout(Rect::ZERO);
-            self.locale_dropdown.layout(Rect::ZERO);
-            self.waveform_group.layout(Rect::ZERO);
-            self.viewer_background_group.layout(Rect::ZERO);
-            self.audio_output_device_dropdown.layout(Rect::ZERO);
-            self.monitor_output_dropdown.layout(Rect::new(
-                content_x + 126.0,
-                body_top + 2.0 * ROW_HEIGHT,
-                390.0_f32.min(control_width),
-                SEGMENTED_GROUP_HEIGHT,
-            ));
-            self.hdr_policy_group.layout(Rect::new(
-                content_x + 126.0,
-                body_top + 3.0 * ROW_HEIGHT,
-                330.0_f32.min(control_width),
-                SEGMENTED_GROUP_HEIGHT,
-            ));
-            self.calibration_dropdown.layout(Rect::new(
-                content_x + 126.0,
-                body_top + 5.0 * ROW_HEIGHT,
-                (control_width - 120.0).max(0.0),
-                SEGMENTED_GROUP_HEIGHT,
-            ));
-            self.select_icc_profile_button.layout(Rect::new(
-                content_x + 126.0 + (control_width - 108.0).max(0.0),
-                body_top + 5.0 * ROW_HEIGHT,
-                108.0_f32.min(control_width),
-                SEGMENTED_GROUP_HEIGHT,
-            ));
-            self.icc_rendering_intent_group.layout(Rect::new(
-                content_x + 126.0,
-                body_top + 6.0 * ROW_HEIGHT,
-                390.0_f32.min(control_width),
-                SEGMENTED_GROUP_HEIGHT,
-            ));
-        } else {
-            self.theme_group.layout(Rect::ZERO);
-            self.locale_dropdown.layout(Rect::ZERO);
-            self.waveform_group.layout(Rect::ZERO);
-            self.viewer_background_group.layout(Rect::ZERO);
-            self.audio_output_device_dropdown.layout(Rect::ZERO);
-            self.monitor_output_dropdown.layout(Rect::ZERO);
-            self.calibration_dropdown.layout(Rect::ZERO);
-            self.icc_rendering_intent_group.layout(Rect::ZERO);
-            self.hdr_policy_group.layout(Rect::ZERO);
-            self.select_icc_profile_button.layout(Rect::ZERO);
+        let label_width = (content_width * 0.34).clamp(90.0, 148.0).min(content_width);
+        let control_width = (content_width - label_width).max(0.0);
+        let row_height = (spacing.inspector_transform_row_height + spacing.xs)
+            .min(((list_bottom - body_top) / 6.0).max(spacing.inspector_field_height));
+        let field_height = spacing.inspector_field_height;
+        let field = |tab, index: usize, width: f32| {
+            if self.active_tab != tab {
+                return Rect::ZERO;
+            }
+            Rect::new(
+                content_x + label_width,
+                body_top + index as f32 * row_height + (row_height - field_height) * 0.5,
+                width.min(control_width),
+                field_height,
+            )
+        };
+        use PreferencesDialogTab::{Display, General, Media};
+        self.theme_group.layout(field(General, 0, control_width));
+        self.locale_dropdown.layout(field(General, 1, control_width));
+        self.waveform_group.layout(field(General, 2, control_width));
+        self.viewer_background_group.layout(field(General, 3, control_width));
+        self.audio_output_device_dropdown.layout(field(Media, 0, control_width));
+        self.monitor_output_dropdown.layout(field(Display, 0, control_width));
+        self.hdr_policy_group.layout(field(Display, 1, control_width));
+        let browse_width = self
+            .select_icc_profile_button
+            .measure(LayoutConstraint::LOOSE)
+            .width
+            .min(control_width * 0.45);
+        self.calibration_dropdown.layout(field(
+            Display,
+            3,
+            (control_width - browse_width - spacing.md).max(0.0),
+        ));
+        let mut browse = field(Display, 3, browse_width);
+        if browse.width > 0.0 {
+            browse.x = content_x + content_width - browse_width;
         }
+        self.select_icc_profile_button.layout(browse);
+        self.icc_rendering_intent_group.layout(field(Display, 4, control_width));
         if self.active_tab == PreferencesDialogTab::Shortcuts {
             self.shortcut_search.layout(Rect::new(
                 content_x,
@@ -1136,64 +1174,50 @@ impl Widget for PreferencesDialog {
                 (content.x + content.width - content_x).max(0.0),
                 SHORTCUT_SEARCH_HEIGHT,
             ));
-            let mut y = self.shortcut_viewport.y - self.shortcut_scroll_offset;
-            for row in &mut self.shortcut_layout_rows {
-                let height = match row.kind {
-                    ShortcutLayoutRowKind::Section { .. } => SHORTCUT_SECTION_HEIGHT,
-                    ShortcutLayoutRowKind::Command { .. } => SHORTCUT_ROW_HEIGHT,
-                };
-                row.rect = Rect::new(
-                    self.shortcut_viewport.x,
-                    y,
-                    (self.shortcut_viewport.width - SHORTCUT_SCROLLBAR_GAP).max(0.0),
-                    height,
-                );
-                y += height;
-            }
+            self.layout_shortcut_rows();
         } else {
             self.shortcut_search.layout(Rect::ZERO);
             for row in &mut self.shortcut_layout_rows {
                 row.rect = Rect::ZERO;
             }
         }
-        let content_width = content.x + content.width - content_x;
+        let page_rect = Rect::new(
+            content_x,
+            body_top,
+            content_width,
+            (list_bottom - body_top).max(0.0),
+        );
+        if self.active_tab == PreferencesDialogTab::Developer {
+            self.diagnostics.layout(page_rect);
+        }
+        if let Some(manager) = &mut self.extensions {
+            manager.view.layout(page_rect);
+        }
         self.cache_pane.panel.layout(if self.active_tab == PreferencesDialogTab::Cache {
-            Rect::new(
-                content_x,
-                body_top,
-                content_width.max(0.0),
-                (list_bottom - body_top).max(0.0),
-            )
+            page_rect
         } else {
             Rect::ZERO
         });
         for (index, label) in self.content_labels.iter_mut().enumerate() {
-            let y = body_top + index as f32 * ROW_HEIGHT;
+            let y = body_top + index as f32 * row_height;
             let beside_control = match self.active_tab {
-                PreferencesDialogTab::General => (1..=4).contains(&index),
-                PreferencesDialogTab::Media => index == 3,
-                PreferencesDialogTab::Display => matches!(index, 2 | 3 | 5 | 6),
+                PreferencesDialogTab::General => (0..=3).contains(&index),
+                PreferencesDialogTab::Media => index == 0,
+                PreferencesDialogTab::Display => matches!(index, 0 | 1 | 3 | 4),
                 _ => false,
             };
-            let height = label.measure(LayoutConstraint::LOOSE).height.min(ROW_HEIGHT);
+            let height = label.measure(LayoutConstraint::LOOSE).height.min(row_height);
             label.layout(Rect::new(
                 content_x,
-                y + (ROW_HEIGHT - height) * 0.5,
+                y + (row_height - height) * 0.5,
                 if beside_control {
-                    116.0
+                    (label_width - spacing.md).max(0.0)
                 } else {
                     content_width.max(0.0)
                 },
                 height,
             ));
         }
-
-        self.close_button.layout(Rect::new(
-            self.card.x + self.card.width - CONTENT_PADDING - BUTTON_WIDTH,
-            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
-            BUTTON_WIDTH,
-            BUTTON_HEIGHT,
-        ));
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
@@ -1201,6 +1225,11 @@ impl Widget for PreferencesDialog {
             && self.shortcut_capture.is_some()
         {
             return self.capture_shortcut_key(*key, *modifiers, ctx);
+        }
+        if let Some(manager) = &mut self.extensions
+            && manager.view.event(event, ctx) == EventResult::Handled
+        {
+            return EventResult::Handled;
         }
         match event {
             UiEvent::KeyDown { key: KeyCode::Escape | KeyCode::Enter, .. }
@@ -1217,8 +1246,14 @@ impl Widget for PreferencesDialog {
             _ => {}
         }
 
+        if self.active_tab == PreferencesDialogTab::Developer
+            && self.diagnostics.event(event, ctx) == EventResult::Handled
+        {
+            return EventResult::Handled;
+        }
         if let UiEvent::MouseWheel { delta, position, .. } = event
             && self.active_tab == PreferencesDialogTab::Shortcuts
+            && self.shortcut_actions_menu.is_none()
             && self.shortcut_viewport.contains(*position)
         {
             return self.set_shortcut_scroll(self.shortcut_scroll_offset + *delta, ctx);
@@ -1313,8 +1348,25 @@ impl Widget for PreferencesDialog {
                         ctx.request_repaint();
                     }
                 }
+                UiEvent::MouseDown { position, button: MouseButton::Right, .. } => {
+                    if let Some(ShortcutLayoutRow {
+                        kind: ShortcutLayoutRowKind::Command { id },
+                        ..
+                    }) = self.shortcut_row_at(*position)
+                    {
+                        let menu = self.shortcut_action_menu_for(id, *position);
+                        self.shortcut_capture = None;
+                        self.shortcut_actions_menu = menu;
+                        ctx.request_repaint();
+                        return EventResult::Handled;
+                    }
+                }
                 UiEvent::MouseDown { position, button: MouseButton::Left, .. } => {
-                    if let Some(capture) = &self.shortcut_capture {
+                    if self
+                        .shortcut_capture
+                        .as_ref()
+                        .is_some_and(|capture| capture.pending.is_some())
+                    {
                         let confirm = shortcut_capture_confirm_rect(self.shortcut_viewport);
                         let replace = Rect::new(
                             confirm.x + confirm.width - 148.0,
@@ -1328,11 +1380,14 @@ impl Widget for PreferencesDialog {
                             58.0,
                             24.0,
                         );
-                        if capture.pending.is_some() && replace.contains(*position) {
+                        if replace.contains(*position) {
                             return self.commit_shortcut_capture(ctx);
                         }
                         if cancel.contains(*position) {
                             self.cancel_shortcut_capture(ctx);
+                            return EventResult::Handled;
+                        }
+                        if confirm.contains(*position) {
                             return EventResult::Handled;
                         }
                     }
@@ -1349,26 +1404,30 @@ impl Widget for PreferencesDialog {
                             let Some(shortcut) = self.find_shortcut_row(id) else {
                                 return EventResult::Ignored;
                             };
-                            if self
-                                .row_keycap_rect(
-                                    row.rect,
-                                    &shortcut.binding_label,
-                                    shortcut.disabled,
-                                )
-                                .contains(*position)
-                            {
-                                self.begin_shortcut_capture(id.clone(), ctx);
-                                return EventResult::Handled;
-                            }
-                            if self.row_action_rect(row.rect).contains(*position)
+                            let keycap = self.row_keycap_rect(
+                                row.rect,
+                                &shortcut.binding_label,
+                                shortcut.disabled,
+                            );
+                            let action = Self::row_action_rect(keycap);
+                            let capturing = self
+                                .shortcut_capture
+                                .as_ref()
+                                .is_some_and(|capture| capture.id == *id);
+                            if capturing {
+                                self.cancel_shortcut_capture(ctx);
+                            } else if action.contains(*position)
                                 && self.hovered_shortcut_id.as_deref() == Some(id)
                                 && let Some(anchor) = self.action_menu_anchor_for(id)
                             {
-                                self.shortcut_actions_menu =
-                                    self.shortcut_action_menu_for(id, anchor);
+                                let menu = self.shortcut_action_menu_for(id, anchor);
+                                self.shortcut_capture = None;
+                                self.shortcut_actions_menu = menu;
                                 ctx.request_repaint();
-                                return EventResult::Handled;
+                            } else {
+                                self.begin_shortcut_capture(id.clone(), ctx);
                             }
+                            return EventResult::Handled;
                         }
                     }
                 }
@@ -1381,19 +1440,13 @@ impl Widget for PreferencesDialog {
     fn paint(&self, ctx: &mut PaintContext) {
         // Step 1: full card — scrim + shadow + rounded-corner popover fill
         self.surface.paint(self.bounds, self.card, ctx);
-        self.surface.paint_action_divider(
-            self.card,
-            self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
-            ctx,
-        );
 
         let tokens = &ctx.theme.colors;
 
         // Step 2: sidebar overlay — left corners rounded to match the card,
         // right corners square where they meet the content area.
         let sidebar = Rect::new(self.card.x, self.card.y, SIDEBAR_WIDTH, self.card.height);
-        let mut sidebar_bg = tokens.foreground;
-        sidebar_bg.a = 0.035;
+        let sidebar_bg = tokens.background;
         let radius = ctx.theme.spacing.radius_lg;
         ctx.encoder.draw_rect_radii(
             sidebar,
@@ -1406,7 +1459,10 @@ impl Widget for PreferencesDialog {
             },
         );
 
-        let _content = self.surface.content_rect(self.card);
+        self.page_title.paint(ctx);
+        if self.active_tab == PreferencesDialogTab::Developer {
+            self.diagnostics.paint(ctx);
+        }
 
         for button in &self.nav_buttons {
             button.paint(ctx);
@@ -1423,6 +1479,9 @@ impl Widget for PreferencesDialog {
         if self.active_tab == PreferencesDialogTab::Cache {
             self.cache_pane.panel.paint(ctx);
         }
+        if let Some(manager) = &self.extensions {
+            manager.view.paint(ctx);
+        }
         if self.active_tab == PreferencesDialogTab::Display {
             self.monitor_output_dropdown.paint(ctx);
             self.calibration_dropdown.paint(ctx);
@@ -1433,20 +1492,6 @@ impl Widget for PreferencesDialog {
         if self.active_tab == PreferencesDialogTab::Shortcuts {
             let localizer = self.localizer.as_ref();
             self.shortcut_search.paint(ctx);
-            if self.shortcut_search.text().is_empty() && !self.shortcut_search.is_focused() {
-                let mut placeholder =
-                    Label::new(pref_text(self.model.locale, "preferences-search"))
-                        .muted()
-                        .with_font_size(BODY_FONT_SIZE)
-                        .with_padding(0.0, 0.0);
-                placeholder.layout(Rect::new(
-                    self.shortcut_viewport.x + 10.0,
-                    self.shortcut_viewport.y - SHORTCUT_SEARCH_HEIGHT - 7.0,
-                    (self.shortcut_viewport.width - 20.0).max(0.0),
-                    SHORTCUT_SEARCH_HEIGHT - 14.0,
-                ));
-                placeholder.paint(ctx);
-            }
             ctx.push_clip(self.shortcut_viewport);
             for row in &self.shortcut_layout_rows {
                 if row.rect.y + row.rect.height < self.shortcut_viewport.y
@@ -1466,24 +1511,27 @@ impl Widget for PreferencesDialog {
                     ShortcutLayoutRowKind::Command { id } => {
                         if let Some(command) = self.find_shortcut_row(id) {
                             let hovered = self.hovered_shortcut_id.as_deref() == Some(id);
-                            let capture =
-                                self.shortcut_capture.as_ref().filter(|capture| capture.id == *id);
+                            let capture = self
+                                .shortcut_capture
+                                .as_ref()
+                                .filter(|capture| capture.id == *id)
+                                .map(|capture| {
+                                    capture.pending.map(AppUiShortcutBinding::label).unwrap_or_else(
+                                        || localized_text(localizer, "preferences-capture"),
+                                    )
+                                });
+                            let keycap = self.row_keycap_rect(
+                                row.rect,
+                                capture.as_deref().unwrap_or(&command.binding_label),
+                                command.disabled && capture.is_none(),
+                            );
                             paint_shortcut_command_row(
                                 ctx,
                                 row.rect,
                                 command,
-                                self.row_keycap_rect(
-                                    row.rect,
-                                    &capture
-                                        .and_then(|capture| {
-                                            capture.pending.map(AppUiShortcutBinding::label)
-                                        })
-                                        .unwrap_or_else(|| command.binding_label.clone()),
-                                    command.disabled,
-                                ),
-                                self.row_action_rect(row.rect),
+                                keycap,
                                 hovered,
-                                capture,
+                                capture.as_deref(),
                                 localizer,
                             );
                         }
@@ -1517,6 +1565,17 @@ impl Widget for PreferencesDialog {
         self.close_button.paint(ctx);
     }
 
+    fn touch_drag(&self, position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        use mondrian_ui_core::widget::TouchDrag;
+        if self.active_tab == PreferencesDialogTab::Shortcuts
+            && self.shortcut_viewport.contains(position)
+        {
+            TouchDrag::Scroll
+        } else {
+            TouchDrag::Inherit
+        }
+    }
+
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point)
     }
@@ -1529,6 +1588,7 @@ impl Widget for PreferencesDialog {
         (self.active_tab == PreferencesDialogTab::Shortcuts && self.shortcut_search.is_focused())
             || (self.active_tab == PreferencesDialogTab::Cache
                 && self.cache_pane.accepts_text_input())
+            || self.extensions.as_ref().is_some_and(|manager| manager.search_focused())
     }
 
     fn visit_accessibility_nodes(
@@ -1615,6 +1675,13 @@ impl Widget for PreferencesDialog {
             return (self.active_tab == PreferencesDialogTab::Cache)
                 .then_some(&self.cache_pane.panel as &dyn Widget);
         }
+        if index == cache_index + 2 {
+            return self.extensions.as_ref().map(|manager| &manager.view as &dyn Widget);
+        }
+        if index == cache_index + 3 {
+            return (self.active_tab == PreferencesDialogTab::Developer)
+                .then_some(&self.diagnostics as &dyn Widget);
+        }
         (index == cache_index + 1).then_some(&self.close_button as &dyn Widget)
     }
 
@@ -1686,6 +1753,13 @@ impl Widget for PreferencesDialog {
         if index == cache_index {
             return (self.active_tab == PreferencesDialogTab::Cache)
                 .then_some(&mut self.cache_pane.panel as &mut dyn Widget);
+        }
+        if index == cache_index + 2 {
+            return self.extensions.as_mut().map(|manager| &mut manager.view as &mut dyn Widget);
+        }
+        if index == cache_index + 3 {
+            return (self.active_tab == PreferencesDialogTab::Developer)
+                .then_some(&mut self.diagnostics as &mut dyn Widget);
         }
         (index == cache_index + 1).then_some(&mut self.close_button as &mut dyn Widget)
     }
@@ -1862,12 +1936,12 @@ fn paint_shortcut_command_row(
     rect: Rect,
     row: &ShortcutPreferenceRow,
     keycap_rect: Rect,
-    action_rect: Rect,
     hovered: bool,
-    capture: Option<&ShortcutCaptureState>,
+    capture: Option<&str>,
     localizer: Option<&Localizer>,
 ) {
     let colors = &ctx.theme.colors;
+    let action_rect = PreferencesDialog::row_action_rect(keycap_rect);
     let radius = ctx.theme.spacing.radius_sm;
     if hovered || capture.is_some() {
         ctx.encoder.draw_rect(
@@ -1881,11 +1955,15 @@ fn paint_shortcut_command_row(
     } else {
         colors.foreground
     };
-    let title_right = if row.overridden || row.disabled || row.conflict_owner.is_some() {
-        (rect.x + 198.0).min(keycap_rect.x - 10.0)
+    let status = if row.conflict_owner.is_some() {
+        Some(localized_text(localizer, "preferences-status-conflict"))
+    } else if row.overridden && !row.disabled {
+        Some(localized_text(localizer, "preferences-status-custom"))
     } else {
-        keycap_rect.x - 10.0
+        None
     };
+    let status_width = status.as_deref().map_or(0.0, |text| keycap_text_width(text) + 12.0);
+    let title_right = action_rect.x - status_width - 6.0;
     ctx.push_clip(Rect::new(
         rect.x + 10.0,
         rect.y,
@@ -1899,45 +1977,33 @@ fn paint_shortcut_command_row(
         title_color,
     );
     ctx.pop_clip();
-    if row.overridden || row.disabled || row.conflict_owner.is_some() {
-        let status = if row.disabled {
-            localized_text(localizer, "preferences-status-disabled")
-        } else if row.conflict_owner.is_some() {
-            localized_text(localizer, "preferences-status-conflict")
-        } else {
-            localized_text(localizer, "preferences-status-custom")
-        };
-        ctx.push_clip(Rect::new(
-            rect.x + 208.0,
-            rect.y,
-            (keycap_rect.x - rect.x - 218.0).max(0.0),
-            rect.height,
-        ));
+    if let Some(status) = status
+        && title_right > rect.x + 12.0
+    {
         ctx.encoder.draw_text(
             &status,
             ctx.theme.typography.metadata.font_size,
-            Point::new(rect.x + 208.0, rect.y + 12.0),
+            Point::new(title_right + 10.0, rect.y + 12.0),
             colors.text_tertiary,
         );
-        ctx.pop_clip();
     }
 
-    let label = capture
-        .and_then(|capture| capture.pending.map(AppUiShortcutBinding::label))
-        .unwrap_or_else(|| row.binding_label.clone());
+    let label = capture.unwrap_or(&row.binding_label);
     let capturing = capture.is_some();
     ctx.push_clip(keycap_rect);
-    paint_keycap_label(ctx, keycap_rect, &label, row.disabled, capturing, localizer);
+    paint_keycap_label(ctx, keycap_rect, label, row.disabled, capturing, localizer);
     ctx.pop_clip();
 
-    if hovered || capture.is_some() {
+    if hovered && !capturing {
         ctx.encoder.draw_rect(action_rect, with_alpha(colors.foreground, 0.055), radius);
-        ctx.encoder.draw_text(
-            "...",
-            ctx.theme.typography.button.font_size,
-            Point::new(action_rect.x + 8.0, action_rect.y + 5.0),
-            colors.text_secondary,
-        );
+        let center = action_rect.center();
+        for offset in [-5.0, 0.0, 5.0] {
+            ctx.encoder.draw_rect(
+                Rect::new(center.x + offset - 1.25, center.y - 1.25, 2.5, 2.5),
+                colors.text_secondary,
+                1.25,
+            );
+        }
     }
 }
 
@@ -1986,10 +2052,13 @@ fn paint_keycap_label(
             ctx.encoder.draw_text(
                 "+",
                 ctx.theme.typography.metadata.font_size,
-                Point::new(x + 2.0, keycap_text_y(ctx, rect)),
+                Point::new(
+                    x + (SHORTCUT_KEYCAP_SEPARATOR - keycap_text_width("+")) * 0.5,
+                    keycap_text_y(ctx, rect),
+                ),
                 colors.text_tertiary,
             );
-            x += SHORTCUT_KEYCAP_GAP + 8.0;
+            x += SHORTCUT_KEYCAP_SEPARATOR;
         }
         let width = keycap_part_width(part);
         let key = Rect::new(x, rect.y + 1.0, width, rect.height - 2.0);
@@ -1999,10 +2068,13 @@ fn paint_keycap_label(
         ctx.encoder.draw_text(
             part,
             ctx.theme.typography.metadata.font_size,
-            Point::new(key.x + SHORTCUT_KEYCAP_PADDING_X, keycap_text_y(ctx, key)),
+            Point::new(
+                key.x + (width - keycap_text_width(part)) * 0.5,
+                keycap_text_y(ctx, key),
+            ),
             colors.text_secondary,
         );
-        x += width + SHORTCUT_KEYCAP_GAP;
+        x += width;
     }
 }
 
@@ -2011,19 +2083,35 @@ fn keycap_text_y(ctx: &PaintContext, rect: Rect) -> f32 {
     rect.y + ((rect.height - font_size * 1.3) * 0.5).max(0.0)
 }
 
+fn keycap_text_width(part: &str) -> f32 {
+    Label::new(part)
+        .with_font_size(mondrian_ui_theme::current_theme().typography.metadata.font_size)
+        .with_padding(0.0, 0.0)
+        .measure(LayoutConstraint::LOOSE)
+        .width
+        .ceil()
+}
+
 fn keycap_part_width(part: &str) -> f32 {
-    (part.chars().count() as f32 * 7.0 + SHORTCUT_KEYCAP_PADDING_X * 2.0)
-        .max(SHORTCUT_KEYCAP_MIN_WIDTH)
+    (keycap_text_width(part) + SHORTCUT_KEYCAP_PADDING_X * 2.0).max(SHORTCUT_KEYCAP_MIN_WIDTH)
 }
 
 fn keycap_group_width(label: &str, disabled: bool) -> f32 {
     if disabled || label == "已禁用" || label.is_empty() {
         return keycap_part_width("未绑定");
     }
-    let parts: Vec<&str> = label.split('+').collect();
-    let keys_width: f32 = parts.iter().map(|part| keycap_part_width(part)).sum();
-    let separators = parts.len().saturating_sub(1) as f32 * (SHORTCUT_KEYCAP_GAP + 8.0);
-    keys_width + separators
+    label
+        .split('+')
+        .enumerate()
+        .map(|(i, part)| {
+            keycap_part_width(part)
+                + if i > 0 {
+                    SHORTCUT_KEYCAP_SEPARATOR
+                } else {
+                    0.0
+                }
+        })
+        .sum()
 }
 
 fn shortcut_capture_confirm_rect(viewport: Rect) -> Rect {
@@ -2129,8 +2217,8 @@ fn paint_shortcut_scrollbar(
         viewport.height,
     );
     let content_height = viewport.height + max_scroll;
-    let thumb_height =
-        (viewport.height / content_height * viewport.height).clamp(24.0, viewport.height);
+    let thumb_height = (viewport.height / content_height * viewport.height)
+        .clamp(24.0_f32.min(viewport.height), viewport.height);
     let thumb_range = (viewport.height - thumb_height).max(0.0);
     let thumb_y = viewport.y + (scroll_offset / max_scroll) * thumb_range;
     ctx.encoder.draw_rect(track, ctx.theme.colors.muted, 1.5);
@@ -2148,7 +2236,6 @@ fn content_rows_for_tab(
     let locale = model.locale;
     match tab {
         PreferencesDialogTab::General => vec![
-            heading(pref_text(locale, "preferences-appearance")),
             detail(pref_text(locale, "preferences-theme-label")),
             detail(locale_message(
                 model.locale,
@@ -2157,62 +2244,39 @@ fn content_rows_for_tab(
             )),
             detail(pref_text(locale, "preferences-waveform-label")),
             detail(pref_text(locale, "preferences-canvas-label")),
-            heading(pref_text(locale, "preferences-workspace")),
-            detail(pref_format(
-                locale,
-                "preferences-current-workspace",
-                &[(
-                    "value",
-                    model.workspace.localized(
-                        &Localizer::new(locale).expect("bundled UI catalogs must be valid"),
-                    ),
-                )],
-            )),
-            heading(pref_text(locale, "preferences-project")),
-            detail(pref_format(
-                locale,
-                "preferences-current-project",
-                &[("value", pref_value(locale, &model.project_status))],
-            )),
-            detail(pref_format(
-                locale,
-                "preferences-current-sequence",
-                &[("value", pref_value(locale, &model.sequence_summary))],
-            )),
         ],
         PreferencesDialogTab::Media => vec![
-            heading(pref_text(locale, "preferences-preview")),
-            detail(pref_format(
-                locale,
-                "preferences-auto-proxy",
-                &[("value", pref_value(locale, &model.proxy_mode))],
-            )),
-            heading(pref_text(locale, "preferences-audio")),
             detail(pref_text(locale, "preferences-device-label")),
-            detail(pref_format(
-                locale,
-                "preferences-clock",
-                &[("value", model.audio_clock.clone())],
-            )),
             detail(pref_format(
                 locale,
                 "preferences-sample-rate",
                 &[("value", model.audio_sample_rate.clone())],
             )),
-            heading(pref_text(locale, "preferences-export-draft")),
-            detail(pref_format(
-                locale,
-                "preferences-range",
-                &[("value", pref_value(locale, &model.export_range))],
-            )),
-            detail(pref_format(
-                locale,
-                "preferences-output",
-                &[("value", pref_value(locale, &model.export_output))],
-            )),
         ],
-        PreferencesDialogTab::Display => display_content_rows(model),
-        PreferencesDialogTab::Shortcuts | PreferencesDialogTab::Cache => Vec::new(),
+        PreferencesDialogTab::Display => {
+            let mut rows = vec![
+                detail(pref_text(locale, "preferences-monitor-label")),
+                detail(pref_text(locale, "preferences-hdr-label")),
+                heading(pref_text(locale, "preferences-icc-calibration")),
+                detail(pref_text(locale, "preferences-profile-label")),
+                detail(pref_text(locale, "preferences-intent-label")),
+            ];
+            if let Some(snapshot) = &model.display_output_snapshot {
+                if let Some(blocker) = snapshot.blockers.first() {
+                    rows.push(detail(blocker.description().to_string()));
+                } else if let Some(warning) = snapshot.warnings.first() {
+                    rows.push(detail(format!(
+                        "{} · {}",
+                        pref_text(locale, "preferences-warnings"),
+                        warning.code.as_str()
+                    )));
+                }
+            }
+            rows
+        }
+        PreferencesDialogTab::Shortcuts
+        | PreferencesDialogTab::Cache
+        | PreferencesDialogTab::Extensions => Vec::new(),
         PreferencesDialogTab::Developer => vec![
             heading(pref_text(locale, "preferences-diagnostics")),
             detail(pref_format(
@@ -2231,25 +2295,22 @@ fn content_rows_for_tab(
                 "preferences-workers",
                 &[("value", model.background_workers.clone())],
             )),
-        ],
+        ]
+        .into_iter()
+        .chain(display_diagnostic_rows(model))
+        .collect(),
     }
 }
 
-fn display_content_rows(model: &AppUiPreferencesModel) -> Vec<ContentRow> {
+fn display_diagnostic_rows(model: &AppUiPreferencesModel) -> Vec<ContentRow> {
     let locale = model.locale;
     let mut rows = vec![
-        heading(pref_text(locale, "preferences-monitor-output")),
+        heading(pref_text(locale, "preferences-structured-diagnostics")),
         detail(pref_format(
             locale,
             "preferences-engine",
             &[("value", model.display_engine_name.clone())],
         )),
-        detail(pref_text(locale, "preferences-monitor-label")),
-        detail(pref_text(locale, "preferences-hdr-label")),
-        heading(pref_text(locale, "preferences-icc-calibration")),
-        detail(pref_text(locale, "preferences-profile-label")),
-        detail(pref_text(locale, "preferences-intent-label")),
-        heading(pref_text(locale, "preferences-structured-diagnostics")),
     ];
     let Some(snapshot) = &model.display_output_snapshot else {
         rows.push(detail(pref_text(locale, "preferences-waiting-display")));
@@ -2601,12 +2662,16 @@ fn localized_shortcut_title(localizer: Option<&Localizer>, row: &ShortcutPrefere
     if row.category == AppUiCommandCategory::Extensions {
         return extension_title(localizer.map(Localizer::locale), row);
     }
-    let id = format!("command-{}", row.id.replace('.', "-"));
+    let id = match row.id.as_str() {
+        "file.import_media" => "file-dialog-import-media".to_owned(),
+        "timeline.create_basic_title" => "timeline-menu-create-title".to_owned(),
+        _ => format!("command-{}", row.id.replace('.', "-")),
+    };
     let text = localized_text(localizer, &id);
     if text == id {
         row.command_title.clone()
     } else {
-        text
+        text.trim_end_matches("...").trim_end_matches('…').to_owned()
     }
 }
 
@@ -2669,17 +2734,6 @@ fn extension_title(locale: Option<AppUiLocale>, row: &ShortcutPreferenceRow) -> 
         .and_then(|locale| super::extensions::contribution_label(locale, &row.id))
         .unwrap_or_else(|| row.command_title.clone());
     format!("{title} · {owner}")
-}
-
-fn shortcut_title(locale: AppUiLocale, row: &ShortcutPreferenceRow) -> String {
-    if row.category == AppUiCommandCategory::Extensions {
-        return extension_title(Some(locale), row);
-    }
-    locale_message(
-        locale,
-        &format!("command-{}", row.id.replace('.', "-")),
-        &row.command_title,
-    )
 }
 
 fn locale_message(locale: AppUiLocale, id: &str, fallback: &str) -> String {
@@ -2985,7 +3039,7 @@ mod tests {
     }
 
     fn shortcut_action_center(dialog: &PreferencesDialog, id: &str) -> Point {
-        dialog.row_action_rect(command_row_rect(dialog, id)).center()
+        PreferencesDialog::row_action_rect(shortcut_keycap_rect(dialog, id)).center()
     }
 
     fn shortcut_keycap_rect(dialog: &PreferencesDialog, id: &str) -> Rect {
@@ -3292,7 +3346,14 @@ mod tests {
                     }
                     assert!(clips.is_empty());
                     if locale == AppUiLocale::EnUs {
-                        assert!(texts.iter().any(|text| text == "Close"));
+                        assert_eq!(
+                            dialog
+                                .close_button
+                                .accessibility()
+                                .and_then(|node| node.name)
+                                .as_deref(),
+                            Some("Close")
+                        );
                         assert!(!texts.iter().any(|text| text.contains("已禁用")
                             || text.contains("确认绑定")
                             || text.contains("重置")));
@@ -3731,8 +3792,76 @@ mod tests {
         let right_two = two.x + two.width;
         let right_three = three.x + three.width;
 
+        assert_eq!(
+            three.width,
+            keycap_part_width("Ctrl")
+                + keycap_part_width("Shift")
+                + keycap_part_width("S")
+                + 2.0 * SHORTCUT_KEYCAP_SEPARATOR
+        );
         assert!((right_one - right_two).abs() < 0.001);
         assert!((right_two - right_three).abs() < 0.001);
+        let viewport = dialog.shortcut_viewport;
+        assert_eq!(
+            viewport.x + viewport.width - right_three,
+            SHORTCUT_SCROLLBAR_GAP + SHORTCUT_KEYCAP_ACTION_GAP
+        );
+        let action = PreferencesDialog::row_action_rect(three);
+        assert!(action.x + action.width < three.x);
+    }
+
+    #[test]
+    fn shortcut_rows_support_touch_toggle_and_context_menu_without_hover() {
+        let mut dialog = PreferencesDialog::with_model_and_tab(
+            AppUiPreferencesModel::default(),
+            PreferencesDialogTab::Shortcuts,
+        );
+        dialog.layout(Rect::new(0.0, 0.0, 1000.0, 700.0));
+        let actions = RefCell::new(Vec::new());
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut requests = EventRequests::default();
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut ctx = event_ctx(
+            &mut focus,
+            &mut shortcut,
+            &mut tooltip,
+            &mut requests,
+            &dispatch,
+        );
+        let position = command_row_rect(&dialog, "file.save_project").center();
+        assert_eq!(
+            dialog.touch_drag(position),
+            mondrian_ui_core::widget::TouchDrag::Scroll
+        );
+        click(&mut dialog, &mut ctx, position);
+        assert!(dialog.shortcut_capture.is_some());
+        click(&mut dialog, &mut ctx, position);
+        assert!(dialog.shortcut_capture.is_none());
+        for event in [
+            UiEvent::MouseDown {
+                position,
+                button: MouseButton::Right,
+                modifiers: Modifiers::none(),
+            },
+            UiEvent::MouseUp {
+                position,
+                button: MouseButton::Right,
+                modifiers: Modifiers::none(),
+            },
+        ] {
+            dialog.event(&event, &mut ctx);
+        }
+        assert_eq!(
+            dialog.shortcut_actions_menu.as_ref().map(|m| m.id.as_str()),
+            Some("file.save_project")
+        );
+        assert!(dialog.shortcut_capture.is_none());
+        assert!(actions.borrow().is_empty());
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English");
+        let row = dialog.find_shortcut_row("file.import_media").expect("import");
+        assert_eq!(localized_shortcut_title(Some(&en), row), "Import media");
     }
 
     #[test]
@@ -3847,7 +3976,11 @@ mod tests {
         dialog.layout(Rect::new(0.0, 0.0, 1024.0, 720.0));
 
         assert_eq!(dialog.model().display_output_snapshot, Some(snapshot));
-        assert!(dialog.content_labels.iter().any(|label| label.text().contains("Surface")));
+        assert!(!dialog.content_labels.iter().any(|label| label.text().contains("Surface")));
+        let diagnostics = content_rows_for_tab(PreferencesDialogTab::Developer, dialog.model());
+        assert!(diagnostics.iter().any(|row| row.text.contains("Surface")));
+        dialog.set_active_tab(PreferencesDialogTab::Developer);
+        assert!(dialog.diagnostics.child(0).is_some());
     }
 
     #[test]

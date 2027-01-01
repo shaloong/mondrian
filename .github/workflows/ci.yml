@@ -235,15 +235,17 @@ jobs:
         timeout-minutes: 5
         run: cargo run --manifest-path vendor/vst3-host/Cargo.toml --locked --no-default-features --example macos_editor_parent -j1
 
+      # Each editor owns its connection. Keep the isolated server alive between
+      # parents so the next connection cannot race Xvfb's last-client reset.
       - name: Test actual X11 editor parent ownership
         if: runner.os == 'Linux'
         timeout-minutes: 5
-        run: xvfb-run --auto-servernum --server-args="-screen 0 640x480x24 -nolisten tcp" cargo test --manifest-path vendor/vst3-host/Cargo.toml --locked --no-default-features --lib -j1 window::linux_scoped::tests::real_parent_preserves_close_intent_until_explicit_retirement -- --exact --ignored --test-threads=1
+        run: xvfb-run --auto-servernum --server-args="-screen 0 640x480x24 -nolisten tcp -noreset" cargo test --manifest-path vendor/vst3-host/Cargo.toml --locked --no-default-features --lib -j1 window::linux_scoped::tests::real_parent_preserves_close_intent_until_explicit_retirement -- --exact --ignored --test-threads=1
 
       - name: Test actual XEmbed focus and key routing
         if: runner.os == 'Linux'
         timeout-minutes: 5
-        run: xvfb-run --auto-servernum --server-args="-screen 0 640x480x24 -nolisten tcp" cargo test --manifest-path vendor/vst3-host/Cargo.toml --locked --no-default-features --lib -j1 window::linux_scoped::focus_tests::xembed_focus_proxy_preserves_activation_and_forwards_key_pairs -- --exact --ignored --test-threads=1
+        run: xvfb-run --auto-servernum --server-args="-screen 0 640x480x24 -nolisten tcp -noreset" cargo test --manifest-path vendor/vst3-host/Cargo.toml --locked --no-default-features --lib -j1 window::linux_scoped::focus_tests::xembed_focus_proxy_preserves_activation_and_forwards_key_pairs -- --exact --ignored --test-threads=1
 
   test:
     name: Test (${{ matrix.os }})
@@ -584,7 +586,8 @@ jobs:
   app-ui:
     name: App UI Gate
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # Include cold FFmpeg and Rust builds in the job budget.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

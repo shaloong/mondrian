@@ -1975,6 +1975,16 @@ fn preview_decode_threading_config_for_codec(
     access_mode: PreviewDecodeAccessMode,
     worker_thread_limit: Option<usize>,
 ) -> PreviewDecodeThreadingConfig {
+    // D3D12VA HEVC can lose the device when a frame-threaded seek is
+    // superseded during demux and another worker opens the exact picture.
+    // Serialize inside each seek codec only. The playback pool and the
+    // hardware decoder's own queue keep their normal concurrency.
+    if codec_id == ffmpeg::codec::Id::HEVC
+        && backend == HwAccelBackend::D3D12VA
+        && access_mode != PreviewDecodeAccessMode::PlaybackCursor
+    {
+        return PreviewDecodeThreadingConfig { kind: PreviewDecodeThreadingKind::None, count: 1 };
+    }
     let requested = preview_decode_threading_config(codec_id, backend, access_mode);
     let requested = cap_preview_decode_threading_config(requested, worker_thread_limit);
     apply_preview_codec_threading_policy(codec_id, requested)

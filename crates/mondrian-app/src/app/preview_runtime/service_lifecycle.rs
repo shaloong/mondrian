@@ -14,6 +14,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     ) {
         let current = snapshot.authoring_session_id();
         let previous = self.visual_program_authoring_session.get();
+        let relink = snapshot.last_committed_relink();
+        let replacement_changed = self.last_committed_relink.replace(relink) != relink;
         if previous != current && previous.is_some() {
             // One mutable cache operation both rotates identity and clears
             // residency. Retire all dependent jobs and outputs before the new
@@ -30,13 +32,20 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             *self.title_assets.borrow_mut() = Default::default();
             self.visual_program_authoring_session.set(current);
         }
-        if let Some(authoring) = snapshot.authoring()
-            && self.title_assets.borrow_mut().refresh(authoring)
-        {
+        // A relink and a title dependency update may occur in one snapshot.
+        // Always observe both before retiring derived pictures once.
+        let titles_changed = snapshot
+            .authoring()
+            .is_some_and(|authoring| self.title_assets.borrow_mut().refresh(authoring));
+        let relinked = previous == current && replacement_changed;
+        if relinked {
+            self.future_media_window.borrow_mut().clear();
+            *self.grain_calibration.borrow_mut() = Default::default();
+        }
+        if relinked || titles_changed {
             self.evaluation_working_set.borrow_mut().clear();
             self.last_gallery_capture.borrow_mut().take();
-            self.invalidate_preview_generation();
-            self.execution.borrow_mut().clear_output();
+            self.invalidate_viewer_frames();
         }
     }
 
@@ -164,6 +173,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     /// media.
     pub(crate) fn cancel_all_work_for_lifecycle(&self) {
         self.visual_program_authoring_session.set(None);
+        self.last_committed_relink.set(None);
         self.visual_programs.borrow_mut().rotate_scope();
         self.future_media_window.borrow_mut().clear();
         self.transport_epoch.set(None);

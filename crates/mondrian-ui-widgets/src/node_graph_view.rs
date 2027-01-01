@@ -408,22 +408,48 @@ impl Widget for NodeGraphView {
         if self.focus_visible {
             paint_focus_ring(ctx, self.bounds, spacing.radius_md);
         }
-        ctx.encoder.draw_text_box(
-            &self.title,
-            typography.body.font_size,
-            Point::new(self.bounds.x + v.title_x, self.bounds.y + v.title_y),
-            (self.bounds.width - v.title_margin_x).max(32.0),
-            color_with_alpha(colors.foreground, alpha),
+        let header = Rect::new(
+            self.bounds.x,
+            self.bounds.y,
+            self.bounds.width,
+            (self.graph_rect().y - self.bounds.y).max(0.0),
         );
-        if !self.subtitle.is_empty() {
+        ctx.push_clip(header);
+        if !self.title.is_empty() {
+            let title_width = if self.subtitle.is_empty() {
+                self.bounds.width - v.title_margin_x
+            } else {
+                v.subtitle_x.min(self.bounds.width) - v.title_x - spacing.md
+            };
             ctx.encoder.draw_text_box(
-                &self.subtitle,
+                &self.title,
+                typography.body.font_size,
+                Point::new(self.bounds.x + v.title_x, self.bounds.y + v.title_y),
+                title_width.max(1.0),
+                color_with_alpha(colors.foreground, alpha),
+            );
+        }
+        if !self.subtitle.is_empty() {
+            let (x, margin) = if self.title.is_empty() {
+                (
+                    spacing.inspector_content_margin,
+                    spacing.inspector_content_margin * 2.0,
+                )
+            } else {
+                (v.subtitle_x, v.subtitle_margin_x)
+            };
+            let width = (self.bounds.width - margin).max(1.0);
+            let subtitle =
+                crate::elide_text_to_width(&self.subtitle, typography.small.font_size, width);
+            ctx.encoder.draw_text_box(
+                &subtitle,
                 typography.small.font_size,
-                Point::new(self.bounds.x + v.subtitle_x, self.bounds.y + v.subtitle_y),
-                (self.bounds.width - v.subtitle_margin_x).max(32.0),
+                Point::new(self.bounds.x + x, self.bounds.y + v.subtitle_y),
+                width,
                 color_with_alpha(colors.muted_foreground, alpha),
             );
         }
+        ctx.pop_clip();
 
         let graph_rect = self.graph_rect();
         ctx.encoder.draw_rect(

@@ -206,6 +206,19 @@ impl From<&wgpu::AdapterInfo> for ActiveGraphicsAdapterIdentity {
     }
 }
 
+impl VideoCodecConfig {
+    fn requires_twelve_bit_prores(&self) -> bool {
+        matches!(self, Self::ProRes { profile } if profile.is_4444())
+    }
+
+    /// Whether this build lacks a route to encode new frames for this codec.
+    /// A negative result still needs the ordinary device and signal probes.
+    /// An exact stream copy does not require an encoder.
+    pub fn lacks_platform_encoder(&self) -> bool {
+        self.requires_twelve_bit_prores() && !cfg!(target_os = "macos")
+    }
+}
+
 /// Resolve the preferred encoder. Hardware is an opportunistic acceleration,
 /// never an unproved alias for the software delivery contract.
 pub(crate) fn resolve_video_encoder(
@@ -243,8 +256,7 @@ fn resolve_video_encoder_with_probe(
         return Err(mondrian_core::MondrianError::Cancelled);
     }
     let software = software_encoder(codec);
-    let requires_twelve_bit_prores =
-        matches!(codec, VideoCodecConfig::ProRes { profile } if profile.is_4444());
+    let requires_twelve_bit_prores = codec.requires_twelve_bit_prores();
     if static_hdr_metadata {
         if requires_twelve_bit_prores {
             return Err(mondrian_core::MondrianError::Other(anyhow::anyhow!(
@@ -279,12 +291,14 @@ fn resolve_video_encoder_with_probe(
             ExportHardwareEncoderAdmission::NoActiveRendererAdapter,
         ));
     };
-    let candidate =
-        if cfg!(target_os = "macos") && adapter.backend == "Metal" && requires_twelve_bit_prores {
-            Some(ResolvedVideoEncoder::ProResVideoToolbox)
-        } else {
-            hardware_candidate(codec, adapter.vendor)
-        };
+    let candidate = if requires_twelve_bit_prores
+        && !codec.lacks_platform_encoder()
+        && adapter.backend == "Metal"
+    {
+        Some(ResolvedVideoEncoder::ProResVideoToolbox)
+    } else {
+        hardware_candidate(codec, adapter.vendor)
+    };
     let Some(candidate) = candidate else {
         if requires_twelve_bit_prores {
             return Err(mondrian_core::MondrianError::Other(anyhow::anyhow!(

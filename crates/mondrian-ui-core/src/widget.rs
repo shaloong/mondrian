@@ -770,6 +770,27 @@ pub trait DrawCommandEncoder {
     fn pop_transform(&mut self);
 }
 
+/// How a finger movement starting on a widget competes with viewport scrolling.
+/// The closest explicit policy wins, including when a panel contains nested controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TouchDrag {
+    /// Defer to the enclosing widget. A root with no policy uses direct dragging.
+    #[default]
+    Inherit,
+    /// Drag the control on either axis.
+    Direct,
+    /// Pan the enclosing list or viewport without activating the initial target.
+    Scroll,
+    /// Drag along the horizontal axis, scroll along the vertical axis.
+    Horizontal,
+    /// Scroll vertically on a swipe. A short hold permits dragging an item in any direction.
+    DragSource,
+    /// Drag along the vertical axis, scroll along the horizontal axis.
+    Vertical,
+    /// Drag with one finger. Allow scale gestures over this editing surface.
+    Canvas,
+}
+
 /// 所有 UI 控件的统一接口
 ///
 /// ## 实现要求
@@ -800,6 +821,17 @@ pub trait Widget {
 
     /// 给定约束，返回期望尺寸。纯函数。
     fn measure(&self, constraint: LayoutConstraint) -> Size;
+
+    /// Upper bound in logical points when a layout distributes extra horizontal
+    /// space. This never prevents a field from shrinking in a narrow container.
+    fn max_layout_width(&self) -> f32 {
+        f32::INFINITY
+    }
+
+    /// Resolve gesture intent at touch-down, before a drag can change the model.
+    fn touch_drag(&self, _position: Point) -> TouchDrag {
+        TouchDrag::Inherit
+    }
 
     /// 给定最终 bounds，计算自身及子 Widget 的布局。
     fn layout(&mut self, bounds: Rect);

@@ -607,6 +607,21 @@ impl Widget for ScrollView {
         self.child_overlay_hit_test(point)
     }
 
+    fn touch_drag(&self, position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        use mondrian_ui_core::widget::TouchDrag;
+        if self
+            .vertical_scrollbar_thumb_rect()
+            .is_some_and(|thumb| thumb.contains(position))
+            || self
+                .horizontal_scrollbar_thumb_rect()
+                .is_some_and(|thumb| thumb.contains(position))
+        {
+            TouchDrag::Direct
+        } else {
+            TouchDrag::Scroll
+        }
+    }
+
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point)
     }

@@ -378,6 +378,7 @@ fn abandoned_export_spatial_recording_does_not_change_next_frame() {
                 &boundary,
                 ExportDeliveryPixelContract::unmodified(ExportFrameContract::EncodedRgba8Unorm),
                 &cancellation,
+                &mut Vec::new(),
             )
             .expect("read back working output")
             .pipe_bytes

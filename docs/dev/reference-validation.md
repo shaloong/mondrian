@@ -848,6 +848,39 @@ durable save/reopen that retains the long window. The report is written under
 `complete_golden_project: false`; it is candidate evidence and never feeds the
 release repetition obligation.
 
+The ignored `workbench_golden_range_roundtrip` and `workbench_golden_full_roundtrip`
+tests in `mondrian-app` exercise the workbench action router. Set these absolute
+paths before running one test at a time with `--ignored --test-threads=1`.
+
+- `MONDRIAN_WORKBENCH_GOLDEN_PROJECT` points to the saved project from an
+  intact completed Golden run. Keep the media, relinked files and LUT in place.
+- `MONDRIAN_WORKBENCH_RUN` names a fresh output directory for each test.
+- `MONDRIAN_WORKBENCH_VIDEO` points to the first 300 seconds of the generated
+  4K25 Rec.709 HEVC Main10 fixture, remuxed as video only.
+- `MONDRIAN_CLAP_TEST_HELPER` selects the matching audio worker.
+  `MONDRIAN_DUSK_EQ_CLAP` selects the platform build of 4K EQ 2 v1.0.6.
+
+The original Golden audio lasts five minutes. Its visual cases end at 21 s.
+The workbench adds picture to V1, trims it on the sequence frame grid and
+checks all 7,500 positions after reopening a separate copy with the plugin.
+The range test renders one second. The full test renders and reimports both
+complete deliveries. Inspect decoded frames, channel order and sync separately.
+The runner supplies file selections and dispatches actions programmatically.
+Record native input and physical display checks independently.
+
+For a separate alpha check, compare the last opaque frame at position 524
+with the transparent gap at 525 in an unextended copy. Use a 16-bit PNG
+sequence wherever 12-bit ProRes 4444 encoding is unavailable. The Export
+summary uses `VideoCodecConfig::lacks_platform_encoder` to flag builds
+without a new-frame encoder. A matching stream copy remains eligible.
+Device admission and actual decoded alpha still require their own checks.
+
+For native processor questions, also run the three Window interactions
+after the Inspector has settled. Replacing queued still work or refreshing
+dependencies must preserve one unclaimed request for the same live editor
+and transport epoch. The first redraw must paint the dialog even without
+a workspace rebuild. Playback, scrubbing and stale views cannot claim it.
+
 A separate non-ignored Retime Hero seam gate uses the same production
 single-Project workflow driver with internally consistent metadata-only
 video/audio streams. It proves that one linked exact-rate transaction and one

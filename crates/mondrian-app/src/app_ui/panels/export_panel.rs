@@ -218,39 +218,38 @@ fn export_audio_codec_items(preset: &ExportPreset, localizer: &Localizer) -> Vec
     .collect()
 }
 
+const EXPORT_FRAME_SIZES: [(u32, u32, &str); 4] = [
+    (1280, 720, "HD"),
+    (1920, 1080, "Full HD"),
+    (3840, 2160, "UHD"),
+    (4096, 2160, "DCI 4K"),
+];
+
 fn export_resolution_label(resolution: Option<ExportResolution>, localizer: &Localizer) -> String {
-    resolution
-        .map(|resolution| format!("{} × {}", resolution.width, resolution.height))
-        .unwrap_or_else(|| localizer.text("export-follow-sequence"))
+    let Some(size) = resolution else {
+        return localizer.text("export-follow-sequence");
+    };
+    EXPORT_FRAME_SIZES
+        .iter()
+        .find(|(width, height, _)| (*width, *height) == (size.width, size.height))
+        .map(|(_, _, name)| (*name).to_owned())
+        .unwrap_or_else(|| localizer.text("export-custom-resolution"))
 }
 
 fn export_resolution_items(preset: &ExportPreset, localizer: &Localizer) -> Vec<MenuItem> {
-    [
-        (localizer.text("export-follow-sequence"), None),
-        (
-            "1280 × 720".to_owned(),
-            Some(ExportResolution { width: 1280, height: 720 }),
-        ),
-        (
-            "1920 × 1080".to_owned(),
-            Some(ExportResolution { width: 1920, height: 1080 }),
-        ),
-        (
-            "UHD 3840 × 2160".to_owned(),
-            Some(ExportResolution { width: 3840, height: 2160 }),
-        ),
-        (
-            "DCI 4096 × 2160".to_owned(),
-            Some(ExportResolution { width: 4096, height: 2160 }),
-        ),
-    ]
-    .into_iter()
-    .map(|(label, resolution)| {
-        let mut updated = preset.clone();
-        updated.resolution = resolution;
-        MenuItem::new(label, export_preset_update_action(updated))
-    })
-    .collect()
+    std::iter::once((localizer.text("export-follow-sequence"), None))
+        .chain(EXPORT_FRAME_SIZES.into_iter().map(|(width, height, name)| {
+            (
+                format!("{name}  {width} × {height}"),
+                Some(ExportResolution { width, height }),
+            )
+        }))
+        .map(|(label, resolution)| {
+            let mut updated = preset.clone();
+            updated.resolution = resolution;
+            MenuItem::new(label, export_preset_update_action(updated))
+        })
+        .collect()
 }
 
 fn export_frame_rate_label(frame_rate: ExportParameter<Rational>, localizer: &Localizer) -> String {
@@ -573,8 +572,43 @@ pub(super) fn export_professional_metadata_action(
     export_preset_update_action(preset)
 }
 
+pub(super) fn export_preset_label(preset: BuiltinExportPreset, localizer: &Localizer) -> String {
+    use BuiltinExportPreset::*;
+    let sequence = |format: &str| localizer.format_text("export-preset-sequence", "format", format);
+    match preset {
+        H264AacSdr1080p => "H.264 · 1080p SDR".into(),
+        HevcMain10Aac => localizer.text("export-preset-match"),
+        TiktokVertical => localizer.text("export-preset-vertical"),
+        Proxy720p => localizer.text("export-preset-proxy"),
+        ProRes4444Alpha => "ProRes 4444 XQ + Alpha".into(),
+        DnxHrHqx => "DNxHR HQX · 10-bit 4:2:2".into(),
+        AvcIntra100 => "AVC-Intra 100 · 1080p25".into(),
+        UncompressedV210 => "v210 · 10-bit YUV".into(),
+        UncompressedR210 => "r210 · 10-bit RGB".into(),
+        PngSequence => sequence("PNG"),
+        Png16Sequence => sequence("PNG 16-bit"),
+        OpenExrHalfSequence => sequence("OpenEXR Half"),
+        OpenExrFloatSequence => sequence("OpenEXR Float"),
+        Dpx16Sequence => sequence("DPX 16-bit"),
+        Tiff16Sequence => sequence("TIFF 16-bit"),
+        TiffFloatSequence => sequence("TIFF Float"),
+        AudioStemsPcm24 => localizer.text("export-preset-stems"),
+        ImfAppProResRdd45 => "IMF ProRes RDD 45 · 1080p25".into(),
+        As11X9NabaHd => "AS-11 X9 NABA HD · 720p59.94".into(),
+        SmpteDcp2kFlat24 => "DCP 2K Flat · 24p".into(),
+    }
+}
+
+pub(super) fn export_submit_label(model: &ExportPanelModel) -> &'static str {
+    if model.jobs.iter().any(|job| !job.state.is_terminal()) {
+        "export-add-to-queue"
+    } else {
+        "panel-export"
+    }
+}
+
 pub(super) fn export_submit(model: &ExportPanelModel, localizer: &Localizer) -> Button {
-    Button::new(localizer.text("export-add-to-queue"))
+    Button::new(localizer.text(export_submit_label(model)))
         .primary()
         .enabled(model.can_enqueue())
         .on_click(crate::app::ui_actions::export_enqueue_draft_action())
@@ -669,6 +703,7 @@ pub(super) fn export_form(model: &ExportPanelModel, localizer: &Localizer) -> Pr
             mondrian_export::preset::ExportOutputPolicy::CreateNew
         }))
     });
+    let label_width = spacing.inspector_field_height * 3.0;
     let hint = |text: String| {
         PropertyRow::new(
             "",
@@ -694,8 +729,8 @@ pub(super) fn export_form(model: &ExportPanelModel, localizer: &Localizer) -> Pr
                     .wrapped(),
             )
         };
-        let summary = FlexContainer::column(vec![
-            FlexChild::fixed(name),
+        let summary = FlexContainer::row(vec![
+            FlexChild::flex(name, 1.0),
             FlexChild::fixed(Box::new(
                 Label::new(&sequence.format)
                     .muted()
@@ -703,47 +738,58 @@ pub(super) fn export_form(model: &ExportPanelModel, localizer: &Localizer) -> Pr
                     .with_padding(0.0, 0.0),
             )),
         ])
-        .with_gap(spacing.xs)
-        .with_padding(spacing.inspector_content_margin)
-        .with_muted_surface()
-        .with_align_items(AlignItems::Stretch);
+        .with_gap(spacing.md)
+        .stack_below(380.0)
+        .with_align_items(AlignItems::Center);
         source.push_row(PropertyRow::new("", Box::new(summary)).with_content_height());
         source.push_row(
             PropertyRow::new(localizer.text("export-range"), Box::new(range_dropdown))
-                .with_label_width(spacing.inspector_field_height * 2.0),
+                .with_label_width(label_width),
         );
     }
     let details = AppIcon::Settings
         .text_button_or_label(localizer.text("export-open-details"))
         .secondary()
         .on_click(DetailPage::Format.action());
-    let field_with_action = |field: Box<dyn Widget>, action: Box<dyn Widget>| {
+    let field_with_action = |key: &str, field: Box<dyn Widget>, action: Box<dyn Widget>| {
         PropertyRow::new(
-            "",
+            localizer.text(key),
             Box::new(
                 FlexContainer::row(vec![FlexChild::flex(field, 1.0), FlexChild::fixed(action)])
                     .with_gap(spacing.md)
                     .with_align_items(AlignItems::Center),
             ),
         )
+        .with_label_width(label_width)
     };
-    let preset = PropertySection::new(localizer.text("export-preset"))
-        .with_row(field_with_action(
-            Box::new(preset_dropdown),
-            Box::new(details),
-        ))
-        .with_row(hint(export_compact_summary(&model.preset, localizer)));
-    let mut destination = PropertySection::new(localizer.text("export-location")).with_row(
-        field_with_action(Box::new(output_input), Box::new(output_browse)),
-    );
+    source.push_row(field_with_action(
+        "export-preset",
+        Box::new(preset_dropdown),
+        Box::new(details),
+    ));
+    if model.preset_customized
+        || model
+            .preset
+            .media_file()
+            .is_some_and(|media| media.video.lacks_platform_encoder())
+    {
+        source.push_row(
+            hint(export_compact_summary(&model.preset, localizer)).with_label_width(label_width),
+        );
+    }
+    source.push_row(field_with_action(
+        "export-location",
+        Box::new(output_input),
+        Box::new(output_browse),
+    ));
     if model.can_replace_output
         || model.output_policy == mondrian_export::preset::ExportOutputPolicy::OverwriteExisting
     {
-        destination.push_row(PropertyRow::new("", Box::new(replace_checkbox)));
+        source.push_row(
+            PropertyRow::new("", Box::new(replace_checkbox)).with_label_width(label_width),
+        );
     }
-    let error = model.delivery_error.is_some()
-        || model.ancillary_error.is_some()
-        || matches!(model.status, Some((_, true)));
+    let error = model.form_error();
     if error || !model.can_choose_output() {
         let message = Label::new(model.readiness_status()).wrapped().with_padding(0.0, 0.0);
         let message = if error {
@@ -751,9 +797,9 @@ pub(super) fn export_form(model: &ExportPanelModel, localizer: &Localizer) -> Pr
         } else {
             message.muted()
         };
-        destination.push_row(PropertyRow::new("", Box::new(message)).with_content_height());
+        source.push_row(PropertyRow::new("", Box::new(message)).with_content_height());
     }
-    let mut body = PropertyPanel::with_options(
+    PropertyPanel::with_options(
         localizer.text("panel-export"),
         PropertyPanelOptions {
             margin: spacing.inspector_content_margin,
@@ -764,39 +810,19 @@ pub(super) fn export_form(model: &ExportPanelModel, localizer: &Localizer) -> Pr
         },
     )
     .with_embedded_panel_chrome()
+    .with_min_control_width(spacing.inspector_field_height * 8.0)
     .with_section(source)
-    .with_section(preset)
-    .with_section(destination);
-    if !model.jobs.is_empty() {
-        body.push_section(export_queue(model, localizer));
-    }
-    body
 }
 
-pub(super) fn export_queue(model: &ExportPanelModel, localizer: &Localizer) -> PropertySection {
-    let clear_terminal_button = AppIcon::Trash
-        .text_button_or_label(localizer.text("export-clear-finished"))
-        .enabled(model.can_clear_terminal_history)
-        .on_click(export_clear_terminal_history_action());
-
-    let mut queue = PropertySection::new(localizer.format_text(
-        "export-queue-heading",
-        "count",
-        &model.queue_count.to_string(),
-    ));
+pub(super) fn export_queue(model: &ExportPanelModel, localizer: &Localizer) -> PropertyPanel {
+    let mut queue = PropertySection::new("");
     for job in &model.jobs {
         queue.push_row(export_job_row(job, localizer));
     }
-    if model.can_clear_terminal_history {
-        queue.push_row(PropertyRow::new(
-            "",
-            Box::new(clear_terminal_button.minimal()),
-        ));
-    }
-    queue
+    details::form().with_section(queue)
 }
 
-fn export_compact_summary(preset: &ExportPreset, localizer: &Localizer) -> String {
+pub(super) fn export_compact_summary(preset: &ExportPreset, localizer: &Localizer) -> String {
     if let Some(delivery) = preset.professional_delivery() {
         return match delivery.profile {
             ProfessionalDeliveryProfile::ImfAppProResRdd45_1080p25 => {
@@ -819,6 +845,15 @@ fn export_compact_summary(preset: &ExportPreset, localizer: &Localizer) -> Strin
             },
         );
     };
+    // Keep matching sources eligible for smart copy. Warn in the existing
+    // summary before the user commits to an output folder or a long render.
+    if media.video.lacks_platform_encoder() {
+        return localizer.text(if preset.alpha_mode == ExportAlphaMode::Preserve {
+            "export-prores-alpha-unavailable"
+        } else {
+            "export-prores-opaque-unavailable"
+        });
+    }
     let mut parts = vec![
         export_container_label(&media.container).to_owned(),
         export_video_codec_label(&media.video).to_owned(),
@@ -962,24 +997,7 @@ pub(super) fn export_settings(
         };
         export_preset_update_action(updated)
     });
-    let mut format_section = PropertySection::new(localizer.text("export-format"))
-        .with_row(PropertyRow::new(
-            localizer.text("export-container"),
-            Box::new(container_dropdown),
-        ))
-        .with_row(PropertyRow::new(
-            localizer.text("export-video-codec"),
-            Box::new(video_codec_dropdown),
-        ))
-        .with_row(PropertyRow::new(
-            localizer.text("export-resolution"),
-            Box::new(resolution_dropdown),
-        ))
-        .with_row(PropertyRow::new(
-            localizer.text("export-frame-rate"),
-            Box::new(frame_rate_dropdown),
-        ));
-    if let Some(resolution) = model.preset.resolution {
+    let resolution_field: Box<dyn Widget> = if let Some(resolution) = model.preset.resolution {
         let width_preset = model.preset.clone();
         let width_input = NumberInput::new(
             resolution.width as i64,
@@ -1008,16 +1026,40 @@ pub(super) fn export_settings(
             }
             export_preset_update_action(updated)
         });
-        format_section = format_section
-            .with_row(PropertyRow::new(
-                localizer.text("export-width"),
-                Box::new(width_input),
-            ))
-            .with_row(PropertyRow::new(
-                localizer.text("export-height"),
-                Box::new(height_input),
-            ));
-    }
+        let width = localizer.text("export-width");
+        let height = localizer.text("export-height");
+        let mut width_input = width_input.with_affixes(width.clone(), "");
+        let mut height_input = height_input.with_affixes(height.clone(), "");
+        width_input.set_accessible_name(Some(width));
+        height_input.set_accessible_name(Some(height));
+        let size = FlexContainer::row(vec![
+            FlexChild::flex(Box::new(resolution_dropdown), 1.2),
+            FlexChild::flex(Box::new(width_input), 1.0),
+            FlexChild::flex(Box::new(height_input), 1.0),
+        ])
+        .with_gap(current_theme().spacing.sm)
+        .with_align_items(AlignItems::Center);
+        Box::new(size)
+    } else {
+        Box::new(resolution_dropdown)
+    };
+    let format_section = PropertySection::new(localizer.text("export-format"))
+        .with_row(PropertyRow::new(
+            localizer.text("export-container"),
+            Box::new(container_dropdown),
+        ))
+        .with_row(PropertyRow::new(
+            localizer.text("export-video-codec"),
+            Box::new(video_codec_dropdown),
+        ))
+        .with_row(PropertyRow::new(
+            localizer.text("export-resolution"),
+            resolution_field,
+        ))
+        .with_row(PropertyRow::new(
+            localizer.text("export-frame-rate"),
+            Box::new(frame_rate_dropdown),
+        ));
 
     let signal_section = PropertySection::new(localizer.text("export-video-signal"))
         .with_row(PropertyRow::new(
@@ -1055,8 +1097,8 @@ pub(super) fn export_settings(
     }
     let mut panel = panel.with_section(format_section);
     if media.is_some() && professional.is_none() {
-        panel.push_section(export_encoding_section(model, localizer));
         panel.push_section(export_audio_section(model, localizer));
+        panel.push_section(export_encoding_section(model, localizer));
     }
     panel.with_section(
         PropertySection::new(localizer.text("export-details")).with_row(
@@ -1216,7 +1258,7 @@ pub(super) fn export_delivery_settings(
             }
         });
 
-        ancillary.push_row(detail("export-source", item.path.display().to_string()));
+        ancillary.push_row(detail("export-source", export_display_path(&item.path)));
         ancillary.push_row(detail("export-frame-range", ancillary_range));
         ancillary.push_row(detail("export-frame-rate-packets", ancillary_cadence));
         ancillary.push_row(detail("export-qualification", ancillary_readiness));
@@ -1257,7 +1299,10 @@ pub(super) fn export_delivery_settings(
                 ))
                 .with_row(PropertyRow::new(
                     localizer.text("export-language-short"),
-                    Box::new(language_input),
+                    Box::new(
+                        FlexContainer::row(vec![FlexChild::flex(Box::new(language_input), 1.0)])
+                            .with_max_width(current_theme().spacing.inspector_field_height * 5.0),
+                    ),
                 )),
         )
     } else {
@@ -1301,26 +1346,61 @@ fn export_audio_summary(audio: &AudioCodecConfig, localizer: &Localizer) -> Stri
     }
 }
 
-pub(super) fn export_job_details(job: &ExportJobModel) -> PropertyPanel {
-    let mut summary_children = vec![FlexChild::fixed(Box::new(
-        Label::new(job.status.clone()).wrapped(),
-    ))];
-    if let Some(color_diagnostics) = &job.color_diagnostics {
+pub(super) fn export_job_details(
+    job: &ExportJobModel,
+    technical: bool,
+    localizer: &Localizer,
+) -> PropertyPanel {
+    let mut summary_children = Vec::new();
+    if technical {
+        if let Some(color) = &job.color_diagnostics {
+            for line in color.lines() {
+                summary_children.push(FlexChild::fixed(Box::new(
+                    Label::new(line.to_owned()).wrapped().with_padding(0.0, 0.0),
+                )));
+            }
+        }
+    } else {
+        let status = Label::new(job.status.clone()).wrapped().with_padding(0.0, 0.0);
+        let status = if matches!(job.state, JobStatus::Failed(_)) {
+            status.with_semantic_color(mondrian_ui_widgets::label::LabelColor::Destructive)
+        } else {
+            status
+        };
+        summary_children.push(FlexChild::fixed(Box::new(status)));
         summary_children.push(FlexChild::fixed(Box::new(
-            Label::new(color_diagnostics.clone()).muted().wrapped().with_padding(0.0, 0.0),
+            Label::new(export_display_path(&job.output_path))
+                .muted()
+                .wrapped()
+                .with_padding(0.0, 0.0),
         )));
     }
-    if let Some(broadcast_qc) = &job.broadcast_qc {
+    if !technical && let Some(broadcast_qc) = &job.broadcast_qc {
         summary_children.push(FlexChild::fixed(Box::new(
             Label::new(broadcast_qc.clone()).muted().wrapped().with_padding(0.0, 0.0),
         )));
     }
-    summary_children.push(FlexChild::fixed(Box::new(
-        Label::new(job.output_path.display().to_string())
-            .muted()
-            .wrapped()
-            .with_padding(0.0, 0.0),
-    )));
+
+    if !technical && job.can_retry {
+        let retry = AppIcon::Browse
+            .text_button_or_label(localizer.text("export-retry-as"))
+            .secondary()
+            .on_click(app_shell_export_output_dialog_action(
+                ExportOutputDialogPayload {
+                    default_file_name: job.title.clone(),
+                    extension: job
+                        .output_path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    retry_job_id: Some(job.id),
+                },
+            ));
+        summary_children.push(FlexChild::fixed(Box::new(FlexContainer::row(vec![
+            FlexChild::fixed(Box::new(retry)),
+        ]))));
+    }
 
     details::form().with_section(
         PropertySection::new(&job.title).with_row(
@@ -1338,77 +1418,93 @@ pub(super) fn export_job_details(job: &ExportJobModel) -> PropertyPanel {
 
 fn export_job_row(job: &ExportJobModel, localizer: &Localizer) -> PropertyRow {
     let spacing = &current_theme().spacing;
-    let summary = FlexContainer::column(vec![
-        FlexChild::fixed(Box::new(
-            Label::new(job.title.clone()).wrapped().with_padding(0.0, 0.0),
-        )),
-        FlexChild::fixed(Box::new(
-            Label::new(if job.can_cancel {
-                format!("{} · {}%", job.status, job.progress_percent)
-            } else {
-                job.status.clone()
-            })
-            .muted()
-            .wrapped()
-            .with_padding(0.0, 0.0),
-        )),
+    let title = Label::new(job.title.clone()).wrapped().with_padding(0.0, 0.0);
+    let status = match &job.state {
+        JobStatus::Running { phase } => localizer.text(export_progress_phase_message_id(*phase)),
+        JobStatus::Failed(_) => localizer.text("export-failed-short"),
+        _ => job.status.clone(),
+    };
+    let status = Label::new(status).with_padding(0.0, 0.0);
+    let status = if matches!(job.state, JobStatus::Failed(_)) {
+        status.with_semantic_color(mondrian_ui_widgets::label::LabelColor::Destructive)
+    } else {
+        status.muted()
+    };
+    let heading = FlexContainer::row(vec![
+        FlexChild::flex(Box::new(title), 1.0),
+        FlexChild::fixed(Box::new(status)),
     ])
-    .with_gap(spacing.xs)
-    .with_align_items(AlignItems::Stretch);
+    .with_gap(spacing.md)
+    .with_align_items(AlignItems::Center)
+    .stack_below(240.0);
+    let mut lines = vec![FlexChild::fixed(Box::new(heading))];
+    if matches!(job.state, JobStatus::Running { .. }) {
+        lines.push(FlexChild::fixed(Box::new(details::JobProgress::new(job))));
+    }
+    let summary = FlexContainer::column(lines)
+        .with_gap(spacing.xs)
+        .with_padding(spacing.sm)
+        .with_align_items(AlignItems::Stretch);
     let mut row = vec![FlexChild::flex(Box::new(summary), 1.0)];
-    let mut command = |icon: AppIcon, key: &str, action: Action| {
+    let command = |icon: AppIcon, key: &str, action: Action| -> Box<dyn Widget> {
         let label = localizer.text(key);
-        let control: Box<dyn Widget> = match icon.icon_button() {
+        match icon.icon_button() {
             Ok(button) => Box::new(button.with_tooltip(label).on_click(action)),
             Err(_) => Box::new(Button::new(label).minimal().on_click(action)),
-        };
-        row.push(FlexChild::fixed(control));
+        }
     };
-    command(
+    row.push(FlexChild::fixed(command(
         AppIcon::Info,
         "export-job-details",
         DetailPage::Job(job.id).action(),
-    );
-    if job.can_retry {
-        command(
-            AppIcon::Redo,
-            "export-retry",
-            crate::app::ui_actions::export_retry_action(job.id, None),
-        );
-        command(
-            AppIcon::Folder,
-            "export-retry-as",
-            app_shell_export_output_dialog_action(ExportOutputDialogPayload {
-                default_file_name: job.title.clone(),
-                extension: job
-                    .output_path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or_default()
-                    .to_owned(),
-                retry_job_id: Some(job.id),
-            }),
-        );
-    } else if job.is_completed {
-        command(
+    )));
+    let retry = Button::new(localizer.text("export-retry")).secondary();
+    let width = retry.measure(mondrian_ui_core::LayoutConstraint::LOOSE).width;
+    let action: Option<Box<dyn Widget>> = if matches!(job.state, JobStatus::Completed) {
+        Some(command(
             AppIcon::FolderOpenFilled,
             "export-reveal",
             app_shell_reveal_in_file_manager_action(AppShellRevealInFileManagerPayload {
                 path: job.output_path.clone(),
             }),
-        );
-    }
-    if job.can_cancel {
-        command(
+        ))
+    } else if job.can_cancel {
+        Some(command(
             AppIcon::Close,
             "export-cancel",
             export_cancel_action(job.id),
-        );
-    }
+        ))
+    } else if job.can_retry {
+        Some(Box::new(retry.on_click(
+            crate::app::ui_actions::export_retry_action(job.id, None),
+        )))
+    } else {
+        None
+    };
+    // Reserve the same column for every action. A second flex child can
+    // shrink the localized retry label even while the filename has room.
+    let action_width = action.as_ref().map_or(0.0, |control| {
+        control.measure(mondrian_ui_core::LayoutConstraint::LOOSE).width
+    });
+    let slot_width = width.max(spacing.inspector_field_height * 2.0);
+    let layout = mondrian_ui_layout::FlexLayout {
+        align_items: AlignItems::Center,
+        padding: mondrian_ui_layout::constraint::RectInsets::symmetric(
+            (slot_width - action_width).max(0.0) * 0.5,
+            0.0,
+        ),
+        ..mondrian_ui_layout::FlexLayout::row()
+    };
+    row.push(FlexChild::fixed(Box::new(FlexContainer::new(
+        layout,
+        action.into_iter().map(FlexChild::fixed).collect(),
+    ))));
     let content = FlexContainer::row(row)
         .with_gap(spacing.xs)
         .with_align_items(AlignItems::Center);
-    PropertyRow::new("", Box::new(content)).with_content_height()
+    PropertyRow::new("", Box::new(content))
+        .with_label_width(0.0)
+        .with_content_height()
 }
 
 pub(super) fn export_job_broadcast_qc_label(
@@ -1452,105 +1548,60 @@ pub(super) fn export_job_color_diagnostics_label(
     diagnostics: ExportJobColorDiagnostics,
     localizer: &Localizer,
 ) -> Option<String> {
+    use mondrian_export::ExportColorHealthArea;
     let report = diagnostics.health_report("export-panel")?;
     let summary = report.summary;
-    let asset_issue_tags = color_issue_aggregate_tags(&summary.asset_issue_summary);
-    let mut asset_args = fluent_bundle::FluentArgs::new();
-    asset_args.set("count", summary.asset_issue_summary.diagnostics.to_string());
-    asset_args.set(
-        "issues",
-        if asset_issue_tags.is_empty() {
-            localizer.text("export-diagnostic-none")
-        } else {
-            asset_issue_tags.join(" ")
-        },
-    );
-    let asset_issue_segment = localizer.format("export-color-assets-summary", Some(&asset_args));
-    let root_causes = if report.root_causes.is_empty() {
-        localizer.text("export-diagnostic-none")
-    } else {
-        report
-            .root_causes
-            .iter()
-            .map(|root| {
-                if root.severity == ExportColorHealthSeverity::Warn {
-                    let mut args = fluent_bundle::FluentArgs::new();
-                    args.set("code", root.code);
-                    localizer.format("export-diagnostic-warning-code", Some(&args))
-                } else {
-                    root.code.to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let actions = if report.actions.is_empty() {
-        localizer.text("export-diagnostic-none")
-    } else {
-        report.actions.iter().map(|action| action.code).collect::<Vec<_>>().join(" ")
-    };
-    // The strict health report covers both color-path checks and a zero-transfer
-    // GPU scheduling objective. Show them separately so valid CPU/encoder
-    // transfers do not appear to be failed color output.
-    let check_verdict = |scheduling: bool| {
-        let severity = report
-            .checks
-            .iter()
-            .filter(|check| {
-                (check.area == mondrian_export::ExportColorHealthArea::StageScheduling)
-                    == scheduling
-            })
-            .map(|check| check.severity)
-            .max_by_key(|severity| match severity {
-                ExportColorHealthSeverity::Pass => 0,
-                ExportColorHealthSeverity::Warn => 1,
-                ExportColorHealthSeverity::Fail => 2,
-            })
-            .unwrap_or(ExportColorHealthSeverity::Pass);
-        localizer.text(match severity {
+    // Scheduling qualification requires zero transfers. A transfer alone says
+    // nothing about color correctness or whether the file was delivered.
+    let verdict = report
+        .checks
+        .iter()
+        .filter(|check| check.area != ExportColorHealthArea::StageScheduling)
+        .map(|check| check.severity)
+        .max_by_key(|severity| match severity {
+            ExportColorHealthSeverity::Pass => 0,
+            ExportColorHealthSeverity::Warn => 1,
+            ExportColorHealthSeverity::Fail => 2,
+        })?;
+    let mut args = fluent_bundle::FluentArgs::new();
+    args.set(
+        "verdict",
+        localizer.text(match verdict {
             ExportColorHealthSeverity::Pass => "export-diagnostic-pass",
             ExportColorHealthSeverity::Warn => "export-diagnostic-warn",
             ExportColorHealthSeverity::Fail => "export-diagnostic-fail",
-        })
-    };
-    let mut args = fluent_bundle::FluentArgs::new();
-    args.set("color_verdict", check_verdict(false));
-    args.set("scheduling_verdict", check_verdict(true));
-    args.set("assets", asset_issue_segment);
-    args.set("causes", root_causes);
-    args.set("actions", actions);
+        }),
+    );
     args.set("frames", summary.diagnosed_frames.to_string());
-    args.set("metadata", summary.detected_metadata.to_string());
-    args.set("overrides", summary.override_count.to_string());
-    args.set("policy", summary.policy_assumptions.to_string());
-    args.set("data", summary.data_textures.to_string());
-    args.set("rejected", summary.policy_rejections.to_string());
-    args.set("checks", report.checks.len().to_string());
-    args.set("cpu_in", summary.cpu_input_stages.to_string());
-    args.set("cpu_out", summary.cpu_output_stages.to_string());
-    args.set("gpu", summary.gpu_color_stages.to_string());
-    args.set("blockers", summary.gpu_blockers.to_string());
-    args.set("transfer", summary.transfer_stages.to_string());
-    args.set(
-        "shader",
-        summary.gpu_blocker_breakdown.shader_module_not_prepared.to_string(),
-    );
-    args.set(
-        "resource",
-        summary.gpu_blocker_breakdown.ocio_resource_bind_group_not_prepared.to_string(),
-    );
-    args.set(
-        "wrapper",
-        summary.gpu_blocker_breakdown.fullscreen_wrapper_not_prepared.to_string(),
-    );
-    args.set(
-        "pipeline",
-        summary.gpu_blocker_breakdown.render_pipeline_not_prepared.to_string(),
-    );
-    args.set("float", summary.float_linear_composites.to_string());
-    args.set("legacy", summary.legacy_rgba8_composites.to_string());
-    args.set("reasons", summary.legacy_reason_total.to_string());
-    Some(localizer.format("export-color-health-summary", Some(&args)))
+    let mut lines = vec![
+        localizer.format("export-color-checks", Some(&args)),
+        localizer.format("export-color-frames", Some(&args)),
+    ];
+    let assets = &summary.asset_issue_summary;
+    if summary.policy_rejections > 0 {
+        lines.push(localizer.text("export-color-policy"));
+    } else if assets.diagnostics_with_warnings > 0 {
+        lines.push(localizer.text("export-color-source-warning"));
+    }
+    if assets.diagnostics_with_dynamic_hdr10_plus > 0
+        || assets.diagnostics_with_dolby_vision_config > 0
+    {
+        lines.push(localizer.text("export-color-dynamic-hdr"));
+    }
+    if report.checks.iter().any(|check| {
+        check.area == ExportColorHealthArea::CompositePath
+            && check.severity == ExportColorHealthSeverity::Fail
+    }) {
+        lines.push(localizer.text("export-color-composite"));
+    }
+    if summary.gpu_output_cpu_fallbacks > 0 {
+        lines.push(localizer.text("export-color-gpu-fallback"));
+    } else if summary.gpu_blockers > 0 {
+        lines.push(localizer.text("export-color-gpu-blocked"));
+    } else if summary.transfer_stages > 0 {
+        lines.push(localizer.text("export-color-gpu-transfer"));
+    }
+    Some(lines.join("\n"))
 }
 
 pub(super) fn color_issue_summary_tags(summary: &VideoColorDiagnosticIssueSummary) -> Vec<String> {
@@ -1574,23 +1625,6 @@ pub(super) fn color_issue_summary_tags(summary: &VideoColorDiagnosticIssueSummar
     if summary.has_icc_profile {
         tags.push("icc".to_owned());
     }
-    tags
-}
-
-fn color_issue_aggregate_tags(summary: &VideoColorDiagnosticIssueAggregate) -> Vec<String> {
-    let mut tags = Vec::new();
-    push_issue_metric(&mut tags, "warn", summary.diagnostics_with_warnings);
-    push_issue_metric(&mut tags, "missing-cicp", summary.missing_cicp_tags);
-    push_issue_metric(&mut tags, "unsupported-cicp", summary.unsupported_cicp_tags);
-    push_issue_metric(&mut tags, "decoder", summary.decoder_unavailable);
-    push_issue_metric(
-        &mut tags,
-        "hint-conflict",
-        summary.metadata_hint_overrides_cicp_tags,
-    );
-    push_issue_metric(&mut tags, "multi-hint", summary.multiple_metadata_hints);
-    push_issue_metric(&mut tags, "partial-cicp", summary.partial_cicp_tags);
-    push_issue_metric(&mut tags, "hdr", summary.hdr_side_data_count);
     tags
 }
 
@@ -1755,12 +1789,27 @@ pub(super) fn export_range_label(range: TimelineExportRange, localizer: &Localiz
     })
 }
 
+pub(super) fn export_display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    // Keep the original path for opening, retrying and overwriting the file.
+    #[cfg(windows)]
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if let Some(share) = rest.strip_prefix(r"UNC\") {
+            return format!(r"\\{share}");
+        }
+        if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+            return rest.to_owned();
+        }
+    }
+    text.into_owned()
+}
+
 pub(super) fn export_job_title(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| path.display().to_string())
+        .unwrap_or_else(|| export_display_path(path))
 }
 
 pub(super) fn export_job_status_label(

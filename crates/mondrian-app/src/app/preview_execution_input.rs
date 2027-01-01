@@ -28,6 +28,7 @@ impl AppState {
                     PreviewAuthoringSnapshot::new(
                         session.session_id(),
                         session.author_generation().get(),
+                        self.media_asset_mutations.last_committed_relink,
                         source.map_or(&document.sequences, |source| &source.sequences),
                         &document.color_environment,
                         session.asset_library().as_ref(),

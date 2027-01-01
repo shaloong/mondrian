@@ -3374,6 +3374,10 @@ impl Widget for CurveEditor {
         ctx.encoder.pop_clip();
     }
 
+    fn touch_drag(&self, _position: Point) -> mondrian_ui_core::widget::TouchDrag {
+        mondrian_ui_core::widget::TouchDrag::Canvas
+    }
+
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point)
     }

@@ -10,14 +10,18 @@ use super::{
     Action, AppUiLocale, LanguageUpdate, Localizer, Snapshot, Uuid, NAMESPACE,
 };
 use crate::app::ui_actions::app_shell_close_modal_action;
+use crate::app_ui::icons::AppIcon;
 use anyhow::{ensure, Context, Result};
+use mondrian_ui_layout::{AlignItems, JustifyContent};
 
 #[path = "manager_access.rs"]
 mod access;
 use access::Temporary;
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_ui_core::{tree::WidgetTreeView, types::WidgetId, Widget, WidgetTree};
-use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label, TextInput};
+use mondrian_ui_widgets::{
+    Button, Checkbox, Dropdown, FlexChild, FlexContainer, Label, MenuItem, TextInput, VectorIcon,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -28,8 +32,20 @@ use std::{
     rc::Rc,
 };
 
+#[derive(Default, Serialize, Deserialize)]
+enum Section {
+    #[default]
+    Installed,
+    Package(String),
+    Runtime {
+        diagnostics: bool,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 enum Intent {
+    Show(Section),
+    EnabledOnly(bool),
     Search(String),
     CopyFault(String),
     Pick,
@@ -129,6 +145,8 @@ pub struct Manager {
     inventory: Rc<Snapshot>,
     page: Page,
     query: String,
+    enabled_only: bool,
+    section: Section,
     diagnostic: String,
     restart: bool,
 }
@@ -159,7 +177,7 @@ impl Manager {
     }
 
     #[cfg(test)]
-    fn from_path(path: PathBuf, locale: AppUiLocale) -> Result<Self> {
+    pub(in crate::app_ui) fn from_path(path: PathBuf, locale: AppUiLocale) -> Result<Self> {
         Self::in_session(path, locale, None)
     }
     fn in_session(
@@ -181,7 +199,7 @@ impl Manager {
         };
         let restart = activation == LanguageUpdate::RestartRequired;
         let mut manager = Self {
-            view: super::review::ReviewSurface::new(),
+            view: super::review::ReviewSurface::embedded(),
             session,
             labels: super::review::labels(locale)?,
             token: Uuid::new_v4(),
@@ -189,6 +207,8 @@ impl Manager {
             inventory,
             page: Page::initial(recovery),
             query: String::new(),
+            enabled_only: false,
+            section: Section::Installed,
             diagnostic: String::new(),
             restart,
         };
@@ -382,6 +402,7 @@ impl Manager {
                 self.page = Page::Browse;
             }
             (Page::Browse | Page::Recovery(_), Intent::Refresh) => {
+                self.section = Section::Installed;
                 let (inventory, recovery) = read_inventory(&self.path)?;
                 self.inventory = inventory;
                 self.page = Page::initial(recovery);
@@ -459,7 +480,17 @@ impl Manager {
                     .clipboard_copy(&serde_json::to_string(report)?)
                     .map_err(|e| anyhow::anyhow!("clipboard: {e:?}"))?;
             }
-            (Page::Browse, Intent::Search(query)) => self.query = query.trim().to_lowercase(),
+            (Page::Browse, Intent::Show(section)) => {
+                if let Section::Package(id) = &section {
+                    ensure!(
+                        self.inventory.inventory.find(id).is_some(),
+                        "unknown package"
+                    );
+                }
+                self.section = section;
+            }
+            (Page::Browse, Intent::Search(query)) => self.query = query,
+            (Page::Browse, Intent::EnabledOnly(value)) => self.enabled_only = value,
             (Page::Browse, Intent::Pick) => {
                 let title = self.labels.text("extension-pick");
                 if let FileDialogOutcome::Selected(paths) =
@@ -529,9 +560,9 @@ impl Manager {
         &mut self,
         action: &Action,
         platform: &dyn PlatformService,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Action::Custom { namespace, name, payload } = action else {
-            return Ok(());
+            return Ok(false);
         };
         ensure!(
             namespace == NAMESPACE && name == "manage",
@@ -539,10 +570,21 @@ impl Manager {
         );
         let (token, intent): (Uuid, Intent) = serde_json::from_value(payload.clone())?;
         ensure!(token == self.token, "stale extension manager request");
+        // Keep the live TextInput (including its IME composition and selection)
+        // mounted while changing only the filtered list.
+        if matches!(self.page, Page::Browse)
+            && !matches!(self.section, Section::Runtime { .. })
+            && matches!(intent, Intent::Search(_) | Intent::EnabledOnly(_))
+        {
+            self.apply(intent, platform)?;
+            self.view.replace_list(self.installed_rows());
+            return Ok(false);
+        }
+        let refresh = !matches!(intent, Intent::Show(_));
         self.diagnostic =
             self.apply(intent, platform).err().map(|e| format!("{e:#}")).unwrap_or_default();
         self.rebuild();
-        Ok(())
+        Ok(refresh)
     }
     // Always use the manager's built-in review locale, never a package
     // title or translation, for the source of an authorization request.
@@ -736,18 +778,356 @@ impl Manager {
         }
     }
 
+    pub(in crate::app_ui) fn search_focused(&self) -> bool {
+        self.view.child(0).is_some_and(|header| {
+            (0..header.child_count())
+                .filter_map(|i| header.child(i))
+                .any(|row| row.child(0).is_some_and(Widget::accepts_text_input))
+        })
+    }
+
+    fn toolbar(&self) -> FlexChild {
+        use crate::app::ui_actions::{
+            app_shell_install_openfx_bundle_dialog_action,
+            app_shell_install_openfx_generator_dialog_action,
+            app_shell_install_openfx_retimer_dialog_action,
+        };
+        let text = |key: &str| self.labels.text(key);
+        let token = self.token;
+        let empty = self.inventory.inventory.packages.is_empty();
+        let mut options = Vec::new();
+        if !empty {
+            options.push(MenuItem::new(
+                text("extension-pick"),
+                request(token, Intent::Pick),
+            ));
+        }
+        options.extend([
+            MenuItem::new(
+                text("menu-reload-extensions"),
+                request(token, Intent::Refresh),
+            ),
+            MenuItem::separator(),
+            MenuItem::submenu(
+                text("menu-install-openfx"),
+                vec![
+                    MenuItem::new(
+                        text("menu-install-openfx-filter"),
+                        app_shell_install_openfx_bundle_dialog_action(),
+                    ),
+                    MenuItem::new(
+                        text("menu-install-openfx-generator"),
+                        app_shell_install_openfx_generator_dialog_action(),
+                    ),
+                    MenuItem::new(
+                        text("menu-install-openfx-retimer"),
+                        app_shell_install_openfx_retimer_dialog_action(),
+                    ),
+                ],
+            ),
+            MenuItem::new(
+                text("extension-web-settings"),
+                request(token, Intent::Show(Section::Runtime { diagnostics: false })),
+            ),
+        ]);
+        let more = Dropdown::new(text("extension-more"), options).with_compact_trigger();
+        let spacing = &mondrian_ui_theme::current_theme().spacing;
+        if empty {
+            let install = AppIcon::Browse
+                .text_button_or_label(text("extension-pick"))
+                .secondary()
+                .on_click(request(token, Intent::Pick));
+            let actions = FlexContainer::row(vec![
+                FlexChild::fixed(Box::new(install)),
+                FlexChild::fixed(Box::new(more)),
+            ])
+            .with_gap(spacing.md)
+            .with_align_items(AlignItems::Center)
+            .with_justify_content(JustifyContent::Center);
+            return FlexChild::fixed(Box::new(
+                FlexContainer::column(vec![
+                    FlexChild::fixed(Box::new(Label::new(text("extension-none")).muted())),
+                    FlexChild::fixed(Box::new(actions)),
+                ])
+                .with_gap(spacing.md)
+                .with_align_items(AlignItems::Center),
+            ));
+        }
+        let search = TextInput::new(text("extension-search"))
+            .with_search_icon(AppIcon::Search.vector_icon().ok())
+            .with_text(self.query.clone())
+            .on_change(move |q| request(token, Intent::Search(q.to_owned())));
+        let enabled = Checkbox::new(text("extension-only-enabled"), self.enabled_only)
+            .on_change(move |value| request(token, Intent::EnabledOnly(value)));
+        FlexChild::fixed(Box::new(
+            FlexContainer::row(vec![
+                FlexChild::flex(Box::new(search), 1.0),
+                FlexChild::fixed(Box::new(enabled)),
+                FlexChild::fixed(Box::new(more)),
+            ])
+            .with_gap(spacing.md + spacing.xs)
+            .with_align_items(AlignItems::Center)
+            .stack_below(344.0),
+        ))
+    }
+
+    fn installed_rows(&self) -> Vec<FlexChild> {
+        use crate::app_ui::preferences_dialog::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG};
+        let theme = mondrian_ui_theme::current_theme();
+        let token = self.token;
+        let text = |key: &str| self.labels.text(key);
+        let mut items = Vec::new();
+        let active = super::current().filter(|s| s.source == self.inventory.source);
+        let collapsed_icon = VectorIcon::from_svg_str(CHEVRON_RIGHT_SVG).ok();
+        let expanded_icon = VectorIcon::from_svg_str(CHEVRON_DOWN_SVG).ok();
+        let query = self.query.trim().to_lowercase();
+        for item in &self.inventory.inventory.packages {
+            let p = &item.package;
+            let mut titles =
+                p.windows.iter().map(|w| &w.title).chain(p.commands.iter().map(|c| &c.title));
+            if self.enabled_only && !item.enabled
+                || !p.id.to_lowercase().contains(&query)
+                    && !titles.clone().any(|t| t.to_lowercase().contains(&query))
+            {
+                continue;
+            }
+            let expanded = matches!(&self.section, Section::Package(id) if *id == p.id);
+            let next = if expanded {
+                Section::Installed
+            } else {
+                Section::Package(p.id.clone())
+            };
+            let name = titles.next().unwrap_or(&p.id).clone();
+            let mut title = Button::new(name.clone())
+                .minimal()
+                .text_left()
+                .disclosure(expanded)
+                .on_click(request(token, Intent::Show(next)));
+            if let Some(icon) = if expanded {
+                &expanded_icon
+            } else {
+                &collapsed_icon
+            } {
+                title = title.with_trailing_icon(icon.clone());
+            }
+            let suspended =
+                item.enabled && active.as_ref().is_some_and(|s| s.active_package(&p.id).is_none());
+            let id = p.id.clone();
+            let toggle = Checkbox::new(
+                format!("{} · {name}", text("extension-enable")),
+                item.enabled,
+            )
+            .without_visible_label()
+            .on_change(move |value| request(token, Intent::Enable(id.clone(), value)));
+            let inset = theme.spacing.sm
+                + toggle.measure(mondrian_ui_core::types::LayoutConstraint::LOOSE).width;
+            let mut cells = vec![
+                FlexChild::fixed(Box::new(toggle)),
+                FlexChild::flex(Box::new(title), 1.0),
+            ];
+            if suspended {
+                cells.push(FlexChild::fixed(Box::new(
+                    Label::new(text("extension-paused")).muted(),
+                )));
+            }
+            let line = FlexContainer::row(cells)
+                .with_gap(0.0)
+                .with_align_items(AlignItems::Center)
+                .with_padding(theme.spacing.sm)
+                .with_muted_surface();
+            items.push(FlexChild::fixed(Box::new(line)));
+            if expanded {
+                let details = FlexContainer::new(
+                    mondrian_ui_layout::FlexLayout {
+                        gap: theme.spacing.sm,
+                        padding: mondrian_ui_layout::constraint::RectInsets {
+                            left: inset,
+                            right: theme.spacing.sm,
+                            top: theme.spacing.xs,
+                            bottom: theme.spacing.md,
+                        },
+                        align_items: AlignItems::Stretch,
+                        ..mondrian_ui_layout::FlexLayout::column()
+                    },
+                    self.package_details(item, active.as_deref()),
+                );
+                items.push(FlexChild::fixed(Box::new(details)));
+            }
+        }
+        if items.is_empty() && !self.inventory.inventory.packages.is_empty() {
+            items.push(FlexChild::fixed(Box::new(
+                FlexContainer::row(vec![FlexChild::fixed(Box::new(
+                    Label::new(text("extension-empty")).muted(),
+                ))])
+                .with_justify_content(JustifyContent::Center)
+                .with_padding(theme.spacing.lg),
+            )));
+        }
+        items
+    }
+
+    fn package_details(&self, item: &Installed, active: Option<&Snapshot>) -> Vec<FlexChild> {
+        let mut items = Vec::new();
+        let effective = active.unwrap_or(&self.inventory);
+        let p = &item.package;
+        let text = |key: &str| self.labels.text(key);
+        let theme = mondrian_ui_theme::current_theme();
+        let spacing = &theme.spacing;
+        let label = |title: String| {
+            FlexChild::fixed(Box::new(
+                Label::new(title)
+                    .wrapped()
+                    .muted()
+                    .with_font_size(theme.typography.small.font_size)
+                    .with_padding(spacing.md + spacing.border_emphasis, 0.0),
+            ))
+        };
+        let button = |key: &str, intent: Intent| {
+            FlexChild::fixed(Box::new(
+                Button::new(text(key)).minimal().on_click(request(self.token, intent)),
+            ))
+        };
+        let row = |children| {
+            FlexChild::fixed(Box::new(
+                FlexContainer::row(children)
+                    .with_align_items(AlignItems::Center)
+                    .with_gap(spacing.sm)
+                    .stack_below(400.0),
+            ))
+        };
+        items.push(label(format!(
+            "{}  ·  v{}  ·  {}",
+            p.id,
+            p.revision,
+            self.publisher_label(p.publisher())
+        )));
+        if let Some((role, provider)) = p.worker_declaration() {
+            items.push(review_line(text(if role == Permission::ProvideRuntime {
+                "extension-provider-registration"
+            } else {
+                "extension-native-registration"
+            })));
+            let report = provider.inspect();
+            items.push(review_line(text(report.launch.label())));
+            if let Some(worker) = report.worker {
+                if let Some(bundle) = &worker.bundle {
+                    items.push(label(format!(
+                        "{} {:.2} MiB · {}",
+                        text("extension-worker-expanded"),
+                        bundle.expanded_bytes as f64 / (1024.0 * 1024.0),
+                        bundle.files
+                    )));
+                }
+                match super::runtime_images::stored_bytes(&self.path, worker) {
+                    Ok(Some(bytes)) => items.push(label(format!(
+                        "{} · {:.2} MiB",
+                        text("extension-worker-stored"),
+                        bytes as f64 / (1024.0 * 1024.0)
+                    ))),
+                    Ok(None) => items.push(label(text("extension-worker-missing"))),
+                    Err(_) => items.push(label(text("extension-worker-invalid"))),
+                }
+                items.push(button(
+                    Self::worker_import_label(worker),
+                    Intent::StageWorker(p.id.clone()),
+                ));
+            }
+        }
+        if effective.active_package(&p.id).is_some_and(Installed::has_temporary) {
+            items.push(label(text("extension-temporary-active")));
+        }
+        let suspended =
+            item.enabled && active.as_ref().is_some_and(|s| s.active_package(&p.id).is_none());
+        if suspended {
+            if let Some(report) = active.as_ref().and_then(|s| s.faults.get(&p.id)) {
+                items.push(label(text("extension-suspended")));
+                items.push(label(report.summary()));
+                items.push(button(
+                    "extension-copy-report",
+                    Intent::CopyFault(p.id.clone()),
+                ));
+            } else {
+                items.push(label(text("extension-suspended-dependency")));
+            }
+        }
+        let mut actions = Vec::new();
+        if p.permissions().next().is_some() {
+            actions.push(button(
+                "extension-permissions",
+                Intent::Permissions(p.id.clone()),
+            ));
+        }
+        if item.enabled && self.inventory.offers_clip_actions(p) {
+            if self.inventory.inventory.clip_actions.as_ref() == Some(&p.id) {
+                actions.push(button(
+                    "extension-default-clip-actions",
+                    Intent::ClipActions(super::clip_actions::DEFAULT.into()),
+                ));
+            } else if !suspended {
+                actions.push(button(
+                    "extension-use-clip-actions",
+                    Intent::ClipActions(p.id.clone()),
+                ));
+            }
+        }
+        actions.push(FlexChild::flex(
+            Box::new(Label::new("").with_padding(0.0, 0.0)),
+            1.0,
+        ));
+        actions.push(button("extension-remove", Intent::Remove(p.id.clone())));
+        items.push(row(actions));
+        if let Some(prior) = &item.previous {
+            items.push(row(vec![
+                button("extension-rollback", Intent::Rollback(p.id.clone())),
+                label(format!("v{}", prior.revision)),
+            ]));
+        }
+        items
+    }
+
     fn rebuild(&mut self) {
         self.token = Uuid::new_v4();
         let token = self.token;
         let text = |key: &str| self.labels.text(key);
-        let label = |title: String| FlexChild::fixed(Box::new(Label::new(title)));
+        let theme = mondrian_ui_theme::current_theme();
+        let label = |title: String| {
+            FlexChild::fixed(Box::new(
+                Label::new(title)
+                    .with_font_size(theme.typography.button.font_size)
+                    .with_padding(0.0, 3.0)
+                    .wrapped(),
+            ))
+        };
         let button = |key: &str, intent: Intent| {
             FlexChild::fixed(Box::new(
                 Button::new(text(key)).on_click(request(token, intent)),
             ))
         };
         let row = |children| FlexChild::fixed(Box::new(FlexContainer::row(children).with_gap(8.0)));
-        let mut header = vec![super::review::heading(text("extension-manager"))];
+        if let Section::Package(id) = &self.section
+            && self.inventory.inventory.find(id).is_none()
+        {
+            self.section = Section::Installed;
+        }
+        let browsing = matches!(self.page, Page::Browse);
+        let runtime = browsing && matches!(self.section, Section::Runtime { .. });
+        self.view.center_header = browsing
+            && !runtime
+            && self.inventory.inventory.packages.is_empty()
+            && !self.restart
+            && self.diagnostic.is_empty();
+        let mut header = Vec::new();
+        if runtime {
+            let back = AppIcon::CaretLeft
+                .text_button_or_label(text("extension-back"))
+                .minimal()
+                .on_click(request(token, Intent::Show(Section::Installed)));
+            header.push(row(vec![FlexChild::fixed(Box::new(back))]));
+        } else if browsing {
+            header.push(self.toolbar());
+        } else {
+            header.push(super::review::heading(text("extension-manager")));
+        }
         if self.restart {
             header.push(label(text("extension-restart")));
         }
@@ -887,34 +1267,12 @@ impl Manager {
                 button("extension-apply", Intent::Confirm),
             ]);
         } else {
-            let input = TextInput::new(text("extension-search"))
-                .with_text(self.query.clone())
-                .on_commit(move |q| request(token, Intent::Search(q.to_owned())));
-            header.push(row(vec![
-                FlexChild::flex(Box::new(input), 1.0),
-                button("extension-pick", Intent::Pick),
-                button("menu-reload-extensions", Intent::Refresh),
-            ]));
-            let official = super::provider::OFFICIAL_WEB_ID;
-            let engine = super::provider::official_web_engine();
-            let title = text("extension-runtime-official");
-            if official.contains(&self.query)
-                || engine.to_lowercase().contains(&self.query)
-                || title.to_lowercase().contains(&self.query)
-            {
-                items.push(label(official.into()));
-                items.extend(
-                    self.runtime_review(&self.inventory, official).into_iter().map(review_line),
-                );
-                let disabled = self.inventory.inventory.web_runtime.disabled;
-                items.push(button(
-                    if disabled {
-                        "extension-enable"
-                    } else {
-                        "extension-disable"
-                    },
-                    Intent::OfficialWeb(disabled),
-                ));
+            let spacer = || FlexChild::flex(Box::new(Label::new("").with_padding(0.0, 0.0)), 1.0);
+            if let Section::Runtime { diagnostics } = self.section {
+                let enabled = !self.inventory.inventory.web_runtime.disabled;
+                let toggle = Checkbox::new(text("extension-web-settings"), enabled)
+                    .on_change(move |on| request(token, Intent::OfficialWeb(on)));
+                items.push(FlexChild::fixed(Box::new(toggle)));
                 #[cfg(windows)]
                 {
                     let deployment = super::provider::official_web_deployment(
@@ -932,22 +1290,25 @@ impl Manager {
                         } else {
                             "extension-web-files-missing"
                         };
-                        items.push(label(format!(
-                            "v{} · {} · {:.1} MiB / {:.1} MiB",
-                            offer.version,
-                            text(status),
-                            offer.download_bytes as f64 / (1024. * 1024.),
-                            offer.installed_bytes as f64 / (1024. * 1024.)
-                        )));
-                        items.push(review_line(offer.download_url.clone()));
-                        items.push(button(
-                            "extension-web-download",
-                            Intent::OfficialWebDownload(offer.version.into()),
-                        ));
-                        let mut actions = vec![button(
-                            "extension-web-archive-install",
-                            Intent::OfficialWebInstall(offer.version.into()),
+                        let version = if !offer.installed && !offer.retirement_pending {
+                            format!("v{}", offer.version)
+                        } else {
+                            format!("v{}  ·  {}", offer.version, text(status))
+                        };
+                        let mut actions = vec![FlexChild::flex(
+                            Box::new(Label::new(version).wrapped()),
+                            1.0,
                         )];
+                        if !offer.installed && !offer.retirement_pending {
+                            actions.push(button(
+                                "extension-web-download",
+                                Intent::OfficialWebDownload(offer.version.into()),
+                            ));
+                            actions.push(button(
+                                "extension-web-archive-install",
+                                Intent::OfficialWebInstall(offer.version.into()),
+                            ));
+                        }
                         if offer.installed && !current {
                             actions.push(button(
                                 "extension-web-select-version",
@@ -960,7 +1321,24 @@ impl Manager {
                                 Intent::OfficialWebRemove(offer.version.into()),
                             ));
                         }
-                        items.push(row(actions));
+                        items.push(FlexChild::fixed(Box::new(
+                            FlexContainer::row(actions)
+                                .with_align_items(AlignItems::Center)
+                                .with_gap(theme.spacing.sm)
+                                .with_padding(theme.spacing.sm)
+                                .with_muted_surface()
+                                .stack_below(460.0),
+                        )));
+                        if diagnostics {
+                            items.push(review_line(format!(
+                                "{} {:.1} MiB  ·  {} {:.1} MiB",
+                                text("extension-web-download-cost"),
+                                offer.download_bytes as f64 / (1024. * 1024.),
+                                text("extension-web-install-cost"),
+                                offer.installed_bytes as f64 / (1024. * 1024.)
+                            )));
+                            items.push(review_line(offer.download_url.clone()));
+                        }
                     }
                     if deployment.previous.as_ref().is_some_and(|version| {
                         deployment
@@ -974,117 +1352,29 @@ impl Manager {
                         ));
                     }
                 }
+                items.push(row(vec![
+                    button(
+                        if diagnostics {
+                            "extension-web-hide-diagnostics"
+                        } else {
+                            "extension-web-diagnostics"
+                        },
+                        Intent::Show(Section::Runtime { diagnostics: !diagnostics }),
+                    ),
+                    spacer(),
+                ]));
+                if diagnostics {
+                    let official = super::provider::OFFICIAL_WEB_ID;
+                    items.push(label(official.into()));
+                    items.extend(
+                        self.runtime_review(&self.inventory, official).into_iter().map(review_line),
+                    );
+                }
+                footer = row(Vec::new());
+            } else {
+                items = self.installed_rows();
+                footer = row(Vec::new());
             }
-            for item in &self.inventory.inventory.packages {
-                let p = &item.package;
-                if !p.id.contains(&self.query)
-                    && !p
-                        .commands
-                        .iter()
-                        .map(|c| &c.title)
-                        .chain(p.windows.iter().map(|w| &w.title))
-                        .any(|t| t.to_lowercase().contains(&self.query))
-                {
-                    continue;
-                }
-                items.push(label(p.id.clone()));
-                items.push(review_line(self.publisher_label(item.package.publisher())));
-                if let Some((role, provider)) = p.worker_declaration() {
-                    items.push(review_line(text(if role == Permission::ProvideRuntime {
-                        "extension-provider-registration"
-                    } else {
-                        "extension-native-registration"
-                    })));
-                    let report = provider.inspect();
-                    items.push(review_line(text(report.launch.label())));
-                    if let Some(worker) = report.worker {
-                        if let Some(bundle) = &worker.bundle {
-                            items.push(label(format!(
-                                "{} {:.2} MiB · {}",
-                                text("extension-worker-expanded"),
-                                bundle.expanded_bytes as f64 / (1024.0 * 1024.0),
-                                bundle.files
-                            )));
-                        }
-                        match super::runtime_images::stored_bytes(&self.path, worker) {
-                            Ok(Some(bytes)) => items.push(label(format!(
-                                "{} · {:.2} MiB",
-                                text("extension-worker-stored"),
-                                bytes as f64 / (1024.0 * 1024.0)
-                            ))),
-                            Ok(None) => items.push(label(text("extension-worker-missing"))),
-                            Err(_) => items.push(label(text("extension-worker-invalid"))),
-                        }
-                        items.push(button(
-                            Self::worker_import_label(worker),
-                            Intent::StageWorker(p.id.clone()),
-                        ));
-                    }
-                }
-                if effective.active_package(&p.id).is_some_and(Installed::has_temporary) {
-                    items.push(label(text("extension-temporary-active")));
-                }
-                items.push(FlexChild::fixed(Box::new(
-                    Label::new(self.details(item)).muted(),
-                )));
-                let suspended = item.enabled
-                    && active.as_ref().is_some_and(|s| s.active_package(&p.id).is_none());
-                if suspended {
-                    if let Some(report) = active.as_ref().and_then(|s| s.faults.get(&p.id)) {
-                        items.push(label(text("extension-suspended")));
-                        items.push(label(report.summary()));
-                        items.push(button(
-                            "extension-copy-report",
-                            Intent::CopyFault(p.id.clone()),
-                        ));
-                    } else {
-                        items.push(label(text("extension-suspended-dependency")));
-                    }
-                }
-                let mut actions = vec![button(
-                    if item.enabled {
-                        "extension-disable"
-                    } else {
-                        "extension-enable"
-                    },
-                    Intent::Enable(p.id.clone(), !item.enabled),
-                )];
-                if p.permissions().next().is_some() {
-                    actions.push(button(
-                        "extension-permissions",
-                        Intent::Permissions(p.id.clone()),
-                    ));
-                }
-                actions.push(button("extension-remove", Intent::Remove(p.id.clone())));
-                items.push(row(actions));
-                if item.enabled && self.inventory.offers_clip_actions(p) {
-                    if self.inventory.inventory.clip_actions.as_ref() == Some(&p.id) {
-                        items.push(button(
-                            "extension-default-clip-actions",
-                            Intent::ClipActions(super::clip_actions::DEFAULT.into()),
-                        ));
-                    } else if !suspended {
-                        items.push(button(
-                            "extension-use-clip-actions",
-                            Intent::ClipActions(p.id.clone()),
-                        ));
-                    }
-                }
-                if let Some(prior) = &item.previous {
-                    items.push(row(vec![
-                        button("extension-rollback", Intent::Rollback(p.id.clone())),
-                        label(format!("v{}", prior.revision)),
-                    ]));
-                }
-            }
-            if items.is_empty() {
-                items.push(label(text("extension-empty")));
-            }
-            footer = FlexChild::fixed(Box::new(
-                Button::new(text("extension-done"))
-                    .primary()
-                    .on_click(app_shell_close_modal_action()),
-            ));
         }
         self.view.set(header, items, footer);
     }

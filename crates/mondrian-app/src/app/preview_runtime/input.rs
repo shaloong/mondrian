@@ -94,6 +94,7 @@ impl<'a> PreviewProxySelectionSnapshot<'a> {
 pub(crate) struct PreviewAuthoringSnapshot<'a> {
     session_id: AuthoringSessionId,
     author_generation: u64,
+    last_committed_relink: Option<u64>,
     sequences: &'a SequenceCollection,
     color_environment: &'a ProjectColorEnvironment,
     asset_library: &'a AssetLibrary,
@@ -105,6 +106,7 @@ impl<'a> PreviewAuthoringSnapshot<'a> {
     pub(crate) fn new(
         session_id: AuthoringSessionId,
         author_generation: u64,
+        last_committed_relink: Option<u64>,
         sequences: &'a SequenceCollection,
         color_environment: &'a ProjectColorEnvironment,
         asset_library: &'a AssetLibrary,
@@ -113,6 +115,7 @@ impl<'a> PreviewAuthoringSnapshot<'a> {
         Self {
             session_id,
             author_generation,
+            last_committed_relink,
             sequences,
             color_environment,
             asset_library,
@@ -513,6 +516,11 @@ impl<'a> PreviewExecutionSnapshot<'a> {
     /// Process-local open-session identity used to scope prepared execution.
     pub(crate) fn authoring_session_id(&self) -> Option<AuthoringSessionId> {
         self.authoring().map(PreviewAuthoringSnapshot::session_id)
+    }
+
+    /// Last successful media replacement observed by this open authoring session.
+    pub(super) fn last_committed_relink(&self) -> Option<u64> {
+        self.authoring().and_then(|author| author.last_committed_relink)
     }
 
     /// Coherently sampled Playback facts.

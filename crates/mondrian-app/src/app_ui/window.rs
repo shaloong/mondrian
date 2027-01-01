@@ -5,6 +5,7 @@
 //! bridge between widget-dispatched actions and `AppState`.
 
 mod display_contract;
+mod gesture;
 mod redraw;
 use display_contract::*;
 mod viewer_diagnostics;
@@ -1918,6 +1919,7 @@ struct AppUiWindowSession {
     router: EventRouter,
     ui_runtime: WinitUiRuntime,
     last_cursor: Point,
+    gestures: gesture::GestureInput,
     openfx_input: super::openfx_input::OpenFxViewerInput,
     last_window_cursor_icon: Option<winit::window::CursorIcon>,
     current_bounds: std::cell::Cell<Rect>,
@@ -2410,7 +2412,7 @@ fn prepare_initial_window_candidate(
     catch_pre_active_window_construction(deadline, |last_stage, viewer_gpu_startup| {
         let startup_window = Arc::new(
             event_loop
-                .create_window(window_attributes_for_role(role))
+                .create_window(window_attributes_for_role(role, event_loop, None))
                 .map_err(|error| format!("could not create startup Window: {error}"))?,
         );
         *last_stage = AppUiPreActiveWindowStartupStage::WindowCreated;
@@ -2662,8 +2664,12 @@ fn reopen_window_surface_and_device(
     // initial Window startup does. Errors and panics retain the same raw receipt.
     let candidate = catch_pre_active_window_construction(deadline, |stage, startup_owner| {
         let next_window = Arc::new(
-            elwt.create_window(window_attributes_for_role(session.role))
-                .map_err(|error| error.to_string())?,
+            elwt.create_window(window_attributes_for_role(
+                session.role,
+                elwt,
+                Some(session),
+            ))
+            .map_err(|error| error.to_string())?,
         );
         *stage = AppUiPreActiveWindowStartupStage::WindowCreated;
         let next_surface = instance
@@ -2731,6 +2737,7 @@ fn reopen_window_surface_and_device(
             }
         };
     let (mut retired_session, bounds) = activated.into_parts();
+    retired_session.workspace_placement = session.workspace_placement;
     // After this swap the outer session owns the candidate even if retirement
     // or publication fails. Always close the old owner before inspecting facts.
     let (shutdown_receipt_json, shutdown_receipt_sha256) = with_window_candidate_installed(
@@ -3686,6 +3693,7 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     }
 
                     WindowEvent::Focused(false) => {
+                        session.gestures = gesture::GestureInput::default();
                         session.openfx_input.window_blur();
                         host.cancel_live_openfx_edits();
                         reset_modifiers_on_window_focus_loss(&mut session.modifiers_state);
@@ -3809,6 +3817,8 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     }
 
                     WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                        let events = session.gestures.cancel();
+                        route_gesture_events(&mut host, session, events, &dispatch_action);
                         let size = session.window.inner_size();
                         tracing::debug!(
                             scale_factor,
@@ -3905,8 +3915,11 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     }
 
                     WindowEvent::CursorMoved { position, .. } => {
-                        session.last_cursor =
-                            UiWindowCoordinates::from_window(&session.window).point(position);
+                        let point = UiWindowCoordinates::from_window(&session.window).point(position);
+                        if session.gestures.mouse_echo(point, Instant::now()) {
+                            return;
+                        }
+                        session.last_cursor = point;
                         session
                             .ui_runtime
                             .update_eyedropper_preview_at_window_point(
@@ -3941,6 +3954,9 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     }
 
                     WindowEvent::MouseInput { state, button, .. } => {
+                        if session.gestures.mouse_echo(session.last_cursor, Instant::now()) {
+                            return;
+                        }
                         if state == ElementState::Pressed
                             && button == winit::event::MouseButton::Left
                             && let Some(direction) = window_resize_direction(session)
@@ -3985,30 +4001,28 @@ fn run_app_ui_with_initial_state_on_event_loop(
                         session.window.request_redraw();
                     }
 
-                    WindowEvent::MouseWheel { delta, .. } => {
-                        let _ = session.ui_runtime.route_window_event(
-                            &session.window,
-                            &mut session.router,
+                    event @ (WindowEvent::Touch(_) | WindowEvent::PinchGesture { .. }
+                        | WindowEvent::PanGesture { .. } | WindowEvent::MouseWheel { .. }) => {
+                        let events = session.gestures.translate(
+                            &event,
+                            UiWindowCoordinates::from_window(&session.window),
+                            session.last_cursor,
+                            session.modifiers_state,
                             host.active_root_mut(),
-                            UiEvent::MouseWheel {
-                                delta: UiWindowCoordinates::from_window(&session.window)
-                                    .scroll_delta(delta),
-                                position: session.last_cursor,
-                                modifiers: session.modifiers_state,
-                            },
-                            &dispatch_action,
                         );
-                        drain_actions_and_sync_window_session(
-                            &mut host,
-                            &pending_actions,
-                            &platform,
-                            elwt,
-                            instance,
-                            adapter,
-                            device,
-                            session,
-                        );
-                        session.window.request_redraw();
+                        if !events.is_empty() {
+                            let released = route_gesture_events(&mut host, session, events, &dispatch_action);
+                            if released || session.router.captured().is_none() || host.has_transient_interaction() {
+                                drain_actions_and_sync_window_session(
+                                    &mut host, &pending_actions, &platform, elwt,
+                                    instance, adapter, device, session,
+                                );
+                            }
+                            if released {
+                                host.sync_workspace_layout_from_root();
+                            }
+                            session.window.request_redraw();
+                        }
                     }
 
                     _ => {}
@@ -4016,6 +4030,20 @@ fn run_app_ui_with_initial_state_on_event_loop(
             }
 
             Event::AboutToWait => {
+                if let Some(deadline) = session.gestures.deadline() {
+                    let now = Instant::now();
+                    if now < deadline {
+                        elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), deadline));
+                    } else {
+                        let events = session.gestures.hold(now);
+                        route_gesture_events(&mut host, session, events, &dispatch_action);
+                        drain_actions_and_sync_window_session(
+                            &mut host, &pending_actions, &platform, elwt,
+                            instance, adapter, device, session,
+                        );
+                        session.window.request_redraw();
+                    }
+                }
                 if let Err(error) = session.observe_surface_acquisitions() {
                     session.event_loop_failure = Some(error);
                     elwt.exit();
@@ -5205,6 +5233,7 @@ impl AppUiPreparedWindowSession {
             ),
             ui_runtime: WinitUiRuntime::new(),
             last_cursor: Point::new(0.0, 0.0),
+            gestures: gesture::GestureInput::default(),
             openfx_input: super::openfx_input::OpenFxViewerInput::default(),
             last_window_cursor_icon: None,
             current_bounds: std::cell::Cell::new(bounds),
@@ -5529,6 +5558,7 @@ fn sync_window_session_role(
         // remain in this session until their existing completion gates release them.
         clear_viewer_spatial_presentation(session, host);
         session.ui_runtime.reset_for_root_change(&session.window);
+        session.gestures = gesture::GestureInput::default();
         session.router = build_event_router(
             host.active_root().id(),
             &host.preferences().shortcut_overrides,
@@ -5590,7 +5620,6 @@ impl Default for WorkspaceWindowPlacement {
 
 impl WorkspaceWindowPlacement {
     // Give an oversized workspace a usable restore size beneath the maximized window.
-    #[cfg(any(windows, test))]
     fn fitted(
         self,
         available: winit::dpi::LogicalSize<f64>,
@@ -5710,7 +5739,11 @@ fn replace_window_session(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let old_role = session.role;
     let old_surface_generation = session.surface_generation_id;
-    let window = Arc::new(elwt.create_window(window_attributes_for_role(role))?);
+    if old_role == AppUiWindowRole::Workspace {
+        session.workspace_placement.observe(&session.window);
+    }
+    let attrs = window_attributes_for_role(role, elwt, Some(session));
+    let window = Arc::new(elwt.create_window(attrs)?);
     let surface = instance.create_surface(window.clone())?;
     let queue = session.renderer_queue.clone();
     let prepared = AppUiPreparedWindowSession::prepare(
@@ -5718,6 +5751,7 @@ fn replace_window_session(
     )?;
     let activated = prepared.activate(None)?;
     let (mut next_session, bounds) = activated.into_parts();
+    next_session.workspace_placement = session.workspace_placement;
     // Native-window replacement does not replace the wgpu device generation.
     // The complete candidate is prepared before the active Window is hidden or
     // its publication authority is revoked.
@@ -5889,11 +5923,57 @@ fn winit_theme_to_theme_preset(theme: Option<winit::window::Theme>) -> ThemePres
     }
 }
 
-fn window_attributes_for_role(role: AppUiWindowRole) -> winit::window::WindowAttributes {
+fn window_attributes_for_role(
+    role: AppUiWindowRole,
+    event_loop: &winit::event_loop::ActiveEventLoop,
+    previous: Option<&AppUiWindowSession>,
+) -> winit::window::WindowAttributes {
+    let placement = previous.map(|s| s.workspace_placement).unwrap_or_default();
+    // The initial Windows HWND is fitted to its actual working area after creation.
+    if cfg!(windows) && previous.is_none() {
+        return fitted_window_attributes(role, placement, None);
+    }
+    // A replacement surface must fit before its first layout. Wayland can report a
+    // current output without identifying a primary one.
+    let monitor = previous
+        .and_then(|session| session.window.current_monitor())
+        .or_else(|| event_loop.primary_monitor())
+        .or_else(|| event_loop.available_monitors().next());
+    let available = monitor.and_then(|monitor| {
+        let size = monitor.size();
+        let scale = monitor.scale_factor();
+        (size.width > 0 && size.height > 0 && scale.is_finite() && scale > 0.0)
+            .then(|| size.to_logical(scale))
+    });
+    fitted_window_attributes(role, placement, available)
+}
+
+fn fitted_window_attributes(
+    role: AppUiWindowRole,
+    placement: WorkspaceWindowPlacement,
+    available: Option<winit::dpi::LogicalSize<f64>>,
+) -> winit::window::WindowAttributes {
     let chrome = window_chrome_for_role(role);
+    let limit = |mut size: winit::dpi::LogicalSize<f64>| {
+        if let Some(area) = available {
+            size.width = size.width.min(area.width);
+            size.height = size.height.min(area.height);
+        }
+        size
+    };
+    let (size, maximize) = match role {
+        AppUiWindowRole::Startup => (limit(logical_size(chrome.width, chrome.height)), false),
+        AppUiWindowRole::Workspace => {
+            let (normal, oversized) = available
+                .map(|area| placement.fitted(area))
+                .unwrap_or((placement.normal_size, false));
+            (normal, placement.maximized || oversized)
+        }
+    };
     let mut attrs = winit::window::Window::default_attributes()
         .with_title(chrome.title)
-        .with_inner_size(logical_size(chrome.width, chrome.height))
+        .with_inner_size(size)
+        .with_maximized(maximize)
         .with_transparent(chrome.transparent)
         .with_decorations(chrome.decorations)
         .with_resizable(chrome.resizable)
@@ -5902,10 +5982,10 @@ fn window_attributes_for_role(role: AppUiWindowRole) -> winit::window::WindowAtt
         attrs = attrs.with_window_icon(Some(icon));
     }
     if let Some((w, h)) = chrome.min_size {
-        attrs = attrs.with_min_inner_size(logical_size(w, h));
+        attrs = attrs.with_min_inner_size(limit(logical_size(w, h)));
     }
     if let Some((w, h)) = chrome.max_size {
-        attrs = attrs.with_max_inner_size(logical_size(w, h));
+        attrs = attrs.with_max_inner_size(limit(logical_size(w, h)));
     }
     attrs
 }
@@ -5933,6 +6013,35 @@ fn apply_window_corner_preference(
     preference: WindowCornerPreference,
 ) {
     platform_window_chrome::apply_window_corner_preference(window, preference);
+}
+
+fn route_gesture_events(
+    host: &mut AppUiHost,
+    session: &mut AppUiWindowSession,
+    events: Vec<UiEvent>,
+    dispatch: &dyn Fn(mondrian_editor_state::Action),
+) -> bool {
+    let mut released = false;
+    for event in events {
+        match &event {
+            UiEvent::MouseMove { position, .. }
+            | UiEvent::MouseDown { position, .. }
+            | UiEvent::MouseUp { position, .. } => {
+                session.last_cursor = *position;
+                if offer_window_openfx_pointer(host, session, &event, dispatch) {
+                    continue;
+                }
+                released |= matches!(event, UiEvent::MouseUp { button: MouseButton::Left, .. });
+            }
+            UiEvent::FocusLost => {
+                session.openfx_input.window_blur();
+                host.cancel_live_openfx_edits();
+            }
+            _ => {}
+        }
+        route_window_widget_pointer(host, session, event, dispatch);
+    }
+    released
 }
 
 fn route_window_widget_pointer(

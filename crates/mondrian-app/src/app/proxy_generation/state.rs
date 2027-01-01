@@ -193,6 +193,15 @@ impl ProxyGenerationState {
             && attempt.generation == self.generation
         {
             return match attempt.phase {
+                ProxyAttemptPhase::Queued
+                    if !self.dispatch_enabled
+                        || (!self.automatic_dispatch_enabled
+                            && attempt.origin != ProxyGenerationOrigin::User) =>
+                {
+                    ProxyGenerationPresentation::WaitingForResources {
+                        can_prioritize: self.dispatch_enabled,
+                    }
+                }
                 ProxyAttemptPhase::Queued => ProxyGenerationPresentation::Queued,
                 ProxyAttemptPhase::Running if attempt.resource_yield_requested => {
                     ProxyGenerationPresentation::Yielding

@@ -15,7 +15,7 @@ use mondrian_ui_layout::AlignItems;
 use mondrian_ui_theme::current_theme;
 use mondrian_ui_widgets::{
     Button, FlexChild, FlexContainer, Label, NumberInput, PropertyPanel, PropertyPanelOptions,
-    PropertyRow, PropertySection, TextInput,
+    PropertyRow, PropertySection, ScrollView, TextInput,
 };
 use std::path::PathBuf;
 
@@ -32,27 +32,23 @@ struct PaneControls {
     capacity: WidgetId,
     reserve: WidgetId,
     policy: WidgetId,
-    active_root: WidgetId,
-    budget: WidgetId,
-    usage: WidgetId,
-    maintenance: WidgetId,
+    summary: WidgetId,
     clear_button: WidgetId,
-    error: WidgetId,
 }
 
 pub(super) struct CachePreferencesPane {
-    pub(super) panel: PropertyPanel,
+    pub(super) panel: ScrollView,
     model: CachePreferencesModel,
     locale: AppUiLocale,
     status: PaneControls,
 }
 
-fn caption(localizer: &Localizer, key: &str) -> Label {
-    Label::new(localizer.text(key)).with_padding(0.0, 0.0)
-}
-
 fn status_label() -> Label {
-    Label::new("").muted().with_padding(0.0, 0.0)
+    Label::new("")
+        .muted()
+        .wrapped()
+        .with_font_size(current_theme().typography.button.font_size)
+        .with_padding(0.0, 0.0)
 }
 
 fn full_row(widget: impl Widget + 'static) -> PropertyRow {
@@ -119,16 +115,12 @@ impl CachePreferencesPane {
         reserve.set_accessible_name(Some(localizer.text("preferences-cache-reserve")));
         let reset =
             Button::new(localizer.text("preferences-cache-reset"))
-                .secondary()
+                .minimal()
                 .on_click(action(PreviewCachePreferencesAction::Change(
                     PreviewCachePolicyChange::Reset,
                 )));
         let policy_label = status_label();
-        let active_root = status_label();
-        let budget = status_label();
-        let usage = status_label();
-        let maintenance = status_label();
-        let error = status_label();
+        let summary = status_label();
         let clear = Button::new(localizer.text("preferences-cache-clear"))
             .secondary()
             .on_click(action(PreviewCachePreferencesAction::Clear));
@@ -137,14 +129,22 @@ impl CachePreferencesPane {
             capacity: capacity.id(),
             reserve: reserve.id(),
             policy: policy_label.id(),
-            active_root: active_root.id(),
-            budget: budget.id(),
-            usage: usage.id(),
-            maintenance: maintenance.id(),
+            summary: summary.id(),
             clear_button: clear.id(),
-            error: error.id(),
         };
-        let saved = PropertySection::new(localizer.text("preferences-cache-policy"))
+        let spacing = &current_theme().spacing;
+        let actions = |label: Label, button: Button| {
+            full_row(
+                FlexContainer::row(vec![
+                    FlexChild::flex(Box::new(label), 1.0),
+                    FlexChild::fixed(Box::new(button)),
+                ])
+                .with_gap(spacing.md)
+                .with_align_items(AlignItems::Center)
+                .stack_below(340.0),
+            )
+        };
+        let saved = PropertySection::new("")
             .with_row(PropertyRow::new(
                 localizer.text("preferences-cache-directory"),
                 Box::new(directory_row),
@@ -163,34 +163,24 @@ impl CachePreferencesPane {
                 )
                 .with_height(current_theme().spacing.inspector_transform_row_height),
             )
-            .with_row(full_row(reset))
-            .with_row(full_row(policy_label))
-            .with_row(full_row(error));
+            .with_row(actions(policy_label, reset));
         let active = PropertySection::new(localizer.text("preferences-cache-runtime"))
-            .with_row(full_row(caption(
-                &localizer,
-                "preferences-cache-active-root",
-            )))
-            .with_row(full_row(active_root))
-            .with_row(full_row(budget))
-            .with_row(full_row(usage))
-            .with_row(full_row(clear))
-            .with_row(full_row(maintenance))
-            .with_row(full_row(caption(
-                &localizer,
-                "preferences-cache-clear-scope",
-            )));
+            .with_row(actions(summary, clear));
         let panel = PropertyPanel::with_options(
             localizer.text("preferences-tab-cache"),
             PropertyPanelOptions {
                 margin: 0.0,
-                label_width: current_theme().spacing.property_row_height * 5.0,
+                label_width: spacing.property_row_height * 5.0,
+                row_height: spacing.inspector_transform_row_height,
                 ..PropertyPanelOptions::default()
             },
         )
         .with_embedded_panel_chrome()
+        .on_dialog_surface()
+        .with_row_gap(spacing.xs)
         .with_section(saved)
         .with_section(active);
+        let panel = ScrollView::new(Some(Box::new(panel)));
         let mut pane = Self { panel, model, locale, status };
         pane.refresh_status(&localizer);
         pane
@@ -275,11 +265,7 @@ impl CachePreferencesPane {
             .and_then(|saved| saved.as_ref().ok())
             .and_then(|policy| policy.resolved_config().ok());
         let runtime = &self.model.runtime;
-        let expected = if saved_config.is_some() && saved_config == runtime.active_config {
-            localizer.text("preferences-cache-policy-active")
-        } else {
-            localizer.text("preferences-cache-policy-next-start")
-        };
+        let pending = saved_config.is_some() && saved_config != runtime.active_config;
         let active = runtime.active_config.as_ref().map_or_else(
             || {
                 runtime.start_failure.as_ref().map_or_else(
@@ -287,14 +273,21 @@ impl CachePreferencesPane {
                     |detail| localizer.format_text("preferences-cache-failed", "error", detail),
                 )
             },
-            |config| config.root.display().to_string(),
+            |config| {
+                if pending
+                    || self
+                        .model
+                        .saved
+                        .as_ref()
+                        .and_then(|s| s.as_ref().ok())
+                        .is_some_and(|s| s.directory.is_none())
+                {
+                    config.root.display().to_string()
+                } else {
+                    String::new()
+                }
+            },
         );
-        let budget = runtime.active_config.as_ref().map_or_else(String::new, |config| {
-            let mut args = fluent_bundle::FluentArgs::new();
-            args.set("capacity", (config.max_disk_bytes / GIB).to_string());
-            args.set("reserve", (config.min_free_bytes / GIB).to_string());
-            localizer.format("preferences-cache-active-budget", Some(&args))
-        });
         let usage = if runtime.active_config.is_some() {
             let mut args = fluent_bundle::FluentArgs::new();
             args.set(
@@ -305,8 +298,6 @@ impl CachePreferencesPane {
                 ),
             );
             args.set("entries", runtime.diagnostics.resident_entries.to_string());
-            args.set("hits", runtime.diagnostics.hits.to_string());
-            args.set("misses", runtime.diagnostics.misses.to_string());
             localizer.format("preferences-cache-usage", Some(&args))
         } else {
             String::new()
@@ -332,15 +323,20 @@ impl CachePreferencesPane {
             .map_or_else(String::new, |detail| {
                 localizer.format_text("preferences-cache-failed", "error", detail)
             });
+        let policy = if !error.is_empty() {
+            error
+        } else if pending {
+            localizer.text("preferences-cache-policy-next-start")
+        } else {
+            String::new()
+        };
+        let summary = [usage, active, maintenance]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut tree = WidgetTreeView::new(&mut self.panel);
-        for (id, value) in [
-            (self.status.policy, expected),
-            (self.status.active_root, active),
-            (self.status.budget, budget),
-            (self.status.usage, usage),
-            (self.status.maintenance, maintenance),
-            (self.status.error, error),
-        ] {
+        for (id, value) in [(self.status.policy, policy), (self.status.summary, summary)] {
             if let Some(label) = tree
                 .get_mut(id)
                 .and_then(Widget::as_any_mut)

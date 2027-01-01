@@ -38,7 +38,6 @@ pub enum ShellModal {
     SequenceSettings(Box<SequenceSettingsDialog>),
     MusicalTime(Box<crate::app_ui::musical_time_dialog::MusicalTimeDialog>),
     EffectImageInputs(Box<super::effect_image_inputs_dialog::EffectImageInputsDialog>),
-    ExtensionManager(Box<super::extensions::Manager>),
     ExtensionScript(Box<super::extensions::ScriptEditor>),
     ExtensionPreview(Box<super::extensions::Preview>),
     ExtensionComputing(Box<super::extensions::ReviewSurface>),
@@ -49,6 +48,7 @@ pub enum ShellModal {
     /// Focused animation editor for the selected clip's transform channels.
     LayerCurves(Box<super::panels::LayerCurves>),
     WorkspaceName(Box<super::workspace_dialog::WorkspaceNameDialog>),
+    ProjectPrompt(Box<super::project_prompt::ProjectPrompt>),
 }
 
 impl ShellModal {
@@ -288,7 +288,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.id(),
             Self::MusicalTime(dialog) => dialog.id(),
             Self::EffectImageInputs(dialog) => dialog.id(),
-            Self::ExtensionManager(dialog) => dialog.view.id(),
             Self::ExtensionPreview(dialog) => dialog.view.id(),
             Self::ExtensionComputing(dialog) => dialog.id(),
             Self::ExtensionScript(dialog) => dialog.view().id(),
@@ -297,6 +296,7 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.id(),
             Self::LayerCurves(dialog) => dialog.id(),
             Self::WorkspaceName(dialog) => dialog.id(),
+            Self::ProjectPrompt(dialog) => dialog.id(),
         }
     }
 
@@ -314,7 +314,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.measure(constraint),
             Self::MusicalTime(dialog) => dialog.measure(constraint),
             Self::EffectImageInputs(dialog) => dialog.measure(constraint),
-            Self::ExtensionManager(dialog) => dialog.view.measure(constraint),
             Self::ExtensionPreview(dialog) => dialog.view.measure(constraint),
             Self::ExtensionComputing(dialog) => dialog.measure(constraint),
             Self::ExtensionScript(dialog) => dialog.view().measure(constraint),
@@ -323,6 +322,7 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.measure(constraint),
             Self::LayerCurves(dialog) => dialog.measure(constraint),
             Self::WorkspaceName(dialog) => dialog.measure(constraint),
+            Self::ProjectPrompt(dialog) => dialog.measure(constraint),
         }
     }
 
@@ -340,7 +340,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.layout(bounds),
             Self::MusicalTime(dialog) => dialog.layout(bounds),
             Self::EffectImageInputs(dialog) => dialog.layout(bounds),
-            Self::ExtensionManager(dialog) => dialog.view.layout(bounds),
             Self::ExtensionPreview(dialog) => dialog.view.layout(bounds),
             Self::ExtensionComputing(dialog) => dialog.layout(bounds),
             Self::ExtensionScript(dialog) => dialog.view_mut().layout(bounds),
@@ -349,6 +348,7 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.layout(bounds),
             Self::LayerCurves(dialog) => dialog.layout(bounds),
             Self::WorkspaceName(dialog) => dialog.layout(bounds),
+            Self::ProjectPrompt(dialog) => dialog.layout(bounds),
         }
     }
 
@@ -366,7 +366,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.event(event, ctx),
             Self::MusicalTime(dialog) => dialog.event(event, ctx),
             Self::EffectImageInputs(dialog) => dialog.event(event, ctx),
-            Self::ExtensionManager(dialog) => dialog.view.event(event, ctx),
             Self::ExtensionPreview(dialog) => dialog.view.event(event, ctx),
             Self::ExtensionComputing(dialog) => dialog.event(event, ctx),
             Self::ExtensionScript(dialog) => dialog.view_mut().event(event, ctx),
@@ -375,6 +374,16 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.event(event, ctx),
             Self::LayerCurves(dialog) => dialog.event(event, ctx),
             Self::WorkspaceName(dialog) => dialog.event(event, ctx),
+            Self::ProjectPrompt(dialog) => dialog.event(event, ctx),
+        }
+    }
+
+    fn after_child_event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        // The modal occupies the dialog's place in the tree. Forward edits
+        // while the destination still owns focus, before the first click.
+        match self {
+            Self::PanelDetails(dialog) => dialog.after_child_event(event, ctx),
+            _ => EventResult::Ignored,
         }
     }
 
@@ -392,7 +401,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.paint(ctx),
             Self::MusicalTime(dialog) => dialog.paint(ctx),
             Self::EffectImageInputs(dialog) => dialog.paint(ctx),
-            Self::ExtensionManager(dialog) => dialog.view.paint(ctx),
             Self::ExtensionPreview(dialog) => dialog.view.paint(ctx),
             Self::ExtensionComputing(dialog) => dialog.paint(ctx),
             Self::ExtensionScript(dialog) => dialog.view().paint(ctx),
@@ -401,6 +409,7 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.paint(ctx),
             Self::LayerCurves(dialog) => dialog.paint(ctx),
             Self::WorkspaceName(dialog) => dialog.paint(ctx),
+            Self::ProjectPrompt(dialog) => dialog.paint(ctx),
         }
     }
 
@@ -418,7 +427,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.hit_test(point),
             Self::MusicalTime(dialog) => dialog.hit_test(point),
             Self::EffectImageInputs(dialog) => dialog.hit_test(point),
-            Self::ExtensionManager(dialog) => dialog.view.hit_test(point),
             Self::ExtensionPreview(dialog) => dialog.view.hit_test(point),
             Self::ExtensionComputing(dialog) => dialog.hit_test(point),
             Self::ExtensionScript(dialog) => dialog.view().hit_test(point),
@@ -427,6 +435,7 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.hit_test(point),
             Self::LayerCurves(dialog) => dialog.hit_test(point),
             Self::WorkspaceName(dialog) => dialog.hit_test(point),
+            Self::ProjectPrompt(dialog) => dialog.hit_test(point),
         }
     }
 
@@ -448,7 +457,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.can_focus(),
             Self::MusicalTime(dialog) => dialog.can_focus(),
             Self::EffectImageInputs(dialog) => dialog.can_focus(),
-            Self::ExtensionManager(dialog) => dialog.view.can_focus(),
             Self::ExtensionPreview(dialog) => dialog.view.can_focus(),
             Self::ExtensionComputing(dialog) => dialog.can_focus(),
             Self::ExtensionScript(dialog) => dialog.view().can_focus(),
@@ -457,6 +465,7 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.can_focus(),
             Self::LayerCurves(dialog) => dialog.can_focus(),
             Self::WorkspaceName(dialog) => dialog.can_focus(),
+            Self::ProjectPrompt(dialog) => dialog.can_focus(),
         }
     }
 
@@ -474,7 +483,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.accepts_text_input(),
             Self::MusicalTime(dialog) => dialog.accepts_text_input(),
             Self::EffectImageInputs(dialog) => dialog.accepts_text_input(),
-            Self::ExtensionManager(dialog) => dialog.view.accepts_text_input(),
             Self::ExtensionPreview(dialog) => dialog.view.accepts_text_input(),
             Self::ExtensionComputing(dialog) => dialog.accepts_text_input(),
             Self::ExtensionScript(dialog) => dialog.view().accepts_text_input(),
@@ -483,6 +491,7 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.accepts_text_input(),
             Self::LayerCurves(dialog) => dialog.accepts_text_input(),
             Self::WorkspaceName(dialog) => dialog.accepts_text_input(),
+            Self::ProjectPrompt(dialog) => dialog.accepts_text_input(),
         }
     }
 
@@ -500,7 +509,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.child_count(),
             Self::MusicalTime(dialog) => dialog.child_count(),
             Self::EffectImageInputs(dialog) => dialog.child_count(),
-            Self::ExtensionManager(dialog) => dialog.view.child_count(),
             Self::ExtensionPreview(dialog) => dialog.view.child_count(),
             Self::ExtensionComputing(dialog) => dialog.child_count(),
             Self::ExtensionScript(dialog) => dialog.view().child_count(),
@@ -509,6 +517,7 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.child_count(),
             Self::LayerCurves(dialog) => dialog.child_count(),
             Self::WorkspaceName(dialog) => dialog.child_count(),
+            Self::ProjectPrompt(dialog) => dialog.child_count(),
         }
     }
 
@@ -526,7 +535,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.child(index),
             Self::MusicalTime(dialog) => dialog.child(index),
             Self::EffectImageInputs(dialog) => dialog.child(index),
-            Self::ExtensionManager(dialog) => dialog.view.child(index),
             Self::ExtensionPreview(dialog) => dialog.view.child(index),
             Self::ExtensionComputing(dialog) => dialog.child(index),
             Self::ExtensionScript(dialog) => dialog.view().child(index),
@@ -535,6 +543,7 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.child(index),
             Self::LayerCurves(dialog) => dialog.child(index),
             Self::WorkspaceName(dialog) => dialog.child(index),
+            Self::ProjectPrompt(dialog) => dialog.child(index),
         }
     }
 
@@ -552,7 +561,6 @@ impl Widget for ShellModal {
             Self::SequenceSettings(dialog) => dialog.child_mut(index),
             Self::MusicalTime(dialog) => dialog.child_mut(index),
             Self::EffectImageInputs(dialog) => dialog.child_mut(index),
-            Self::ExtensionManager(dialog) => dialog.view.child_mut(index),
             Self::ExtensionPreview(dialog) => dialog.view.child_mut(index),
             Self::ExtensionComputing(dialog) => dialog.child_mut(index),
             Self::ExtensionScript(dialog) => dialog.view_mut().child_mut(index),
@@ -561,6 +569,7 @@ impl Widget for ShellModal {
             Self::PanelDetails(dialog) => dialog.child_mut(index),
             Self::LayerCurves(dialog) => dialog.child_mut(index),
             Self::WorkspaceName(dialog) => dialog.child_mut(index),
+            Self::ProjectPrompt(dialog) => dialog.child_mut(index),
         }
     }
 }

@@ -11,8 +11,9 @@ mod paint;
 mod popup;
 
 pub(crate) use geometry::{
-    anchored_menu_rect, item_at as geometry_item_at, item_rect as geometry_item_rect,
-    rect_has_paintable_area, submenu_rect,
+    anchored_menu_rect, content_height, item_at as geometry_item_at,
+    item_rect as geometry_item_rect, rect_has_paintable_area, row_spans, scroll_to_visible,
+    submenu_rect,
 };
 pub(crate) use model::{
     menu_item_activation, menu_item_text_width_with_metrics, MenuMetrics, MenuRowPaint,
@@ -44,7 +45,7 @@ use crate::paint::paint_focus_ring;
 
 use geometry::{
     clamp_scroll_offset, item_at, item_rect, max_scroll_y, menu_rect, preferred_trigger_width,
-    scroll_to_visible, trigger_height, trigger_rect, visible_item_count,
+    trigger_height, trigger_rect,
 };
 
 type LocalCommandHandler = Box<dyn FnMut(&str)>;
@@ -270,14 +271,7 @@ impl Dropdown {
     /// Limit how many rows are visible before the open menu scrolls.
     pub fn with_max_visible_items(mut self, max_visible_items: usize) -> Self {
         self.max_visible_items = max_visible_items.max(1);
-        self.scroll_offset = clamp_scroll_offset(
-            self.scroll_offset,
-            max_scroll_y(
-                self.items.len(),
-                visible_item_count(self.items.len(), self.max_visible_items),
-                self.item_height(),
-            ),
-        );
+        self.clamp_scroll_offset();
         self
     }
 
@@ -291,10 +285,8 @@ impl Dropdown {
         preferred_trigger_width(&self.label, self.trigger_style, self.compact_trigger)
     }
 
-    fn visible_item_count(&self) -> usize {
-        let requested = visible_item_count(self.items.len(), self.max_visible_items);
-        let height = self.menu_rect().height - MenuMetrics::current().popup_padding * 2.0;
-        requested.min((height / self.item_height()).round().max(1.0) as usize)
+    fn visible_content_height(&self) -> f32 {
+        (self.menu_rect().height - MenuMetrics::current().popup_padding * 2.0).max(0.0)
     }
 
     fn item_height(&self) -> f32 {
@@ -303,8 +295,8 @@ impl Dropdown {
 
     fn max_scroll_y(&self) -> f32 {
         max_scroll_y(
-            self.items.len(),
-            self.visible_item_count(),
+            &self.items,
+            self.visible_content_height(),
             self.item_height(),
         )
     }
@@ -329,6 +321,7 @@ impl Dropdown {
     fn item_rect(&self, index: usize) -> Rect {
         item_rect(
             self.menu_rect(),
+            &self.items,
             index,
             self.item_height(),
             self.scroll_offset,
@@ -338,7 +331,7 @@ impl Dropdown {
     fn item_at(&self, position: Point) -> Option<usize> {
         item_at(
             self.menu_rect(),
-            self.items.len(),
+            &self.items,
             self.item_height(),
             self.scroll_offset,
             position,
@@ -357,7 +350,7 @@ impl Dropdown {
             let item = current_items.get(idx)?;
             match &item.kind {
                 MenuItemKind::Submenu { children } => {
-                    let parent_rect = item_rect(bg, idx, self.item_height(), scroll);
+                    let parent_rect = item_rect(bg, current_items, idx, self.item_height(), scroll);
                     let sub = geometry::submenu_rect(
                         parent_rect,
                         children,
@@ -401,7 +394,7 @@ impl Dropdown {
     fn item_at_depth(&self, position: Point, depth: usize) -> Option<usize> {
         let menu_rect = self.menu_rect_at_depth(depth)?;
         let children = self.children_at(&self.submenu_chain[..depth])?;
-        item_at(menu_rect, children.len(), self.item_height(), 0.0, position)
+        item_at(menu_rect, children, self.item_height(), 0.0, position)
             .filter(|i| children[*i].is_activatable())
     }
 
@@ -419,7 +412,16 @@ impl Dropdown {
         };
         let parent_idx = self.submenu_chain[depth - 1];
         let parent_scroll = if depth == 1 { self.scroll_offset } else { 0.0 };
-        let parent_rect = item_rect(menu_bg, parent_idx, self.item_height(), parent_scroll);
+        let Some(parents) = self.children_at(&self.submenu_chain[..depth - 1]) else {
+            return false;
+        };
+        let parent_rect = item_rect(
+            menu_bg,
+            parents,
+            parent_idx,
+            self.item_height(),
+            parent_scroll,
+        );
         let Some(sub_rect) = self.menu_rect_at_depth(depth) else {
             return false;
         };
@@ -452,8 +454,8 @@ impl Dropdown {
         self.scroll_offset = scroll_to_visible(
             self.hovered_index(),
             self.scroll_offset,
-            self.visible_item_count(),
-            self.items.len(),
+            self.visible_content_height(),
+            &self.items,
             self.item_height(),
         );
     }
@@ -629,13 +631,7 @@ impl Widget for Dropdown {
                         {
                             let selected = self.children_at(&self.submenu_chain[..depth]).and_then(
                                 |children| {
-                                    item_at(
-                                        sub_rect,
-                                        children.len(),
-                                        self.item_height(),
-                                        0.0,
-                                        *position,
-                                    )
+                                    item_at(sub_rect, children, self.item_height(), 0.0, *position)
                                 },
                             );
                             if let Some(index) = selected {
@@ -751,6 +747,9 @@ impl Widget for Dropdown {
                     ctx.request_repaint();
                     return EventResult::Handled;
                 }
+                // An open popup owns the full pointer sequence. Ignored secondary
+                // clicks would bubble to containers that forward events to the dock.
+                UiEvent::MouseDown { .. } | UiEvent::MouseUp { .. } => return EventResult::Handled,
                 UiEvent::MouseWheel { delta, position, .. } => {
                     if self.menu_rect().contains(*position) && self.max_scroll_y() > 0.0 {
                         let old = self.scroll_offset;
@@ -968,12 +967,12 @@ impl Widget for Dropdown {
                 continue;
             };
             let scroll = if depth == 0 { self.scroll_offset } else { 0.0 };
-            for (index, item) in items.iter().enumerate() {
+            let rects = geometry::item_rects(menu_bounds, items, self.item_height(), scroll);
+            for (index, (item, bounds)) in items.iter().zip(rects).enumerate() {
                 if item.is_separator() {
                     continue;
                 }
-                let bounds = item_rect(menu_bounds, index, self.item_height(), scroll)
-                    .intersection(&menu_bounds);
+                let bounds = bounds.intersection(&menu_bounds);
                 if bounds.width <= 0.0 || bounds.height <= 0.0 {
                     continue;
                 }
@@ -1057,6 +1056,28 @@ mod tests {
             ctx.requests.pointer_capture,
             Some(PointerCaptureRequest::Release(menu.id))
         );
+    }
+
+    #[test]
+    fn separator_geometry_matches_pointer_and_keyboard_scrolling() {
+        let mut menu = Dropdown::new(
+            "File",
+            vec![
+                MenuItem::new("Open", Action::SaveProject),
+                MenuItem::separator(),
+                MenuItem::new("Save", Action::SaveProject),
+                MenuItem::new("Close", Action::SaveProject),
+            ],
+        )
+        .with_max_visible_items(3);
+        menu.layout(Rect::new(0.0, 0.0, 124.0, 28.0));
+        menu.open = true;
+        assert!(menu.item_rect(1).height < menu.item_rect(0).height);
+        assert_eq!(menu.item_at(menu.item_rect(2).center()), Some(2));
+        menu.hover_depth = Some((0, 3));
+        menu.ensure_hover_visible();
+        assert_eq!(menu.scroll_offset, menu.item_height());
+        assert_eq!(menu.item_at(menu.item_rect(3).center()), Some(3));
     }
 
     #[test]
@@ -2059,7 +2080,7 @@ mod tests {
             visual.popup_radius,
             theme.spacing.radius_lg.min(theme.spacing.radius_md)
         );
-        assert_eq!(visual.row_font_size, theme.typography.body.font_size);
+        assert_eq!(visual.row_font_size, theme.typography.button.font_size);
         assert_eq!(
             visual.shortcut_font_size,
             theme.typography.metadata.font_size

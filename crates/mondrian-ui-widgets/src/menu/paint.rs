@@ -8,7 +8,7 @@ use crate::paint::{horizontal_stroke_rect, paint_popover_shadow};
 use crate::text_metrics::measure_single_line;
 use crate::vector_icon::VectorIcon;
 
-use super::geometry::{content_height, visible_content_height};
+use super::geometry::{content_height, item_rects};
 use super::model::{DropdownTriggerStyle, MenuMetrics, MenuRowPaint, MenuVisualTokens};
 
 // ── Trigger paint ────────────────────────────────────────────────────────────────
@@ -36,9 +36,28 @@ pub(crate) fn paint_menu_trigger(
         }
         DropdownTriggerStyle::MenuBar => {
             if open || hovered {
-                ctx.encoder.draw_rect(rect, tokens.surface_2, visual.trigger_radius(style));
+                ctx.encoder.draw_rect(
+                    rect,
+                    if open {
+                        tokens.surface_2
+                    } else {
+                        tokens.accent
+                    },
+                    visual.trigger_radius(style),
+                );
             }
-            paint_menu_trigger_label(ctx, rect, label, tokens.text_secondary, false, style);
+            paint_menu_trigger_label(
+                ctx,
+                rect,
+                label,
+                if open || hovered {
+                    tokens.foreground
+                } else {
+                    tokens.text_secondary
+                },
+                false,
+                style,
+            );
         }
     }
 }
@@ -72,7 +91,7 @@ pub(crate) fn paint_menu_trigger_label(
     ctx.encoder.draw_text(
         &display,
         font_size,
-        Point::new(rect.x + padding_x, trigger_text_y(rect, font_size, style)),
+        Point::new(rect.x + padding_x, menu_row_text_y(rect, font_size)),
         color,
     );
     ctx.pop_clip();
@@ -309,15 +328,8 @@ pub(crate) fn paint_menu_checkmark(ctx: &mut PaintContext, rect: Rect, color: Co
 fn trigger_font_size(ctx: &PaintContext, style: DropdownTriggerStyle) -> f32 {
     let visual = MenuVisualTokens::from_theme(ctx.theme);
     match style {
-        DropdownTriggerStyle::Filled => ctx.theme.typography.body.font_size,
+        DropdownTriggerStyle::Filled => ctx.theme.typography.button.font_size,
         DropdownTriggerStyle::MenuBar => visual.menu_bar_font_size,
-    }
-}
-
-fn trigger_text_y(rect: Rect, font_size: f32, style: DropdownTriggerStyle) -> f32 {
-    match style {
-        DropdownTriggerStyle::Filled => rect.y + 5.0,
-        DropdownTriggerStyle::MenuBar => rect.y + ((rect.height - font_size) * 0.5).max(0.0) - 0.5,
     }
 }
 
@@ -367,8 +379,8 @@ pub(crate) fn paint_open_menu_with_submenu(
     ctx.push_clip(menu_bg.inset(1.0, 1.0));
     let reserve_icon_lane = icon_lane_width(items) > 0.0;
 
-    for (i, item) in items.iter().enumerate() {
-        let ir = item_rect(menu_bg, i, item_height, scroll_offset);
+    let rows = item_rects(menu_bg, items, item_height, scroll_offset);
+    for (i, (item, ir)) in items.iter().zip(rows).enumerate() {
         if !ir.intersects(&menu_bg) {
             continue;
         }
@@ -400,15 +412,11 @@ pub(crate) fn paint_open_menu_with_submenu(
     }
     ctx.pop_clip();
 
-    let total_items = items.len();
-    let visible_count = ((menu_bg.height - 2.0 * super::MenuMetrics::current().popup_padding)
-        / item_height)
-        .round() as usize;
     paint_menu_scrollbar(
         ctx,
         menu_bg,
-        visible_content_height(visible_count, item_height),
-        content_height(total_items, item_height),
+        menu_bg.height - 2.0 * super::MenuMetrics::current().popup_padding,
+        content_height(items, item_height),
         scroll_offset,
     );
 
@@ -430,7 +438,13 @@ pub(crate) fn paint_open_menu_with_submenu(
         if children.is_empty() {
             break;
         }
-        let parent_rect = item_rect(current_bg, sub_idx, item_height, current_scroll);
+        let parent_rect = item_rect(
+            current_bg,
+            current_items,
+            sub_idx,
+            item_height,
+            current_scroll,
+        );
         let sub_bg = submenu_rect(
             parent_rect,
             children,
@@ -441,8 +455,8 @@ pub(crate) fn paint_open_menu_with_submenu(
 
         paint_menu_popup_chrome(ctx, sub_bg);
         ctx.push_clip(sub_bg.inset(1.0, 1.0));
-        for (ci, child) in children.iter().enumerate() {
-            let cir = item_rect(sub_bg, ci, item_height, 0.0);
+        let rows = item_rects(sub_bg, children, item_height, 0.0);
+        for (ci, (child, cir)) in children.iter().zip(rows).enumerate() {
             if child.is_separator() {
                 paint_menu_separator(ctx, cir);
                 continue;

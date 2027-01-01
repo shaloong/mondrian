@@ -1,10 +1,7 @@
-//! Project-wide color-engine dialog.
+//! Project proxy and color settings.
 //!
-//! The dialog owns only shell-local draft state. Committing emits one complete
-//! color environment to `AppState`, where the selected OCIO config, the future
-//! Sequence template, and every existing Sequence are validated atomically.
-//! Existing Sequence settings are not rewritten; their resolved color contexts
-//! all use the accepted Project engine.
+//! The dialog keeps a local draft. A single Authoring Session edit commits the
+//! policy and validated color environment while preserving per-Sequence settings.
 
 use fluent_bundle::FluentArgs;
 use mondrian_core::display_labels::color_space_label;
@@ -15,7 +12,7 @@ use mondrian_ui_core::widget::{EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, Widget};
 use mondrian_ui_widgets::label::LabelColor;
 use mondrian_ui_widgets::menu::Dropdown;
-use mondrian_ui_widgets::{Button, DialogSurface, Label};
+use mondrian_ui_widgets::{Button, Checkbox, DialogSurface, Label};
 
 use crate::app::ui_actions::{
     app_shell_close_modal_action, app_shell_confirm_project_settings_action,
@@ -27,11 +24,13 @@ use crate::app_ui::color_management_controls::{
 };
 use crate::app_ui::localization::{AppUiLocale, Localizer};
 
-/// Shell-local project color-settings form state.
+/// Project preferences edited as a single transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppUiProjectSettingsDraft {
     /// Proposed complete project color engine.
     pub engine: ColorEngine,
+    /// Whether proxy generation and preview are enabled for this project.
+    pub proxy_enabled: bool,
     /// Distinct Sequence working/output pairs required by the future-Sequence
     /// template and every current Sequence.
     sequence_color_contracts: Vec<(WorkingColorSpace, ColorSpace)>,
@@ -43,13 +42,25 @@ impl AppUiProjectSettingsDraft {
         engine: ColorEngine,
         sequence_color_contracts: Vec<(WorkingColorSpace, ColorSpace)>,
     ) -> Self {
-        Self { engine, sequence_color_contracts }
+        Self {
+            engine,
+            sequence_color_contracts,
+            proxy_enabled: false,
+        }
+    }
+    /// Initialize the draft with the saved proxy policy.
+    pub fn with_proxy_enabled(mut self, enabled: bool) -> Self {
+        self.proxy_enabled = enabled;
+        self
     }
 
     /// Apply one shell-local update.
     pub fn apply_update(&mut self, update: ProjectSettingsDraftUpdatePayload) {
         match update {
             ProjectSettingsDraftUpdatePayload::ColorEngine(engine) => self.engine = engine,
+            ProjectSettingsDraftUpdatePayload::ProxyEnabled(enabled) => {
+                self.proxy_enabled = enabled
+            }
         }
     }
 
@@ -103,14 +114,9 @@ fn engine_detail(
     localizer: Option<&Localizer>,
 ) -> String {
     match engine {
-        ColorEngine::MondrianStandard { package } => {
-            let fallback = format!(
-                "内置固定包：{} · 当前工作空间：{}",
-                package.package_id(),
-                working_space_summary
-            );
+        ColorEngine::MondrianStandard { .. } => {
+            let fallback = format!("当前工作空间  {working_space_summary}");
             let mut args = FluentArgs::new();
-            args.set("package", package.package_id());
             args.set("workingSpaces", working_space_summary);
             localizer.map_or(fallback, |localizer| {
                 localizer.format("project-settings-builtin-detail", Some(&args))
@@ -167,19 +173,18 @@ fn engine_detail(
 }
 
 const CARD_MIN_WIDTH: f32 = 360.0;
-const CARD_WIDTH: f32 = 560.0;
-const CARD_MIN_HEIGHT: f32 = 280.0;
-const CARD_HEIGHT: f32 = 350.0;
+const CARD_HEIGHT: f32 = 270.0;
+const CUSTOM_HEIGHT: f32 = 354.0;
+const ERROR_HEIGHT: f32 = 44.0;
 const CONTENT_PADDING: f32 = 20.0;
 const TITLE_FONT_SIZE: f32 = 18.0;
 const LABEL_FONT_SIZE: f32 = 12.0;
 const TITLE_Y: f32 = 0.0;
-const DESCRIPTION_Y: f32 = 30.0;
+const PROXY_Y: f32 = 38.0;
 const MODE_LABEL_Y: f32 = 80.0;
 const MODE_DROPDOWN_Y: f32 = 102.0;
 const DROPDOWN_HEIGHT: f32 = 32.0;
 const DETAIL_Y: f32 = 148.0;
-const ERROR_Y: f32 = 230.0;
 const BUTTON_WIDTH: f32 = 88.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 const BUTTON_GAP: f32 = 8.0;
@@ -190,11 +195,10 @@ pub struct ProjectSettingsDialog {
     id: WidgetId,
     draft: AppUiProjectSettingsDraft,
     localizer: Option<Localizer>,
-    surface: DialogSurface,
     bounds: Rect,
     card: Rect,
     title_label: Label,
-    description_label: Label,
+    proxy: Checkbox,
     mode_label: Label,
     mode_dropdown: Dropdown,
     detail_label: Label,
@@ -228,32 +232,29 @@ impl ProjectSettingsDialog {
         .with_padding(0.0, 0.0)
         .wrapped();
         let title = text("project-settings-title", "项目色彩引擎");
-        let description = text(
-            "project-settings-description",
-            "此引擎作用于项目内全部序列。应用前会校验新建序列默认值和每个现有序列；任一不兼容都会整次拒绝，不会自动改写序列。",
-        );
+        let heading = text("project-settings-heading", "项目设置");
+        let proxy = Checkbox::new(
+            text("project-settings-proxy", "启用代理并在导入视频时自动生成"),
+            draft.proxy_enabled,
+        )
+        .on_change(|enabled| {
+            app_shell_project_settings_draft_changed_action(
+                ProjectSettingsDraftUpdatePayload::ProxyEnabled(enabled),
+            )
+        });
         let cancel = text("project-settings-cancel", "取消");
         let apply = text("project-settings-apply", "应用");
         Self {
             id: WidgetId::new(),
             draft,
             localizer,
-            surface: DialogSurface::new(
-                Size::new(CARD_MIN_WIDTH, CARD_MIN_HEIGHT),
-                Size::new(CARD_WIDTH, CARD_HEIGHT),
-            )
-            .with_content_padding(CONTENT_PADDING),
             bounds: Rect::ZERO,
             card: Rect::ZERO,
-            title_label: Label::new(title.clone())
+            title_label: Label::new(heading)
                 .popover_foreground()
                 .with_font_size(TITLE_FONT_SIZE)
                 .with_padding(0.0, 0.0),
-            description_label: Label::new(description)
-                .muted()
-                .with_font_size(LABEL_FONT_SIZE)
-                .with_padding(0.0, 0.0)
-                .wrapped(),
+            proxy,
             mode_label: Label::new(title)
                 .muted()
                 .with_font_size(LABEL_FONT_SIZE)
@@ -275,6 +276,7 @@ impl ProjectSettingsDialog {
     /// Apply one draft update and rebuild derived controls.
     pub fn apply_update(&mut self, update: ProjectSettingsDraftUpdatePayload) {
         self.draft.apply_update(update);
+        self.proxy.set_checked(self.draft.proxy_enabled);
         self.mode_dropdown = project_color_dropdown_for(&self.draft, self.localizer.as_ref());
         self.detail_label.set_text(engine_detail(
             &self.draft.engine,
@@ -300,8 +302,27 @@ impl ProjectSettingsDialog {
                 self.apply_update(ProjectSettingsDraftUpdatePayload::ColorEngine(engine));
             }
             Ok(None) => {}
-            Err(error) => self.error_label.set_text(error),
+            Err(error) => {
+                self.error_label.set_text(error);
+                self.layout(self.bounds);
+            }
         }
+    }
+
+    fn surface(&self) -> DialogSurface {
+        let (width, mut height) = match &self.draft.engine {
+            ColorEngine::MondrianStandard { .. } => (460.0, CARD_HEIGHT),
+            ColorEngine::Aces { .. } => (520.0, CARD_HEIGHT + 22.0),
+            ColorEngine::CustomOcio { .. } => (560.0, CUSTOM_HEIGHT),
+        };
+        if !self.error_label.text().is_empty() {
+            height += ERROR_HEIGHT;
+        }
+        DialogSurface::new(
+            Size::new(CARD_MIN_WIDTH, CARD_HEIGHT),
+            Size::new(width, height),
+        )
+        .with_content_padding(CONTENT_PADDING)
     }
 
     /// Read the current draft.
@@ -321,24 +342,25 @@ impl Widget for ProjectSettingsDialog {
     }
 
     fn measure(&self, _constraint: LayoutConstraint) -> Size {
-        self.surface.preferred_size()
+        self.surface().preferred_size()
     }
 
     fn layout(&mut self, bounds: Rect) {
         self.bounds = bounds;
-        self.card = self.surface.card_rect(bounds);
-        let content = self.surface.content_rect(self.card);
+        let surface = self.surface();
+        self.card = surface.card_rect(bounds);
+        let content = surface.content_rect(self.card);
         self.title_label.layout(Rect::new(
             content.x,
             content.y + TITLE_Y,
             content.width,
             26.0,
         ));
-        self.description_label.layout(Rect::new(
+        self.proxy.layout(Rect::new(
             content.x,
-            content.y + DESCRIPTION_Y,
+            content.y + PROXY_Y,
             content.width,
-            38.0,
+            DROPDOWN_HEIGHT,
         ));
         self.mode_label.layout(Rect::new(
             content.x,
@@ -352,19 +374,26 @@ impl Widget for ProjectSettingsDialog {
             content.width,
             DROPDOWN_HEIGHT,
         ));
+        let button_y = self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT;
+        let detail_y = content.y + DETAIL_Y;
+        let error_height = if self.error_label.text().is_empty() {
+            0.0
+        } else {
+            ERROR_HEIGHT
+        };
+        let error_y = (button_y - 16.0 - error_height).max(detail_y);
         self.detail_label.layout(Rect::new(
             content.x,
-            content.y + DETAIL_Y,
+            detail_y,
             content.width,
-            68.0,
+            (error_y - detail_y - 4.0).max(0.0),
         ));
         self.error_label.layout(Rect::new(
             content.x,
-            content.y + ERROR_Y,
+            error_y,
             content.width,
-            34.0,
+            (button_y - 16.0 - error_y).max(0.0),
         ));
-        let button_y = self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT;
         self.cancel_button.layout(Rect::new(
             self.card.x + self.card.width - CONTENT_PADDING - BUTTON_WIDTH * 2.0 - BUTTON_GAP,
             button_y,
@@ -390,15 +419,16 @@ impl Widget for ProjectSettingsDialog {
                 return EventResult::Handled;
             }
             UiEvent::MouseDown { position, .. }
-                if self.surface.is_outside_card(self.card, *position) =>
+                if self.surface().is_outside_card(self.card, *position) =>
             {
                 return EventResult::Handled;
             }
             _ => {}
         }
-        if self.apply_button.event(event, ctx) == EventResult::Handled
+        if self.mode_dropdown.event(event, ctx) == EventResult::Handled
+            || self.proxy.event(event, ctx) == EventResult::Handled
+            || self.apply_button.event(event, ctx) == EventResult::Handled
             || self.cancel_button.event(event, ctx) == EventResult::Handled
-            || self.mode_dropdown.event(event, ctx) == EventResult::Handled
         {
             return EventResult::Handled;
         }
@@ -406,14 +436,15 @@ impl Widget for ProjectSettingsDialog {
     }
 
     fn paint(&self, ctx: &mut PaintContext) {
-        self.surface.paint(self.bounds, self.card, ctx);
-        self.surface.paint_action_divider(
+        let surface = self.surface();
+        surface.paint(self.bounds, self.card, ctx);
+        surface.paint_action_divider(
             self.card,
             self.card.y + self.card.height - BUTTON_BOTTOM_INSET - BUTTON_HEIGHT,
             ctx,
         );
         self.title_label.paint(ctx);
-        self.description_label.paint(ctx);
+        self.proxy.paint(ctx);
         self.mode_label.paint(ctx);
         self.mode_dropdown.paint(ctx);
         self.detail_label.paint(ctx);
@@ -433,7 +464,7 @@ impl Widget for ProjectSettingsDialog {
     fn child(&self, index: usize) -> Option<&dyn Widget> {
         match index {
             0 => Some(&self.title_label),
-            1 => Some(&self.description_label),
+            1 => Some(&self.proxy),
             2 => Some(&self.mode_label),
             3 => Some(&self.mode_dropdown),
             4 => Some(&self.detail_label),
@@ -447,7 +478,7 @@ impl Widget for ProjectSettingsDialog {
     fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
         match index {
             0 => Some(&mut self.title_label),
-            1 => Some(&mut self.description_label),
+            1 => Some(&mut self.proxy),
             2 => Some(&mut self.mode_label),
             3 => Some(&mut self.mode_dropdown),
             4 => Some(&mut self.detail_label),
@@ -472,9 +503,18 @@ mod tests {
             vec![(WorkingColorSpace::LinearRec709, ColorSpace::Rec709)],
         );
         let mut dialog = ProjectSettingsDialog::with_locale(draft, AppUiLocale::EnUs);
-        assert_eq!(dialog.title_label.text(), "Project color engine");
-        assert!(dialog.description_label.text().contains("every sequence"));
-        assert!(dialog.detail_label.text().contains("Built-in package:"));
+        assert_eq!(dialog.title_label.text(), "Project Settings");
+        assert_eq!(dialog.mode_label.text(), "Project color engine");
+        assert!(!dialog.proxy.is_checked());
+        dialog.apply_update(ProjectSettingsDraftUpdatePayload::ProxyEnabled(true));
+        assert!(dialog.proxy.is_checked());
+        assert!(dialog.detail_label.text().contains("Linear Rec. 709"));
+        assert!(!dialog.detail_label.text().contains("mondrian_standard"));
+        dialog.layout(Rect::new(0.0, 0.0, 960.0, 540.0));
+        assert_eq!(dialog.card.height, CARD_HEIGHT);
+        dialog.error_label.set_text("Unreadable configuration".to_owned());
+        dialog.layout(dialog.bounds);
+        assert_eq!(dialog.card.height, CARD_HEIGHT + ERROR_HEIGHT);
         assert!(dialog
             .mode_dropdown
             .items()

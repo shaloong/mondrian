@@ -18,10 +18,16 @@ const PROCESS_MEMORY_WARMUP_END_US: u64 = 5 * 60 * 1_000_000;
 const PROCESS_MEMORY_BASELINE_END_US: u64 = 10 * 60 * 1_000_000;
 const PROCESS_MEMORY_FINAL_WINDOW_START_US: u64 = 25 * 60 * 1_000_000;
 const PROCESS_MEMORY_MIN_WINDOW_SAMPLES: u64 = 240;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const WINDOWS_PROCESS_TREE_PRIVATE_COMMIT_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const WINDOWS_PROCESS_TREE_SETTLED_GROWTH_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+// Linux accounts anonymous resident pages across the product tree. Keep
+// its plateau budget separate from commit and physical-footprint profiles.
+#[cfg(target_os = "linux")]
+const LINUX_PROCESS_TREE_ANONYMOUS_RESIDENT_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const LINUX_PROCESS_TREE_SETTLED_GROWTH_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 // The 16 GiB macOS qualification host reserves at least three quarters of
 // unified memory outside this process tree. The settled-growth cap is 1/16 of
 // that footprint budget. These are native footprint limits, not conversions
@@ -51,7 +57,17 @@ fn process_memory_qualification_profile() -> ProcessMemoryQualificationProfile {
             max_settled_growth_bytes: MACOS_PROCESS_TREE_SETTLED_GROWTH_LIMIT_BYTES,
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        ProcessMemoryQualificationProfile {
+            name: "linux_product_process_tree_anonymous_resident_v1",
+            backend: mondrian_platform::ProcessMemoryProbeBackend::LinuxProcfsProcessTree,
+            metric: mondrian_platform::ProcessPrivateMemoryMetric::LinuxAnonymousResident,
+            max_private_memory_bytes: LINUX_PROCESS_TREE_ANONYMOUS_RESIDENT_LIMIT_BYTES,
+            max_settled_growth_bytes: LINUX_PROCESS_TREE_SETTLED_GROWTH_LIMIT_BYTES,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         ProcessMemoryQualificationProfile {
             name: "product_process_tree_private_commit_v2",
@@ -2601,6 +2617,29 @@ mod tests {
         let mut failures = Vec::new();
         let gate = evaluate_process_memory(&wrong_metric, &mut failures);
         assert!(!gate.passed());
+        assert!(failures.iter().any(|failure| failure.code == "process_memory_metric_mismatch"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_memory_gate_rejects_windows_process_tree_evidence() {
+        use mondrian_platform::{ProcessMemoryProbeBackend, ProcessPrivateMemoryMetric};
+
+        let mut evidence = passing_process_memory_evidence();
+        let mut failures = Vec::new();
+        let gate = evaluate_process_memory(&evidence, &mut failures);
+        assert!(gate.passed(), "{failures:?}");
+        assert_eq!(
+            gate.profile_name(),
+            "linux_product_process_tree_anonymous_resident_v1"
+        );
+
+        evidence.backend =
+            Some(ProcessMemoryProbeBackend::WindowsToolhelpProcessTree.as_str().to_owned());
+        evidence.private_memory_metric =
+            Some(ProcessPrivateMemoryMetric::WindowsPrivateCommit.as_str().to_owned());
+        assert!(!evaluate_process_memory(&evidence, &mut failures).passed());
+        assert!(failures.iter().any(|failure| failure.code == "process_memory_backend_mismatch"));
         assert!(failures.iter().any(|failure| failure.code == "process_memory_metric_mismatch"));
     }
 

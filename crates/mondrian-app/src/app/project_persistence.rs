@@ -1071,7 +1071,6 @@ impl ProjectPersistenceService {
     }
 
     /// Number of admitted requests not yet completed.
-    #[cfg(test)]
     pub fn pending_requests(&self) -> usize {
         self.pending.load(Ordering::Acquire)
     }

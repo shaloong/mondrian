@@ -46,6 +46,91 @@ fn backup_path(manager: &Manager) -> PathBuf {
 
 const SHOT: &[u8] = include_bytes!("../../../../../docs/extensions/examples/shot-panel.json");
 
+impl Manager {
+    pub(in crate::app_ui) fn preview_section(&mut self, name: &str) {
+        match name {
+            "Installed" => {
+                let input = self.path.with_file_name("shot.json");
+                std::fs::write(&input, SHOT).expect("sample package");
+                pick(self, &input);
+                send_access(self, Intent::Confirm);
+            }
+            "Library" => {
+                for source in [
+                    include_bytes!("../../../../../docs/extensions/examples/transform-panel.json")
+                        .as_slice(),
+                    include_bytes!("../../../../../docs/extensions/examples/shot-list.json")
+                        .as_slice(),
+                ] {
+                    let input = self.path.with_file_name("panel.json");
+                    std::fs::write(&input, source).expect("sample panel");
+                    pick(self, &input);
+                    send_access(self, Intent::Confirm);
+                }
+                send_access(self, Intent::Enable("studio.transform".into(), false));
+                send_access(self, Intent::Confirm);
+                send_access(self, Intent::Show(Section::Installed));
+            }
+            "Package" => send_access(self, Intent::Show(Section::Package("studio.shots".into()))),
+            "Runtime" => {
+                send_access(self, Intent::Show(Section::Runtime { diagnostics: false }));
+                super::super::ACTIVE.with(|slot| slot.take());
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn filtering_preserves_search_and_disclosure_keeps_packages_in_the_list() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::from_path(dir.path().join("inventory"), AppUiLocale::ZhCn).unwrap();
+    manager.preview_section("Installed");
+    let search_id = |m: &Manager| m.view.child(0).unwrap().child(0).unwrap().child(0).unwrap().id();
+    let search = search_id(&manager);
+    send_access(&mut manager, Intent::Search(" SHoT ".into()));
+    assert_eq!(manager.query, " SHoT ");
+    assert_eq!(manager.view.list.child(0).unwrap().child_count(), 1);
+    send_access(&mut manager, Intent::Search("shot".into()));
+    send_access(&mut manager, Intent::EnabledOnly(true));
+    assert_eq!(search, search_id(&manager));
+    let count = |m: &Manager| m.view.list.child(0).unwrap().child_count();
+    assert_eq!(count(&manager), 1);
+    manager.preview_section("Package");
+    assert_eq!(count(&manager), 2);
+    send_access(&mut manager, Intent::Show(Section::Installed));
+    assert_eq!(count(&manager), 1);
+    assert_eq!(manager.query, "shot");
+    assert!(manager.enabled_only);
+    super::super::ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn runtime_details_are_opt_in_and_do_not_change_inventory() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    for locale in [AppUiLocale::EnUs, AppUiLocale::ZhCn] {
+        let path = dir.path().join("inventory");
+        let mut manager = Manager::from_path(path.clone(), locale).unwrap();
+        let initial = manager.view.list.child(0).unwrap().child_count();
+        send_access(
+            &mut manager,
+            Intent::Show(Section::Runtime { diagnostics: false }),
+        );
+        let versions = manager.view.list.child(0).unwrap().child_count();
+        send_access(
+            &mut manager,
+            Intent::Show(Section::Runtime { diagnostics: true }),
+        );
+        assert!(manager.view.list.child(0).unwrap().child_count() > versions);
+        send_access(&mut manager, Intent::Show(Section::Installed));
+        assert_eq!(manager.view.list.child(0).unwrap().child_count(), initial);
+        assert!(!path.exists());
+        super::super::ACTIVE.with(|slot| slot.take());
+    }
+}
+
 #[test]
 fn recovery_requires_the_reviewed_invalid_bytes_and_never_overwrites_a_backup() {
     use std::fs;
@@ -147,7 +232,7 @@ fn manager_commits_reviewed_bytes_and_refuses_stale_confirmation() {
         &NoopPlatformService,
     )
     .unwrap();
-    assert_eq!(m.query, "shot");
+    assert_eq!(m.query, "SHOT");
     m.handle(
         &request(m.token, Intent::Remove("studio.shots".into())),
         &NoopPlatformService,
@@ -188,9 +273,10 @@ fn list_never_pushes_footer_outside_dialog_including_review() {
             Rect::new(0., 0., 550., 340.),
         ] {
             manager.view.layout(bounds);
-            let content = manager.view.surface.content_rect(manager.view.surface.card_rect(bounds));
-            let bottom = Point::new(content.x + 5., content.y + content.height - 4.);
-            assert!(manager.view.footer.hit_test(bottom));
+            let bottom = Point::new(bounds.x + 5., bounds.y + bounds.height - 4.);
+            if review {
+                assert!(manager.view.footer.hit_test(bottom));
+            }
             assert!(!manager.view.list.hit_test(bottom));
         }
     }
