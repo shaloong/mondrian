@@ -491,13 +491,30 @@ jobs:
         # DX12 preflight and product tests on DX12. Scope Lavapipe to this
         # step and preserve the device deadlines and readback assertions.
         run: |
-          $bin = ./scripts/install-windows-lavapipe.ps1 -DestinationPath (Join-Path $env:RUNNER_TEMP 'mondrian-lavapipe')
+          # Elevated Windows processes ignore VK_DRIVER_FILES. Register
+          # only our own verified manifest under a protected, fresh path
+          # on this disposable runner. Never replace an existing driver.
+          if ('${{ runner.environment }}' -ne 'github-hosted') {
+            throw 'This test driver is only for disposable GitHub runners'
+          }
+          $root = Join-Path $env:ProgramFiles ("Mondrian-Lavapipe-" + [guid]::NewGuid().ToString('N'))
+          $bin = ./scripts/install-windows-lavapipe.ps1 -DestinationPath $root
           $env:PATH = "$bin;$env:PATH"
-          $env:VK_DRIVER_FILES = Join-Path $bin 'lvp_icd.x86_64.json'
+          $manifest = Join-Path $bin 'lvp_icd.x86_64.json'
           $env:WGPU_BACKEND = 'vulkan'
           $env:MONDRIAN_EFFECT_TEST_ADAPTER = 'llvmpipe'
           $env:GALLIVM_PERF = 'nopt'
-          python scripts/cargo_test.py --workspace --exclude mondrian-app
+          $drivers = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\Khronos\Vulkan\Drivers')
+          try {
+            $drivers.SetValue($manifest, 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+            cargo test --locked -p mondrian-renderer --lib spatial_chain_motion_warp_auto_reframe_matches_crop_and_fractional_edge -- --nocapture
+            if ($LASTEXITCODE -ne 0) { throw 'Lavapipe preflight failed' }
+            python scripts/cargo_test.py --workspace --exclude mondrian-app
+            if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed' }
+          } finally {
+            $drivers.DeleteValue($manifest, $false)
+            $drivers.Dispose()
+          }
 
       - name: Test workspace libraries and integration targets
         if: runner.os != 'Windows'
