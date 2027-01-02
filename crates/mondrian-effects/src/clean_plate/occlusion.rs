@@ -8,7 +8,7 @@ use crate::{
 };
 use mondrian_core::{MaskId, TimelineTime};
 
-/// Reserved aligned-band value. Legal source pixels have alpha in [0,1].
+/// Reserved aligned-band value. Legal source pixels have alpha in `[0, 1]`.
 /// The host must resolve this marker before publishing the reduced image.
 pub const MISSING: [f32; 4] = [0., 0., 0., -1.];
 const STRIPE: u32 = 16;

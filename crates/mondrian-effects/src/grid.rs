@@ -1,7 +1,7 @@
 //! Grid generator (`builtin.grid`).
 //!
 //! The grade is a pure function of the pixel index: it reads no source sample,
-//! allocates no scratch and is therefore a `PixelLocal` generator. [`apply`]
+//! allocates no scratch and is therefore a `PixelLocal` generator. [`GridGrade::apply`]
 //! blends the generated colour over the incoming pixel with
 //! [`crate::adjustment::blend_rgba_f32_pixel_seeded`], and the GPU side reads
 //! the same four uniform cells through [`GridGrade::gpu_controls`].
@@ -32,7 +32,7 @@
 //! is set that empty base becomes full coverage, so a degenerate inverted grid
 //! paints the whole frame instead of silently disappearing. A grade whose cell
 //! is degenerate (and which is not inverted), or whose opacity is zero, is an
-//! identity grade and [`apply`] returns the incoming pixel untouched.
+//! identity grade and [`GridGrade::apply`] returns the incoming pixel untouched.
 
 use mondrian_core::BlendMode;
 

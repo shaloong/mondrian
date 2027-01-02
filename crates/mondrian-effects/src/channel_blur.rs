@@ -45,7 +45,7 @@
 //! the largest channel radius and each channel adds the tap only when the offset
 //! falls inside its own window. Cost is therefore `O(max_radius)` per pixel and
 //! per axis, not the sum of the four radii. Horizontal passes fill row bands in
-//! parallel through [`crate::parallel::for_each_row_band`]; a vertical pass reads
+//! parallel through `crate::parallel::for_each_row_band`; a vertical pass reads
 //! one column at a time and stays on its own row band because the columns
 //! interleave in memory.
 //!

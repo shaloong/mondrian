@@ -80,7 +80,7 @@ impl RollingSettings {
     }
 }
 
-/// Row-major, uniform [0,1]² vertex grid including both endpoints.
+/// Row-major, uniform `[0, 1]`² vertex grid including both endpoints.
 /// Interpolate offsets bilinearly and add them to the output UV to sample.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RollingMesh {
@@ -283,7 +283,7 @@ impl RollingMotion {
         &self.times
     }
 
-    /// Status of the interval [times[i], times[i+1]].
+    /// Status of the interval `[times[i], times[i + 1]]`.
     pub fn evidence(&self, i: usize) -> Option<RollingEvidence> {
         Some(match self.segments.get(i)? {
             Segment::Cut => RollingEvidence::Cut,

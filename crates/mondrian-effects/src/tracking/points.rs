@@ -223,7 +223,7 @@ pub enum PointMatch {
     Tracked {
         /// Normalized image coordinates; the first center is (0.5/W, 0.5/H).
         position: [f32; 2],
-        /// Correlation, peak separation and round-trip consistency in [0,1].
+        /// Correlation, peak separation and round-trip consistency in `[0, 1]`.
         confidence: f32,
         /// Euclidean residual in analysis pixels.
         round_trip_error_px: f32,

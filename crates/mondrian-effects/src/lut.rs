@@ -74,7 +74,7 @@ impl LutInputRange {
     }
 }
 
-/// Additive sampling controls for [`EffectRenderOp::Lut3D`].
+/// Additive sampling controls for [`crate::effect::EffectRenderOp::Lut3D`].
 ///
 /// [`Default`] is the original tetrahedral lookup over the table's own domain.
 /// Color-profile conversion lowerings also use this default and retain their

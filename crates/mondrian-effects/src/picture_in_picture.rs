@@ -39,7 +39,7 @@
 //! ```
 //!
 //! and the frame is read bilinearly with clamped coordinates, exactly like
-//! [`crate::resample::sample_bilinear_clamped`].
+//! `crate::resample::sample_bilinear_clamped`.
 //!
 //! Painting. The frame is premultiplied once, then every output pixel is
 //! composed in premultiplied "source over" order: the shadow, the fill, the

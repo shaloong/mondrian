@@ -211,7 +211,7 @@ impl StrokeGrade {
         self.brush_size <= 1e-6 || self.opacity <= 1e-6
     }
 
-    /// Uniform payload, in the same order as [`StrokeUniform`] on the GPU.
+    /// Uniform payload, in the same order as `StrokeUniform` on the GPU.
     #[must_use]
     pub fn gpu_controls(self) -> StrokeControls {
         (

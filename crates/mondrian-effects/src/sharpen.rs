@@ -1,6 +1,6 @@
 //! Fixed-radius, coverage-aware sharpening in scene-linear RGB.
 //!
-//! At radius one each Gaussian iteration is the three-tap filter [e,1,e].
+//! At radius one each Gaussian iteration is the three-tap filter `[e, 1, e]`.
 //! With a repeated endpoint this is equivalent to a symmetric extension
 //! about the half-pixel boundary. That extension stays symmetric after each
 //! pass, so we can cube the filter once and run just two separable axes.

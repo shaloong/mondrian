@@ -76,7 +76,7 @@ pub struct ReframeSample {
     pub cut_before: bool,
     /// Center of the selected region, in normalized image coordinates.
     pub center: [f32; 2],
-    /// Width and height of the region, each in [0,1].
+    /// Width and height of the region, each in `[0, 1]`.
     pub extent: [f32; 2],
     /// Reliability of the observation. Zero indicates no subject evidence.
     pub confidence: f32,

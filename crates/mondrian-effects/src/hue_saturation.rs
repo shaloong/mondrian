@@ -8,7 +8,7 @@
 //! 30 degrees of its center and fades to zero at 60 degrees, so neighbouring
 //! bands overlap without a visible seam. Every operation stays in unclamped
 //! working-space RGB -- extended-range and negative channels survive, and a
-//! neutral pixel (chroma at or below [`hsl_space::NEUTRAL_CHROMA`]) only receives
+//! neutral pixel (chroma at or below `hsl_space::NEUTRAL_CHROMA`) only receives
 //! the lightness offset.
 
 use crate::hsl_space::{

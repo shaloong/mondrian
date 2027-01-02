@@ -73,7 +73,7 @@
 //!
 //! Cost per pixel is `O(r)` taps plus `O(1)` selection: the initial window per
 //! row is `(2r + 1)²` taps, each of the remaining columns is `2(2r + 1)` taps.
-//! Row bands run in parallel through [`crate::parallel::for_each_row_band`]; each
+//! Row bands run in parallel through `crate::parallel::for_each_row_band`; each
 //! band owns its histograms, so the result does not depend on the thread count.
 //!
 //! # Documented deviations

@@ -29,7 +29,7 @@
 //! the accumulated amplitude (every type except [`FractalType::Multiply`]), run
 //! through the [`FractalOverflow`] mode, inverted when asked, and contrast and
 //! brightness are applied around the 0.5 midpoint. The grey value finally
-//! replaces the source colour through [`crate::adjustment::blend_mode_rgb`] and
+//! replaces the source colour through `crate::adjustment::blend_mode_rgb` and
 //! the authored opacity; the source alpha is preserved and a fully transparent
 //! source pixel is returned untouched.
 //!
@@ -67,7 +67,7 @@
 //!   by `cos(angle)` per octave. The Swirly extra step uses the literal pair
 //!   `(0.866_025_4, 0.5)`, which keeps both paths on exactly the same arithmetic.
 //! - `cycle_evolution` wraps the authored evolution in
-//!   [`FractalNoiseGrade::evolution_turns`], which the kernel and the uniform
+//!   `FractalNoiseGrade::evolution_turns`, which the kernel and the uniform
 //!   packing share, instead of in the graph builder. The builder only folds the
 //!   timeline into `evolution`; the wrap is idempotent, so a builder that did
 //!   wrap would not change the result.
@@ -78,10 +78,10 @@
 //!   four neighbouring cells and may overshoot `[-1, 1]`; the overflow mode is
 //!   the only place that bounds the field.
 //! - The kernel evaluates the field serially, polling the checkpoint every
-//!   [`CHECKPOINT_STRIDE`] pixels, and composites in parallel row bands. That is
+//!   `CHECKPOINT_STRIDE` pixels, and composites in parallel row bands. That is
 //!   the [`crate::glow`] shape: the checkpoint callback is `FnMut` and the row
 //!   band helper requires `Fn`, so the polling pass has to stay serial.
-//! - [`crate::glow::blend_mode_index`] is shared with this module (it is
+//! - `crate::glow::blend_mode_index` is shared with this module (it is
 //!   `pub(crate)` now) instead of copying the 27-arm compositor tag table a
 //!   third time.
 

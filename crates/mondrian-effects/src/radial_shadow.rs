@@ -1,6 +1,6 @@
 //! Radial shadow: a layer's alpha cast away from a point light source.
 //!
-//! Unlike [`crate::DropShadow`], the shadow is not an offset copy: it is
+//! Unlike [`crate::drop_shadow::DropShadowGrade`], the shadow is not an offset copy: it is
 //! projected from a point light onto a plane that sits `projection_distance`
 //! behind the layer, so the shadow spreads outwards from the light and grows
 //! with the distance.

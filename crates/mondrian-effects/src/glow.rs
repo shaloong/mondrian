@@ -19,7 +19,7 @@
 //! # Uniform packing
 //!
 //! The GPU extract pass needs more scalars than the shared twelve-cell
-//! [`SpatialPassUniform`], which is why the uniform gained its second spare cell
+//! `SpatialPassUniform`, which is why the uniform gained its second spare cell
 //! (`extra1`). [`GlowGrade::extract_gpu_controls`] packs:
 //!
 //! - `params = [threshold / 255, luma_r, luma_g, luma_b]`

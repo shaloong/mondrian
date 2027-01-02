@@ -75,7 +75,7 @@ impl OrderedTileIndex {
     }
 
     /// Absolute offsets for tiles 0..=tile_count, followed by primitive IDs.
-    /// Tile i uses the half-open slice words[words[i]..words[i+1]].
+    /// Tile i uses the half-open slice `words[words[i]..words[i + 1]]`.
     pub fn words(&self) -> &[u32] {
         &self.words
     }

@@ -83,7 +83,7 @@
 //! CPU and the GPU. WGSL has no `f64`, so CPU `f64` maths would round differently
 //! from the shader and drift past the `1e-4` parity budget. The coordinate is
 //! widened to `f64` only when it is handed to
-//! [`crate::resample::sample_bilinear_clamped`], which owns the bilinear taps.
+//! `crate::resample::sample_bilinear_clamped`, which owns the bilinear taps.
 
 use crate::noise::noise_sample;
 use crate::straight_alpha::{premultiply_rgba_controlled, unpremultiply_rgba_controlled};

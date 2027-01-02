@@ -478,9 +478,6 @@ fn sample_premultiplied(
     crate::coverage::straight_rgba_from_premultiplied(sample)
 }
 
-/// Height component of the light vector, normalized together with its frame
-/// direction by [`light_vector`].
-///
 /// Lifts the frame like a sheet of paper and rolls it over the fold.
 pub fn page_turn_frame_f32(
     pixels: &mut [[f32; 4]],

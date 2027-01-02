@@ -1,7 +1,7 @@
 //! Checkerboard generator (`builtin.checkerboard`).
 //!
 //! The grade is a pure function of the pixel index: it reads no source sample,
-//! allocates no scratch and is therefore a `PixelLocal` generator. [`apply`]
+//! allocates no scratch and is therefore a `PixelLocal` generator. [`CheckerboardGrade::apply`]
 //! blends the generated colour over the incoming pixel with
 //! [`crate::adjustment::blend_rgba_f32_pixel_seeded`], and the GPU side reads
 //! the same three uniform cells through [`CheckerboardGrade::gpu_controls`].
@@ -31,7 +31,7 @@
 //! A cell narrower than [`CHECKERBOARD_DEGENERATE_CELL`] on either axis paints
 //! nothing: the generator is empty rather than a solid slab. A grade whose cell
 //! is degenerate, or whose opacity is zero, is an identity grade and
-//! [`apply`] returns the incoming pixel untouched.
+//! [`CheckerboardGrade::apply`] returns the incoming pixel untouched.
 
 use mondrian_core::BlendMode;
 

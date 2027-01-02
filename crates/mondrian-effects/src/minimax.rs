@@ -65,7 +65,7 @@
 //! There is no pyramid acceleration: a radius of [`MINIMAX_MAX_RADIUS`] scans a
 //! whole row or column per tap, which is the same order of cost as the
 //! reference implementation and is documented here on purpose. The CPU kernel
-//! splits the destination into row bands ([`crate::parallel::for_each_row_band`])
+//! splits the destination into row bands (`crate::parallel::for_each_row_band`)
 //! and only stages the frame once per pass.
 //!
 //! # Documented deviations
@@ -675,7 +675,7 @@ pub fn minimax_frame_f32(
 /// The checkpointed kernel behind [`minimax_frame_f32`].
 ///
 /// The per-pass work runs over row bands; the frame is staged into the ping-pong
-/// buffers with a checkpoint every [`CHECKPOINT_STRIDE`] pixels so a cancelled
+/// buffers with a checkpoint every `CHECKPOINT_STRIDE` pixels so a cancelled
 /// render stops early even when the row bands run on this thread only.
 ///
 /// # Errors
