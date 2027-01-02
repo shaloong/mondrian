@@ -58,6 +58,7 @@ const HEADER_GAP: f32 = 4.0;
 const ROW_HEIGHT: f32 = 28.0;
 const ROW_GAP: f32 = 4.0;
 const COLUMN_GAP: f32 = 4.0;
+const CELL_TARGET_WIDTH: f32 = 44.0;
 const ROW_HEADER_MIN_WIDTH: f32 = 34.0;
 const ROW_HEADER_MAX_WIDTH: f32 = 84.0;
 const ROW_HEADER_TEXT_PADDING: f32 = 6.0;
@@ -79,6 +80,8 @@ pub(crate) struct ChannelMatrixEditor {
     title: Label,
     column_headers: [Label; 4],
     row_headers: [Label; 3],
+    compact_row_headers: [Label; 3],
+    compact: bool,
     inputs: [NumberInput<f64>; 12],
     preferred_row_header_width: f32,
     title_text: String,
@@ -113,6 +116,9 @@ impl ChannelMatrixEditor {
         };
         let column_headers = column_texts.clone().map(|text| header_label(&text));
         let row_headers = row_texts.clone().map(|text| header_label(&text));
+        // The first three input and output channels share localized color names.
+        // The accessible name below always includes the full output label.
+        let compact_row_headers = std::array::from_fn(|i| header_label(&column_texts[i]));
         let preferred_row_header_width = row_headers
             .iter()
             .map(|label| {
@@ -165,6 +171,8 @@ impl ChannelMatrixEditor {
             title: header_label(&title_text),
             column_headers,
             row_headers,
+            compact_row_headers,
+            compact: false,
             inputs,
             preferred_row_header_width,
             title_text,
@@ -174,23 +182,17 @@ impl ChannelMatrixEditor {
 
     /// Row-header lane width, inter-column gap, and equal column width for
     /// `width`. Columns never extend past the editor's visible width.
-    fn column_metrics(&self, width: f32) -> (f32, f32, f32) {
+    fn column_metrics(width: f32, preferred_header: f32) -> (f32, f32, f32) {
         let width = width.max(0.0);
-        let gap = if width >= 4.0 + 3.0 * COLUMN_GAP {
-            COLUMN_GAP
-        } else {
-            0.0
-        };
-        let row_header_width = self
-            .preferred_row_header_width
-            .clamp(ROW_HEADER_MIN_WIDTH, ROW_HEADER_MAX_WIDTH)
-            .min((width - 3.0 * gap - 4.0).max(0.0));
-        let available = (width - row_header_width - 3.0 * gap).max(0.0);
-        let column_width = if width >= 4.0 + 3.0 * gap {
-            (available / 4.0).max(1.0)
-        } else {
-            available / 4.0
-        };
+        let gap = COLUMN_GAP.min(width / 8.0);
+        let available = width - 3.0 * gap;
+        // Allow the header to grow only after reserving four usable fields.
+        // Below the minimum layout width, shrink all five lanes together.
+        let minimum = ROW_HEADER_MIN_WIDTH.min(available / 5.0);
+        let header_budget = (available - 4.0 * CELL_TARGET_WIDTH).max(minimum);
+        let row_header_width =
+            preferred_header.clamp(minimum, ROW_HEADER_MAX_WIDTH).min(header_budget);
+        let column_width = (available - row_header_width) / 4.0;
         (row_header_width, gap, column_width)
     }
 
@@ -229,7 +231,9 @@ impl Widget for ChannelMatrixEditor {
     fn layout(&mut self, bounds: Rect) {
         self.bounds = bounds;
         let width = bounds.width.max(0.0);
-        let (row_header_width, gap, column_width) = self.column_metrics(width);
+        let (row_header_width, gap, column_width) =
+            Self::column_metrics(width, self.preferred_row_header_width);
+        self.compact = row_header_width < self.preferred_row_header_width;
         let mut y = bounds.y;
         self.title.layout(Rect::new(bounds.x, y, width, TITLE_HEIGHT));
         y += TITLE_HEIGHT + TITLE_GAP;
@@ -248,9 +252,13 @@ impl Widget for ChannelMatrixEditor {
             ));
         }
         y += COLUMN_HEADER_HEIGHT + HEADER_GAP;
-        for row in 0..3 {
+        let headers = if self.compact {
+            &mut self.compact_row_headers
+        } else {
+            &mut self.row_headers
+        };
+        for (row, header) in headers.iter_mut().enumerate() {
             let row_y = y + row as f32 * (ROW_HEIGHT + ROW_GAP);
-            let header = &mut self.row_headers[row];
             let measured = header.measure(LayoutConstraint {
                 min: Size::ZERO,
                 max: Size::new(row_header_width.max(0.0), ROW_HEIGHT),
@@ -304,7 +312,12 @@ impl Widget for ChannelMatrixEditor {
         for header in &self.column_headers {
             header.paint(ctx);
         }
-        for header in &self.row_headers {
+        let headers = if self.compact {
+            &self.compact_row_headers
+        } else {
+            &self.row_headers
+        };
+        for header in headers {
             header.paint(ctx);
         }
         for input in &self.inputs {
@@ -342,5 +355,28 @@ impl Widget for ChannelMatrixEditor {
 
     fn accessibility_bounds(&self) -> Option<Rect> {
         Some(self.bounds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_output_labels_leave_room_for_all_four_matrix_inputs() {
+        for (width, expected) in [(248.0, 44.0), (308.0, 53.0)] {
+            let (header, gap, cell) = ChannelMatrixEditor::column_metrics(width, 90.0);
+            assert_eq!(cell, expected);
+            assert_eq!(header + 3.0 * gap + 4.0 * cell, width);
+        }
+        for width in 0..=320 {
+            let width = width as f32;
+            let (header, gap, cell) = ChannelMatrixEditor::column_metrics(width, 79.09);
+            assert!(header >= 0.0 && gap >= 0.0 && cell >= 0.0);
+            assert!((header + 3.0 * gap + 4.0 * cell - width).abs() < 0.001);
+            if width >= 206.0 {
+                assert!(cell >= 40.0);
+            }
+        }
     }
 }
