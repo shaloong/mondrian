@@ -30578,6 +30578,11 @@ colorspaces:
         let graph = compile_reference_render_graph(builder.finish()).expect("exposure graph");
         let plan = lower_effect_graph_to_gpu_plan(&graph).expect("exposure GPU plan");
         assert_eq!(plan.operations().len(), 1);
+        // Exposure and seeded grain share the short shader, including bypass.
+        assert!(plan.operations().iter().all(pipelines::grade_only));
+        assert!(pipelines::grade_only(&EffectGpuPointOp::Grain {
+            amount: 0.1
+        }));
 
         let uniforms = effect_uniforms(Some(&plan), None).expect("exposure uniforms");
         assert_eq!(uniforms[0].header, [63, 1, 1, 0]);

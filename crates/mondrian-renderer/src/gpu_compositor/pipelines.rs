@@ -33,6 +33,7 @@ pub(super) fn grade_only(op: &EffectGpuPointOp) -> bool {
     matches!(
         op,
         EffectGpuPointOp::ColorAdjust { .. }
+            | EffectGpuPointOp::ExposureGrade { .. }
             | EffectGpuPointOp::WhiteBalance { .. }
             | EffectGpuPointOp::Primaries { .. }
             | EffectGpuPointOp::AscCdl { .. }

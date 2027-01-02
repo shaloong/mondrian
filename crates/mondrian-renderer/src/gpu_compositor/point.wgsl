@@ -3317,113 +3317,6 @@ fn scanlines_apply(pixel: vec4<f32>, position: vec2<f32>, effect: EffectUniform)
     return vec4<f32>(result, pixel.a);
 }
 
-const EXPOSURE_F32_MAX: f32 = 3.402823466e38;
-
-fn exposure_signed_power(value: f32, gamma: f32) -> f32 {
-    if (value == 0.0) { return 0.0; }
-    let magnitude = pow(abs(value), 1.0 / gamma);
-    return select(-magnitude, magnitude, value > 0.0);
-}
-
-fn exposure_stage_apply(value: f32, exposure: f32, offset: f32, gamma: f32) -> f32 {
-    if (exposure == 0.0 && offset == 0.0 && gamma == 1.0) { return value; }
-    let raised = exp2(exposure) * value + offset;
-    if (gamma == 1.0) { return raised; }
-    return exposure_signed_power(raised, gamma);
-}
-
-fn exposure_saturate(value: f32) -> f32 {
-    return clamp(value, -EXPOSURE_F32_MAX, EXPOSURE_F32_MAX);
-}
-
-fn exposure_srgb_encode(value: f32) -> f32 {
-    let magnitude = abs(value);
-    if (magnitude == 0.0) { return 0.0; }
-    var encoded: f32;
-    if (magnitude <= 0.0031308) {
-        encoded = 12.92 * magnitude;
-    } else {
-        encoded = 1.055 * pow(magnitude, 1.0 / 2.4) - 0.055;
-    }
-    return select(-encoded, encoded, value > 0.0);
-}
-
-fn exposure_srgb_decode(encoded: f32) -> f32 {
-    let magnitude = abs(encoded);
-    if (magnitude == 0.0) { return 0.0; }
-    var linear: f32;
-    if (magnitude <= 0.04045) {
-        linear = magnitude / 12.92;
-    } else {
-        linear = pow((magnitude + 0.055) / 1.055, 2.4);
-    }
-    return select(-linear, linear, encoded > 0.0);
-}
-
-fn exposure_stage_is_neutral(stage: vec3<f32>) -> bool {
-    return stage.x == 0.0 && stage.y == 0.0 && stage.z == 1.0;
-}
-
-fn exposure_grade_is_identity(effect: EffectUniform) -> bool {
-    let master = exposure_stage_is_neutral(effect.params.xyz);
-    if (effect.header.y != 1u) {
-        return master;
-    }
-    return master
-        && exposure_stage_is_neutral(effect.color.xyz)
-        && exposure_stage_is_neutral(effect.extra0.xyz)
-        && exposure_stage_is_neutral(effect.extra1.xyz);
-}
-
-fn exposure_grade_apply(pixel: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
-    if (!(pixel.a > 0.0)) { return pixel; }
-    // The builder normally omits a neutral grade. A directly constructed
-    // neutral operation must still mirror the CPU's identity short-circuit,
-    // including when bypass is true: identity must not run a transfer
-    // round-trip.
-    if (exposure_grade_is_identity(effect)) { return pixel; }
-    var rgb = pixel.rgb;
-    let bypass = effect.header.z != 0u;
-    let individual = effect.header.y == 1u;
-    if (bypass) {
-        rgb = vec3<f32>(
-            exposure_srgb_encode(rgb.x),
-            exposure_srgb_encode(rgb.y),
-            exposure_srgb_encode(rgb.z),
-        );
-    }
-    rgb = vec3<f32>(
-        exposure_stage_apply(rgb.x, effect.params.x, effect.params.y, effect.params.z),
-        exposure_stage_apply(rgb.y, effect.params.x, effect.params.y, effect.params.z),
-        exposure_stage_apply(rgb.z, effect.params.x, effect.params.y, effect.params.z),
-    );
-    if (individual) {
-        rgb = vec3<f32>(
-            exposure_stage_apply(rgb.x, effect.color.x, effect.color.y, effect.color.z),
-            exposure_stage_apply(rgb.y, effect.extra0.x, effect.extra0.y, effect.extra0.z),
-            exposure_stage_apply(rgb.z, effect.extra1.x, effect.extra1.y, effect.extra1.z),
-        );
-    }
-    if (bypass) {
-        let encoded = vec3<f32>(
-            exposure_saturate(rgb.x),
-            exposure_saturate(rgb.y),
-            exposure_saturate(rgb.z),
-        );
-        let linear = vec3<f32>(
-            exposure_srgb_decode(encoded.x),
-            exposure_srgb_decode(encoded.y),
-            exposure_srgb_decode(encoded.z),
-        );
-        rgb = vec3<f32>(
-            exposure_saturate(linear.x),
-            exposure_saturate(linear.y),
-            exposure_saturate(linear.z),
-        );
-    }
-    return vec4<f32>(rgb, pixel.a);
-}
-
 fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
     if (input.a <= 0.0 && uniforms.pass_control == 0u) { return input; }
     var pixel = input;
@@ -4583,9 +4476,6 @@ fn apply_point_effect(input: vec4<f32>, position: vec2<f32>, index: u32) -> vec4
         }
         case 62u: {
             pixel = set_channels_apply(pixel, pixel, u32(effect.params.x), effect.extra0.xyz);
-        }
-        case 63u: {
-            pixel = exposure_grade_apply(pixel, effect);
         }
         default: {
             pixel = apply_grade(pixel, position, effect, uniforms.frame_seed_lo);
