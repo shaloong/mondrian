@@ -54,10 +54,7 @@ fn compare(
 fn sphere_grid_gpu_matches_source_driven_projection_and_stable_overlap() {
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for projected disks");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let executor = EffectSpatialGpu::new(&context.device);
     let pattern = |i: u32| {
         let bits = i.wrapping_mul(0xdef0_1535);

@@ -28,10 +28,7 @@ fn hsl_occupies_one_fused_slot_and_leaves_coverage_untouched() {
 fn gpu_hsl_matches_authored_cpu_graph_before_blending() {
     let gpu = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("HSL parity requires GPU hardware");
-    assert!(matches!(
-        gpu.adapter.get_info().device_type,
-        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
-    ));
+    crate::context::assert_effect_test_adapter(&gpu.adapter.get_info());
     let context = PointParityContext::new(gpu);
     let (width, height) = (64, 4);
     let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;

@@ -12,11 +12,8 @@ fn vr_converter_graph_projects_all_pairs_and_composites_on_the_exact_layer_cente
     use mondrian_effects::EffectType;
 
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("hardware required for VR conversion");
-    assert_ne!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::Cpu
-    );
+        .expect("wgpu adapter required for VR conversion");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let space = WorkingColorSpace::LinearRec709;
     let extent = EffectFrameExtent::new(55, 31);
     let pixels = (0..extent.width() * extent.height())

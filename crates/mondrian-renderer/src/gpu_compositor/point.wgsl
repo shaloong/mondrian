@@ -3042,6 +3042,30 @@ fn ellipse_distance(point: vec2<f32>, axes: vec2<f32>, band: f32) -> f32 {
     return select(magnitude, -magnitude, radius < 1.0);
 }
 
+// A small phase error moves a star edge by radius * error pixels. Some
+// drivers approximate atan2 too coarsely for subpixel coverage. Fold into
+// [-pi/8, pi/8] before the odd series (remainder below 2e-8 radians).
+fn shape_phase(q: vec2<f32>) -> f32 {
+    let a = abs(q);
+    let major = max(a.x, a.y);
+    if (major == 0.0) { return 0.0; }
+    let ratio = min(a.x, a.y) / major;
+    let diagonal = ratio > 0.41421356237;
+    let t = select(ratio, (ratio - 1.0) / (ratio + 1.0), diagonal);
+    let z = t * t;
+    var p = -1.0 / 15.0;
+    p = 1.0 / 13.0 + z * p;
+    p = -1.0 / 11.0 + z * p;
+    p = 1.0 / 9.0 + z * p;
+    p = -1.0 / 7.0 + z * p;
+    p = 1.0 / 5.0 + z * p;
+    p = -1.0 / 3.0 + z * p;
+    let arc = (t + t * z * p) + select(0.0, 0.7853981633974483, diagonal);
+    let quadrant = select(arc, 1.5707963267948966 - arc, a.y > a.x);
+    let phase = select(quadrant, 3.141592653589793 - quadrant, q.x < 0.0);
+    return select(phase, -phase, q.y < 0.0);
+}
+
 // Signed distance in pixels, negative inside. The largest finite f32 stands in
 // for the CPU kernel's `+INFINITY` empty set: `clamp(0.5 - d, 0.0, 1.0)`
 // saturates to zero for either value, and the finite sentinel cannot leak an
@@ -3107,9 +3131,7 @@ fn shape_distance(
     let radius = min(hx, hy);
     let inner = radius * clamp(inner_ratio, 0.001, 1.0);
     let rho = length(q);
-    // The CPU kernel's atan2(0, 0) is 0; spelling that out keeps a pixel exactly
-    // on the centre from handing a NaN to the sector fold.
-    let phase = select(atan2(q.y, q.x), 0.0, rho == 0.0);
+    let phase = shape_phase(q);
     // `sector` and `period` are spelled as the CPU kernel spells them: one
     // rounding for the half sector and an exact doubling for the period.
     let sector = 3.141592653589793 / n;
@@ -3411,14 +3433,25 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
         if (pixel.a <= 0.0 && (uniforms.pass_control & (1u << index)) == 0u) {
             continue;
         }
-        let effect = uniforms.effects[index];
-        if (effect.header.x == 2u) {
+        pixel = apply_point_effect(pixel, position, index);
+    }
+    return pixel;
+}
+
+fn apply_point_effect(input: vec4<f32>, position: vec2<f32>, index: u32) -> vec4<f32> {
+    var pixel = input;
+    let effect = uniforms.effects[index];
+    // Keep dispatch flat. Deeply nested branches can exhaust the SIMD
+    // execution mask stack before reaching the blend modes on Mesa.
+    switch effect.header.x {
+        case 2u: {
             let intensity = clamp(effect.params.x, 0.0, 1.0);
             if (intensity > 0.0001 && pixel.a > 0.0) {
                 let graded = sample_creative_lut(effect, pixel.rgb);
                 pixel = vec4<f32>(pixel.rgb + (graded - pixel.rgb) * intensity, pixel.a);
             }
-        } else if (effect.header.x == 5u) {
+        }
+        case 5u: {
             let normalized_center = (position + vec2<f32>(0.5)) / uniforms.geometry.zw;
             let left = clamp(effect.params.x, 0.0, 1.0);
             let top = clamp(effect.params.y, 0.0, 1.0);
@@ -3428,9 +3461,11 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 normalized_center.y < top || normalized_center.y >= bottom) {
                 pixel = vec4<f32>(0.0);
             }
-        } else if (effect.header.x == 9u) {
+        }
+        case 9u: {
             pixel = vec4<f32>(apply_color_curves(effect, pixel.rgb), pixel.a);
-        } else if (effect.header.x == 11u) {
+        }
+        case 11u: {
             let threshold = effect.params.x;
             let rolloff = effect.params.y;
             let strength = clamp(effect.params.z, 0.0, 1.0);
@@ -3441,9 +3476,11 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 let luminance = dot(pixel.rgb, effect.color.xyz);
                 pixel = vec4<f32>(mix(pixel.rgb, vec3<f32>(luminance), weight), pixel.a);
             }
-        } else if (effect.header.x == 12u) {
+        }
+        case 12u: {
             pixel = vec4<f32>(apply_hdr_grading(effect, pixel.rgb), pixel.a);
-        } else if (effect.header.x == 13u) {
+        }
+        case 13u: {
             // Packed `InvertChannels::gpu_scope`: header.y selects the RGB
             // channels inverted with `1 - x`, header.z carries alpha/hue/
             // saturation/lightness in bits 0..3, params.x retains that
@@ -3460,7 +3497,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 rgb = invert_lightness(rgb);
             }
             pixel = invert_channels(pixel, rgb, effect);
-        } else if (effect.header.x == 14u) {
+        }
+        case 14u: {
             // `HueSaturationGrade::gpu_controls`: params carries the hue turns,
             // saturation scale, lightness offset, and colorize amount; color
             // carries the tint hue, tint saturation, tint lightness, and the band
@@ -3474,7 +3512,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 rgb = mix(rgb, hue_saturation_tinted(rgb, effect.color), effect.params.w);
             }
             pixel = vec4<f32>(rgb, pixel.a);
-        } else if (effect.header.x == 15u) {
+        }
+        case 15u: {
             // `BlackAndWhiteGrade::gpu_controls`: params carries the first four
             // hue weights, color carries the last two weights plus the tint
             // amount, and extra0 carries the tint color.
@@ -3486,7 +3525,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 effect.extra0.xyz,
             );
             pixel = vec4<f32>(gray, pixel.a);
-        } else if (effect.header.x == 17u) {
+        }
+        case 17u: {
                 // `ChannelMixerGrade`: params/color/extra0 hold the three output rows in
                 // percent, extra1.x flags monochrome output.
                 let red = vec3<f32>(
@@ -3503,30 +3543,35 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 } else {
                     pixel = vec4<f32>(red.r, red.g, red.b, pixel.a);
                 }
-        } else if (effect.header.x == 18u) {
+        }
+        case 18u: {
             // `ThresholdGrade`: params.x is the level and color.xyz the
             // working-space luminance coefficients.
             let luminance = dot(pixel.rgb, effect.color.xyz);
             let value = select(0.0, 1.0, luminance >= effect.params.x);
             pixel = vec4<f32>(value, value, value, pixel.a);
-        } else if (effect.header.x == 19u) {
+        }
+        case 19u: {
             // `PosterizeGrade`: params.x is the level count per channel.
             let steps = max(effect.params.x - 1.0, 1.0);
             // Round half away from zero, matching f32::round on the CPU side.
             let scaled = pixel.rgb * steps;
             let magnitude = floor(abs(scaled) + 0.5) * sign(scaled);
             pixel = vec4<f32>(magnitude / steps, pixel.a);
-        } else if (effect.header.x == 20u) {
+        }
+        case 20u: {
             // `TintGrade`: params is the amount followed by the working-space
             // luminance coefficients, color.xyz the black target plus
             // extra0.xy carrying the white target's green and blue. The remap
             // never clamps, so HDR and negative scene-linear values survive.
-            let luminance = dot(pixel.rgb, effect.params.yzw);
+            let weighted = pixel.rgb * effect.params.yzw;
+            let luminance = weighted.r + weighted.g + weighted.b;
             let black = effect.color.xyz;
             let white = vec3<f32>(effect.color.w, effect.extra0.x, effect.extra0.y);
             let tint_target = black + (white - black) * luminance;
-            pixel = vec4<f32>(mix(pixel.rgb, tint_target, effect.params.x), pixel.a);
-        } else if (effect.header.x == 21u) {
+            pixel = vec4<f32>(pixel.rgb + (tint_target - pixel.rgb) * effect.params.x, pixel.a);
+        }
+        case 21u: {
             // `VibranceGrade`: params packs the two author controls followed by
             // the first two working-space luminance coefficients, extra0.x the
             // third. The scale is non-negative by construction, so the kernel
@@ -3539,7 +3584,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             let muted = 1.0 - vivid;
             let scale = (1.0 + effect.params.x * muted * muted) * (1.0 + effect.params.y);
             pixel = vec4<f32>(luminance + (pixel.rgb - luminance) * scale, pixel.a);
-        } else if (effect.header.x == 22u) {
+        }
+        case 22u: {
             // `TritoneGrade`: params is the blend amount followed by the
             // working-space luminance coefficients; color.xyz and extra0.xy hold
             // the shadow and mid ramp colours, extra0.zw and extra1.x the high
@@ -3556,7 +3602,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 position <= 0.5
             );
             pixel = vec4<f32>(mix(ramp, pixel.rgb, effect.params.x), pixel.a);
-        } else if (effect.header.x == 24u) {
+        }
+        case 24u: {
             // `ExtractGrade`: the authored channel becomes the matte and alpha
             // is left alone.
             let channel = effect.params.x;
@@ -3578,7 +3625,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 let matte = extract_matte(value, effect);
                 pixel = vec4<f32>(matte, matte, matte, pixel.a);
             }
-        } else if (effect.header.x == 26u) {
+        }
+        case 26u: {
             // `LevelsGrade`: params is [input_black, input_white, gamma,
             // output_black] and extra0 is [output_white, channel menu number,
             // clip_output_black menu number, clip_output_white menu number].
@@ -3604,7 +3652,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 );
                 pixel = vec4<f32>(red, green, blue, pixel.a);
             }
-        } else if (effect.header.x == 27u) {
+        }
+        case 27u: {
             // `RampGrade`: params is [start.x, start.y, end.x, end.y], color is
             // the start colour, extra0 the end colour and extra1
             // [shape tag, scatter, blend_with_original, 0]. The ramp never
@@ -3632,7 +3681,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 let gradient = effect.color.rgb + (effect.extra0.rgb - effect.color.rgb) * t;
                 pixel = vec4<f32>(mix(gradient, pixel.rgb, effect.extra1.z), pixel.a);
             }
-        } else if (effect.header.x == 28u) {
+        }
+        case 28u: {
             // `ArithmeticGrade`: params is [operator index, red, green, blue] and
             // extra0.x the clipping toggle. Each colour channel is combined with
             // its own authored value; alpha is never authored, so a pixel without
@@ -3646,7 +3696,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 let blue = arithmetic_combine(pixel.b, values.z, operation, clip_result);
                 pixel = vec4<f32>(red, green, blue, pixel.a);
             }
-        } else if (effect.header.x == 29u) {
+        }
+        case 29u: {
             // `LeaveColorGrade`: params is [amount, tolerance, softness, match
             // mode] and color is the kept colour. The match distance follows the
             // CPU kernel exactly: the RGB cube distance normalised by sqrt(3), or
@@ -3677,7 +3728,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 let decolour = effect.params.x * (1.0 - keep);
                 pixel = vec4<f32>(mix(pixel.rgb, vec3<f32>(grey), decolour), pixel.a);
             }
-        } else if (effect.header.x == 30u) {
+        }
+        case 30u: {
             // `BroadcastSafeGrade`: params is [safety mode, limit, 0, 0] and
             // extra0 is [locale, 0, 0, 0]. The limit was resolved on the CPU
             // from the authored IRE amplitude and the locale, so the shader
@@ -3719,7 +3771,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                     );
                 }
             }
-        } else if (effect.header.x == 40u) {
+        }
+        case 40u: {
             // `HdrToneMappingGrade`: params is [mode code, gain, gamma,
             // 1 / hable(11.2)] and the extras are zero. The white-point inverse
             // was resolved on the CPU, so the shader never re-derives hable(11.2).
@@ -3740,7 +3793,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 let y = select(reinhard, filmic, effect.params.x > 1.5);
                 pixel = vec4<f32>(pow(y, vec3<f32>(1.0 / effect.params.z)), pixel.a);
             }
-        } else if (effect.header.x == 23u) {
+        }
+        case 23u: {
             // `NoiseGrade`: params.x is the amount as a fraction of the full
             // signed range, params.y the grain type and params.z the clipping
             // toggle. The grain only depends on the integer pixel position.
@@ -3760,7 +3814,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             if (effect.params.z > 0.5) {
                 noisy = clamp(noisy, vec3<f32>(0.0), vec3<f32>(1.0));
             }
-            pixel = vec4<f32>(noisy, pixel.a);        } else if (effect.header.x == 16u) {
+            pixel = vec4<f32>(noisy, pixel.a);        }
+        case 16u: {
             // `ShiftChannelsGrade`: header.y packs the four 4-bit source tags
             // (red, green, blue, alpha) and params.xyz carries the working-space
             // CIE Y coefficients.
@@ -3774,7 +3829,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             let alpha =
                 shift_channels_source(pixel.rgb, pixel.a, (packed >> 12u) & 15u, coefficients);
             pixel = vec4<f32>(red, green, blue, alpha);
-        } else if (effect.header.x == 31u) {
+        }
+        case 31u: {
             // `TestSignalsGrade`: params is [pattern, intensity, labels,
             // safety], extra0 is [width, height, 0, 0] and colour / extra1 are
             // unused. The generator reads no source pixel, so alpha is 1.
@@ -3802,7 +3858,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 }
                 pixel = vec4<f32>(rgb, 1.0);
             }
-        } else if (effect.header.x == 32u) {
+        }
+        case 32u: {
             // `ColorBalanceGrade`: params is [shadow r, shadow g, shadow b,
             // midtone r], colour is [midtone g, midtone b, highlight r,
             // highlight g] and extra0 is [highlight b, preserve, 0, 0]. The
@@ -3827,7 +3884,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 }
             }
             pixel = vec4<f32>(balanced, pixel.a);
-        } else if (effect.header.x == 33u) {
+        }
+        case 33u: {
             // `SpillSuppressorGrade`: params is [suppression, tolerance,
             // desaturation, spill range] and colour is [key r, key g, key b,
             // colour correction], each over 100 except the key. extra0 is
@@ -3900,7 +3958,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 }
             }
             pixel = vec4<f32>(clamp(corrected, vec3<f32>(0.0), vec3<f32>(1.0)), pixel.a);
-        } else if (effect.header.x == 35u) {
+        }
+        case 35u: {
             // `FourColorGradientGrade`: params is [p1.x, p1.y, p2.x, p2.y],
             // colour is [c1.rgb, blend], extra0 is [p3.x, p3.y, p4.x, p4.y],
             // extra1 is [c2.rgb, dither], extra2 is [c3.rgb, opacity] and
@@ -3952,7 +4011,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 u32(max(effect.extra3.w, 0.0) + 0.5),
                 index,
             );
-        } else if (effect.header.x == 36u) {
+        }
+        case 36u: {
             // `CheckerboardGrade`: params is [anchor.x, anchor.y, corner.x,
             // corner.y], colour is [rgb, opacity] and extra0 is [width, height,
             // feather width, feather height]. header.y selects the cell size:
@@ -3991,7 +4051,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 effect.header.z,
                 index,
             );
-        } else if (effect.header.x == 37u) {
+        }
+        case 37u: {
             // `GridGrade`: params is [anchor.x, anchor.y, corner.x, corner.y],
             // colour is [rgb, opacity], extra0 is [width, height, border, 0] and
             // extra1 is [feather width, feather height, 0, 0]. header.y selects
@@ -4048,7 +4109,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 effect.header.z,
                 index,
             );
-        } else if (effect.header.x == 38u) {
+        }
+        case 38u: {
             // `CircleEllipseGrade`: params is [centre.x, centre.y, radius, edge],
             // colour is [rgb, opacity] and extra0 is [feather outer, feather
             // inner, 0, 0]. header.y selects the blend mode and header.w inverts
@@ -4080,9 +4142,11 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 effect.header.y,
                 index,
             );
-        } else if (effect.header.x == 69u) {
+        }
+        case 69u: {
             pixel = vec4<f32>(hsl_adjust(pixel.rgb, effect.params), pixel.a);
-        } else if (effect.header.x == 68u) {
+        }
+        case 68u: {
             let rect = effect.params * uniforms.geometry.zwzw;
             let center = floor(position) + vec2(0.5);
             if (any(center < rect.xy) || any(center >= rect.zw)) {
@@ -4092,13 +4156,17 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 let margins = min(local, rect.zw - rect.xy - local);
                 pixel.a *= smoothstep(0.0, effect.color.x, min(margins.x, margins.y));
             }
-        } else if (effect.header.x == 67u) {
+        }
+        case 67u: {
             pixel = controlled_vignette_apply(pixel, position, effect);
-        } else if (effect.header.x == 66u) {
+        }
+        case 66u: {
             pixel = color_compressor_apply(pixel, effect);
-        } else if (effect.header.x == 65u) {
+        }
+        case 65u: {
             pixel = gamut_mapping_apply(pixel, effect);
-        } else if (effect.header.x == 64u) {
+        }
+        case 64u: {
             // `CircleEllipseV2Grade`: params is [centre.x, centre.y, radius,
             // radius_y], colour is [rgb, opacity] and extra0 is [context_slider,
             // feather_outer, feather_inner, 0]. header.y selects the blend mode,
@@ -4204,7 +4272,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 effect.header.y,
                 index,
             );
-        } else if (effect.header.x == 39u) {
+        }
+        case 39u: {
             // `FillGrade`: params is [feather_x, feather_y, 0, 0], colour is
             // [rgb, opacity], and the extras are zero. header.y is free (the fill
             // has no blend-mode parameter and always composites Normal) and
@@ -4239,7 +4308,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                 0u,
                 index,
             );
-        } else if (effect.header.x == 41u) {
+        }
+        case 41u: {
             // `CellPatternGrade`: params is [size, offset.x, offset.y, disperse],
             // colour is [cells_h, cells_v, evolution, contrast], extra0 is
             // [seed, cycle_revolutions, 0, 0]. header.y is the cell type,
@@ -4248,7 +4318,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             let centre = floor(max(position, vec2<f32>(0.0))) + vec2<f32>(0.5);
             let value = cell_pattern_value(effect, centre);
             pixel = vec4<f32>(value, value, value, 1.0);
-        } else if (effect.header.x == 42u) {
+        }
+        case 42u: {
             // `FractalGrade`: params is [mb_x, mb_y, mb_magnification,
             // julia_x], colour is [julia_y, julia_magnification, post_x,
             // post_y], extra0 is [overlay, transparency, palette, hue],
@@ -4259,7 +4330,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             // outright, matching the CPU kernel's coverage.
             let origin = floor(max(position, vec2<f32>(0.0)));
             pixel = fractal_value(effect, origin);
-        } else if (effect.header.x == 43u) {
+        }
+        case 43u: {
             // `RemoveColorMattingGrade`: params is [background r, background g,
             // background b, 0] and header.y is the clip switch. The background
             // is straight (unpremultiplied), so the unmix term (1 - a) / a is
@@ -4275,7 +4347,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                     pixel = vec4<f32>(rgb, pixel.a);
                 }
             }
-        } else if (effect.header.x == 44u) {
+        }
+        case 44u: {
             // `PhotoFilterGrade`: params is [gain r, gain g, gain b, density]
             // and colour is [gel r, gel g, gel b, 0]. header.y is the
             // preserve-luminosity switch. The tint is the per-channel gain
@@ -4297,7 +4370,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                     pixel = vec4<f32>(filtered, pixel.a);
                 }
             }
-        } else if (effect.header.x == 45u) {
+        }
+        case 45u: {
             // `JpegDamageGrade`: header = [45, component, block_x, block_y];
             // params = [luma step, chroma step, attenuation strength (1 - frequency), edge amplitude];
             // color = [mosaic amplitude, 0, 0, 0]. The grid is addressed from the
@@ -4355,7 +4429,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                     pixel.a,
                 );
             }
-        } else if (effect.header.x == 46u) {
+        }
+        case 46u: {
             // `PaletteMapGrade`: header = [46, phase source | add source << 8 |
             // add mode << 16 | match mode << 24, modify | mask mode << 8 |
             // palette << 16 | flags << 24, 0]; params = [repetitions, phase
@@ -4406,7 +4481,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                     palette_map_mix(alpha, source.a, blend),
                 );
             }
-        } else if (effect.header.x == 34u) {
+        }
+        case 34u: {
             // `ChangeToColorGrade`: params is [hue amount, lightness amount,
             // saturation amount, softness], colour is [to r, to g, to b, 0], and
             // extra0 is [from r, from g, from b, 0]; extra1.x is the correction
@@ -4456,44 +4532,62 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
                     pixel = vec4<f32>(clamp(mixed, vec3<f32>(0.0), vec3<f32>(1.0)), pixel.a);
                 }
             }
-        } else if (effect.header.x == 47u) {
+        }
+        case 47u: {
             pixel = channel_combiner_apply(
                 pixel, pixel, effect.header.y, effect.header.z, effect.params,
             );
-        } else if (effect.header.x == 48u) {
+        }
+        case 48u: {
             pixel = scanlines_apply(pixel, position, effect);
-        } else if (effect.header.x == 49u) {
+        }
+        case 49u: {
             pixel = light_leak_apply(pixel, position, effect);
-        } else if (effect.header.x == 50u) {
+        }
+        case 50u: {
             pixel = color_difference_key_apply(pixel, effect);
-        } else if (effect.header.x == 51u) {
+        }
+        case 51u: {
             pixel = cineon_converter_apply(pixel, effect);
-        } else if (effect.header.x == 52u) {
+        }
+        case 52u: {
             pixel = chromatic_adaptation_apply(pixel, effect);
-        } else if (effect.header.x == 53u) {
+        }
+        case 53u: {
             pixel = star_burst_apply(pixel, position, effect);
-        } else if (effect.header.x == 54u) {
+        }
+        case 54u: {
             pixel = color_space_transform_apply(pixel, effect);
-        } else if (effect.header.x == 55u) {
+        }
+        case 55u: {
             pixel = aces_transform_apply(pixel, effect);
-        } else if (effect.header.x == 56u) {
+        }
+        case 56u: {
             pixel = light_sweep_apply(pixel, position, effect);
-        } else if (effect.header.x == 57u) {
+        }
+        case 57u: {
             pixel = strobe_apply(pixel, effect);
-        } else if (effect.header.x == 58u) {
+        }
+        case 58u: {
             pixel = beam_apply(pixel, position, effect);
-        } else if (effect.header.x == 59u) {
+        }
+        case 59u: {
             pixel = shape_apply(pixel, position, effect);
-        } else if (effect.header.x == 60u) {
+        }
+        case 60u: {
             pixel = solid_composite_apply(pixel, effect);
-        } else if (effect.header.x == 61u) {
+        }
+        case 61u: {
             let selected = calculations_extract(pixel, u32(effect.params.x), effect.extra0.y != 0.0);
             pixel = calculations_restore_alpha(selected, pixel, u32(effect.extra0.w));
-        } else if (effect.header.x == 62u) {
+        }
+        case 62u: {
             pixel = set_channels_apply(pixel, pixel, u32(effect.params.x), effect.extra0.xyz);
-        } else if (effect.header.x == 63u) {
+        }
+        case 63u: {
             pixel = exposure_grade_apply(pixel, effect);
-        } else {
+        }
+        default: {
             pixel = apply_grade(pixel, position, effect, uniforms.frame_seed_lo);
         }
     }

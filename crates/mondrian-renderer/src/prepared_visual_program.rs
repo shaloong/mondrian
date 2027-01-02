@@ -3954,6 +3954,8 @@ pub(crate) mod tests {
     #[test]
     fn auxiliary_preview_source_views_keep_matching_prefix_owners_and_leave_the_cache_intact() {
         use mondrian_core::{VisualSourceReference, VisualSourceRetime};
+        // Both cache lookups must observe the same definition revision.
+        let _registry = mondrian_effects::effect::isolated_effect_registry();
         let missing = VisualSourceReference::Asset {
             asset_id: AssetId::new(),
             retime: VisualSourceRetime::default(),

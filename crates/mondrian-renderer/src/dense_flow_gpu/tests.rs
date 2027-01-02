@@ -141,13 +141,10 @@ fn dense_flow_preflight_accounts_for_reusable_scratch_and_separate_fields() {
 }
 
 #[test]
-fn hardware_dense_flow_obeys_visibility_and_both_warp_directions() {
+fn device_dense_flow_obeys_visibility_and_both_warp_directions() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical device for motion analysis");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let device = &context.device;
     let queue = &context.queue;
     let pipeline = verification_pipeline(device);

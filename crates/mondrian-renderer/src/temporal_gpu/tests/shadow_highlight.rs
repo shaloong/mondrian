@@ -158,11 +158,8 @@ fn pixels(case: Case, t: i64) -> Vec<[f32; 4]> {
 #[test]
 fn shadow_highlight_uses_chronological_stage_inputs_and_one_root_readback() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("physical GPU required");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
-    ));
+        .expect("wgpu adapter required");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let mut runtime = HeterogeneousGpuContinuationRuntime::new(
         context,
         GpuColorFrameWgpuResourcePoolOptions::default(),

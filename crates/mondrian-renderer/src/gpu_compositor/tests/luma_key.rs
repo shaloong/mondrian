@@ -7,13 +7,7 @@ fn spatial_chain_luma_key_executes_the_authored_mask_and_feather_on_device() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for luma key");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "physical GPU required: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     for (kind, thin, feather, visible, surround) in [
         ("brighter", 0., 0., true, false),
         ("darker", 0.5, 0., true, false),

@@ -6,13 +6,7 @@ fn spatial_chain_ripple_preserves_the_wave_across_project_grids_and_point_stages
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for ripple");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "Ripple requires a physical GPU: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     for (w, h, centre, kind, wavelength, amplitude, phase, grid) in [
         (
             173,

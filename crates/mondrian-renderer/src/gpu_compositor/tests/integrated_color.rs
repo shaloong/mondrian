@@ -156,13 +156,7 @@ fn physical_context() -> std::sync::Arc<crate::GpuContext> {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU required");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "{adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     context
 }
 
@@ -326,7 +320,7 @@ fn compare_expanded(context: &crate::GpuContext, with_curve: bool) {
 }
 
 #[test]
-fn spatial_chain_integrated_color_hdr_wheels_share_curve_stage_on_physical_gpu() {
+fn spatial_chain_integrated_color_hdr_wheels_share_curve_stage_on_device() {
     use mondrian_effects::{
         EffectExecutionSession, EffectFloatFrameView, EffectGpuPointOp as Op,
         EffectGpuStage as Stage, EffectProcessorControl, EffectValueFormat, EffectWorkingPrecision,

@@ -6,13 +6,7 @@ fn gpu_eyedropper_fill_preserves_empty_windows_and_selects_exact_order_statistic
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for eyedropper fill");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "physical GPU required: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     let executor = EffectSpatialGpu::new(&context.device);
     for (width, height, point, radius, mode, preserve) in [
         (1, 19, [0., 0.], 0.5, AverageMode::Mean, false),

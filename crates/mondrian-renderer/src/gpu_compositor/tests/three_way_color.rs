@@ -124,10 +124,7 @@ fn three_way_color_chain_rejects_oversized_mask_storage() {
 fn spatial_chain_three_way_color_matches_raw_and_composited_authored_graphs() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for three-way grading");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let mut node = instantiate_effect_node(EffectType::ColorWheel).unwrap();
     for (name, value) in [
         (

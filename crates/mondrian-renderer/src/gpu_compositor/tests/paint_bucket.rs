@@ -63,10 +63,7 @@ fn paint_bucket_storage_is_reused_after_resolving_the_mask() {
 fn spatial_chain_paint_bucket_runs_complete_authored_graphs_without_cpu_fallback() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for paint bucket");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let make = |point, selector, tol, preview, stroke, radius, mode| {
         PaintBucketGrade::new(
             point,

@@ -7,10 +7,7 @@ use std::sync::Arc;
 pub(super) fn physical_device() -> Arc<crate::GpuContext> {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU for surface projection");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     context
 }
 

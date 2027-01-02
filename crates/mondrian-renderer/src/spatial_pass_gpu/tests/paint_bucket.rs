@@ -47,10 +47,7 @@ fn compare(
 fn paint_bucket_gpu_connects_four_neighbours_across_tiles_and_preserves_disconnected_islands() {
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for connected selection");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let executor = EffectSpatialGpu::new(&context.device);
     let grade = |sel, tol, stroke, radius, invert, mode, preview| {
         PaintBucketGrade::new(

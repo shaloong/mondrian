@@ -233,7 +233,9 @@ fn mean(acc:Box)->f32 {
     // rounding it through a second division, and break ties to even.
     let q=div_pair(acc.total,Pair(acc.weight,0.)).x;
     let p=product(q,acc.weight);
-    let rem=round32((acc.total.x-p.x)+(acc.total.y-p.y));
+    // Keep both differences separate. Reassociation into (hi + lo)
+    // before subtraction discards the residual on Metal.
+    let rem=round32(round32(acc.total.x-p.x)+round32(acc.total.y-p.y));
     if rem==0. || q<=0. { return q; }
     let bits=bitcast<u32>(q);
     let next=bitcast<f32>(bits+select(1u,0xffffffffu,rem<0.));

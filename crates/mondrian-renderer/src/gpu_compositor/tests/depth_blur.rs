@@ -7,11 +7,8 @@ use mondrian_effects::{
 #[test]
 fn spatial_chain_depth_blur_matches_independent_depth_channels_and_axis_locks() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("physical GPU required for depth map parity");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+        .expect("wgpu adapter required for depth map parity");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let cases = [
         LensMapChannel::Luminance,
         LensMapChannel::Red,
@@ -51,11 +48,8 @@ fn spatial_chain_depth_blur_matches_independent_depth_channels_and_axis_locks() 
 #[test]
 fn spatial_chain_depth_blur_source_z_uses_camera_units_and_missing_sample_validity() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("physical GPU required for camera Z parity");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+        .expect("wgpu adapter required for camera Z parity");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     // The 7x5 destination's central row is exactly on the boundary
     // between the two native rows. No filtering of invalid Z is allowed.
     let grid = [

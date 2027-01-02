@@ -235,7 +235,10 @@ fn fs_lens_blur(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     let minor = max(vec2<f32>(1.0), degrees * lens.footprint.y);
     let major = max(minor, degrees * lens.footprint.x);
     let limit = max(1u, min(192u / lens.options.w, 7u));
-    let subdivisions = vec2<u32>(clamp(ceil(major / minor), vec2<f32>(1.0),
+    // A reciprocal estimate can turn an isotropic footprint into two
+    // distinct taps. Round the quotient before the discontinuous ceil.
+    let ratio = vec2f(divide(major.x, minor.x), divide(major.y, minor.y));
+    let subdivisions = vec2<u32>(clamp(ceil(ratio), vec2<f32>(1.0),
         vec2<f32>(f32(limit))));
     let lod = log2(max(minor, major / vec2<f32>(subdivisions)));
     var sum = vec4<f32>(0.0);

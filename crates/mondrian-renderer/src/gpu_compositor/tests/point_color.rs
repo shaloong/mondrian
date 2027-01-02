@@ -241,10 +241,7 @@ async fn gpu_color_compressor_matches_the_cpu_kernel() {
 #[tokio::test]
 async fn gpu_gamut_mapping_matches_the_cpu_kernel() {
     let gpu = crate::GpuContext::new().await.expect("GPU required for fused point parity");
-    assert!(matches!(
-        gpu.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&gpu.adapter.get_info());
     let context = PointParityContext::new(gpu);
     let space = WorkingColorSpace::LinearRec709;
     let grade =

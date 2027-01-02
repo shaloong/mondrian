@@ -54,11 +54,8 @@ fn paths() -> Vec<MaskComponent> {
 #[test]
 fn spatial_chain_contour_lights_path_projects_stable_authored_dashes_on_device() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("physical GPU required for dashed paths");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+        .expect("wgpu adapter required for dashed paths");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let masks = paths();
     for (blend, segments, rotation, random, width, hardness, selected) in [
         ("1", 1, 0., false, 2., 1., 3),

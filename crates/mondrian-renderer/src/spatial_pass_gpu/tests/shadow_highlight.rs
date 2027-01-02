@@ -28,11 +28,8 @@ fn fixture(i: u32) -> [f32; 4] {
 #[test]
 fn shadow_highlight_matches_uncomposited_masks_overflow_and_halfway_means() {
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("physical GPU required");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
-    ));
+        .expect("wgpu adapter required");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let executor = EffectSpatialGpu::new(&context.device);
     for space in [
         WorkingColorSpace::LinearRec709,

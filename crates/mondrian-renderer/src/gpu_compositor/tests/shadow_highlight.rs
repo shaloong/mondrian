@@ -46,11 +46,8 @@ fn node(auto: bool, inactive_time_control: bool) -> EffectNode {
 #[test]
 fn spatial_chain_shadow_highlight_preserves_manual_and_automatic_static_grades() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("physical GPU required");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+        .expect("wgpu adapter required");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     for (auto, inactive) in [(false, true), (true, true), (false, false), (true, false)] {
         let graph = compile_clip_effect_graph(
             &[node(auto, inactive)],

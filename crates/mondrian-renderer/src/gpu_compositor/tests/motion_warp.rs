@@ -108,10 +108,7 @@ async fn check_maps(cases: impl IntoIterator<Item = (&'static str, u32, u32, Mot
     let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
         .await
         .expect("hardware adapter for motion resampling");
-    assert!(matches!(
-        gpu.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&gpu.adapter.get_info());
     let executor = MotionWarpGpu::new(&gpu.device);
     let sampling = ImageSampling::UNIT_SQUARE;
     let space = WorkingColorSpace::LinearRec709;

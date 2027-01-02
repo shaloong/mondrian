@@ -367,14 +367,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn face_detection_matches_cpu_for_one_face_two_faces_and_hidden_rgb_on_physical_gpu() {
+    fn face_detection_matches_cpu_for_one_face_two_faces_and_hidden_rgb_on_device() {
         let context =
             pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
                 .unwrap();
-        assert!(matches!(
-            context.adapter.get_info().device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ));
+        crate::context::assert_effect_test_adapter(&context.adapter.get_info());
         let detector = FaceDetectionGpu::default();
         let mut portrait = portrait();
         let compare = |width, pixels: &[[f32; 4]]| {

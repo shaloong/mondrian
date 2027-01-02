@@ -264,11 +264,8 @@ fn spatial_chain_ambient_occlusion_integrates_original_rays_in_bounded_tiles() {
 
 fn check_data_plane(sample: impl Fn(u32) -> [f32; 4], grades: &[DataPlaneOperation]) {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("hardware required for data matte");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+        .expect("wgpu adapter required for data matte");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let (width, height) = (137, 71);
     let (aw, ah) = (86, 43);
     let space = WorkingColorSpace::LinearRec709;

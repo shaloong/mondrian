@@ -12,11 +12,8 @@ fn spatial_chain_magnify_composites_the_full_asymmetric_lens_at_the_layer_origin
         EffectValueFormat, EffectWorkingPrecision,
     };
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("hardware required for magnify");
-    assert_ne!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::Cpu
-    );
+        .expect("wgpu adapter required for magnify");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let extent = EffectFrameExtent::new(31, 19);
     let pixels: Vec<_> = (0..31 * 19)
         .map(|i| [i as f32 / 123., -0.25, 0.3, 0.25 + (i % 4) as f32 / 4.])

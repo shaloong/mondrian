@@ -480,6 +480,10 @@ jobs:
         run: python -B scripts/test_scratch.py
 
       - name: Test workspace libraries and integration targets
+        # Require the declared software adapter for shader parity on hosted
+        # runners. Physical and realtime qualification remain separate.
+        env:
+          MONDRIAN_EFFECT_TEST_ADAPTER: ${{ runner.os == 'Linux' && 'llvmpipe' || runner.os == 'Windows' && 'warp' || 'hardware' }}
         run: python scripts/cargo_test.py --workspace --exclude mondrian-app
 
       - name: Build official OpenFX references

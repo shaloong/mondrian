@@ -12,10 +12,7 @@ fn spatial_chain_simple_wire_removal_projects_point_and_tap_coordinates_to_previ
     };
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for wire grid");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let reference = EffectProjectGeometry::new(1920, 1080, SampleAspectRatio::SQUARE).unwrap();
     for (style, height) in [
         (Style::Displace, 540),
@@ -76,10 +73,7 @@ fn spatial_chain_simple_wire_removal_projects_point_and_tap_coordinates_to_previ
 fn spatial_chain_simple_wire_removal_retains_surrounding_point_stages() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for wire removal");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     for style in [Style::Fade, Style::Displace, Style::DisplaceHorizontal] {
         let grade =
             SimpleWireRemovalGrade::new([5.25, 3.5], [49.75, 31.], style, 6.25, 0.75, 0.8, 5)

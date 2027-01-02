@@ -7,13 +7,7 @@ fn spatial_chain_auto_correct_executes_the_authored_histogram_on_device() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for Auto Correct");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "physical GPU required: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     for (black, white, neutral, blend, surround) in [
         (0., 0., 0., 0., false),
         (0.1, 0.1, 0.25, 12.5, false),

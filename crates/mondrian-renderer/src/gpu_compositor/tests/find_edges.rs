@@ -4,23 +4,17 @@ use mondrian_effects::{EffectRenderOp, FindEdgesGrade, InvertChannels};
 fn detector(blend: f32, invert: bool) -> EffectRenderOp {
     EffectRenderOp::FindEdges { grade: FindEdgesGrade::new(blend, invert).unwrap() }
 }
-fn hardware_context() -> std::sync::Arc<crate::GpuContext> {
+fn effect_test_context() -> std::sync::Arc<crate::GpuContext> {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for Find Edges parity");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "Find Edges requires a physical GPU: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     context
 }
 
 #[test]
 fn spatial_chain_find_edges_preserves_coverage_without_intermediate_planes() {
-    let context = hardware_context();
+    let context = effect_test_context();
     for (width, height, blend, invert) in [
         (1, 131, 0., false),
         (129, 1, 0.25, true),
@@ -45,7 +39,7 @@ fn spatial_chain_find_edges_preserves_coverage_without_intermediate_planes() {
 
 #[test]
 fn spatial_chain_find_edges_preserves_point_stage_order() {
-    let context = hardware_context();
+    let context = effect_test_context();
     let ops = [
         EffectRenderOp::BrightnessContrast {
             grade: mondrian_effects::BrightnessContrastGrade::new(40., 20., false).unwrap(),

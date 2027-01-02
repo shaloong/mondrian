@@ -11318,10 +11318,7 @@ mod tests {
         };
 
         let gpu = crate::GpuContext::new().await.expect("GPU required for fused point parity");
-        assert!(matches!(
-            gpu.adapter.get_info().device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ));
+        crate::context::assert_effect_test_adapter(&gpu.adapter.get_info());
         let context = PointParityContext::new(gpu);
         const WIDTH: u32 = 12;
         const HEIGHT: u32 = 10;
@@ -12461,7 +12458,7 @@ mod tests {
             }
             let error = max_spatial_float_error(&expected, &actual);
             eprintln!("Solid Composite {mode} source={source_opacity} solid={opacity}: Float32 absolute error {error:.9e}");
-            assert!(error <= 1.0e-4);
+            assert!(error <= 1.0e-4, "{mode}: {actual:?} != {expected:?}");
         }
     }
 
@@ -19745,10 +19742,7 @@ mod tests {
         let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
             .await
             .expect("actual GPU for Calculations");
-        assert!(matches!(
-            gpu.adapter.get_info().device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ));
+        crate::context::assert_effect_test_adapter(&gpu.adapter.get_info());
         // At width 11, normalizing texel 6 and converting back imports
         // 2^-21 of its opaque neighbor. Both empty and faint cells must
         // remain isolated after copy and on stencil edges.

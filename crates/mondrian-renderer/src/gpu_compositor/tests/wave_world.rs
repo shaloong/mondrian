@@ -57,10 +57,7 @@ fn compare(expected: &[[f32; 4]], actual: &[[f32; 4]]) {
 fn spatial_chain_wave_world_replays_the_grid_and_samples_animated_terrain() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU for wave_world");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let (device, queue) = (&context.device, &context.queue);
     let compositor = GpuFrameCompositor::new(device).unwrap();
     let kernel = WaveWorldGpu::new(device);

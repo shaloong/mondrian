@@ -71,10 +71,7 @@ fn prism_blur_budget_includes_both_axes_and_both_tap_packets() {
 fn spatial_chain_prism_blur_and_radial_aberration_match_raw_and_composited_graphs() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for prism blur");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let executor = crate::spatial_pass_gpu::EffectSpatialGpu::new(&context.device);
     let prism = |blur, distance, vignette| EffectGpuSpatialPass::PrismBlur {
         grade: PrismBlurGrade::new([0.07, 0.89], blur, distance, 1., vignette, 16.).unwrap(),

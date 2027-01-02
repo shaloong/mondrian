@@ -73,10 +73,7 @@ fn device_simple_wire_removal_grid_scales_spatial_and_temporal_strips_independen
 fn compare_frozen_wire(project_bound: bool) {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for wire removal");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let mut runtime = HeterogeneousGpuContinuationRuntime::new(
         context,
         GpuColorFrameWgpuResourcePoolOptions::default(),

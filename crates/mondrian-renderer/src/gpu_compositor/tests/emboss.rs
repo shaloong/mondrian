@@ -5,13 +5,7 @@ fn compare_relief_chain(effect: impl Fn([f32; 4]) -> EffectRenderOp) {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for relief");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "Relief requires a physical GPU: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     for (width, height, parameters) in [
         (1, 131, [90., 1., 100., 0.]),
         (127, 1, [0., 2., 250., 0.25]),

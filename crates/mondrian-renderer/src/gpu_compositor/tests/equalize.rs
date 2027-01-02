@@ -6,13 +6,7 @@ fn spatial_chain_equalize_preserves_stage_order_and_has_fixed_device_scratch() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for equalization");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "Equalization requires a physical GPU: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     for mode in EqualizeMode::ALL {
         for (w, h, amount) in [(1, 129, 100.), (127, 67, 100.), (4097, 3, 62.5)] {
             let grade = EqualizeGrade::new(mode, amount).unwrap();

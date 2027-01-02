@@ -3629,6 +3629,9 @@ mod tests {
 
     #[test]
     fn integrated_color_input_lut_reuses_frozen_cube_before_gpu_grade() {
+        // A concurrent extension publication would invalidate the stack before
+        // the resource check can distinguish a changed cube from a missing one.
+        let _registry = crate::effect::isolated_effect_registry();
         let path = temporary_cube("integrated-input");
         let cache = LutPreparationCache::new(crate::LutPreparationCacheConfig::new(4, 1024 * 1024));
         let ws = WorkingColorSpace::LinearRec709;
@@ -3662,7 +3665,10 @@ mod tests {
         assert!(!program.dependencies_are_current().unwrap());
         std::fs::remove_file(&path).unwrap();
         cache.clear();
-        assert!(program.dependencies_are_current().is_err());
+        assert!(matches!(
+            program.dependencies_are_current(),
+            Err(EffectDependencyCheckError::Unreadable { path: missing, .. }) if missing == path
+        ));
         assert!(Arc::ptr_eq(&frozen, &prepared_lut_from_program(&program)));
         let missing =
             PreparedEffectProgram::prepare(&[integrated_input(&path, "scene_linear")], &[], ws);
@@ -4046,26 +4052,14 @@ mod tests {
             ));
         }
 
+        let _registry = crate::effect::isolated_effect_registry();
         let path = temporary_cube("mondrian-prepared-grade-lut");
-        let grade = (0..32)
-            .find_map(|_| {
-                // Other unit tests register extensions in this process. A registry
-                // edit legitimately invalidates a prepared graph; only assert
-                // LUT freshness across a coherent registry observation.
-                let revision = effect_registry_revision();
-                let prepared = PreparedGradeGraph::prepare(
-                    &serial_grade(bound_lut_effect(&path)),
-                    WorkingColorSpace::LinearRec709,
-                );
-                let current = prepared.as_ref().map(|grade| grade.dependencies_are_current());
-                if effect_registry_revision() != revision {
-                    std::thread::yield_now();
-                    return None;
-                }
-                assert!(current.expect("prepare grade LUT").expect("check grade LUT"));
-                Some(prepared.expect("prepare grade LUT"))
-            })
-            .expect("effect registry must stabilize during LUT freshness check");
+        let grade = PreparedGradeGraph::prepare(
+            &serial_grade(bound_lut_effect(&path)),
+            WorkingColorSpace::LinearRec709,
+        )
+        .expect("prepare grade LUT");
+        assert!(grade.dependencies_are_current().expect("check grade LUT"));
         assert!(grade.has_external_dependencies());
         assert!(grade.retained_bytes_estimate() > std::mem::size_of::<PreparedGradeGraph>());
         let _ = std::fs::remove_file(path);

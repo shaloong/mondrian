@@ -28,13 +28,15 @@ fn difference_matte_index(position: vec2<i32>) -> vec2<i32> {
 /// so `sample_auxiliary` samples exactly the uv handed to it instead of applying
 /// the affine a second time.
 fn difference_matte_uv(index: vec2<i32>) -> vec2<f32> {
-    let centre = (vec2<f32>(index) + vec2<f32>(AUX_PIXEL_CENTRE)) / uniforms.size.xy;
+    let p = vec2f(index) + AUX_PIXEL_CENTRE;
+    let centre = vec2f(divide(p.x, uniforms.size.x), divide(p.y, uniforms.size.y));
     let transformed = vec2<f32>(
-        uniforms.aces.x * centre.x + uniforms.aces.y * centre.y + uniforms.aces.z,
-        uniforms.extra1.x * centre.x + uniforms.extra1.y * centre.y + uniforms.extra1.z,
+        rounded(rounded(uniforms.aces.x * centre.x) + rounded(uniforms.aces.y * centre.y)) + uniforms.aces.z,
+        rounded(rounded(uniforms.extra1.x * centre.x) + rounded(uniforms.extra1.y * centre.y)) + uniforms.extra1.z,
     );
     let window = vec2<f32>(max(uniforms.aces.w, 1e-6), max(uniforms.extra1.w, 1e-6));
-    return vec2<f32>(0.5) + (transformed - vec2<f32>(0.5)) / window;
+    if all(window == vec2f(1.)) { return transformed; }
+    return 0.5 + vec2f(divide(transformed.x - 0.5, window.x), divide(transformed.y - 0.5, window.y));
 }
 
 /// `(1 / taps) * sum_k [ S(p + k axis) - A(p + k axis) ]`.

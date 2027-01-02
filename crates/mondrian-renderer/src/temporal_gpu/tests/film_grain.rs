@@ -10,13 +10,7 @@ fn device_film_grain_preserves_authored_mask_feather_and_preview_in_one_schedule
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("real adapter required for Film Grain");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "{adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     let mut runtime = HeterogeneousGpuContinuationRuntime::new(
         context,
         GpuColorFrameWgpuResourcePoolOptions::default(),

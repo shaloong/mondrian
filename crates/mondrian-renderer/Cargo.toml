@@ -62,7 +62,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = ["std", 
 
 [dev-dependencies]
 tempfile = { workspace = true }
-mondrian-effects = { workspace = true }
+mondrian-effects = { workspace = true, features = ["test-support"] }
 image = { workspace = true, features = ["exr"] }
 pollster = "0.4"
 criterion = { version = "0.5", features = ["html_reports"] }

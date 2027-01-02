@@ -37,10 +37,20 @@ fn rounded_sqrt(square: f32) -> f32 {
     if square == 0. { return 0.; }
     let input = bitcast<u32>(square);
     var bits = bitcast<u32>(sqrt(square));
-    let shift = 150u + (input >> 23u) - 2u * (bits >> 23u);
-    let m = mantissa(bits);
-    let rem = bitcast<i32>((mantissa(input) << shift) - m * m);
-    if rem > i32(m) { bits++; }
-    if rem <= -i32(select(m, m >> 1u, m == 0x800000u)) { bits--; }
+    // A native reciprocal square root followed by multiplication may
+    // miss by more than one ULP. Recheck the remainder after each step,
+    // including across the power-of-two boundary where the spacing halves.
+    for (var i = 0u; i < 3u; i++) {
+        let shift = 150u + (input >> 23u) - 2u * (bits >> 23u);
+        let m = mantissa(bits);
+        let rem = bitcast<i32>((mantissa(input) << shift) - m * m);
+        if rem > i32(m) {
+            bits++;
+        } else if rem <= -i32(select(m, m >> 1u, m == 0x800000u)) {
+            bits--;
+        } else {
+            break;
+        }
+    }
     return bitcast<f32>(bits);
 }

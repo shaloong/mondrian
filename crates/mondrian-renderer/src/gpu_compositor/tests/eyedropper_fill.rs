@@ -6,13 +6,7 @@ fn spatial_chain_eyedropper_fill_reduces_the_previous_stage_without_cpu_fallback
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for eyedropper fill");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "physical GPU required: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     for mode in AverageMode::ALL {
         let grade = EyedropperFillGrade::for_space(
             [200., 200.],

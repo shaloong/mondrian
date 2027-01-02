@@ -11,13 +11,7 @@ fn gpu_qualifier_keyer_matches_raw_hard_cuts_guide_and_exact_structuring_element
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for qualifier keyer");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "physical GPU required: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     let executor = EffectSpatialGpu::new(&context.device);
     let space = mondrian_core::WorkingColorSpace::LinearRec709;
     let [r, g, b] = [0.31415927f32, 0.7182818, -0.201255];

@@ -114,13 +114,7 @@ fn spatial_chain_film_grain_matches_the_frozen_lattice_at_high_coordinates() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for Film Grain");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "{adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     eprintln!("Film Grain {adapter:?}");
     for (index, blend_mode) in FilmGrainBlendMode::ALL.into_iter().enumerate() {
         let monochrome = index % 2 == 1;

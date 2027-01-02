@@ -5668,10 +5668,7 @@ mod tests {
             EffectRenderOp, PreparedChromaKeyWorkbook,
         };
         let context = GpuContext::new().await.expect("GPU required for chroma key");
-        assert!(matches!(
-            context.adapter.get_info().device_type,
-            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
-        ));
+        crate::context::assert_effect_test_adapter(&context.adapter.get_info());
         let input = test_input();
         let mut runtime = HeterogeneousGpuContinuationRuntime::new(
             context,

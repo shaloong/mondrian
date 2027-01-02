@@ -8,13 +8,7 @@ fn spatial_chain_qualifier_keyer_preserves_authored_branches_and_private_plane_b
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for qualifier keyer");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "physical GPU required: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     let cases = [
         (vec![], 1, 0),
         (

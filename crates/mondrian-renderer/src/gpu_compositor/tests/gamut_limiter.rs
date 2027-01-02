@@ -11,13 +11,7 @@ fn spatial_chain_gamut_limiter_executes_every_transfer_in_authored_graphs() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU required for gamut limiter");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "physical GPU required: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
 
     let compositor = GpuFrameCompositor::new(&context.device).expect("GPU compositor");
     let spaces = [

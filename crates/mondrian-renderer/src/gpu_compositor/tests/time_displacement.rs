@@ -17,10 +17,7 @@ use mondrian_effects::{
 fn spatial_chain_time_displacement_scatters_exact_pixels_then_publishes_the_real_device_result() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU for time displacement");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let (device, queue) = (&context.device, &context.queue);
     let compositor = GpuFrameCompositor::new(device).unwrap();
     let kernel = TimeDisplacementGpu::new(device);

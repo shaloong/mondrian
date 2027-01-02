@@ -116,11 +116,8 @@ fn caustics_device_admission_needs_the_scene_and_projection_before_allocating() 
 #[test]
 fn spatial_chain_caustics_raw_and_composite_match_for_independent_roles() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("hardware required for caustics");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+        .expect("wgpu adapter required for caustics");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let space = WorkingColorSpace::LinearRec709;
     let sampling = ImageSampling::new(
         SampleAspectRatio::new(4, 3).unwrap(),

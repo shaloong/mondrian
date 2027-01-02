@@ -6,10 +6,7 @@ use mondrian_effects::{GpuMatteSelection, PreparedChromaKey, PreparedChromaKeyWo
 fn gpu_chroma_key_raw_selection_and_closed_mask_agree_including_hidden_rgb() {
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for chroma key");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let executor = EffectSpatialGpu::new(&context.device);
     let (width, height) = (4097, 3);
     let green = Color::from_hex(0x00ff00);

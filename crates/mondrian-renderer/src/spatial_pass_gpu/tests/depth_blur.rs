@@ -12,11 +12,8 @@ use mondrian_effects::{
 #[test]
 fn depth_blur_non_square_grid_preserves_tiny_coverage_before_compositing() {
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("physical GPU required");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
-    ));
+        .expect("wgpu adapter required");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let executor = EffectSpatialGpu::new(&context.device);
     let (w, h) = (37, 19);
     let extent = EffectFrameExtent::new(w, h);

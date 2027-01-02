@@ -1803,10 +1803,7 @@ mod tests {
         let context =
             pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
                 .unwrap();
-        assert!(matches!(
-            context.adapter.get_info().device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ));
+        crate::context::assert_effect_test_adapter(&context.adapter.get_info());
         let mut gpu = HeterogeneousGpuContinuationRuntime::new(
             context,
             GpuColorFrameWgpuResourcePoolOptions::default(),

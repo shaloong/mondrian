@@ -14,10 +14,7 @@ async fn spatial_chain_radio_waves_profiles_match_raw_and_composited_coverage() 
     let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
         .await
         .expect("GPU for wave strokes");
-    assert!(matches!(
-        gpu.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&gpu.adapter.get_info());
     let executor = ParticleGpu::new(&gpu.device);
     let (width, height) = (61, 39);
     let extent = EffectFrameExtent::new(width, height);

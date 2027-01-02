@@ -6,13 +6,7 @@ fn gpu_equalize_uses_one_global_histogram_and_preserves_hidden_samples() {
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for equalization");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "Equalization requires a physical GPU: {adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     let executor = EffectSpatialGpu::new(&context.device);
     for mode in EqualizeMode::ALL {
         for (width, height, amount) in [

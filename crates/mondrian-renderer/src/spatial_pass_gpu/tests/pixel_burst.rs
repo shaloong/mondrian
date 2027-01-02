@@ -4,11 +4,8 @@ use mondrian_effects::{pixel_burst_frame_f32, PixelBurstGrade};
 #[test]
 fn pixel_burst_raw_device_samples_preserve_coverage_and_reject_invalid_taps() {
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("physical GPU required");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+        .expect("wgpu adapter required");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let executor = EffectSpatialGpu::new(&context.device);
     for (shape, w, h, spacing, time) in [
         (1, 23, 17, 3., -1.),

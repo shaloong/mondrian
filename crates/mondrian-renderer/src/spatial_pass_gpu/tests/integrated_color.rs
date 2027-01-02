@@ -195,13 +195,7 @@ fn gpu_integrated_color_matches_uncomposited_float_pixels_in_every_working_space
     let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("physical GPU required");
     let adapter = context.adapter.get_info();
-    assert!(
-        matches!(
-            adapter.device_type,
-            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-        ),
-        "{adapter:?}"
-    );
+    crate::context::assert_effect_test_adapter(&adapter);
     let executor = EffectSpatialGpu::new(&context.device);
     for space in [
         WorkingColorSpace::LinearRec709,

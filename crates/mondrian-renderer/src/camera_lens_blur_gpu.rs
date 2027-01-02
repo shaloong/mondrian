@@ -86,6 +86,8 @@ impl CameraLensBlurGpu {
                 concat!(
                     include_str!("float_pair.wgsl"),
                     "\n",
+                    include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
+                    "\n",
                     include_str!("native_depth.wgsl"),
                     "\n",
                     include_str!("camera_lens_blur.wgsl"),

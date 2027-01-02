@@ -83,10 +83,7 @@ fn sphere_grid_admission_bounds_work_and_charges_all_grid_storage() {
 fn spatial_chain_sphere_grid_runs_authored_graphs_without_cpu_fallback() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for projected disks");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let cases = [
         (SphereGridGrade::default(), 1, 1_036, true),
         (

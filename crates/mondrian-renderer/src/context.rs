@@ -15,6 +15,36 @@ pub use vulkan_external::{
     VulkanStorageReleaseQueue, VulkanStorageReleaseReservation,
 };
 
+/// Effect parity runs on hardware by default. Hosted CI names its software
+/// provider explicitly and must actually open that provider. Both paths run
+/// the same draws, readbacks and accuracy checks. Hardware qualification and
+/// timing probes keep their own admission checks and never call this helper.
+#[cfg(test)]
+pub(crate) fn assert_effect_test_adapter(info: &wgpu::AdapterInfo) {
+    let provider = std::env::var_os("MONDRIAN_EFFECT_TEST_ADAPTER");
+    let accepted = match provider.as_deref().map(std::ffi::OsStr::to_str) {
+        None | Some(Some("hardware")) => matches!(
+            info.device_type,
+            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+        ),
+        Some(Some("llvmpipe")) => {
+            info.backend == wgpu::Backend::Vulkan
+                && info.device_type == wgpu::DeviceType::Cpu
+                && info.name.starts_with("llvmpipe")
+        }
+        Some(Some("warp")) => {
+            info.backend == wgpu::Backend::Dx12
+                && info.device_type == wgpu::DeviceType::Cpu
+                && info.vendor == 0x1414
+        }
+        _ => false,
+    };
+    assert!(
+        accepted,
+        "Unexpected effect test adapter for {provider:?}: {info:?}"
+    );
+}
+
 struct OpenedRenderDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,

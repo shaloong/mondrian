@@ -5750,6 +5750,8 @@ fn spatial_composite_shader_source() -> String {
 /// premultiplies the original before the merge and unpremultiplies once at the
 /// end.
 const SPATIAL_COMPOSITE_SHADER: &str = concat!(
+    include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
+    "\n",
     include_str!("blend_rgb.wgsl"),
     "\n",
     include_str!("spatial_pass_gpu/composite.wgsl")
@@ -6169,13 +6171,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
             .expect("GPU required for relief");
         let adapter = context.adapter.get_info();
-        assert!(
-            matches!(
-                adapter.device_type,
-                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-            ),
-            "Relief requires a physical GPU: {adapter:?}"
-        );
+        crate::context::assert_effect_test_adapter(&adapter);
         let executor = EffectSpatialGpu::new(&context.device);
         for (width, height, parameters) in [
             (6u32, 4u32, [45., 4., 200., 0.25]),
@@ -6336,13 +6332,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
             .expect("GPU required for Find Edges");
         let adapter = context.adapter.get_info();
-        assert!(
-            matches!(
-                adapter.device_type,
-                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-            ),
-            "Find Edges requires a physical GPU: {adapter:?}"
-        );
+        crate::context::assert_effect_test_adapter(&adapter);
         let executor = EffectSpatialGpu::new(&context.device);
         for (width, height, blend, invert) in [
             (6u32, 5u32, 0.25, true),
@@ -7481,13 +7471,7 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         let context = block_on(crate::GpuContext::new_without_float32_filterable_for_test())
             .expect("GPU required for ripple");
         let adapter = context.adapter.get_info();
-        assert!(
-            matches!(
-                adapter.device_type,
-                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-            ),
-            "physical GPU required for ripple: {adapter:?}"
-        );
+        crate::context::assert_effect_test_adapter(&adapter);
         let executor = EffectSpatialGpu::new(&context.device);
         let width = 23_u32;
         let height = 19_u32;

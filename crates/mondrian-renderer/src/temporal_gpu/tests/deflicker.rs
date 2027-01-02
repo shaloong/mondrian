@@ -134,11 +134,8 @@ fn source(case: Case, reference: bool) -> Vec<[f32; 4]> {
 #[test]
 fn device_deflicker_uses_frozen_start_and_reduces_only_the_required_anchors() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
-        .expect("physical GPU required for deflicker");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+        .expect("wgpu adapter required for deflicker");
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let mut runtime = HeterogeneousGpuContinuationRuntime::new(
         context,
         GpuColorFrameWgpuResourcePoolOptions::default(),

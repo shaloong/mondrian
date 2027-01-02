@@ -10,10 +10,7 @@ use mondrian_effects::{
 fn spatial_chain_chroma_key_maps_authored_controls_and_direct_mask_polarity() {
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("GPU required for chroma key");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let neutral = Color::from_hex(0x808080);
     for (level, w, h, cutoff) in [
         ("none", 37, 23, 12.),

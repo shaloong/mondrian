@@ -12,10 +12,7 @@ fn spatial_chain_environment_map_three_charts_and_independent_raster() {
     };
     let context = pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
         .expect("real device for environment projection");
-    assert!(matches!(
-        context.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&context.adapter.get_info());
     let space = WorkingColorSpace::LinearRec709;
     let sampling = ImageSampling::new(
         SampleAspectRatio::new(2, 1).unwrap(),

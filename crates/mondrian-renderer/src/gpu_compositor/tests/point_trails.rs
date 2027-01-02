@@ -135,10 +135,7 @@ async fn compare_tracks(
     let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
         .await
         .expect("hardware adapter for point trails");
-    assert!(matches!(
-        gpu.adapter.get_info().device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    ));
+    crate::context::assert_effect_test_adapter(&gpu.adapter.get_info());
     let executor = PointTrailsGpu::new(&gpu.device);
     let space = WorkingColorSpace::LinearRec709;
     let format = EffectValueFormat::new(

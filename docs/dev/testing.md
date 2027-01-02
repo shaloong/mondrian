@@ -68,6 +68,14 @@ binary directly on Linux, set `VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1`
 before starting the process. Parallel GPU tests can otherwise crash in driver
 discovery while another graphics owner is being destroyed.
 
+Renderer effect parity tests require an integrated or discrete adapter by
+default. For a software correctness run, set `MONDRIAN_EFFECT_TEST_ADAPTER`
+to `llvmpipe` with Mesa Vulkan or `warp` with Microsoft DX12. This selects
+the expected adapter identity for the tests, not the wgpu device. A mismatch
+fails the run. The same kernels, readbacks and pixel budgets apply. Hosted
+software runs provide no physical GPU or realtime qualification. Leave the
+variable unset or use `hardware` when validating on a physical GPU.
+
 ### Windows native Worker qualification
 
 In an ordinary Medium-integrity developer shell with a trusted checkout,
