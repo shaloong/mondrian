@@ -83,8 +83,8 @@ and [LunarG Vulkan Runtime](https://vulkan.lunarg.com/sdk/home#windows)
 components into the runner's temporary directory. No driver is registered or
 shipped. The test job reserves 16 MiB of native thread stack at link time
 for large shaders. `RUST_MIN_STACK` alone affects only Rust-created threads.
-The Vulkan step uses `GALLIVM_PERF=nopt` to reduce JIT work on cold caches.
-Use the same setting for slow Linux software drivers. Keep the device
+Both CI software drivers use `GALLIVM_PERF=nopt` to reduce JIT work on
+cold caches. Use the same setting for local reproduction. Keep the device
 deadlines and readback assertions unchanged.
 
 ### Windows native Worker qualification

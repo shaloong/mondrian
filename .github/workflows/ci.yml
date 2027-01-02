@@ -503,6 +503,9 @@ jobs:
         if: runner.os != 'Windows'
         env:
           MONDRIAN_EFFECT_TEST_ADAPTER: ${{ runner.os == 'Linux' && 'llvmpipe' || 'hardware' }}
+          # Match the Windows software driver. Keep first-use compilation
+          # inside the unmodified readback deadline even on a cold cache.
+          GALLIVM_PERF: ${{ runner.os == 'Linux' && 'nopt' || '' }}
         run: python scripts/cargo_test.py --workspace --exclude mondrian-app
 
       - name: Build official OpenFX references
